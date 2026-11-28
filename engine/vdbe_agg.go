@@ -330,9 +330,11 @@ type aggAccumulators struct {
 	// lean is the segment-0 accumulators in aggStep's order when every one is
 	// a count, sum, total or avg of a register with no FILTER, ORDER BY or
 	// DISTINCT, and leanState says whether it was worked out (1) or cannot
-	// be (-1). See aggStepLean.
+	// be (-1). See aggStepLean. leanOf is the plan they were worked out for:
+	// reuseAggAccs resets the same items from the same plan, so they stand.
 	lean      []*aggItem
 	leanState int8
+	leanOf    *aggPlan
 }
 
 // magnetWalk runs the query's min()/max() census over one row and reports
@@ -529,8 +531,13 @@ func reuseAggAccs(a *aggAccumulators, plan *aggPlan) *aggAccumulators {
 			return newAggAccs(plan)
 		}
 	}
+	lean, leanState := a.lean[:0], int8(0)
+	if a.leanOf == plan {
+		lean, leanState = a.lean, a.leanState
+	}
 	*a = aggAccumulators{out: a.out, having: a.having, order: a.order, magnets: a.magnets,
-		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep}
+		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep,
+		lean: lean, leanState: leanState, leanOf: plan}
 	if plan.magnet != nil {
 		a.magnetS = plan.magnet.allocS
 	}
@@ -623,26 +630,18 @@ func (a *aggAccumulators) aggStepLean(regs []Value) bool {
 	}
 	if a.leanState == 0 {
 		a.leanState = -1
-		var lean []*aggItem
-		sets := append(append(slices.Clone(a.out), a.having), a.order...)
-		for _, accs := range sets {
-			for _, it := range accs {
-				if it.stepSeg != 0 {
-					continue
-				}
-				if it.filter != nil || it.orderBy != nil || it.distinct {
-					return false
-				}
-				switch it.kind {
-				case aggCountStar:
-				case aggCount, aggSum, aggTotal, aggAvg:
-					if r := it.rowRegs[aggExprArg]; r <= 0 || r > len(regs) {
-						return false
-					}
-				default:
-					return false
-				}
-				lean = append(lean, it)
+		lean, ok := a.lean[:0], true
+		for _, accs := range a.out {
+			if lean, ok = leanItems(lean, accs, len(regs)); !ok {
+				return false
+			}
+		}
+		if lean, ok = leanItems(lean, a.having, len(regs)); !ok {
+			return false
+		}
+		for _, accs := range a.order {
+			if lean, ok = leanItems(lean, accs, len(regs)); !ok {
+				return false
 			}
 		}
 		a.lean, a.leanState = lean, 1
@@ -669,6 +668,30 @@ func (a *aggAccumulators) aggStepLean(regs []Value) bool {
 		}
 	}
 	return true
+}
+
+// leanItems appends accs' segment-0 accumulators to lean, reporting false
+// when one is not a plain count, sum, total or avg of one of nregs registers.
+func leanItems(lean, accs []*aggItem, nregs int) ([]*aggItem, bool) {
+	for _, it := range accs {
+		if it.stepSeg != 0 {
+			continue
+		}
+		if it.filter != nil || it.orderBy != nil || it.distinct {
+			return lean, false
+		}
+		switch it.kind {
+		case aggCountStar:
+		case aggCount, aggSum, aggTotal, aggAvg:
+			if r := it.rowRegs[aggExprArg]; r <= 0 || r > nregs {
+				return lean, false
+			}
+		default:
+			return lean, false
+		}
+		lean = append(lean, it)
+	}
+	return lean, true
 }
 
 // stepAccs steps every accumulator in one item's set that belongs to step

@@ -51,3 +51,40 @@ func TestAggStepLeanMatchesAggStep(t *testing.T) {
 		}
 	}
 }
+
+// TestAggStepLeanKeptPerPlan: correlated bodies whose accumulator sets have
+// the same shape, one lean and one not, run in turn on the machines the pool
+// hands between them, and each steps as its own plan says.
+func TestAggStepLeanKeptPerPlan(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.musq")
+	buildDB(t, path, `CREATE TABLE b(id INTEGER PRIMARY KEY, g INTEGER, w REAL)`, `CREATE INDEX b_g ON b(g)`,
+		`WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM r WHERE i < 999) INSERT INTO b SELECT i, i % 20, i % 7 FROM r`,
+		`CREATE TABLE t(k INTEGER)`,
+		`WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM r WHERE i < 99) INSERT INTO t SELECT i % 25 FROM r`)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	queries := []string{
+		`SELECT k, (SELECT count(*) FROM b WHERE b.g = t.k), (SELECT count(*) FILTER (WHERE b.w > 3) FROM b WHERE b.g = t.k) FROM t`,
+		`SELECT k, (SELECT sum(b.w) FROM b WHERE b.g = t.k), (SELECT sum(DISTINCT b.w) FROM b WHERE b.g = t.k), (SELECT total(b.w) FROM b WHERE b.g = t.k) FROM t`,
+	}
+	run := func(off bool) []string {
+		old := aggStepLeanOff
+		aggStepLeanOff = off
+		defer func() { aggStepLeanOff = old }()
+		var out []string
+		for _, q := range queries {
+			_, rows, err := p.QueryArgs(fmt.Sprintf("%s -- %v", q, off), nil)
+			out = append(out, fmt.Sprint(rows, err))
+		}
+		return out
+	}
+	want, got := run(true), run(false)
+	for i := range want {
+		if want[i] != got[i] {
+			t.Errorf("%s:\n aggStep %s\n lean    %s", queries[i], want[i], got[i])
+		}
+	}
+}
