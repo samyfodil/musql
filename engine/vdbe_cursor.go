@@ -1384,7 +1384,7 @@ func (cur *vdbeCursor) rewind() error {
 			}
 			cur.idxListReady = false
 			if cur.seekReseek || cur.idxListOnce || cur.idxList {
-				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins) {
+				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
 					segIndexSeeksServed.Add(1)
 					cur.seekGen = seekGens.Add(1)
 					cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
@@ -1411,7 +1411,7 @@ func (cur *vdbeCursor) rewind() error {
 				// no OpAutoIndexOrder permutes in place or OpMultiOrTag tags
 				// by position (idxList).
 				if cur.seekReseek || cur.idxListOnce || cur.idxList {
-					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins) {
+					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
 						cur.seekGen = seekGens.Add(1)
 						// Positioned, not built, as a rowid seek is above.
 						cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols
@@ -1446,6 +1446,7 @@ func (cur *vdbeCursor) rewind() error {
 					}
 					cur.rows = append(cur.rows, cur.normalizeFrom(shared, uint64(rid), raw))
 				}
+				idxSeekRowsBuilt.Add(int64(len(cur.rows)))
 				if cur.seekReseek {
 					cur.seekSlab = slab
 				}

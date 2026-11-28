@@ -329,6 +329,10 @@ func (s *rowStore) prefersEqIndex(col int) bool {
 // Atomic: concurrent connections seek at once (replication runs several).
 var segIndexSeeksServed atomic.Int64
 
+// idxSeekRowsBuilt counts the rows index seeks the segments answered fetched
+// and built rather than positioned on as a segment list, for tests.
+var idxSeekRowsBuilt atomic.Int64
+
 // segIndexRowids finds rowids holding probe across a table's segments from each
 // segment's equality index. Returns false when any segment cannot answer.
 func segIndexRowids(segs []*segment, col int, probe Value) ([]int64, bool) {
