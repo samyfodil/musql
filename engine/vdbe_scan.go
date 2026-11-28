@@ -554,7 +554,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 		!anchorPlanOrderProvable(c.pager, c, srcs, tableScopesOf(srcs), stmt)
 	// LIMIT 0 keeps no row whatever order they arrive in.
 	limitZero := stmt.Limit != nil && *stmt.Limit == 0
-	if unproven && !limitZero && (stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil) {
+	if unproven && !limitZero && !c.pager.UnorderedLimit() && (stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil) {
 		return nil, fmt.Errorf("%w: LIMIT/OFFSET with no ORDER BY over rows whose arrival order is not provably C SQLite's (see anchorPlanOrderProvable)", errVDBEUnsupported)
 	}
 	defer func() {

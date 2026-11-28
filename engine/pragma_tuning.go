@@ -870,6 +870,19 @@ func (st *PragmaConnState) ReverseUnorderedSelects() bool {
 	return st != nil && st.Values["reverse_unordered_selects"] != 0
 }
 
+// UnorderedLimitKey is the Values key of the driver's "_unordered_limit=1" DSN
+// opt-in. It is not a PRAGMA (no pragma name carries a dot), so only the
+// driver sets it; it rides in Values to reach every pager and session.
+const UnorderedLimitKey = "musql.unordered_limit"
+
+// UnorderedLimit reports that opt-in: a LIMIT/OFFSET with no ORDER BY over rows
+// whose arrival order musql cannot prove is C's (anchorPlanOrderProvable) is
+// answered in musql's own scan order instead of declined (compileScanPlain).
+// SQL leaves that order unspecified, but the rows kept can differ from C's.
+func (st *PragmaConnState) UnorderedLimit() bool {
+	return st != nil && st.Values[UnorderedLimitKey] != 0
+}
+
 // pragmaInertConnFlag answers one of those flags, both forms, from connection
 // state, keyed on the bare name (PragTyp_FLAG never looks at iDb). The getter
 // is "returnSingleInt(v, (db->flags & pPragma->iArg)!=0)", one INTEGER row
