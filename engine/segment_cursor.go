@@ -80,6 +80,10 @@ func ForceSegRowSourceForTest(on bool) func() {
 // ran rather than quietly declining to the b-tree and passing for that reason.
 var segRowsServed atomic.Int64
 
+// idxListsServed counts the index seeks run once that a segment list
+// answered (vdbeCursor.idxList), for tests.
+var idxListsServed atomic.Int64
+
 // segRowsSelected counts rows the compiled PRE-FILTER chose, so a test can
 // tell "the filter ran and skipped rows" from "the filter declined".
 var segRowsSelected atomic.Int64
@@ -383,16 +387,15 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 }
 
 // sortListBy puts a list seek's rows in key's order, reporting false, having
-// moved nothing, when a key value is not an INTEGER (the seek then builds its
-// rows and sorts them, autoIndexOrderCursor), a key column is an expression,
-// or key has more than 64 columns.
-// Ties keep their rowid order, as the index's own does. A list already in
-// order -- an equality seek whose key is its own column, ties in rowid order --
-// is left as it is.
+// moved nothing, when a key column is an expression (the seek then builds its
+// rows and sorts them, autoIndexOrderCursor), the key is a multi-OR order, or
+// it has more than 64 columns. Ties keep their rowid order, as the index's own
+// does. A list already in order -- an equality seek whose key is its own
+// column, ties in rowid order -- is left as it is.
 //
 // A key column pinned is one the seek holds to a single number: every row the
 // re-checked WHERE keeps ties on it, so it is not read.
-func (src *segRowSource) sortListBy(key *autoIndexKey, pinned func(c int) bool) bool {
+func (src *segRowSource) sortListBy(key *autoIndexKey, pinned func(c int) bool, enc TextEncoding) bool {
 	n := len(src.listRows)
 	if key == nil || n < 2 {
 		return true
@@ -449,7 +452,7 @@ func (src *segRowSource) sortListBy(key *autoIndexKey, pinned func(c int) bool) 
 			}
 			v := segColumnValue(src.cols, s, row, width, rid, c)
 			if v.Typ != Int {
-				return false
+				return src.sortListByValues(key, skip, enc)
 			}
 			flat = append(flat, v.I)
 		}
@@ -472,13 +475,75 @@ func (src *segRowSource) sortListBy(key *autoIndexKey, pinned func(c int) bool) 
 		}
 		return a - b
 	})
+	src.permuteList(perm)
+	return true
+}
+
+// sortListByValues is sortListBy over a key some row holds a value other than
+// an INTEGER for, compared as autoIndexSortValues compares the built rows. The
+// columns in skip are pinned.
+func (src *segRowSource) sortListByValues(key *autoIndexKey, skip uint64, enc TextEncoding) bool {
+	n := len(src.listRows)
+	if len(key.colls) < len(key.cols) {
+		return false
+	}
+	var ks []int
+	for k := range key.cols {
+		if skip&(1<<k) == 0 {
+			ks = append(ks, k)
+		}
+	}
+	nk := len(ks)
+	vals := make([]Value, 0, n*nk)
+	for i, s := range src.listSegs {
+		row := src.listRows[i]
+		rid := s.Rowid(row)
+		width := min(s.Width(row), len(src.cols))
+		for _, k := range ks {
+			if c := key.cols[k]; c >= 0 {
+				vals = append(vals, segColumnValue(src.cols, s, row, width, rid, c))
+			} else {
+				vals = append(vals, Value{Typ: Int, I: int64(rid)})
+			}
+		}
+	}
+	order := func(a, b int) int {
+		for j, k := range ks {
+			if c := compareValuesCollatedEnc(vals[a*nk+j], vals[b*nk+j], key.colls[k], enc); c != 0 {
+				if k < len(key.desc) && key.desc[k] {
+					return -c
+				}
+				return c
+			}
+		}
+		return a - b
+	}
+	inOrder := true
+	for i := 1; i < n && inOrder; i++ {
+		inOrder = order(i-1, i) < 0
+	}
+	if inOrder {
+		return true
+	}
+	perm := src.listPerm[:0]
+	for i := range n {
+		perm = append(perm, i)
+	}
+	src.listPerm = perm
+	slices.SortFunc(perm, order)
+	src.permuteList(perm)
+	return true
+}
+
+// permuteList puts the list's rows in perm's order.
+func (src *segRowSource) permuteList(perm []int) {
+	n := len(perm)
 	segs, rows := make([]*segment, n), make([]int, n)
 	for i, p := range perm {
 		segs[i], rows[i] = src.listSegs[p], src.listRows[p]
 	}
 	copy(src.listSegs, segs)
 	copy(src.listRows, rows)
-	return true
 }
 
 // listRowidsAscend reports whether a list seek's rows are in rowid order.

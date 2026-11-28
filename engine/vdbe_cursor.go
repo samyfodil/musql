@@ -194,6 +194,11 @@ type vdbeCursor struct {
 	// list OpAutoIndexOrder positioned stands for every rewind after it, as
 	// the built rows would have.
 	idxListOnce, idxListReady bool
+	// idxList is an index seek nothing else seeks, orders or marks
+	// (idxListCursor): one that runs once is positioned on the segment rows
+	// as a correlated seek is, rather than each row fetched and built, and
+	// that list stands for every rewind until the seek is configured again.
+	idxList bool
 	// keyListReady is the same for an outermost scan OpAutoIndexOrder
 	// positioned on the table's rows in its key's order (segKeyOrderList).
 	keyListReady bool
@@ -409,6 +414,18 @@ func (cur *vdbeCursor) idxSeekRowids() ([]int64, bool) {
 		}
 	}
 	return cur.pager.SeekIndexRowidsByKeys(cur.tbl.root, keys)
+}
+
+// listsOnce reports whether the index seek just positioned on a segment list
+// runs once (idxList), so that list stands for every rewind after it, and
+// counts it. A correlated seek's list is the current key's alone, and the one
+// OpAutoIndexOrder positions marks itself (orderCursor).
+func (cur *vdbeCursor) listsOnce() bool {
+	if cur.seekReseek || cur.idxListOnce {
+		return false
+	}
+	idxListsServed.Add(1)
+	return true
 }
 
 // firstSeekKey is the cursor's first index seek key.
@@ -1366,8 +1383,8 @@ func (cur *vdbeCursor) rewind() error {
 				return nil
 			}
 			cur.idxListReady = false
-			if cur.seekReseek || cur.idxListOnce {
-				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins) {
+			if cur.seekReseek || cur.idxListOnce || cur.idxList {
+				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
 					segIndexSeeksServed.Add(1)
 					cur.seekGen = seekGens.Add(1)
 					cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
@@ -1375,6 +1392,7 @@ func (cur *vdbeCursor) rewind() error {
 					cur.streamErrPending = nil
 					cur.pos = -1
 					cur.rowidNull = false
+					cur.idxListReady = cur.listsOnce()
 					return nil
 				}
 			}
@@ -1389,17 +1407,18 @@ func (cur *vdbeCursor) rewind() error {
 			if served {
 				segIndexSeeksServed.Add(1)
 				cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
-				// Only for a correlated seek, which nothing reorders: a seek
-				// that materializes once may have its rows permuted in place
-				// (OpAutoIndexOrder) or tagged by position (OpMultiOrTag).
-				if cur.seekReseek || cur.idxListOnce {
-					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins) {
+				// Only for a seek nothing reorders: a correlated one, or one
+				// no OpAutoIndexOrder permutes in place or OpMultiOrTag tags
+				// by position (idxList).
+				if cur.seekReseek || cur.idxListOnce || cur.idxList {
+					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
 						cur.seekGen = seekGens.Add(1)
 						// Positioned, not built, as a rowid seek is above.
 						cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols
 						cur.streamErrPending = nil
 						cur.pos = -1
 						cur.rowidNull = false
+						cur.idxListReady = cur.listsOnce()
 						return nil
 					}
 				}
@@ -1427,6 +1446,7 @@ func (cur *vdbeCursor) rewind() error {
 					}
 					cur.rows = append(cur.rows, cur.normalizeFrom(shared, uint64(rid), raw))
 				}
+				idxSeekRowsBuilt.Add(int64(len(cur.rows)))
 				if cur.seekReseek {
 					cur.seekSlab = slab
 				}
