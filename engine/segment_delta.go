@@ -285,6 +285,8 @@ type segDeltaState struct {
 	// segment_delta_merge.go): a statement's parallel scans share this state.
 	posMu    sync.Mutex
 	posCache *namedPosCache
+	// eqCache is eqIndexOf's kept buckets per (table, column), also under posMu.
+	eqCache map[[2]int]*deltaEqIndex
 
 	// top is each table's largest live rowid where known; topMu guards
 	// maxLive's fill, which parallel scans may reach together.
