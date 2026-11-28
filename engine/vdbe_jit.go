@@ -1042,6 +1042,12 @@ func gatherSteps(prog *Program, vp []jit.VInsn, plan *aggPlan, ats []int, sort i
 			lo, hi = min(lo, r), max(hi, r+1)
 		}
 	}
+	if hi <= lo && keyN == 0 && prog.NReg > 0 {
+		// Steps that read no register, count(*)'s: native code exits on an
+		// empty row, so one register stands for the row, and stepGathered
+		// puts back what it copies.
+		lo, hi = 0, 1
+	}
 	if lo < 0 || hi > prog.NReg || hi <= lo || hi-lo > 32 {
 		return none
 	}
