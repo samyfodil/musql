@@ -214,3 +214,98 @@ func TestIndexSeekListWriteReadsSnapshot(t *testing.T) {
 		t.Fatalf("%v", answers)
 	}
 }
+
+// A correlated body whose seek OpAutoIndexOrder orders -- one that returns a
+// column, or an aggregate other than count(*) -- is positioned on the segment
+// list in the key's order (idxListOnce), as an order-free body is (idxList):
+// no row of b is fetched and built.
+func TestIndexSeekListOrderedBodiesBuildNoRows(t *testing.T) {
+	path := newIdxListDB(t)
+	for _, q := range []string{
+		`SELECT t.id, (SELECT b.label FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+		`SELECT count(*), max(x) FROM (SELECT (SELECT b.label FROM b WHERE b.g = t.k) AS x FROM t)`,
+		`SELECT t.id, (SELECT sum(b.w) FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+		`SELECT t.id, (SELECT max(b.label) FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+		`SELECT sum((SELECT count(*) FROM b WHERE b.g = t.k)) FROM t`,
+	} {
+		segIndexSeeksServed.Store(0)
+		idxSeekRowsBuilt.Store(0)
+		got, err := askDB(path)(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if segIndexSeeksServed.Load() == 0 || idxSeekRowsBuilt.Load() != 0 {
+			t.Fatalf("%s: %d seeks served, %d rows built", q, segIndexSeeksServed.Load(), idxSeekRowsBuilt.Load())
+		}
+		restore := SetSegLazyRowsForTest(false)
+		want, err := askDB(path)(q)
+		restore()
+		if err != nil {
+			t.Fatalf("%s: reference: %v", q, err)
+		}
+		if g, w := typedRows(got), typedRows(want); !slices.Equal(g, w) {
+			t.Fatalf("%s:\n got %v\nwant %v", q, strings.Join(g, " "), strings.Join(w, " "))
+		}
+	}
+}
+
+// An index seek's segment list is put in the order of an index whose further
+// key columns hold REALs, TEXT, BLOBs or NULLs, compared as the built rows'
+// sort compares them; a key column computed from the row (an expression)
+// leaves the seek to build its rows, which computes it. C SQLite answers
+// l1951 first for the expression index: b_x walks g = 1 by -id.
+func TestIndexSeekListKeyClasses(t *testing.T) {
+	for _, tc := range []struct {
+		index string
+		built bool
+		first string
+	}{
+		{`CREATE INDEX b_x ON b(g, w DESC)`, false, ""},
+		{`CREATE INDEX b_x ON b(g, label DESC)`, false, ""},
+		{`CREATE INDEX b_x ON b(g, h)`, false, ""},
+		{`CREATE INDEX b_x ON b(g, h DESC, w)`, false, ""},
+		{`CREATE INDEX b_x ON b(g, -id)`, true, `1:1|3:"l1951"|`},
+	} {
+		path := filepath.Join(t.TempDir(), "keys.musq")
+		stmts := []string{`CREATE TABLE b(id INTEGER PRIMARY KEY, label TEXT, w REAL, g INTEGER, h)`, tc.index, `CREATE TABLE t(id INTEGER PRIMARY KEY, k)`}
+		for i := 1; i <= 2000; i++ {
+			w := fmt.Sprintf("%d.5", i%7)
+			if i%11 == 0 {
+				w = "NULL"
+			}
+			h := []string{fmt.Sprint(i % 9), fmt.Sprintf("%d.25", i%9), fmt.Sprintf("'%d'", i%9), fmt.Sprintf("x'%02x'", i%9), "NULL"}[i%5]
+			stmts = append(stmts, fmt.Sprintf(`INSERT INTO b VALUES(%d, 'l%d', %s, %d, %s)`, i, i, w, i%50, h))
+		}
+		for i := 1; i <= 60; i++ {
+			stmts = append(stmts, fmt.Sprintf(`INSERT INTO t VALUES(%d, %d)`, i, i%55))
+		}
+		buildDB(t, path, stmts...)
+		execDB(t, path, `VACUUM`)
+		for _, q := range []string{
+			`SELECT t.id, (SELECT b.label FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+			`SELECT t.id, (SELECT group_concat(b.id) FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+			`SELECT id, label FROM b WHERE g = 7`,
+		} {
+			idxSeekRowsBuilt.Store(0)
+			got, err := askDB(path)(q)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", tc.index, q, err)
+			}
+			if built := idxSeekRowsBuilt.Load() != 0; built != tc.built {
+				t.Fatalf("%s: %s: rows built %v, want %v", tc.index, q, built, tc.built)
+			}
+			restore := SetSegLazyRowsForTest(false)
+			want, err := askDB(path)(q)
+			restore()
+			if err != nil {
+				t.Fatalf("%s: %s: reference: %v", tc.index, q, err)
+			}
+			if g, w := typedRows(got), typedRows(want); !slices.Equal(g, w) {
+				t.Fatalf("%s: %s:\n got %v\nwant %v", tc.index, q, strings.Join(g, " "), strings.Join(w, " "))
+			}
+			if g := typedRows(got); tc.first != "" && q == `SELECT t.id, (SELECT b.label FROM b WHERE b.g = t.k) FROM t ORDER BY t.id` && g[0] != tc.first {
+				t.Fatalf("%s: %s: first row %s, want %s", tc.index, q, g[0], tc.first)
+			}
+		}
+	}
+}
