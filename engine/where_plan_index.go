@@ -549,7 +549,7 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 					// indexProvablyIrrelevant never reads joinSource.on, so it could
 					// drop an index an ON clause would have made usable. Multi-table
 					// callers keep the whole-table decline.
-					if len(stmt.From) > 1 || !indexProvablyIrrelevant(ixStmt, stmt) {
+					if len(stmt.From) > 1 || !indexProvablyIrrelevant(ixStmt, stmt, tbl) {
 						return nil, 0, false
 					}
 					continue
