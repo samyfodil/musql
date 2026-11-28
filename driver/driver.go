@@ -154,8 +154,8 @@ func (c *Conn) applyDSNPragmas(dsn string) error {
 func (c *connector) Driver() driver.Driver { return c.driver }
 
 // applyDSNParams reads the query parameters that configure the CONNECTION
-// rather than which file it opens. Two today, both mattn-compatible spellings
-// and both off by default:
+// rather than which file it opens. All off by default; the first two are
+// mattn-compatible spellings:
 //
 //	_time_decltype=1   coerce a "timestamp"/"datetime"/"date" column to a Go
 //	                   time.Time, exactly as mattn/go-sqlite3 does -- see
@@ -163,6 +163,8 @@ func (c *connector) Driver() driver.Driver { return c.driver }
 //	                   is opt-in
 //	_loc=<name>        the location such a value is placed in; "auto" is
 //	                   time.Local (mattn's own spelling, sqlite3.go)
+//	_decltypes=1       sql.ColumnType.DatabaseTypeName answers the declared type
+//	                   (Conn.ReportDeclTypes)
 //
 // An unparseable _loc is an ERROR from Open, like mattn's, rather than a
 // silently ignored parameter: a connection that quietly used UTC where the
@@ -180,6 +182,16 @@ func (c *Conn) applyDSNParams(dsn string) error {
 		switch strings.ToLower(s) {
 		case "1", "true", "yes", "on":
 			c.timeDeclType = true
+		}
+	}
+	// _decltypes=1 is Conn.ReportDeclTypes from a DSN: sql.ColumnType.DatabaseTypeName
+	// answers each result column's declared type, as mattn's always does (gorm's
+	// migrator and other introspecting layers read it). Off by default: it parses
+	// and resolves every query a second time.
+	if s := v.Get("_decltypes"); s != "" {
+		switch strings.ToLower(s) {
+		case "1", "true", "yes", "on":
+			c.reportDeclTypes = true
 		}
 	}
 	// _busy_timeout is mattn's spelling of sqlite3_busy_timeout: how long a
