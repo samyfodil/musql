@@ -449,10 +449,21 @@ type SegDeltaAppendState struct {
 	// buf is the buffer the session's commits encode their batches into
 	// (writeSegDeltaBatch's encBuf), kept from one to the next.
 	buf []byte
+
+	// deferSync asks the next append to leave its fsync in pendingSync rather
+	// than run it, so the commit can run it after giving the STATE byte back
+	// (Session.withCommitLock): readers then wait for the write, not the disk.
+	// Only an append through the held descriptor f defers.
+	deferSync   bool
+	pendingSync func() error
 }
 
-// release closes the held delta, if any, and forgets the append point.
+// release closes the held delta, if any, and forgets the append point. A
+// deferred fsync is run first: the descriptor it needs is about to close.
 func (c *SegDeltaAppendState) release() {
+	if c.pendingSync != nil {
+		c.pendingSync()
+	}
 	if c.f != nil {
 		c.f.Close()
 	}
@@ -680,22 +691,30 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	// append costs (measured on ext4: 10.7 ms growing, 2.8 ms into written
 	// bytes, for 600 KB). Growth still syncs the size: fdatasync covers it.
 	if sync != syncNone {
-		var err error
-		if sync == syncFull {
-			err = fsyncFile(f, true)
-		} else {
-			err = datasyncFile(f)
+		doSync := func() error {
+			var err error
+			if sync == syncFull {
+				err = fsyncFile(f, true)
+			} else {
+				err = datasyncDelta(f)
+			}
+			if err != nil {
+				return err
+			}
+			// A DELTA THIS APPEND CREATED is reachable only through its directory
+			// entry, and fsyncing the file does not make the entry durable: a power
+			// loss could drop the whole file, and with it a commit already reported.
+			// C fsyncs the directory after creating a rollback journal for the same
+			// reason (unixSync's dirsync, os_unix.c).
+			if created {
+				syncDeltaDir(segPath)
+			}
+			return nil
 		}
-		if err != nil {
+		if carry != nil && carry.deferSync && carry.f == f {
+			carry.pendingSync = doSync
+		} else if err := doSync(); err != nil {
 			return err
-		}
-		// A DELTA THIS APPEND CREATED is reachable only through its directory
-		// entry, and fsyncing the file does not make the entry durable: a power
-		// loss could drop the whole file, and with it a commit already reported.
-		// C fsyncs the directory after creating a rollback journal for the same
-		// reason (unixSync's dirsync, os_unix.c).
-		if created {
-			syncDeltaDir(segPath)
 		}
 	}
 	if carry != nil {
@@ -703,6 +722,9 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	}
 	return nil
 }
+
+// datasyncDelta is datasyncFile, as a variable so a test can make the disk slow.
+var datasyncDelta = datasyncFile
 
 // syncDeltaDir is syncDir, as a variable so a test can see the call.
 var syncDeltaDir = syncDir
