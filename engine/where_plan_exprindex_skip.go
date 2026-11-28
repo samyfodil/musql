@@ -294,3 +294,29 @@ func partialIndexNeverUsable(cond Expr, stmt *SelectStmt, tbl *resolvedTable) bo
 	}
 	return false
 }
+
+// stmtTermsMightUseIndexExpr reports whether any clause that becomes a WHERE
+// term -- WHERE, HAVING (havingToWhere, select.c) or a FROM item's ON -- might
+// mention one of an index's key expressions (exprMightReference's "might").
+// A conjunct that is a bare scalar subquery is skipped: exprAnalyze gives a
+// TK_SELECT term no index use, and its body is planned as its own statement,
+// never flattened into this loop.
+func stmtTermsMightUseIndexExpr(stmt *SelectStmt, exprs []Expr) bool {
+	clauses := []Expr{stmt.Where, stmt.Having}
+	for i := range stmt.From {
+		clauses = append(clauses, stmt.From[i].On)
+	}
+	for _, e := range exprs {
+		if e == nil {
+			continue
+		}
+		for _, c := range clauses {
+			for _, term := range splitTopLevelAnd(c) {
+				if _, scalar := term.(SubqueryExpr); !scalar && exprMightReference(term, e) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

@@ -562,6 +562,13 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				// own SCOPE note above for the one piece that stays a
 				// missed optimization rather than a correctness gap.
 			}
+			if ixStmt.where == nil && stmt != nil && stmtTermsMightUseIndexExpr(stmt, ixStmt.exprs) {
+				// A WHERE/ON term on a key expression drives an expression seek
+				// (exprMightBeIndexed's second arm, whereScanInitIndexExpr), which
+				// wherePlanTermsFrom does not build: C may walk this index where the
+				// solver would answer the rowid scan, a wrong order, not a decline.
+				return nil, 0, false
+			}
 			cols, colls, desc, unique, exprs = ixStmt.cols, ixStmt.collate, ixStmt.desc, ixStmt.unique, ixStmt.exprs
 		}
 
