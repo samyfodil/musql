@@ -80,6 +80,10 @@ func ForceSegRowSourceForTest(on bool) func() {
 // ran rather than quietly declining to the b-tree and passing for that reason.
 var segRowsServed atomic.Int64
 
+// idxListsServed counts the index seeks run once that a segment list
+// answered (vdbeCursor.idxList), for tests.
+var idxListsServed atomic.Int64
+
 // segRowsSelected counts rows the compiled PRE-FILTER chose, so a test can
 // tell "the filter ran and skipped rows" from "the filter declined".
 var segRowsSelected atomic.Int64

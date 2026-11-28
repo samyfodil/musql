@@ -4309,6 +4309,7 @@ func (m *vdbe) execOpenRead(op *Instruction, insns []Instruction) error {
 	cur.streamable = op.P5&1 != 0
 	cur.streamIfOrdered = op.P5&4 != 0
 	cur.scanList = op.P5&5 == 0 && scanListCursor(insns, op.P1)
+	cur.idxList = idxListCursor(insns, op.P1)
 	// A cursor native code seeks never rewinds here, but may step here. A
 	// table's rows count (billedCursors).
 	cur.billLeft = math.MaxInt64
@@ -4478,6 +4479,23 @@ func scanListCursor(insns []Instruction, c int) bool {
 		}
 		switch insns[i].Op {
 		case OpSeekRowidHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek,
+			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
+			return false
+		}
+	}
+	return true
+}
+
+// idxListCursor reports whether nothing in insns but its index seek seeks
+// cursor c, orders its rows, or marks them by position, so that the rows of
+// a seek that runs once may be a segment list, as a correlated seek's are.
+func idxListCursor(insns []Instruction, c int) bool {
+	for i := range insns {
+		if insns[i].P1 != c {
+			continue
+		}
+		switch insns[i].Op {
+		case OpSeekRowidHint, OpSeekRowidRangeHint, OpRowidReadBound, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek, OpNotExists,
 			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
 			return false
 		}
