@@ -578,9 +578,18 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	// keeping its cursors (vdbe.jDefer) goes on. Only that enters there: an
 	// entry that hands the cursors over anew is the one worthEntering
 	// weighed, and found not worth it.
+	// So too past a stop the VDBE runs touching no cursor, and the run of
+	// such instructions after it (cursorFreeRun).
 	var resumeOnly []bool
 	for pc, in := range vp {
-		if q := pc + 1; in.Op == jit.VResultRow && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt {
+		q := -1
+		switch {
+		case in.Op == jit.VResultRow:
+			q = pc + 1
+		case in.Op == jit.VExit && cursorFreeOp(&prog.Insns[pc]):
+			q = cursorFreeRun(prog.Insns, entry, pc+1)
+		}
+		if q >= 0 && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt {
 			if resumeOnly == nil {
 				resumeOnly = make([]bool, len(vp))
 			}
@@ -612,11 +621,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		if !cursorFreeOp(&prog.Insns[pc]) && prog.Insns[pc].Op != OpResultRow {
 			continue
 		}
-		q := pc + 1
-		for q < len(prog.Insns) && !entry[q] && cursorFreeOp(&prog.Insns[q]) {
-			q++
-		}
-		if q < len(prog.Insns) && entry[q] {
+		if q := cursorFreeRun(prog.Insns, entry, pc+1); q < len(prog.Insns) && entry[q] {
 			jx.safeExit[pc] = int32(q)
 		}
 	}
@@ -2698,7 +2703,9 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 			if !gather && !m.firstRow && m.maxRows <= 0 && (m.yield && m.yieldHolds || args.RowsBuf != nil && !m.yield) {
 				resumeAt = int(jx.safeExit[exit])
 			}
-		case keep && args.Yield == 0:
+		case keep && (args.Yield == 0 || jx.gatherFor(pc) != nil):
+			// Aggregate steps native code gathered are stepped before the
+			// VDBE runs anything (vdbe.stepGathered).
 			resumeAt = int(jx.safeExit[exit])
 		}
 		if resumeAt >= 0 {
@@ -3067,14 +3074,39 @@ func (jx *vmJIT) syncCursor(m *vdbe, c, exit int) {
 	}
 }
 
+// cursorFreeRun is where the VDBE, from q, first reaches an entry or an
+// instruction that touches a cursor, running only instructions that touch
+// none and unconditional jumps.
+func cursorFreeRun(insns []Instruction, entry []bool, q int) int {
+	for range insns {
+		if q < 0 || q >= len(insns) || entry[q] {
+			break
+		}
+		if in := &insns[q]; in.Op == OpGoto {
+			q = in.P2
+		} else if cursorFreeOp(in) {
+			q++
+		} else {
+			break
+		}
+	}
+	return q
+}
+
 // cursorFreeOp reports whether the VDBE's run of in reads or moves no cursor:
 // it reads and writes registers only, so native code may keep its cursors
 // across it.
 func cursorFreeOp(in *Instruction) bool {
 	switch in.Op {
 	case OpMakeRecord, OpConcat, OpSCopy, OpCopy, OpInteger, OpInt64, OpReal, OpString8, OpNull, OpClearSubtype, OpLike, OpGlob, OpSorterInsert,
-		OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder, OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight, OpBitNot, OpNegative:
+		OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder, OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight, OpBitNot, OpNegative,
+		OpAggReset:
 		return true
+	case OpAggResult:
+		// A plan that keeps no row answers from its accumulators and the
+		// group's key alone.
+		info, ok := in.P4.(*aggResultInfo)
+		return ok && info.plan.rowFree
 	case OpFunction:
 		switch name, _ := in.P4.(string); name {
 		case "date", "time", "datetime", "julianday", "unixepoch", "strftime", "printf", "format",
