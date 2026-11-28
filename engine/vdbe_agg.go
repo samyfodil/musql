@@ -630,28 +630,7 @@ var aggStepLeanOff bool
 // avg of a register (aggAccumulators.lean). It reports false, having done
 // nothing, for any other row.
 func (a *aggAccumulators) aggStepLean(regs []Value) bool {
-	if aggStepLeanOff || !a.seenRow || len(a.magnets) != 0 || a.check != nil {
-		return false
-	}
-	if a.leanState == 0 {
-		a.leanState = -1
-		lean, ok := a.lean[:0], true
-		for _, accs := range a.out {
-			if lean, ok = leanItems(lean, accs, len(regs)); !ok {
-				return false
-			}
-		}
-		if lean, ok = leanItems(lean, a.having, len(regs)); !ok {
-			return false
-		}
-		for _, accs := range a.order {
-			if lean, ok = leanItems(lean, accs, len(regs)); !ok {
-				return false
-			}
-		}
-		a.lean, a.leanState = lean, 1
-	}
-	if a.leanState < 0 {
+	if !a.leanReady(len(regs)) {
 		return false
 	}
 	for _, it := range a.lean {
@@ -659,17 +638,73 @@ func (a *aggAccumulators) aggStepLean(regs []Value) bool {
 			it.cnt++
 			continue
 		}
-		v := regs[it.rowRegs[aggExprArg]-1]
-		if v.Typ == Null {
+		it.leanStep(regs[it.rowRegs[aggExprArg]-1])
+	}
+	return true
+}
+
+// leanReady reports whether aggStepLean steps a's accumulators over a file
+// of nregs registers, working out which they are the first time.
+func (a *aggAccumulators) leanReady(nregs int) bool {
+	if aggStepLeanOff || !a.seenRow || len(a.magnets) != 0 || a.check != nil {
+		return false
+	}
+	if a.leanState == 0 {
+		a.leanState = -1
+		lean, ok := a.lean[:0], true
+		for _, accs := range a.out {
+			if lean, ok = leanItems(lean, accs, nregs); !ok {
+				return false
+			}
+		}
+		if lean, ok = leanItems(lean, a.having, nregs); !ok {
+			return false
+		}
+		for _, accs := range a.order {
+			if lean, ok = leanItems(lean, accs, nregs); !ok {
+				return false
+			}
+		}
+		a.lean, a.leanState = lean, 1
+	}
+	return a.leanState > 0
+}
+
+// leanStep is a lean accumulator's step over its argument's value.
+func (it *aggItem) leanStep(v Value) {
+	if v.Typ == Null {
+		return
+	}
+	it.cnt++
+	if it.kind != aggCount {
+		asInt, i, f := aggNumericContribution(v)
+		if it.orderStrict {
+			it.sumWatch(asInt, i, f)
+		}
+		it.sumStep(asInt, i, f)
+	}
+}
+
+// aggStepLeanRows is aggStepLean over each of rows in turn, rows of the
+// registers from lo that native code gathered (stepGathered), once
+// leanReady. Each accumulator takes every row before the next takes any: a
+// lean one reads only its own register and its own state, so that is the
+// order aggStepLean steps each one in. It reports false, having done
+// nothing, when some accumulator's register is not in the rows.
+func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int) bool {
+	for _, it := range a.lean {
+		if at := it.rowRegs[aggExprArg] - 1 - lo; it.kind != aggCountStar && (at < 0 || at >= width) {
+			return false
+		}
+	}
+	for _, it := range a.lean {
+		if it.kind == aggCountStar {
+			it.cnt += int64(len(rows))
 			continue
 		}
-		it.cnt++
-		if it.kind != aggCount {
-			asInt, i, f := aggNumericContribution(v)
-			if it.orderStrict {
-				it.sumWatch(asInt, i, f)
-			}
-			it.sumStep(asInt, i, f)
+		at := it.rowRegs[aggExprArg] - 1 - lo
+		for _, r := range rows {
+			it.leanStep(r[at])
 		}
 	}
 	return true

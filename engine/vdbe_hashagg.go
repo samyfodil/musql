@@ -573,11 +573,11 @@ func (m *vdbe) stepGathered(g *stepGather, step *Instruction, rows [][]Value) er
 		row, rowids := m.aggStepNullRow(plan)
 		ctx := m.aggRowCtx(plan, row, rowids)
 		lean := step.P2 == 0 && step.P3 == 0 && plan.rowFree
-		for _, r := range rows {
-			copy(regs, r)
-			if lean && m.aggAccs.aggStepLean(m.regs) {
-				continue
+		for i, r := range rows {
+			if lean && m.aggAccs.leanReady(len(m.regs)) && m.aggAccs.aggStepLeanRows(rows[i:], g.lo, len(regs)) {
+				return nil
 			}
+			copy(regs, r)
 			if err := m.aggStep(ctx, step.P2); err != nil {
 				return err
 			}
