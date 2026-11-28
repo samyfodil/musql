@@ -195,7 +195,7 @@ type vdbeCursor struct {
 	// the built rows would have.
 	idxListOnce, idxListReady bool
 	// idxList is an index seek nothing else seeks, orders or marks
-	// (idxListCursor): one that runs once is positioned on the segment rows
+	// (listIdx): one that runs once is positioned on the segment rows
 	// as a correlated seek is, rather than each row fetched and built, and
 	// that list stands for every rewind until the seek is configured again.
 	idxList bool

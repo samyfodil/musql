@@ -140,6 +140,7 @@ type vdbe struct {
 	// to the pool, so a program run again on it skips the walk; holding the
 	// instructions keeps their address from being reused by another program.
 	colMasks     []columnMask
+	colLists     []uint8 // listScan and listIdx, per cursor, beside colMasks
 	colMasksOf   *Instruction
 	colMasksN    int
 	colMasksCurs int
@@ -1778,14 +1779,34 @@ func (m *vdbe) cursorMask(insns []Instruction, c int) columnMask {
 	if len(insns) == 0 {
 		return allColumns
 	}
-	if m.colMasksOf != &insns[0] || m.colMasksN != len(insns) || m.colMasksCurs != len(m.cursors) {
-		m.colMasks = cursorColumnMasks(insns, len(m.cursors))
-		m.colMasksOf, m.colMasksN, m.colMasksCurs = &insns[0], len(insns), len(m.cursors)
-	}
+	m.cursorFacts(insns)
 	if c < 0 || c >= len(m.colMasks) {
 		return allColumns
 	}
 	return m.colMasks[c]
+}
+
+// cursorFacts derives colMasks and colLists from insns, unless they are
+// insns' already.
+func (m *vdbe) cursorFacts(insns []Instruction) {
+	if m.colMasksOf == &insns[0] && m.colMasksN == len(insns) && m.colMasksCurs == len(m.cursors) {
+		return
+	}
+	m.colMasks = cursorColumnMasks(insns, len(m.cursors))
+	m.colLists = cursorListFacts(insns, len(m.cursors), m.colLists)
+	m.colMasksOf, m.colMasksN, m.colMasksCurs = &insns[0], len(insns), len(m.cursors)
+}
+
+// cursorLists is cursor c's listScan and listIdx bits over insns.
+func (m *vdbe) cursorLists(insns []Instruction, c int) uint8 {
+	if len(insns) == 0 {
+		return 0
+	}
+	m.cursorFacts(insns)
+	if c < 0 || c >= len(m.colLists) {
+		return 0
+	}
+	return m.colLists[c]
 }
 
 // run executes the instruction stream on m, returning the rows its OpResultRow
@@ -4423,8 +4444,9 @@ func (m *vdbe) execOpenRead(op *Instruction, insns []Instruction) error {
 	cur := m.openCursorInto(op.P1, rp, op.P4.(*resolvedTable))
 	cur.streamable = op.P5&1 != 0
 	cur.streamIfOrdered = op.P5&4 != 0
-	cur.scanList = op.P5&5 == 0 && scanListCursor(insns, op.P1)
-	cur.idxList = idxListCursor(insns, op.P1)
+	lists := m.cursorLists(insns, op.P1)
+	cur.scanList = op.P5&5 == 0 && lists&listScan != 0
+	cur.idxList = lists&listIdx != 0
 	// A cursor native code seeks never rewinds here, but may step here. A
 	// table's rows count (billedCursors).
 	cur.billLeft = math.MaxInt64
@@ -4585,37 +4607,39 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 	return m.orderCursor(cur, op.P4.(*autoIndexKey), false)
 }
 
-// scanListCursor reports whether nothing in insns seeks cursor c, orders its
-// rows, or marks them by position, so that its rows may be a segment list.
-func scanListCursor(insns []Instruction, c int) bool {
-	for i := range insns {
-		if insns[i].P1 != c {
-			continue
-		}
-		switch insns[i].Op {
-		case OpSeekRowidHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek,
-			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
-			return false
-		}
-	}
-	return true
-}
+const (
+	// listScan: nothing in the program seeks the cursor, orders its rows, or
+	// marks them by position, so that its rows may be a segment list.
+	listScan uint8 = 1 << iota
+	// listIdx: nothing but its index seek seeks the cursor, orders its
+	// rows, or marks them by position, so that the rows of a seek that runs
+	// once may be a segment list, as a correlated seek's are.
+	listIdx
+)
 
-// idxListCursor reports whether nothing in insns but its index seek seeks
-// cursor c, orders its rows, or marks them by position, so that the rows of
-// a seek that runs once may be a segment list, as a correlated seek's are.
-func idxListCursor(insns []Instruction, c int) bool {
+// cursorListFacts is each of n cursors' listScan and listIdx bits over
+// insns, into buf.
+func cursorListFacts(insns []Instruction, n int, buf []uint8) []uint8 {
+	facts := slices.Grow(buf[:0], n)[:n]
+	for i := range facts {
+		facts[i] = listScan | listIdx
+	}
 	for i := range insns {
-		if insns[i].P1 != c {
+		c := insns[i].P1
+		if c < 0 || c >= n {
 			continue
 		}
 		switch insns[i].Op {
-		case OpSeekRowidHint, OpSeekRowidRangeHint, OpRowidReadBound, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek, OpNotExists,
+		case OpSeekRowidHint, OpSeekRowidRangeHint, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek,
 			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
-			return false
+			facts[c] = 0
+		case OpSeekIndexHint:
+			facts[c] &^= listScan
+		case OpRowidReadBound, OpNotExists:
+			facts[c] &^= listIdx
 		}
 	}
-	return true
+	return facts
 }
 
 // applyPendingOrder puts cur's rows in the order an OpAutoIndexOrder left

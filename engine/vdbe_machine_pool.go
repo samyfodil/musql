@@ -83,7 +83,10 @@ func (m *vdbe) openCursorInto(slot int, p *ReadOnlyPager, tbl *resolvedTable) *v
 			kept = cur.segSorted
 		}
 	}
-	*cur = vdbeCursor{pager: p, tbl: tbl, colMask: allColumns, pointSrc: src, keptSorted: kept}
+	// Cleared, then set: a composite literal would be built in a temporary and
+	// copied, twice the bytes of a 1.3 KB struct per open.
+	*cur = vdbeCursor{}
+	cur.pager, cur.tbl, cur.colMask, cur.pointSrc, cur.keptSorted = p, tbl, allColumns, src, kept
 	return cur
 }
 
@@ -122,7 +125,7 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	regs, cursors, recRegs := m.regs, m.cursors, m.recRegs[:cap(m.recRegs)]
 	// The column masks, a pure function of the instructions they are tagged
 	// with (cursorMask), kept as they are.
-	masks, masksOf, masksN, masksCurs := m.colMasks, m.colMasksOf, m.colMasksN, m.colMasksCurs
+	masks, lists, masksOf, masksN, masksCurs := m.colMasks, m.colLists, m.colMasksOf, m.colMasksN, m.colMasksCurs
 	billed, billedOf, bareCount := m.billed, m.billedOf, m.bareCount
 	// The last accumulator set, for the next execution to rebuild: nothing
 	// reads it once this one has finished.
@@ -204,7 +207,7 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	m.regs, m.cursors, m.recRegs, m.subCache, m.jcur, m.jsnap, m.jLive = regs, cursors, recRegs, sub[:0], jcur, jsnap, jlive
 	m.aggVM, m.aggCtx, m.aggNullRow = agg, actx, nullRow
 	m.gatherChunk, m.aggRows, m.aggSaved, m.aggValsBuf = chunk, aggRows[:0], saved[:0], aggVals[:0]
-	m.colMasks, m.colMasksOf, m.colMasksN, m.colMasksCurs = masks, masksOf, masksN, masksCurs
+	m.colMasks, m.colLists, m.colMasksOf, m.colMasksN, m.colMasksCurs = masks, lists, masksOf, masksN, masksCurs
 	m.aggSpare = aggSpare
 	m.billed, m.billedOf, m.bareCount = billed, billedOf, bareCount
 	if spare != nil && *spare == nil {
