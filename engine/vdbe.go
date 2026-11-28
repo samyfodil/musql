@@ -1492,6 +1492,17 @@ func (prog *Program) outerCtxVerdict() *outerCtxVerdict {
 			OpInteger, OpVariable, OpNull, OpString8, OpReal, OpSCopy, OpCopy,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIf, OpIfNot, OpIsNull, OpNotNull,
 			OpSeekRowidHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek, OpResultRow:
+		case OpAggReset, OpAggStep, OpAggResult:
+			var plan *aggPlan
+			switch p4 := prog.Insns[i].P4.(type) {
+			case *aggPlan:
+				plan = p4
+			case *aggResultInfo:
+				plan = p4.plan
+			}
+			if !plan.outerFree() {
+				v.unread, others = false, true
+			}
 		case OpOpenDerived:
 			v.unread = false
 			if ds, ok := prog.Insns[i].P4.(*derivedSource); ok && ds.vtabStream && len(ds.vtabCorr) > 0 && isSeriesSource(ds) {
@@ -1508,6 +1519,90 @@ func (prog *Program) outerCtxVerdict() *outerCtxVerdict {
 	}
 	atomic.StorePointer(&prog.outerCtx, unsafe.Pointer(v))
 	return v
+}
+
+// outerFree reports whether the aggregate opcodes over plan read nothing of
+// the machine's enclosing evalCtx. The context reaches them three ways: the
+// row context a step hands each accumulator (aggRowCtx), the anchor walks,
+// and the item programs aggResult runs (aggItemVM). So every accumulator must
+// step from registers alone, a min()/max() must find its argument's collation
+// in its own scopes, nothing may keep an anchor, and every item program must
+// itself leave the context unread.
+func (plan *aggPlan) outerFree() bool {
+	if plan == nil || plan.anchorCheck != nil {
+		return false
+	}
+	reads := func(acc *aggItem) bool {
+		if acc.distinct || acc.orderBy != nil {
+			return true
+		}
+		switch acc.kind {
+		case aggCountStar, aggCount, aggSum, aggTotal, aggAvg:
+			return false
+		case aggMin, aggMax:
+			return !collationLocal(plan.scopes, acc.expr)
+		}
+		return true
+	}
+	if plan.magnet != nil && slices.ContainsFunc(plan.magnet.sites, reads) {
+		return false
+	}
+	items := append([]*itemPlan{plan.havingPlan}, plan.outPlans...)
+	for _, o := range plan.orderPlans {
+		items = append(items, o.item)
+	}
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.prog == nil || it.prog.prog == nil || !it.prog.prog.outerCtxVerdict().unread || slices.ContainsFunc(it.aggTemplates, reads) {
+			return false
+		}
+	}
+	return true
+}
+
+// collationLocal reports whether topExprCollation's answer for e cannot come
+// from an enclosing scope: a column it reads is found in scopes, which
+// resolveColumnEx searches before any outer level.
+func collationLocal(scopes []tableScope, e Expr) bool {
+	switch x := e.(type) {
+	case CastExpr:
+		return collationLocal(scopes, x.X)
+	case UnaryExpr:
+		return x.Op != "+" || collationLocal(scopes, x.X)
+	case ColumnExpr:
+		if x.UsingPinned {
+			return true
+		}
+		lname := r33sFoldIdent(x.Name)
+		for i := range scopes {
+			ts := &scopes[i]
+			if spanHidesName(ts) {
+				continue
+			}
+			if x.Qualifier != "" {
+				if !equalFoldName(ts.name, x.Qualifier) {
+					continue
+				}
+			} else {
+				if ts.unqualifiedHidden {
+					continue
+				}
+				if _, hidden := ts.coalesced[lname]; hidden {
+					continue
+				}
+				if _, skip := ts.usingSkip[lname]; skip {
+					continue
+				}
+			}
+			if _, ok := ts.colIndex[lname]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // outerCtxVerdict is outerCtxUnread's cached answer and the instructions it is
