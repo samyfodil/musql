@@ -8,7 +8,7 @@ require (
 	github.com/go-git/go-git/v5 v5.19.3
 	github.com/gogpu/gogpu v0.54.0
 	github.com/gogpu/gputypes v0.8.0
-	github.com/samyfodil/musql v0.0.0-00010101000000-000000000000
+	github.com/samyfodil/musql v0.9.0
 )
 
 require (

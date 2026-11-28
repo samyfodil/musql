@@ -10,7 +10,7 @@ replace github.com/samyfodil/musql => ../..
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.48
-	github.com/samyfodil/musql v0.0.0-00010101000000-000000000000
+	github.com/samyfodil/musql v0.9.0
 )
 
 require golang.org/x/sys v0.46.0

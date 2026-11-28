@@ -6,7 +6,7 @@ replace github.com/samyfodil/musql => ../..
 
 require (
 	connectrpc.com/connect v1.21.0
-	github.com/samyfodil/musql v0.1.1
+	github.com/samyfodil/musql v0.9.0
 	google.golang.org/protobuf v1.36.12
 )
 

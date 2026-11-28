@@ -15,9 +15,9 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/johannesboyne/gofakes3 v1.2.0
 	github.com/minio/minio-go/v7 v7.4.1
-	github.com/samyfodil/musql v0.1.1
-	github.com/samyfodil/musql/cloud v0.0.0
-	github.com/samyfodil/musql/hrana v0.0.0
+	github.com/samyfodil/musql v0.9.0
+	github.com/samyfodil/musql/cloud v0.9.0
+	github.com/samyfodil/musql/hrana v0.9.0
 	github.com/spf13/cobra v1.10.2
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
 	golang.org/x/sys v0.48.0
@@ -127,7 +127,7 @@ require (
 	github.com/quic-go/webtransport-go v0.10.0 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/ryszard/goskiplist v0.0.0-20150312221310-2dfbae5fcf46 // indirect
-	github.com/samyfodil/musql/examples/libp2p v0.0.0 // indirect
+	github.com/samyfodil/musql/examples/libp2p v0.9.0 // indirect
 	github.com/spaolacci/murmur3 v1.1.0 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/standard-webhooks/standard-webhooks/libraries v0.0.1 // indirect
