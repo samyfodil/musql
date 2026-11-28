@@ -16,10 +16,70 @@ package engine
 type inlineReloc struct {
 	regOff, curOff, slotOff int
 	jump                    func(addr int) int
+	// aggs moves an aggregate body's plans (aggInlineMoves), nil where the
+	// site takes none.
+	aggs *aggReloc
+}
+
+// aggReloc is where an inlined body's aggregate plans land: each a copy
+// whose registers moved, stepping in a slot of the program's own.
+type aggReloc struct {
+	prog  *Program
+	plans map[*aggPlan]*aggPlan
+}
+
+// plan is p moved, the same copy for every opcode of the body that names it.
+func (a *aggReloc) plan(p *aggPlan, regOff int) *aggPlan {
+	if mp, ok := a.plans[p]; ok {
+		return mp
+	}
+	a.prog.NAggSlots++
+	mp := p.moved(regOff, a.prog.NAggSlots)
+	a.plans[p] = mp
+	return mp
+}
+
+// aggInlineMoves reports whether relocate can move in, an aggregate opcode:
+// its plan steps from registers alone and reads nothing of the enclosing
+// row (aggPlan.outerFree), and every register an accumulator reads is one
+// the compiled body left it (aggPlan.registersKnown). The body's own
+// accumulators then step and finish in a slot of their own.
+func aggInlineMoves(in Instruction) bool {
+	var plan *aggPlan
+	switch in.Op {
+	case OpAggReset:
+		plan, _ = in.P4.(*aggPlan)
+	case OpAggStep:
+		if in.P3 != 0 {
+			return false
+		}
+		plan, _ = in.P4.(*aggPlan)
+	case OpAggResult:
+		if info, ok := in.P4.(*aggResultInfo); ok && in.P3 < 0 {
+			plan = info.plan
+		}
+	default:
+		return false
+	}
+	return plan != nil && plan.rowFree && plan.outerFree() && plan.registersKnown()
 }
 
 func (x inlineReloc) reg(r int) int { return r + x.regOff }
 func (x inlineReloc) cur(c int) int { return c + x.curOff }
+
+// inlinedBody is the P4 of the Gosub an inlined correlated subquery became:
+// the program it was, which EXPLAIN QUERY PLAN prints as it printed the
+// sub-program, and the cursors its body opens here.
+type inlinedBody struct {
+	sub          *Program
+	curLo, curHi int
+}
+
+// inlinedCall is the Gosub that runs, at base, the body sub inlined into a
+// program of curOff cursors.
+func inlinedCall(retReg, base int, sub *Program, curOff int) Instruction {
+	return Instruction{Op: OpGosub, P1: retReg, P2: base, P4: &inlinedBody{sub: sub, curLo: curOff, curHi: curOff + sub.NCursors}}
+}
 
 // inlineOperands reports whether relocate knows every operand of in.
 func inlineOperands(in Instruction) bool {
@@ -58,6 +118,9 @@ func (x inlineReloc) relocate(in Instruction) Instruction {
 		r.P2 = x.jump(in.P2)
 	case OpGosub:
 		r.P1, r.P2 = x.reg(in.P1), x.jump(in.P2)
+		if b, ok := in.P4.(*inlinedBody); ok {
+			r.P4 = &inlinedBody{sub: b.sub, curLo: x.cur(b.curLo), curHi: x.cur(b.curHi)}
+		}
 	case OpReturn, OpCast:
 		r.P1 = x.reg(in.P1)
 	case OpOpenRead, OpClose, OpAutoIndexOrder:
@@ -105,6 +168,12 @@ func (x inlineReloc) relocate(in Instruction) Instruction {
 		r.P1, r.P2 = x.reg(in.P1), in.P2+x.slotOff
 	case OpInSub, OpRowSub:
 		r.P1, r.P2, r.P3 = x.reg(in.P1), x.reg(in.P2), in.P3+x.slotOff
+	case OpAggReset, OpAggStep:
+		r.P4 = x.aggs.plan(in.P4.(*aggPlan), x.regOff)
+	case OpAggResult:
+		info := *in.P4.(*aggResultInfo)
+		info.plan = x.aggs.plan(info.plan, x.regOff)
+		r.P1, r.P4 = x.reg(in.P1), &info
 	}
 	return r
 }

@@ -148,6 +148,10 @@ type vdbe struct {
 	// kept through its return to the pool for the next OpAggReset to rebuild
 	// (reuseAggAccs) instead of allocating.
 	aggSpare *aggAccumulators
+	// aggSlots is the accumulator set of each aggregate body inlined into
+	// the program (aggPlan.slot), swapped in by aggSlotSwap around each of
+	// its opcodes.
+	aggSlots []*aggAccumulators
 
 	// aggRowBuf/aggRowidBuf are gatherCursorRow's reusable per-row buffers --
 	// see its doc comment for why reuse is safe here.
@@ -1893,16 +1897,16 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if jitScore {
 				jitScoreEnter()
 			}
-			if jx.aggGathers(pc) {
+			if g := jx.gatherFor(pc); g != nil {
 				// Room for a batch of steps, gathered into a list of their own
-				// and stepped before the VDBE runs anything (gatherAggStep).
+				// and stepped before the VDBE runs anything (gatherAggSteps).
 				const batch = 256
 				m.aggRows = slices.Grow(m.aggRows[:0], batch)
-				if n := batch * (jx.aggHi - jx.aggLo); len(m.gatherChunk) < n {
+				if n := batch * (g.hi - g.lo); len(m.gatherChunk) < n {
 					m.gatherChunk = make([]Value, n)
 				}
-				if jx.aggKey >= 0 {
-					m.recRegs[jx.aggKey] = m.regs[jx.aggKeyLo : jx.aggKeyLo+jx.aggKeyN : jx.aggKeyLo+jx.aggKeyN]
+				if g.key >= 0 {
+					m.recRegs[g.key] = m.regs[g.keyLo : g.keyLo+g.keyN : g.keyLo+g.keyN]
 				}
 				next, n := jx.enter(m, pc, &m.aggRows)
 				pc = next
@@ -1914,8 +1918,8 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				if n >= 0 {
 					gathered = append(gathered, m.gatherChunk[:n:n])
 				}
-				err := m.stepGathered(jx, &insns[jx.aggAt], gathered)
-				m.chunkUsed = min(len(m.gatherChunk), max(m.chunkUsed, n, len(gathered)*(jx.aggHi-jx.aggLo)))
+				err := m.stepGathered(g, &insns[g.at], gathered)
+				m.chunkUsed = min(len(m.gatherChunk), max(m.chunkUsed, n, len(gathered)*(g.hi-g.lo)))
 				clear(gathered)
 				m.aggRows = gathered[:0]
 				if err != nil {
@@ -3263,8 +3267,17 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 		case OpAggReset:
 			// The set the machine's last execution left, rebuilt, for the first
 			// group; every later group gets its own, since a finished group's
-			// set may still be referenced (a hash bucket keeps its own).
-			m.aggAccs = reuseAggAccs(m.aggSpare, op.P4.(*aggPlan))
+			// set may still be referenced (a hash bucket keeps its own). An
+			// inlined body's set is its last run's, which nothing references
+			// once its one row was read.
+			plan := op.P4.(*aggPlan)
+			if plan.slot != 0 {
+				m.aggSlotSwap(plan.slot)
+				m.aggAccs = reuseAggAccs(m.aggAccs, plan)
+				m.aggSlotSwap(plan.slot)
+				break
+			}
+			m.aggAccs = reuseAggAccs(m.aggSpare, plan)
 			m.aggSpare = nil
 
 		case OpSegFilterCount:
@@ -3612,22 +3625,16 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 
 		case OpAggStep:
 			plan := op.P4.(*aggPlan)
-			if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs) {
+			if plan.slot != 0 {
+				m.aggSlotSwap(plan.slot)
+				serr := m.execAggStep(op, plan)
+				m.aggSlotSwap(plan.slot)
+				if serr != nil {
+					return nil, serr
+				}
 				break
 			}
-			var row, rowids []Value
-			if op.P3 == 0 && plan.rowFree {
-				row, rowids = m.aggStepNullRow(plan)
-			} else if op.P3 == 0 { // source: plan.cursors (one or more joined table cursors)
-				var gerr error
-				row, rowids, gerr = m.gatherCursorRow(plan)
-				if gerr != nil {
-					return nil, gerr
-				}
-			} else { // source: record register [cols.., rowids..] -- see aggRowSplit
-				row, rowids = aggRowSplit(plan, m.recRegs[op.P1])
-			}
-			if serr := m.aggStep(m.aggRowCtx(plan, row, rowids), op.P2); serr != nil {
+			if serr := m.execAggStep(op, plan); serr != nil {
 				return nil, serr
 			}
 
@@ -3695,7 +3702,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if op.P3 >= 0 {
 				groupKey = m.recRegs[op.P3]
 			}
+			m.aggSlotSwap(info.plan.slot)
 			v, rerr := m.aggResult(info, groupKey)
+			m.aggSlotSwap(info.plan.slot)
 			if rerr != nil {
 				return nil, rerr
 			}

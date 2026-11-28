@@ -548,8 +548,8 @@ func hashAggSmall(ik hashAggIntKey, isInt bool) (int, bool) {
 // stepGathered is step's body for each of rows, the registers native code
 // gathered at it (gatherAggStep), in the order it gathered them. The
 // registers are lent to each row in turn and then hold again what native
-// code left in them.
-func (m *vdbe) stepGathered(jx *vmJIT, step *Instruction, rows [][]Value) error {
+// code left in them. An inlined body's steps go to its own set (aggSlotSwap).
+func (m *vdbe) stepGathered(g *stepGather, step *Instruction, rows [][]Value) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -557,7 +557,11 @@ func (m *vdbe) stepGathered(jx *vmJIT, step *Instruction, rows [][]Value) error 
 		vmJITAggGathered.Add(int64(len(rows)))
 	}
 	plan := step.P4.(*aggPlan)
-	regs := m.regs[jx.aggLo:jx.aggHi]
+	if plan.slot != 0 {
+		m.aggSlotSwap(plan.slot)
+		defer m.aggSlotSwap(plan.slot)
+	}
+	regs := m.regs[g.lo:g.hi]
 	m.aggSaved = append(m.aggSaved[:0], regs...)
 	defer func() {
 		copy(regs, m.aggSaved)
@@ -580,7 +584,7 @@ func (m *vdbe) stepGathered(jx *vmJIT, step *Instruction, rows [][]Value) error 
 		}
 		return nil
 	}
-	key := m.regs[jx.aggKeyLo : jx.aggKeyLo+jx.aggKeyN : jx.aggKeyLo+jx.aggKeyN]
+	key := m.regs[g.keyLo : g.keyLo+g.keyN : g.keyLo+g.keyN]
 	if plan.rowFree {
 		for _, r := range rows {
 			copy(regs, r)

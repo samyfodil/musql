@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -493,22 +494,20 @@ func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []e
 		}
 		out = append(out, explainPlanLine{detail: sc.line})
 	}
+	// An inlined body's own subqueries are its program's, printed under it.
+	inner := map[*Program]bool{}
 	for _, in := range prog.Insns {
-		var sub *Program
-		var kind string
-		correlated := false
-		switch x := in.P4.(type) {
-		case *Program:
-			if in.Op != OpSubquery && in.Op != OpExists {
-				continue
+		if b, ok := in.P4.(*inlinedBody); ok && in.Op == OpGosub {
+			for _, bin := range b.sub.Insns {
+				if s, _, _ := explainSubPlan(bin); s != nil {
+					inner[s] = true
+				}
 			}
-			sub, kind, correlated = x, "SCALAR SUBQUERY", in.P5&p5Correlated != 0
-		case *inSubPlan:
-			sub, kind, correlated = x.prog, "LIST SUBQUERY", x.correlated
-		case *rowSubPlan:
-			sub, kind, correlated = x.prog, "SCALAR SUBQUERY", x.correlated
 		}
-		if sub == nil {
+	}
+	for _, in := range prog.Insns {
+		sub, kind, correlated := explainSubPlan(in)
+		if sub == nil || inner[sub] {
 			continue
 		}
 		if correlated {
@@ -519,6 +518,25 @@ func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []e
 		appendPlanUnder(&out, len(out), p.explainProgPlan(sub, st))
 	}
 	return out
+}
+
+// explainSubPlan is the subquery in runs, as its plan line names it.
+func explainSubPlan(in Instruction) (sub *Program, kind string, correlated bool) {
+	switch x := in.P4.(type) {
+	case *Program:
+		if in.Op == OpSubquery || in.Op == OpExists {
+			return x, "SCALAR SUBQUERY", in.P5&p5Correlated != 0
+		}
+	case *inlinedBody:
+		if in.Op == OpGosub {
+			return x.sub, "SCALAR SUBQUERY", true
+		}
+	case *inSubPlan:
+		return x.prog, "LIST SUBQUERY", x.correlated
+	case *rowSubPlan:
+		return x.prog, "SCALAR SUBQUERY", x.correlated
+	}
+	return nil, "", false
 }
 
 // explainArmsPlan is a compound's plan from its arms' programs, the tree
@@ -632,7 +650,17 @@ type explainScan struct {
 func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []explainScanLine {
 	var scans []*explainScan
 	byCursor := map[int]*explainScan{}
+	// An inlined body's cursors are its program's, printed under it.
+	var inlined []*inlinedBody
 	for _, in := range prog.Insns {
+		if b, ok := in.P4.(*inlinedBody); ok && in.Op == OpGosub {
+			inlined = append(inlined, b)
+		}
+	}
+	for _, in := range prog.Insns {
+		if slices.ContainsFunc(inlined, func(b *inlinedBody) bool { return in.P1 >= b.curLo && in.P1 < b.curHi }) {
+			continue
+		}
 		switch in.Op {
 		case OpOpenRead:
 			s := &explainScan{cursor: in.P1, name: explainSourceName(in.P4), order: 1 << 30}

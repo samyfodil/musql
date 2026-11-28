@@ -87,6 +87,11 @@ type aggPlan struct {
 	// anchorCheck arms the run-time anchor certificate (anchor_certificate.go)
 	// where the compiler could not prove the row order; nil otherwise.
 	anchorCheck *anchorCheck
+
+	// slot is where the accumulators of a body inlined into its enclosing
+	// program live (vdbe.aggSlots), so they stay apart from that program's
+	// own; 0 is the machine's own set.
+	slot int
 }
 
 // aggRowSplit splits a [cols.., rowids.., ...] record (OpAggStep's P3==1
@@ -915,4 +920,118 @@ func aggPlanReadsOnlyLoweredColsExceptOrder(plan *aggPlan) bool {
 		}
 	}
 	return true
+}
+
+// execAggStep is OpAggStep's body over the machine's live set.
+func (m *vdbe) execAggStep(op *Instruction, plan *aggPlan) error {
+	if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs) {
+		return nil
+	}
+	var row, rowids []Value
+	if op.P3 == 0 && plan.rowFree {
+		row, rowids = m.aggStepNullRow(plan)
+	} else if op.P3 == 0 { // source: plan.cursors (one or more joined table cursors)
+		var err error
+		if row, rowids, err = m.gatherCursorRow(plan); err != nil {
+			return err
+		}
+	} else { // source: record register [cols.., rowids..] -- see aggRowSplit
+		row, rowids = aggRowSplit(plan, m.recRegs[op.P1])
+	}
+	return m.aggStep(m.aggRowCtx(plan, row, rowids), op.P2)
+}
+
+// aggSlotSwap exchanges the machine's live set with slot's, an inlined
+// body's (aggPlan.slot): called around each of the body's aggregate opcodes,
+// it leaves the program's own set live between them. Slot 0 is the
+// machine's own, which it leaves where it is.
+func (m *vdbe) aggSlotSwap(slot int) {
+	if slot == 0 {
+		return
+	}
+	if len(m.aggSlots) < slot {
+		m.aggSlots = append(m.aggSlots, make([]*aggAccumulators, slot-len(m.aggSlots))...)
+	}
+	m.aggAccs, m.aggSlots[slot-1] = m.aggSlots[slot-1], m.aggAccs
+}
+
+// registersKnown reports whether every per-row value plan's accumulators
+// read comes from a register the compiled body stamped (rowRegs, obRegs),
+// so moving the registers moves all of them.
+func (plan *aggPlan) registersKnown() bool {
+	for _, it := range aggPlanTemplates(plan) {
+		for which := range it.rowRegs {
+			if it.rowExpr(which) != nil && it.rowRegs[which] <= 0 {
+				return false
+			}
+		}
+		if len(it.obRegs) != len(it.orderBy) {
+			return false
+		}
+		for _, r := range it.obRegs {
+			if r <= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// moved is plan for a body whose registers moved regOff up, stepping in
+// slot: its templates copied with their registers moved, a template two
+// item sets share still shared.
+func (plan *aggPlan) moved(regOff, slot int) *aggPlan {
+	cp := *plan
+	cp.slot = slot
+	seen := map[*aggItem]*aggItem{}
+	items := func(ts []*aggItem) []*aggItem {
+		if ts == nil {
+			return nil
+		}
+		out := make([]*aggItem, len(ts))
+		for i, t := range ts {
+			if t == nil {
+				continue
+			}
+			n, ok := seen[t]
+			if !ok {
+				n = &aggItem{aggItemPlan: t.aggItemPlan}
+				for w, r := range n.rowRegs {
+					if r > 0 {
+						n.rowRegs[w] = r + regOff
+					}
+				}
+				n.obRegs = make([]int, len(t.obRegs))
+				for k, r := range t.obRegs {
+					n.obRegs[k] = r + regOff
+				}
+				seen[t] = n
+			}
+			out[i] = n
+		}
+		return out
+	}
+	item := func(p *itemPlan) *itemPlan {
+		if p == nil {
+			return nil
+		}
+		c := *p
+		c.aggTemplates = items(p.aggTemplates)
+		return &c
+	}
+	if plan.magnet != nil {
+		mg := *plan.magnet
+		mg.sites = items(mg.sites)
+		cp.magnet = &mg
+	}
+	cp.outPlans = make([]*itemPlan, len(plan.outPlans))
+	for i, p := range plan.outPlans {
+		cp.outPlans[i] = item(p)
+	}
+	cp.havingPlan = item(plan.havingPlan)
+	cp.orderPlans = slices.Clone(plan.orderPlans)
+	for i := range cp.orderPlans {
+		cp.orderPlans[i].item = item(plan.orderPlans[i].item)
+	}
+	return &cp
 }
