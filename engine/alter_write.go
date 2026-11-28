@@ -4330,6 +4330,25 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	// C writes no row: sqlite3AlterFinishAddColumn (alter.c:313) edits only the
 	// catalog, and a record shorter than the table reads its missing columns
 	// as their defaults (sqlite3ColumnDefault, update.c:61).
+	// A table with a VIRTUAL generated column (counting one being added) stores a row
+	// either declared-order and full width, or as a short stored-slot record, and
+	// expandStoredRow tells them apart by width alone. A row left short here is
+	// then read back by slots, so the placeholder of a virtual column lands in the
+	// slot of the column added after it ("ADD COLUMN gv ... AS (..)", then "ADD
+	// COLUMN t DEFAULT 'x'", read t as NULL; C reads 'x'). So such a table's rows
+	// are taken at full width under the columns they were written for, before the
+	// list grows, and put back one value wider.
+	type widened struct {
+		rowid uint64
+		vals  []Value
+	}
+	var full []widened
+	fullWidth := tbl.rows != nil && hasVirtualCols(append(slices.Clone(tbl.cols), col))
+	if fullWidth {
+		for rowid, vals := range tbl.rows.all() {
+			full = append(full, widened{rowid, append(slices.Clone(vals), Value{Typ: Null})})
+		}
+	}
 	tbl.cols = append(tbl.cols, col)
 	// Widen a segment-backed table's rows here: its row store holds values in
 	// declared order (virtual columns included), while expandStoredRow maps a short
@@ -4345,12 +4364,11 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 		// iteration order, so mutating inside the range panicked in the segment
 		// builder at the next commit. dropColumn takes the same two-pass shape
 		// for the same reason.
-		type widened struct {
-			rowid uint64
-			vals  []Value
-		}
-		var todo []widened
+		todo := full
 		for rowid, vals := range tbl.rows.all() {
+			if fullWidth {
+				break
+			}
 			if len(vals) >= len(tbl.cols) {
 				continue
 			}
@@ -4361,6 +4379,11 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 			}
 			wide[len(tbl.cols)-1] = fill
 			todo = append(todo, widened{rowid, wide})
+		}
+		for i := range todo {
+			if fullWidth {
+				todo[i].vals[len(tbl.cols)-1] = fill
+			}
 		}
 		for _, w := range todo {
 			tbl.rows.rewrite(w.rowid, w.vals)
