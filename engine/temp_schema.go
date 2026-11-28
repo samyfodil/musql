@@ -168,21 +168,31 @@ func withTempKeyword(sqlText string) string {
 }
 
 // fromItemScope is the catalog a FROM item's written "main."/"temp." qualifier
-// selects. An unrecognized qualifier maps to scopeAny, which is harmless here:
-// validateSelectSchemaQualifiers (schema_qualifier.go) has already rejected the
-// whole statement before any FROM item is resolved.
+// selects. validateSelectSchemaQualifiers (schema_qualifier.go) has already
+// rejected any qualifier that does not resolve here, so another name is this
+// pager's own localSchema (an ATTACHed database routed to its own file): see
+// qualifiedScope.
 func fromItemScope(it FromItem) schemaScope {
-	s, _ := scopeOfQualifier(it.Schema)
-	return s
+	return qualifiedScope(it.Schema)
 }
 
 // writeTargetScope is the catalog an INSERT/UPDATE/DELETE target's own written
 // qualifier selects. checkWriteSchemaQualifier has already rejected anything
-// but ""/"main"/"temp" (or this session's own localSchema) by the time this
-// runs, so an unrecognized name safely maps to scopeAny.
+// but ""/"main"/"temp" or this session's own localSchema by the time this runs.
 func writeTargetScope(q string) schemaScope {
-	s, _ := scopeOfQualifier(q)
-	return s
+	return qualifiedScope(q)
+}
+
+// qualifiedScope maps an already-validated qualifier to its catalog. A
+// qualifier other than "temp" never names the TEMP catalog: on a session routed
+// to an ATTACHed database (localSchema "m2") the temp objects sit in the same
+// lists, and scopeAny let "m2.q" find temp.q first (C: sqlite3LocateTable with
+// zDbase searches only that database).
+func qualifiedScope(q string) schemaScope {
+	if s, ok := scopeOfQualifier(q); ok {
+		return s
+	}
+	return scopeMain
 }
 
 // declineFileScopedTempPragma rejects a "temp."-qualified PRAGMA whose answer
