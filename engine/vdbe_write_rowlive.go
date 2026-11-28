@@ -271,6 +271,28 @@ func (db *DB) updateNeverOnePass(tbl *tableMeta, stmt *updateStmt, colIdx []int)
 	return false
 }
 
+// updateConflictOrderMatters reports whether which rows an UPDATE keeps depends
+// on the order it visits them: it assigns a column of a UNIQUE index whose
+// conflict action is IGNORE or FAIL, so of several rows moving onto one key the
+// first visited wins (OR IGNORE skips the rest, OR FAIL stops there). C visits
+// in its one-pass plan's order (index t(d,a) for "WHERE d < 'A'"), not rowid's.
+func (db *DB) updateConflictOrderMatters(tbl *tableMeta, stmt *updateStmt, colIdx []int) bool {
+	mask, _ := updateSetMask(colIdx, len(tbl.cols), tbl.ipkIndex)
+	for _, idx := range db.indexes {
+		if !idx.unique || !indexBelongsTo(idx, tbl) || !maskHasAny(mask, idx.colIdx) {
+			continue
+		}
+		act := idx.onConflict
+		if stmt.explicitOr {
+			act = stmt.orAction
+		}
+		if act == conflictIgnore || act == conflictFail {
+			return true
+		}
+	}
+	return false
+}
+
 // updateEveryIndexForcesTwoPass reports whether the order is ascending rowid
 // whichever plan where.c picks, so none needs asking for -- which matters after
 // ANALYZE, where the ported planner cannot say: every index that could drive a
