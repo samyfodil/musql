@@ -568,8 +568,12 @@ func (m *vdbe) stepGathered(jx *vmJIT, step *Instruction, rows [][]Value) error 
 		// batch.
 		row, rowids := m.aggStepNullRow(plan)
 		ctx := m.aggRowCtx(plan, row, rowids)
+		lean := step.P2 == 0 && step.P3 == 0 && plan.rowFree
 		for _, r := range rows {
 			copy(regs, r)
+			if lean && m.aggAccs.aggStepLean(m.regs) {
+				continue
+			}
 			if err := m.aggStep(ctx, step.P2); err != nil {
 				return err
 			}
