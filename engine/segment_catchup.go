@@ -192,7 +192,7 @@ func (n *Session) caughtUp(segPath string, before func([]deltaBatch)) (f *Segmen
 	}
 	st.base = f.committedRows()
 	st.posMu.Lock()
-	st.posCache = nil
+	st.posCache, st.eqCache = nil, nil
 	st.posMu.Unlock()
 	return f, st, true
 }
@@ -372,7 +372,7 @@ func (n *Session) carryColumns(fresh *Session, tail []deltaBatch) {
 	st.endCtr, st.endPages = fresh.endCtr, fresh.endPages
 	st.batches += len(tail)
 	st.posMu.Lock()
-	st.posCache = nil
+	st.posCache, st.eqCache = nil, nil
 	st.posMu.Unlock()
 	cols.segs.delta = st
 	fresh.DB.segColumns, fresh.DB.segColumnsStale = cols, false

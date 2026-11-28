@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"unicode"
 )
 
 // A point lookup on our format: seekRowid finds a row by rowid through segments,
@@ -482,12 +483,7 @@ func (src *segSource) deltaIsSmallFor(rootPage uint32, segs []*segment) bool {
 func (src *segSource) withDeltaRowids(rootPage uint32, rowids []int64, col int, probe Value) []int64 {
 	if src.delta != nil {
 		if ti, known := src.tableOf[rootPage]; known {
-			for rid, vals := range src.delta.live[ti] {
-				if col < len(vals) && certainlyUnequal(vals[col], probe) {
-					continue
-				}
-				rowids = append(rowids, rid)
-			}
+			rowids = src.delta.eqCandidates(ti, col, probe, rowids)
 		}
 	}
 	// The segments' hits come ascending and distinct, segment after segment;
@@ -731,4 +727,121 @@ func (p *ReadOnlyPager) RowidBound(rootPage uint32, max bool) (rid uint64, found
 	}
 	rid, found = rows.rowidBound(max)
 	return rid, found, true
+}
+
+// deltaEqIndex buckets one table column's live log rows so an equality seek
+// reads only the rows certainlyUnequal would keep, instead of testing the whole
+// log on every seek: a join seeking once per outer row over a log of a few
+// thousand rows was O(outer * log), 17 s at 24k rows.
+type deltaEqIndex struct {
+	batches, nLive int
+	ints           map[int64][]int64
+	floats         map[float64][]int64
+	texts          map[string][]int64 // by foldKey
+	blobs          map[string][]int64
+	// anyInt, anyFloat, anyText are every row of that type: what a probe of
+	// another numeric/text type may equal under an affinity. short is the rows
+	// without col (a row shorter than the table), kept for every probe.
+	anyInt, anyFloat, anyText, short []int64
+}
+
+// foldKey maps s to one representative per strings.EqualFold class, with
+// trailing spaces trimmed, so equal keys are exactly certainlyUnequal's
+// "may be equal" for two texts.
+func foldKey(s string) string {
+	s = strings.TrimRight(s, " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			m = min(m, f)
+		}
+		b.WriteRune(m)
+	}
+	return b.String()
+}
+
+// eqCandidates appends to out every rowid table ti's log holds live whose col
+// certainlyUnequal does not rule out against probe.
+func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []int64 {
+	live := st.live[ti]
+	if len(live) < 64 || probe.Typ > Blob { // small log: the plain walk is cheaper than an index
+		for rid, vals := range live {
+			if col < len(vals) && certainlyUnequal(vals[col], probe) {
+				continue
+			}
+			out = append(out, rid)
+		}
+		return out
+	}
+	x := st.eqIndexOf(ti, col)
+	out = append(out, x.short...)
+	switch probe.Typ {
+	case Null:
+	case Blob:
+		out = append(out, x.blobs[string(probe.S)]...)
+	case Int:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.ints[probe.I]...), x.anyFloat), x.anyText)
+	case Float:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.floats[probe.F]...), x.anyInt), x.anyText)
+	case Text:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.texts[foldKey(string(probe.S))]...), x.anyInt), x.anyFloat)
+	}
+	return out
+}
+
+// keptOf appends the rowids of rids that certainlyUnequal keeps against probe:
+// another type's rows are tested, not all taken, so the buckets answer exactly
+// as the plain walk does (a number probe rules out a text that is no number).
+func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []int64 {
+	for _, rid := range rids {
+		if !certainlyUnequal(live[rid][col], probe) {
+			out = append(out, rid)
+		}
+	}
+	return out
+}
+
+// eqIndexOf is the kept deltaEqIndex for (ti, col), rebuilt when the log moved
+// (a catch-up folds batches into live).
+func (st *segDeltaState) eqIndexOf(ti, col int) *deltaEqIndex {
+	live := st.live[ti]
+	st.posMu.Lock()
+	defer st.posMu.Unlock()
+	key := [2]int{ti, col}
+	if x := st.eqCache[key]; x != nil && x.batches == st.batches && x.nLive == len(live) {
+		return x
+	}
+	x := &deltaEqIndex{batches: st.batches, nLive: len(live), ints: map[int64][]int64{},
+		floats: map[float64][]int64{}, texts: map[string][]int64{}, blobs: map[string][]int64{}}
+	for rid, vals := range live {
+		if col >= len(vals) {
+			x.short = append(x.short, rid)
+			continue
+		}
+		v := vals[col]
+		switch v.Typ {
+		case Int:
+			x.ints[v.I] = append(x.ints[v.I], rid)
+			x.anyInt = append(x.anyInt, rid)
+		case Float:
+			x.floats[v.F] = append(x.floats[v.F], rid)
+			x.anyFloat = append(x.anyFloat, rid)
+		case Text:
+			k := foldKey(string(v.S))
+			x.texts[k] = append(x.texts[k], rid)
+			x.anyText = append(x.anyText, rid)
+		case Blob:
+			x.blobs[string(v.S)] = append(x.blobs[string(v.S)], rid)
+		case Null:
+		default:
+			x.short = append(x.short, rid) // unknown type: always a candidate
+		}
+	}
+	if st.eqCache == nil {
+		st.eqCache = map[[2]int]*deltaEqIndex{}
+	}
+	st.eqCache[key] = x
+	return x
 }
