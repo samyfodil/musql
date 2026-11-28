@@ -365,11 +365,16 @@ func (jx *vmJIT) syncSeekOpen(m *vdbe, c int, jc *jit.VCursor) bool {
 	spec := jx.idxSpecs[c]
 	if jc.Reopen == jit.VReopenSeekOpened {
 		insns := unsafe.Slice(jx.insns, jx.n)
-		if err := m.execOpenRead(&insns[spec.open], insns); err != nil {
-			if m.jitErr == nil {
-				m.jitErr = err
+		// A cursor native code opened and ran out of rows, already closed on
+		// the table the open names, is as the VDBE's open and the close
+		// below would leave it.
+		if jc.Ok != 0 || !m.closedOn(&insns[spec.open]) {
+			if err := m.execOpenRead(&insns[spec.open], insns); err != nil {
+				if m.jitErr == nil {
+					m.jitErr = err
+				}
+				return true
 			}
-			return true
 		}
 		m.jsnap[c].segLive, m.jsnap[c].live = false, false
 		if jc.Ok != 0 && jc.State == 1 {
@@ -395,6 +400,21 @@ func (jx *vmJIT) syncSeekOpen(m *vdbe, c int, jc *jit.VCursor) bool {
 		}
 	}
 	return true
+}
+
+// closedOn reports whether the cursor an OpOpenRead opens is closed, on the
+// table and database it names.
+func (m *vdbe) closedOn(op *Instruction) bool {
+	if op.P1 < 0 || op.P1 >= len(m.cursors) {
+		return false
+	}
+	cur := m.cursors[op.P1]
+	if cur == nil || !cur.closed {
+		return false
+	}
+	tbl, _ := op.P4.(*resolvedTable)
+	rp, err := m.dbPager(op.P3)
+	return err == nil && tbl != nil && cur.tbl == tbl && cur.pager == rp
 }
 
 // vmIdx is a cursor's table as VSeekIdx searches it (jit.VIdx, one a
