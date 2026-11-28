@@ -1101,13 +1101,23 @@ func (db *DB) fkRowMutated(tbl *tableMeta, oldRowid, newRowid uint64, old, new [
 			continue // a broken foreign key has no resolvable children to act on
 		}
 		w := fkParentWork{fk: fk}
+		// An UPDATE that assigns no parent key column cannot orphan or adopt a
+		// child (fkParentSide ignores the scan errors then too; C skips the scan,
+		// fkParentIsModified), so the O(child rows) scan is skipped.
+		scan := !(ev.old != nil && ev.new != nil && ev.mask != nil && !fkAssignsParentCols(fk, ev.mask))
 		if k, ok := fkParentKeyOf(fk, ev.old); ok {
 			w.oldKey = k
-			w.oldKids, w.oldErr = db.fkChildRowsMatching(fk, k)
+			if scan {
+				w.oldKids, w.oldErr = db.fkChildRowsMatching(fk, k)
+			}
 		}
 		if k, ok := fkParentKeyOf(fk, ev.new); ok {
 			w.newKey = k
-			kids, err := db.fkChildRowsMatching(fk, k)
+			var kids []uint64
+			var err error
+			if scan {
+				kids, err = db.fkChildRowsMatching(fk, k)
+			}
 			w.newKids, w.newErr = len(kids), err
 		}
 		// RESTRICT is checked HERE, not at the end of the statement: it is the
