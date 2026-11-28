@@ -813,7 +813,9 @@ func (c *Conn) ownerOf(r engine.TableRef) (path, schema string) {
 		}
 		return c.path, "" // unknown database: main's engine reports it
 	}
-	if c.dbHasTable(c.path, r.Table) {
+	// TEMP is searched first (sqlite3LocateTable), and a temp table lives in the
+	// session, not in the main file, so dbHasTable cannot see it.
+	if c.tempHasTable(r.Table) || c.dbHasTable(c.path, r.Table) {
 		return c.path, ""
 	}
 	for _, a := range c.attached {
@@ -822,6 +824,24 @@ func (c *Conn) ownerOf(r engine.TableRef) (path, schema string) {
 		}
 	}
 	return c.path, ""
+}
+
+// tempHasTable reports whether this connection's TEMP database holds a table named tbl.
+func (c *Conn) tempHasTable(tbl string) bool {
+	if !c.tempOpened {
+		return false
+	}
+	nw, err := c.sessionFor(c.path)
+	if err != nil {
+		return false
+	}
+	rp, err := nw.TempPager()
+	if err != nil || rp == nil {
+		return false
+	}
+	defer rp.Close()
+	names, err := rp.TableNames()
+	return err == nil && slices.ContainsFunc(names, func(n string) bool { return r33sIdentEq(n, tbl) })
 }
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
