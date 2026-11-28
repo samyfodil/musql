@@ -41,9 +41,11 @@ func (a *aggReloc) plan(p *aggPlan, regOff int) *aggPlan {
 
 // aggInlineMoves reports whether relocate can move in, an aggregate opcode:
 // its plan steps from registers alone and reads nothing of the enclosing
-// row (aggPlan.outerFree), and every register an accumulator reads is one
-// the compiled body left it (aggPlan.registersKnown). The body's own
-// accumulators then step and finish in a slot of their own.
+// row (aggPlan.outerFree), no item of it reads a frame above its own, which
+// an inlined body no longer runs beneath (aggPlan.itemsReadNoFrame), and
+// every register an accumulator reads is one the compiled body left it
+// (aggPlan.registersKnown). The body's own accumulators then step and finish
+// in a slot of their own.
 func aggInlineMoves(in Instruction) bool {
 	var plan *aggPlan
 	switch in.Op {
@@ -61,7 +63,7 @@ func aggInlineMoves(in Instruction) bool {
 	default:
 		return false
 	}
-	return plan != nil && plan.rowFree && plan.outerFree() && plan.registersKnown()
+	return plan != nil && plan.rowFree && plan.outerFree() && plan.itemsReadNoFrame() && plan.registersKnown()
 }
 
 func (x inlineReloc) reg(r int) int { return r + x.regOff }

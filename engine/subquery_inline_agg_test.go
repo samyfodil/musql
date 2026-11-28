@@ -12,8 +12,8 @@ import (
 // without native code. The parent aggregates too, plain and grouped, or not
 // at all; several bodies sit in one query, one inside another; a HAVING or an
 // OFFSET leaves a body without its row; a body's sum overflows; bodies read
-// a bound parameter, NULL keys and rows the log holds. Its query plan is
-// the sub-program's.
+// a bound parameter, NULL keys and rows the log holds; and results that read
+// the enclosing row. Its query plan is the sub-program's.
 func TestSubqueryInlineAggregateMatchesSubProgram(t *testing.T) {
 	stmts := []string{
 		`CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)`,
@@ -58,6 +58,8 @@ func TestSubqueryInlineAggregateMatchesSubProgram(t *testing.T) {
 		`SELECT t.id, (SELECT sum(h.v) FROM h WHERE h.g = t.k) FROM t ORDER BY t.id`,
 		`SELECT t.id, (SELECT total(h.v) FROM h WHERE h.g = t.k) FROM t ORDER BY t.id`,
 		`SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.g = t.k AND b.w > (SELECT avg(b2.w) FROM b AS b2 WHERE b2.g = t.k))`,
+		`SELECT t.id, (SELECT CASE WHEN t.k > 3 THEN max(b.w) ELSE t.s END FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+		`SELECT t.id, (SELECT count(*) + (SELECT t.k) FROM b WHERE b.g = t.k), (SELECT sum(b.g) * t.id FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
 	}
 	arg := Value{Typ: Int, I: 250}
 	answer := func(rows [][]Value, err error) string {

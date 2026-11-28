@@ -3103,10 +3103,10 @@ func cursorFreeOp(in *Instruction) bool {
 		OpAggReset:
 		return true
 	case OpAggResult:
-		// A plan that keeps no row answers from its accumulators and the
-		// group's key alone.
+		// A plan that keeps no row, and whose items read no enclosing row,
+		// answers from its accumulators and the group's key alone.
 		info, ok := in.P4.(*aggResultInfo)
-		return ok && info.plan.rowFree
+		return ok && info.plan.rowFree && info.plan.itemsReadNoFrame()
 	case OpFunction:
 		switch name, _ := in.P4.(string); name {
 		case "date", "time", "datetime", "julianday", "unixepoch", "strftime", "printf", "format",

@@ -1570,6 +1570,32 @@ func (plan *aggPlan) outerFree() bool {
 	return true
 }
 
+// itemsReadNoFrame reports whether no result, HAVING or ORDER BY item of
+// plan reads a frame above its own: neither the enclosing row (an item's
+// OpOuterColumn reads the frame its aggregate's program runs beneath) nor
+// anything through a subquery of its own.
+func (plan *aggPlan) itemsReadNoFrame() bool {
+	items := append([]*itemPlan{plan.havingPlan}, plan.outPlans...)
+	for _, o := range plan.orderPlans {
+		items = append(items, o.item)
+	}
+	for _, it := range items {
+		if it == nil || it.prog == nil || it.prog.prog == nil {
+			continue
+		}
+		for _, in := range it.prog.prog.Insns {
+			switch in.Op {
+			case OpOuterColumn, OpOuterRowid, OpOuterAggReg:
+				return false
+			}
+			if len(explainSubPrograms(in)) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // collationLocal reports whether topExprCollation's answer for e cannot come
 // from an enclosing scope: a column it reads is found in scopes, which
 // resolveColumnEx searches before any outer level.
