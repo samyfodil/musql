@@ -20,8 +20,14 @@
 // session). Concurrent writers on the same file are serialized: a second
 // writer's commit fails with engine.ErrBusy (SQLITE_BUSY) rather than
 // corrupting the first's work, and autocommit statements retry it
-// automatically (see busyRetry in conn.go), but an explicit transaction
-// surfaces it to the caller.
+// automatically (see busyRetry in conn.go). An explicit transaction waits for
+// the write lock, up to busy_timeout, where C SQLite does: at BEGIN
+// IMMEDIATE/EXCLUSIVE (the "_txlock" DSN option picks what Begin issues), and at
+// the first statement of a deferred one when that statement writes. A deferred
+// transaction that READ before it wrote works from its BEGIN-time snapshot, so
+// if another connection committed meanwhile its COMMIT fails with SQLITE_BUSY
+// (C SQLite's SQLITE_BUSY_SNAPSHOT in WAL mode); use _txlock=immediate for
+// read-modify-write transactions.
 package driver
 
 import (
@@ -203,6 +209,18 @@ func (c *Conn) applyDSNParams(dsn string) error {
 		}
 		c.pragmaState.Values["busy_timeout"] = max(ms, 0)
 	}
+	// _txlock is mattn's spelling of the BEGIN kind database/sql's Begin issues:
+	// deferred (default), immediate or exclusive. The last two take the write lock
+	// at BEGIN, waiting up to busy_timeout, as C SQLite's BEGIN IMMEDIATE does.
+	if s := strings.ToLower(v.Get("_txlock")); s != "" {
+		switch s {
+		case "deferred":
+		case "immediate", "exclusive":
+			c.txLock = s
+		default:
+			return fmt.Errorf("driver: invalid _txlock: %v", s)
+		}
+	}
 	if s := v.Get("_loc"); s != "" {
 		if strings.EqualFold(s, "auto") {
 			c.loc = time.Local
@@ -220,8 +238,8 @@ func (c *Conn) applyDSNParams(dsn string) error {
 // splitDSN extracts the file path from a DSN, discarding everything from
 // the first "?" onward. The query parameters this driver reads at all are
 // mode=memory/cache=shared (memdb.go), the connection ones applyDSNParams
-// takes just above, and _pragma (applyDSNPragmas); anything else (_txlock,
-// ...) is ignored rather than rejected, so an older DSN still opens.
+// takes just above, and _pragma (applyDSNPragmas); anything else
+// (...) is ignored rather than rejected, so an older DSN still opens.
 func splitDSN(dsn string) string {
 	if i := strings.IndexByte(dsn, '?'); i >= 0 {
 		dsn = dsn[:i]

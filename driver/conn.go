@@ -214,6 +214,14 @@ type Conn struct {
 	timeDeclType bool
 	loc          *time.Location
 
+	// txLock is the DSN's _txlock ("immediate" or "exclusive"; "" is deferred):
+	// the BEGIN kind beginTxImpl issues.
+	txLock string
+	// txFresh: a deferred BEGIN with no statement run yet. Its first statement,
+	// when it writes, takes the write lock and re-reads (see lockFreshTx), as
+	// C SQLite's deferred transaction does at its first write.
+	txFresh bool
+
 	// readPager is the pager queryArgs' last read ran on, which the next one
 	// rebuilds in place.
 	readPager *engine.ReadOnlyPager
@@ -621,6 +629,14 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 	if c.tx != nil {
 		return nil, errors.New("driver: a transaction is already open on this connection")
 	}
+	if c.txLock != "" {
+		// The SQL BEGIN path takes the lock before the refresh; one implementation.
+		c.stmtText = "BEGIN " + c.txLock
+		if _, err := c.execTxnStmt(engine.TxnBegin); err != nil {
+			return nil, err
+		}
+		return &Tx{conn: c}, nil
+	}
 	db, err := c.openWriteOrCreate()
 	if err != nil {
 		return nil, err
@@ -641,8 +657,55 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 	db.MarkHeldTransaction()
 	db.MarkDeferredFKCommitter() // commitHeldSession runs the COMMIT check
 	c.tx = db
+	c.txFresh = true
 	c.clearTouched()
 	return &Tx{conn: c}, nil
+}
+
+// lockFreshTx runs at the first statement of a deferred transaction. A write
+// takes the write lock now, waiting up to busy_timeout, and re-reads the file:
+// the transaction has read nothing yet, so starting from the newest state
+// loses nothing, and without it a blind INSERT would fail at COMMIT with
+// SQLITE_BUSY whenever another connection committed since BEGIN. Anything else
+// (a read, a PRAGMA) pins the snapshot as it is, as in C SQLite.
+func (c *Conn) lockFreshTx(sqlText string) error {
+	c.txFresh = false
+	// A TEMP database is in play: the write may be to it, which locks nothing.
+	if c.tx == nil || c.txSavepoint != "" || len(c.attached) != 0 || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
+		return nil
+	}
+	s := strings.TrimLeft(sqlText, " \t\r\n")
+	end := 0
+	for end < len(s) && !isASCIISpace(s[end]) {
+		end++
+	}
+	switch strings.ToUpper(s[:end]) {
+	case "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER":
+	default:
+		return nil
+	}
+	nw, err := c.session()
+	if err != nil {
+		return err
+	}
+	if err := nw.BeginWriteTxn(false); err != nil {
+		return err // the transaction stays open and unchanged, for the caller to roll back
+	}
+	// The engine transaction is empty, so ending it undoes nothing; it has to end
+	// for the session to re-read.
+	if err := c.tx.Exec(`ROLLBACK`); err == nil {
+		var db *engine.DB
+		if db, err = c.openWriteOrCreate(); err == nil {
+			err = db.Exec(`BEGIN`)
+			db.MarkHeldTransaction()
+			db.MarkDeferredFKCommitter()
+			c.tx = db
+		}
+	} else {
+		nw.EndWriteTxn()
+		return err
+	}
+	return err
 }
 
 // openWriteOrCreate opens c.path for writing: engine.Create for a file that
@@ -862,6 +925,11 @@ func (c *Conn) ensureFileExistsPath(path string) error {
 func (c *Conn) execArgs(sqlText string, args []engine.Value) (driver.Result, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
+	if c.txFresh {
+		if err := c.lockFreshTx(sqlText); err != nil {
+			return nil, err
+		}
+	}
 	if c.tx != nil && len(c.attached) == 0 && c.plainDML(sqlText) {
 		return c.execPlainInTx(sqlText, args)
 	}
@@ -2169,6 +2237,11 @@ func (c *Conn) pragmaSchemaResolves(schema string) bool {
 func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
+	if c.txFresh {
+		if err := c.lockFreshTx(sqlText); err != nil {
+			return nil, err
+		}
+	}
 	if rows, handled, perr := c.busyTimeoutPragmaEarly(sqlText); handled {
 		if perr != nil {
 			return nil, perr
@@ -2763,11 +2836,17 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := nw.BeginWriteTxn(excl && !engine.SegmentFileJournalWAL(c.path)); err != nil {
+			// The reserved lock first, then the refresh, then EXCLUSIVE's state lock:
+			// the refresh reads under a shared lock on another descriptor, which
+			// this session's own exclusive lock would block until busy_timeout.
+			if err := nw.BeginWriteTxn(false); err != nil {
 				return nil, err
 			}
 		}
 		db, err := c.openWriteOrCreate()
+		if err == nil && write && excl && !engine.SegmentFileJournalWAL(c.path) {
+			err = c.ndb.BeginWriteTxn(true)
+		}
 		if err != nil {
 			if c.ndb != nil {
 				c.ndb.EndWriteTxn()
@@ -2794,6 +2873,7 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		db.MarkHeldTransaction()     // see BeginTx's identical call
 		db.MarkDeferredFKCommitter() // ...and its identical promise
 		c.tx = db
+		c.txFresh = !write
 		c.clearTouched()
 		if write {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
