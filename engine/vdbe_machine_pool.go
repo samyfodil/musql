@@ -180,13 +180,15 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	clear(nullRow)
 	// The buffers native code gathers rows into (gatherChunk, aggRows), the
 	// registers stepGathered borrows and aggResult's values, cleared: a
-	// correlated aggregate body allocated them on every run.
-	chunk, aggRows := m.gatherChunk[:cap(m.gatherChunk)], m.aggRows[:cap(m.aggRows)]
-	if len(chunk) > maxKeptList || len(aggRows) > maxKeptList {
+	// correlated aggregate body allocated them on every run. Only what was
+	// written: the step loop clears aggRows as it steps them, and a batch is
+	// far longer than the rows a correlated body gathers.
+	chunk, aggRows := m.gatherChunk, m.aggRows
+	clear(chunk[:m.chunkUsed])
+	clear(aggRows)
+	if len(chunk) > maxKeptList || cap(aggRows) > maxKeptList {
 		chunk, aggRows = nil, nil
 	}
-	clear(chunk)
-	clear(aggRows)
 	saved, aggVals := m.aggSaved[:cap(m.aggSaved)], m.aggValsBuf[:cap(m.aggValsBuf)]
 	clear(saved)
 	clear(aggVals)

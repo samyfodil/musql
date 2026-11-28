@@ -213,6 +213,9 @@ type vdbe struct {
 	// are stored as their own copy.
 	gatherChunk []Value
 	keptChunk   []Value
+	// chunkUsed is how far into gatherChunk native code has written, all the
+	// pool clears.
+	chunkUsed int
 	// aggRows is the hashed GROUP BY steps native code gathered
 	// (gatherAggStep), and aggSaved the registers stepGathered borrows.
 	aggRows  [][]Value
@@ -1912,6 +1915,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					gathered = append(gathered, m.gatherChunk[:n:n])
 				}
 				err := m.stepGathered(jx, &insns[jx.aggAt], gathered)
+				m.chunkUsed = min(len(m.gatherChunk), max(m.chunkUsed, n, len(gathered)*(jx.aggHi-jx.aggLo)))
 				clear(gathered)
 				m.aggRows = gathered[:0]
 				if err != nil {
@@ -1931,6 +1935,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				if n := batch * (insns[jx.updAt-1].P2 + 1); len(m.gatherChunk) < n {
 					m.gatherChunk = make([]Value, n)
 				}
+				m.chunkUsed = len(m.gatherChunk)
 			}
 			next, n := jx.enter(m, pc, &rows)
 			pc = next
