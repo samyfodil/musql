@@ -178,6 +178,18 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	// The all-NULL row a row-free aggregate step hands on (aggNullRow), cleared.
 	nullRow := m.aggNullRow[:cap(m.aggNullRow)]
 	clear(nullRow)
+	// The buffers native code gathers rows into (gatherChunk, aggRows), the
+	// registers stepGathered borrows and aggResult's values, cleared: a
+	// correlated aggregate body allocated them on every run.
+	chunk, aggRows := m.gatherChunk[:cap(m.gatherChunk)], m.aggRows[:cap(m.aggRows)]
+	if len(chunk) > maxKeptList || len(aggRows) > maxKeptList {
+		chunk, aggRows = nil, nil
+	}
+	clear(chunk)
+	clear(aggRows)
+	saved, aggVals := m.aggSaved[:cap(m.aggSaved)], m.aggValsBuf[:cap(m.aggValsBuf)]
+	clear(saved)
+	clear(aggVals)
 	// The kept virtual-table scans (keptVtabStream), their last row cleared.
 	vtKept := m.vtKept
 	for _, k := range vtKept {
@@ -189,6 +201,7 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	*m = vdbe{}
 	m.regs, m.cursors, m.recRegs, m.subCache, m.jcur, m.jsnap, m.jLive = regs, cursors, recRegs, sub[:0], jcur, jsnap, jlive
 	m.aggVM, m.aggCtx, m.aggNullRow = agg, actx, nullRow
+	m.gatherChunk, m.aggRows, m.aggSaved, m.aggValsBuf = chunk, aggRows[:0], saved[:0], aggVals[:0]
 	m.colMasks, m.colMasksOf, m.colMasksN, m.colMasksCurs = masks, masksOf, masksN, masksCurs
 	m.aggSpare = aggSpare
 	m.billed, m.billedOf, m.bareCount = billed, billedOf, bareCount
