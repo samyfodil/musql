@@ -14,7 +14,7 @@ go 1.27.0
 require (
 	github.com/duckdb/duckdb-go/v2 v2.10506.0
 	github.com/mattn/go-sqlite3 v1.14.48
-	github.com/samyfodil/musql v0.0.0
+	github.com/samyfodil/musql v0.9.0
 	turso.tech/database/tursogo v0.7.2
 )
 

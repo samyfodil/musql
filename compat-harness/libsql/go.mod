@@ -9,7 +9,7 @@ go 1.27.0
 replace github.com/samyfodil/musql => ../..
 
 require (
-	github.com/samyfodil/musql v0.0.0-00010101000000-000000000000
+	github.com/samyfodil/musql v0.9.0
 	github.com/tursodatabase/go-libsql v0.0.0-20260424063416-3051e37e6e04
 )
 

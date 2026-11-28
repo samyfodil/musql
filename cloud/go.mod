@@ -19,9 +19,9 @@ require (
 	github.com/libp2p/go-libp2p-pubsub v0.17.0
 	github.com/multiformats/go-multiaddr v0.16.0
 	github.com/openai/openai-go v1.12.0
-	github.com/samyfodil/musql v0.1.1
-	github.com/samyfodil/musql/examples/libp2p v0.0.0
-	github.com/samyfodil/musql/hrana v0.0.0
+	github.com/samyfodil/musql v0.9.0
+	github.com/samyfodil/musql/examples/libp2p v0.9.0
+	github.com/samyfodil/musql/hrana v0.9.0
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
 	golang.org/x/crypto v0.56.0
 	golang.org/x/term v0.45.0
