@@ -536,7 +536,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	entries := 0
 	loops, vdbeLoops := jit.VLoopReach(vp), programLoops(prog)
 	for pc := range entry {
-		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc]) {
+		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc], agg.ats) {
 			entry[pc] = false
 		}
 		if entry[pc] {
@@ -1358,9 +1358,10 @@ const vmJITCursorEntryWork = 5
 // cannot loop itself (repeated), may be made again on every pass and pays an
 // entry's whole bookkeeping each time -- registers, rows, cursors handed over
 // and back -- which in a recursive CTE's step cost more than the VDBE took for
-// the run: it must do vmJITCopyWork past vmJITMinWork.
-func worthEntering(vp []jit.VInsn, pc int, repeated bool) bool {
-	w, cursor, _ := nativeRun(vp, pc, vmJITMinWork+vmJITCopyWork)
+// the run: it must do vmJITCopyWork past vmJITMinWork. gathers are the rows
+// native code gathers (gatherAggStep) and goes on past.
+func worthEntering(vp []jit.VInsn, pc int, repeated bool, gathers []int) bool {
+	w, cursor, _ := nativeRun(vp, pc, vmJITMinWork+vmJITCopyWork, gathers)
 	if repeated {
 		return w >= vmJITMinWork+vmJITCopyWork
 	}
@@ -1393,7 +1394,7 @@ const vmJITMathWork = 24
 // be entered (light): 0 when it does less than vmJITCopyWorkOne besides
 // reading columns, 1 when less than vmJITCopyWork, -1 when it pays for any.
 func copyLimit(vp []jit.VInsn, pc int) int {
-	w, _, reads := nativeRun(vp, pc, vmJITCopyWork+64)
+	w, _, reads := nativeRun(vp, pc, vmJITCopyWork+64, nil)
 	switch {
 	case w-reads < vmJITCopyWorkOne:
 		return 0
@@ -1407,7 +1408,8 @@ func copyLimit(vp []jit.VInsn, pc int) int {
 // unconditional-jump path, up to limit: a copy or a constant is 1, a jump
 // nothing, anything that computes or tests 2. It reports whether the run
 // includes a cursor instruction, and the weight of its column and rowid reads.
-func nativeRun(vp []jit.VInsn, pc, limit int) (w int, cursor bool, reads int) {
+// A row of gathers does not return to Go: the run goes on past it.
+func nativeRun(vp []jit.VInsn, pc, limit int, gathers []int) (w int, cursor bool, reads int) {
 	for steps := 0; w < limit && steps < 64 && pc >= 0 && pc < len(vp) && vp[pc].Op != jit.VExit; steps++ {
 		switch vp[pc].Op {
 		case jit.VGoto:
@@ -1423,7 +1425,10 @@ func nativeRun(vp []jit.VInsn, pc, limit int) (w int, cursor bool, reads int) {
 			w += 2
 			cursor = true
 		case jit.VResultRow:
-			return w + 2, cursor, reads // native code returns to Go there
+			if !slices.Contains(gathers, pc) {
+				return w + 2, cursor, reads // native code returns to Go there
+			}
+			w += 2
 		case jit.VMath, jit.VSubstr:
 			w += vmJITMathWork
 		default:
