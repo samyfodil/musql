@@ -43,6 +43,12 @@ func (prog *Program) getMachineFrom(spare **vdbe) *vdbe {
 	if m == nil {
 		m = &vdbe{}
 	}
+	// Another program's kept scans are never this one's: its sources are not
+	// this program's, and the full list would keep none of them.
+	if m.vtKeptBy != prog {
+		clear(m.vtKept)
+		m.vtKept = m.vtKept[:0]
+	}
 	m.regs = prog.regFile(m.regs, true)
 	if cap(m.recRegs) < prog.NRecRegs {
 		m.recRegs = make([][]Value, prog.NRecRegs)
@@ -216,7 +222,7 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 		*spare = m
 		return
 	}
-	m.vtKept = vtKept
+	m.vtKept, m.vtKeptBy = vtKept, prog
 	vdbeMachines.Put(m)
 }
 
