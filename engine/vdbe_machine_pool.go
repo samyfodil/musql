@@ -65,28 +65,31 @@ func (prog *Program) getMachineFrom(spare **vdbe) *vdbe {
 // pooled there when there is one. A vdbeCursor is 496 bytes and every statement
 // with a FROM clause allocates at least one.
 //
-// The whole struct is REPLACED, never patched, so a field added to vdbeCursor
-// later cannot arrive here still holding the last statement's value -- the same
-// reason putMachine rebuilds the machine from a composite literal.
+// The whole struct is cleared, never patched, so a field added to vdbeCursor
+// later cannot arrive here still holding the last statement's value: by
+// putMachine's scrub, or here for a shell this run already opened.
 func (m *vdbe) openCursorInto(slot int, p *ReadOnlyPager, tbl *resolvedTable) *vdbeCursor {
 	cur := m.cursorShell(slot)
-	// A list seek's buffers outlive the cursor, for a subquery that opens it
-	// once per outer row and seeks once (segListSeek).
-	ps := &cur.pointSrc
-	src := segRowSource{listSegs: ps.listSegs[:0], listRows: ps.listRows[:0], listKeys: ps.listKeys[:0], listPerm: ps.listPerm[:0], listHits: ps.listHits[:0]}
-	// And its sorted seek's rows, for the same table read the same way
-	// (segSortedReady checks they are still the table's).
-	var kept *segSortedRows
-	if cur.pager == p && cur.tbl == tbl {
-		kept = cur.keptSorted
-		if cur.segSorted != nil {
-			kept = cur.segSorted
+	if !cur.scrubbed {
+		// A list seek's buffers outlive the cursor, for a subquery that opens
+		// it once per outer row and seeks once (segListSeek).
+		ps := &cur.pointSrc
+		src := segRowSource{listSegs: ps.listSegs[:0], listRows: ps.listRows[:0], listKeys: ps.listKeys[:0], listPerm: ps.listPerm[:0], listHits: ps.listHits[:0]}
+		// And its sorted seek's rows, for the same table read the same way
+		// (segSortedReady checks they are still the table's).
+		var kept *segSortedRows
+		if cur.pager == p && cur.tbl == tbl {
+			kept = cur.keptSorted
+			if cur.segSorted != nil {
+				kept = cur.segSorted
+			}
 		}
+		// Cleared, then set: a composite literal would be built in a
+		// temporary and copied, twice the bytes of a 1.3 KB struct per open.
+		*cur = vdbeCursor{}
+		cur.pointSrc, cur.keptSorted = src, kept
 	}
-	// Cleared, then set: a composite literal would be built in a temporary and
-	// copied, twice the bytes of a 1.3 KB struct per open.
-	*cur = vdbeCursor{}
-	cur.pager, cur.tbl, cur.colMask, cur.pointSrc, cur.keptSorted = p, tbl, allColumns, src, kept
+	cur.pager, cur.tbl, cur.colMask, cur.scrubbed = p, tbl, allColumns, false
 	return cur
 }
 
@@ -95,8 +98,11 @@ func (m *vdbe) openCursorInto(slot int, p *ReadOnlyPager, tbl *resolvedTable) *v
 // INSERT, second only to the change log.
 func (m *vdbe) openRowStoreCursorInto(slot int, tbl *tableMeta) *vdbeCursor {
 	cur := m.cursorShell(slot)
+	if !cur.scrubbed {
+		*cur = vdbeCursor{}
+	}
 	// colMask: see openRowStoreCursor, whose invariant this states too.
-	*cur = vdbeCursor{rowStore: tbl, pos: -1, colMask: allColumns}
+	cur.rowStore, cur.pos, cur.colMask, cur.scrubbed = tbl, -1, allColumns, false
 	return cur
 }
 
@@ -105,7 +111,7 @@ func (m *vdbe) openRowStoreCursorInto(slot int, tbl *tableMeta) *vdbeCursor {
 func (m *vdbe) cursorShell(slot int) *vdbeCursor {
 	cur := m.cursors[slot]
 	if cur == nil {
-		cur = &vdbeCursor{}
+		cur = &vdbeCursor{scrubbed: true}
 		m.cursors[slot] = cur
 	}
 	return cur
@@ -142,9 +148,16 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	// the 496-byte allocation every FROM clause makes; scrubbing them is what
 	// stops a finished scan's decoded rows from being pinned by the pool, and
 	// stops the next statement from reading the last one's row by accident.
+	//
+	// Zeroed in place and the list buffers put back, as the machine is below:
+	// a composite literal is built whole and copied over.
 	for _, c := range cursors {
 		if c != nil {
-			*c = vdbeCursor{pointSrc: keptListBuffers(&c.pointSrc)}
+			ps := &c.pointSrc
+			segs, rows, keys, perm, hits := ps.listSegs, ps.listRows, ps.listKeys, ps.listPerm, ps.listHits
+			*c = vdbeCursor{}
+			keepListBuffers(ps, segs, rows, keys, perm, hits)
+			c.scrubbed = true
 		}
 	}
 	// The sub-cache slice too (reuseSubCache), emptied to its full capacity
@@ -224,17 +237,16 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 // pooled with its shell.
 const maxKeptList = 1 << 16
 
-// keptListBuffers is src's list buffers emptied, for the next statement's list
-// (an AutoIndexOrder walk builds one per execution): listSegs cleared, so the
-// pool pins no segment, and none kept past maxKeptList rows.
-func keptListBuffers(src *segRowSource) segRowSource {
-	if cap(src.listSegs) > maxKeptList || cap(src.listRows) > maxKeptList || cap(src.listKeys) > maxKeptList ||
-		cap(src.listPerm) > maxKeptList || cap(src.listHits) > maxKeptList {
-		return segRowSource{}
+// keepListBuffers puts a cursor's list buffers back into its cleared source
+// emptied, for the next statement's list (an AutoIndexOrder walk builds one
+// per execution): listSegs cleared, so the pool pins no segment, and none kept
+// past maxKeptList rows.
+func keepListBuffers(src *segRowSource, segs []*segment, rows []int, keys []int64, perm []int, hits []int32) {
+	if cap(segs) > maxKeptList || cap(rows) > maxKeptList || cap(keys) > maxKeptList || cap(perm) > maxKeptList || cap(hits) > maxKeptList {
+		return
 	}
-	segs := src.listSegs[:cap(src.listSegs)]
-	clear(segs)
-	return segRowSource{listSegs: segs[:0], listRows: src.listRows[:0], listKeys: src.listKeys[:0], listPerm: src.listPerm[:0], listHits: src.listHits[:0]}
+	clear(segs[:cap(segs)])
+	src.listSegs, src.listRows, src.listKeys, src.listPerm, src.listHits = segs[:0], rows[:0], keys[:0], perm[:0], hits[:0]
 }
 
 // vdbeMachines holds every released machine, whatever program it ran.

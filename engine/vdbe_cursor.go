@@ -26,6 +26,11 @@ import (
 // below); OpNullRow puts it into the synthetic all-NULL state a LEFT JOIN's
 // unmatched row needs; OpClose releases its materialized rows.
 type vdbeCursor struct {
+	// scrubbed marks a shell putMachine cleared, or a new one, not yet opened:
+	// openCursorInto and openRowStoreCursorInto fill it without clearing it
+	// again.
+	scrubbed bool
+
 	// rjByRowid marks a correlated RIGHT/FULL JOIN operand, whose matches are
 	// kept by rowid on the machine (vdbe.rjMatched) rather than in matched.
 	rjByRowid bool
