@@ -24,6 +24,12 @@ import (
 type onceSlots struct{ base, count int }
 
 type compiler struct {
+	// corrBound is, for each series bound a correlated generate_series is
+	// opened with (emitVtabCorrelatedOpen), where its value is: the residual
+	// test of that constraint reads it there rather than calling the bound
+	// again. Keyed by the call's first argument, which the residual shares.
+	corrBound map[*Expr]corrBoundReg
+
 	// subSink, while a scalar subquery of this compile compiles, collects the
 	// reads its code makes of this frame and those above it (outerReadSink).
 	subSink *outerReadSink
@@ -4384,6 +4390,13 @@ func declineOrSemantic(err error) error {
 // a wrong-arity call errors even when no row runs it ("SELECT coalesce(1) FROM
 // t LIMIT 0").
 func (c *compiler) compileFunc(x FuncExpr) (int, error) {
+	if len(x.Args) > 0 {
+		if b, ok := c.corrBound[&x.Args[0]]; ok && b.open < len(c.insns) && c.insns[b.open].P4 == b.ds {
+			r := c.alloc()
+			c.emit(Instruction{Op: OpSCopy, P1: b.reg, P2: r})
+			return r, nil
+		}
+	}
 	// A date/time call on literals alone, 'now' aside, has one value for the
 	// whole statement and raises no error, so it is computed once, the first
 	// time it is reached, as C codes a constant expression once

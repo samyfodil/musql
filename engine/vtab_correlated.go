@@ -338,9 +338,24 @@ func (c *compiler) emitVtabCorrelatedOpen(srcs []joinSource, order []int, level 
 		t.reg = reg
 		terms[i] = t
 	}
-	c.emit(Instruction{Op: OpOpenDerived, P1: s.scope.cursor, P2: s.derivedSlot,
-		P4: &derivedSource{vtab: s.vtabItem, vtabTrig: c.trig, vtabCorr: terms, tbl: s.tbl, dbIdx: s.dbIdx, rightJoin: s.rightOuter, vtabStream: stream}})
+	ds := &derivedSource{vtab: s.vtabItem, vtabTrig: c.trig, vtabCorr: terms, tbl: s.tbl, dbIdx: s.dbIdx, rightJoin: s.rightOuter, vtabStream: stream}
+	open := c.emit(Instruction{Op: OpOpenDerived, P1: s.scope.cursor, P2: s.derivedSlot, P4: ds})
+	for i, t := range s.vtabCorr {
+		if f, ok := t.rhs.(FuncExpr); ok && len(f.Args) > 0 && isSeriesBoundFn(f.Name) {
+			if c.corrBound == nil {
+				c.corrBound = map[*Expr]corrBoundReg{}
+			}
+			c.corrBound[&f.Args[0]] = corrBoundReg{reg: terms[i].reg, open: open, ds: ds}
+		}
+	}
 	return nil
+}
+
+// corrBoundReg is a series bound's register and the open that fills it,
+// which a reuse checks is still the program's.
+type corrBoundReg struct {
+	reg, open int
+	ds        *derivedSource
 }
 
 // vtabStreamable reports whether the virtual table s, at join level level,
