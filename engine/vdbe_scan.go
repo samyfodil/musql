@@ -206,6 +206,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	if err := requireAggregateForHaving(stmt); err != nil {
 		return nil, err
 	}
+	stmt = distinctToGroupBy(stmt)
 	// maxJoinTables caps the FROM items this compiler accepts. emitJoinLoops does
 	// per-conjunct WHERE/ON pushdown (planJoinPushdown: reordering, per-level
 	// buckets, deferred residue), so a wide join prunes deeper loops instead of
@@ -1543,3 +1544,48 @@ func firstRowDependsOnOrder(rows [][]Value) bool {
 // keeps what it compiled, so a test sets this before opening the session it
 // wants the reference from.
 var segPeepholesOffForTest bool
+
+// distinctToGroupBy is select.c's tag-select-0500: "SELECT DISTINCT xyz ...
+// ORDER BY xyz" is planned and run as "... GROUP BY xyz ORDER BY xyz", so which
+// of several equal rows ('a'/'A' under NOCASE) survives is the GROUP BY
+// path's answer, not a first-seen DISTINCT's over an order the planner may not
+// have decided. Only the exact shape is taken: no "*", no aggregate or window,
+// and each ORDER BY term names select item i by ordinal, alias or an identical
+// expression, with no NULLS clause (sqlite3CopySortOrder keeps only DESC).
+func distinctToGroupBy(stmt *SelectStmt) *SelectStmt {
+	// shortcut: the GROUP BY path codes no LIMIT/OFFSET register, so a clause
+	// left to code (one naming a trigger's firing row) keeps the DISTINCT sorter
+	// and its run-time survivor guard; port the register to lift this.
+	if stmt.LimitParam != nil || stmt.OffsetParam != nil ||
+		!stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.OrderBy) != len(stmt.Columns) ||
+		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		selectHasWindow(stmt) || orderByHasWindow(stmt) {
+		return stmt
+	}
+	for _, ot := range stmt.OrderBy {
+		if containsAggregate(ot.Expr) {
+			return stmt
+		}
+	}
+	gb := make([]Expr, len(stmt.Columns))
+	for i, sc := range stmt.Columns {
+		ot := stmt.OrderBy[i]
+		if sc.Star || ot.Nulls != NullsDefault {
+			return stmt
+		}
+		same := exprEqual(ot.Expr, sc.Expr)
+		if lit, ok := ot.Expr.(LiteralExpr); ok && lit.Val.Typ == Int {
+			same = lit.Val.I == int64(i+1)
+		} else if ce, ok := ot.Expr.(ColumnExpr); ok && ce.Qualifier == "" && sc.HasAlias && equalFoldName(ce.Name, sc.Alias) {
+			same = true
+		}
+		if !same {
+			return stmt
+		}
+		gb[i] = sc.Expr
+	}
+	cp := *stmt
+	cp.Distinct = false
+	cp.GroupBy = gb
+	return &cp
+}

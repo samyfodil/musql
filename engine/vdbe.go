@@ -3304,9 +3304,17 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			// BINARY -- the same convention OpGroup uses.
 			dcolls, _ := op.P4.([]string)
 			m.distinctSets[op.P1] = newDistinctSet(dcolls, m.encoding())
+			m.distinctSets[op.P1].strict = op.P2
 
 		case OpDistinct:
-			if m.distinctSets[op.P1].checkAndAdd(m.recRegs[op.P3]) {
+			var witness []Value
+			if w, ok := op.P4.(int); ok {
+				witness = m.recRegs[w]
+			}
+			if ds := m.distinctSets[op.P1]; ds.checkAndAdd(m.recRegs[op.P3], witness) {
+				if ds.risky {
+					return nil, fmt.Errorf("%w: DISTINCT over rows whose ARRIVAL ORDER is not provably C SQLite's (see anchorPlanOrderProvable), and whose surviving duplicate turned out to depend on it", errVDBEUnsupported)
+				}
 				pc = op.P2
 				continue
 			}

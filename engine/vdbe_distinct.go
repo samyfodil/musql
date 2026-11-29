@@ -30,6 +30,16 @@ type vdbeDistinctSet struct {
 	// two under a BINARY dedup.
 	colls []string
 	enc   TextEncoding
+
+	// strict is OpDistinctOpen's P2: the rows arrive in an order the ported
+	// planner could not prove is C's, so WHICH duplicate survives is a guess.
+	// 1 latches risky on a dropped duplicate not byte-identical to its
+	// survivor ('a'/'A' under NOCASE, 1/1.0); 2 also when its ORDER BY keys
+	// (OpDistinct's P4 record, kept per seen row in witness) are not, since
+	// the survivor carries keys outside the dedup key.
+	strict  int
+	risky   bool
+	witness [][]Value
 }
 
 // newDistinctSet creates an empty tracker for OpDistinctOpen.
@@ -43,10 +53,13 @@ func newDistinctSet(colls []string, enc TextEncoding) *vdbeDistinctSet {
 // key is never mutated or aliased elsewhere afterward (OpMakeRecord builds a
 // fresh, deep-copied record for every call, exactly like the sorter's own
 // entries), so it needs no defensive copy of its own here either.
-func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
+func (d *vdbeDistinctSet) checkAndAdd(key, witness []Value) (found bool) {
 	h := d.hash(key)
 	for _, i := range d.buckets[h] {
 		if keysEqualGrouping(d.seen[i], key, d.colls, d.enc) {
+			if d.strict > 0 && !rowIdentical(d.seen[i], key) || d.strict == 2 && !rowIdentical(d.witness[i], witness) {
+				d.risky = true
+			}
 			return true
 		}
 	}
@@ -55,6 +68,9 @@ func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 	}
 	d.buckets[h] = append(d.buckets[h], int32(len(d.seen)))
 	d.seen = append(d.seen, key)
+	if d.strict == 2 {
+		d.witness = append(d.witness, witness)
+	}
 	return false
 }
 
@@ -164,4 +180,16 @@ func mix64(x uint64) uint64 {
 	x *= 0xff51afd7ed558ccd
 	x ^= x >> 33
 	return x
+}
+
+func rowIdentical(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !valuesIdentical(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }

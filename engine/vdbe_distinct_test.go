@@ -43,7 +43,7 @@ func TestDistinctSetMatchesTheScan(t *testing.T) {
 				if !want {
 					seen = append(seen, key)
 				}
-				if got := set.checkAndAdd(key); got != want {
+				if got := set.checkAndAdd(key, nil); got != want {
 					t.Fatalf("colls %v enc %v key %v: hashed %v, scan %v", colls, enc, key, got, want)
 				}
 			}

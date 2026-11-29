@@ -316,7 +316,7 @@ const (
 	// and compounds use, where C uses an ephemeral index probed with
 	// OP_Found/OP_IdxInsert. Emitted by compileScanPlain and compileScanSorted.
 	OpDistinctOpen // P1: distinct-set number. Opens distinctSets[P1] empty.
-	OpDistinct     // P1: distinct-set number. P2: jump target. P3: record register (rr[P3]) holding the row's dedup key (its already-evaluated select-list output columns, packed by OpMakeRecord). If rr[P3] has been seen before (keysEqual against every key in distinctSets[P1]), jump to P2 (skip this row -- a duplicate); otherwise remember it and fall through (a new, distinct row).
+	OpDistinct     // P1: distinct-set number. P2: jump target. P3: record register (rr[P3]) holding the row's dedup key (its already-evaluated select-list output columns, packed by OpMakeRecord). If rr[P3] has been seen before (keysEqual against every key in distinctSets[P1]), jump to P2 (skip this row -- a duplicate); otherwise remember it and fall through (a new, distinct row). P4 (int, optional): record register holding the row's ORDER BY keys, compared under OpDistinctOpen P2=2.
 
 	// Aggregate / GROUP BY opcodes, after OP_AggStep0/OP_AggStep1/OP_AggFinal.
 	// They drive the engine's one accumulator implementation

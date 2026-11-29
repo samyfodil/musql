@@ -133,6 +133,24 @@ func resolveOrderKeys(stmt *SelectStmt, outCols []outputColumn) ([]orderKeySrc, 
 // never reaches the sorter, so the first occurrence's key is the one that
 // gets sorted.
 func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols []outputColumn, orderKeys []orderKeySrc) (*Program, error) {
+	// The FIRST duplicate scanned survives, with its ORDER BY keys; where
+	// the planner could not decide the scan (as compileScanPlain asks for
+	// LIMIT) a survivor that differs from a dropped twin declines at run time:
+	// in its select-list bytes (strict 1), or also its ORDER BY keys when one
+	// is outside the select list (strict 2).
+	strict := 0
+	if stmt.Distinct && !c.planNRowOK && aggSourcesArePlainTables(srcs) && !joinHasRightOuter(srcs) &&
+		!anchorPlanOrderProvable(c.pager, c, srcs, tableScopesOf(srcs), stmt) {
+		strict = 1
+		for _, ok := range orderKeys {
+			if ok.outColIdx < 0 {
+				strict = 2
+			}
+		}
+		if strict == 2 && distinctSurvivorIsFirstRowid(c, srcs, stmt, outCols, orderKeys) {
+			strict = 1
+		}
+	}
 	// Same bump/restore as compileScanPlain's identical guard, for the same
 	// reason: every compileExpr call in this function (WHERE, the select
 	// list, the ORDER BY keys) happens during the SCAN phase, which is inside
@@ -249,7 +267,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	if stmt.Distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
-		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols)})
+		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P2: strict, P4: distinctCollations(c, outCols)})
 	}
 
 	body := func() error {
@@ -299,7 +317,13 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		distinctJump := -1
 		if stmt.Distinct {
 			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
-			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
+			var witness any
+			if strict == 2 {
+				w := c.allocRec()
+				c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys), P3: w})
+				witness = w
+			}
+			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg, P4: witness})
 		}
 
 		// Bounded top-N only: a row whose key cannot make the cut is rejected
@@ -470,4 +494,59 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		ColNames:   cols,
 		Correlated: c.correlated,
 	}, nil
+}
+
+// distinctSurvivorIsFirstRowid reports whether C keeps the lowest-rowid row of
+// each set of byte-identical DISTINCT duplicates (strict 1 checks they are)
+// whatever plan it picks, which is the row this engine's ascending rowid scan
+// keeps. Every b-tree C may walk for the one table then visits a group's rows
+// in rowid order: the rowid itself, or an index whose every key column is an
+// ASC select-list column, so equal keys fall back to the rowid. It walks it
+// forward unless reverse_unordered_selects is set or an ORDER BY term it could
+// satisfy asks otherwise, so any bare-column term refuses; a multi-OR or
+// automatic index is a different walk.
+func distinctSurvivorIsFirstRowid(c *compiler, srcs []joinSource, stmt *SelectStmt, outCols []outputColumn, orderKeys []orderKeySrc) bool {
+	if len(srcs) != 1 || srcs[0].tbl == nil || srcs[0].tbl.withoutRowid || c.pager == nil || c.pager.ReverseUnorderedSelects() {
+		return false
+	}
+	scopes := tableScopesOf(srcs)
+	if anchorMultiOrInPlay(c.pager, srcs, scopes, stmt) || anchorAutoIndexPossible(c.pager, c, srcs, scopes, stmt) {
+		return false
+	}
+	for _, ok := range orderKeys {
+		e := ok.expr
+		if ok.outColIdx >= 0 {
+			e = outCols[ok.outColIdx].expr
+		}
+		e, _, _ = whereSkipCollateAndLikely(e)
+		if u, plus := e.(UnaryExpr); plus && u.Op == "+" {
+			e = u.X
+		}
+		if _, col := whereSkipCollate(e).(ColumnExpr); col {
+			return false
+		}
+	}
+	dedup := map[int]bool{}
+	for _, oc := range outCols {
+		if ce, ok := whereSkipCollate(oc.expr).(ColumnExpr); ok {
+			if i, ok := resolveColumnIndex(scopes, ce); ok {
+				dedup[i] = true
+			}
+		}
+	}
+	idxs, _, ok := wherePlanIndexList(c.pager.forDB(srcs[0].dbIdx), srcs[0].tbl, srcs[0].tbl.name, "", false, nil)
+	if !ok {
+		return false
+	}
+	for _, ix := range idxs {
+		if ix.ipk {
+			continue
+		}
+		for j, col := range ix.aiColumn[:ix.nKeyCol] {
+			if col < 0 || !dedup[col] || ix.aSortOrder[j] {
+				return false
+			}
+		}
+	}
+	return true
 }

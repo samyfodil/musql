@@ -1944,6 +1944,9 @@ func r35dOrderTermCollation(planCtx *evalCtx, raw, stripped Expr, outCols []outp
 			target = outCols[idx].expr
 		}
 	}
+	if n, ok := exprCollation(target); ok {
+		return n // the ordinal/alias stands for its select item, explicit COLLATE included
+	}
 	if n, ok := declaredColumnCollation(planCtx, target); ok {
 		return n
 	}
