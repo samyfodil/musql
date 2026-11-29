@@ -23,7 +23,7 @@ func (m *vdbe) opFunction(op *Instruction) error {
 		} else if f == "vec1_config" {
 			v, ferr = m.vec1Config(args) // the connection's state; see vec1_func.go
 		} else {
-			v, ferr = callScalarFuncEnc(f, args, m.likeCaseSensitive(), m.encoding(), op.P5)
+			v, ferr = callScalarFuncIn(op.family, f, args, m.likeCaseSensitive(), m.encoding(), op.P5)
 		}
 	}
 	if ferr != nil {

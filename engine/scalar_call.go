@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -231,17 +232,55 @@ func funcArity(name string) (min, max int, ok bool) {
 // "non-deterministic use of %s() in %s" (vdbeaux.c:5643) instead of a value.
 // Empty everywhere else, which is every ordinary statement.
 func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc TextEncoding, pureCtx uint16) (Value, error) {
-	if v, ok, err := callMathFunc(name, args, enc); ok {
-		return v, err
+	return callScalarFuncIn(familyAny, name, args, caseSensitiveLike, enc, pureCtx)
+}
+
+// scalarFamily is which of callScalarFuncIn's dispatchers can answer a name,
+// so a call worked out once skips the others: each is a call that answers
+// only its own names.
+type scalarFamily uint8
+
+const (
+	familyAny scalarFamily = iota
+	familyMath
+	familyVector
+	familyVec1
+	familyCore
+)
+
+// scalarFamilyOf is name's family, by the test each dispatcher makes first.
+func scalarFamilyOf(name string) scalarFamily {
+	if _, ok, _ := callMathFunc(name, nil, UTF8); ok {
+		return familyMath
+	}
+	if strings.HasPrefix(name, "vector") || name == "libsql_vector_idx" {
+		return familyVector
+	}
+	if strings.HasPrefix(name, "vec1_") {
+		return familyVec1
+	}
+	return familyCore
+}
+
+// callScalarFuncIn is callScalarFuncEnc for a name of family fam.
+func callScalarFuncIn(fam scalarFamily, name string, args []Value, caseSensitiveLike bool, enc TextEncoding, pureCtx uint16) (Value, error) {
+	if fam == familyAny || fam == familyMath {
+		if v, ok, err := callMathFunc(name, args, enc); ok {
+			return v, err
+		}
 	}
 	if err := coerceUTF16BlobArgs(name, args, enc); err != nil {
 		return Value{}, err
 	}
-	if v, ok, err := callVectorFunc(name, args); ok {
-		return v, err
+	if fam == familyAny || fam == familyVector {
+		if v, ok, err := callVectorFunc(name, args); ok {
+			return v, err
+		}
 	}
-	if v, ok, err := callVec1Func(name, args); ok {
-		return v, err
+	if fam == familyAny || fam == familyVec1 {
+		if v, ok, err := callVec1Func(name, args); ok {
+			return v, err
+		}
 	}
 	switch name {
 	case "abs":

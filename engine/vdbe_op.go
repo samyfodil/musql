@@ -1256,6 +1256,9 @@ type Instruction struct {
 	P3 int
 	P4 any
 	P5 uint16
+	// family is an OpFunction's scalarFamily, worked out when it is coded;
+	// zero, any family, when it was not.
+	family scalarFamily
 }
 
 // Program is a compiled VDBE program: a flat instruction stream plus the
