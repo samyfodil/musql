@@ -71,7 +71,11 @@ func segSeriesPairPeephole(prog *Program) bool {
 	for i := end - 3; i >= 0 && in[i].Op == OpAggResult; i-- {
 		nAgg++
 	}
-	if nAgg == 0 || in[end-2].P2 != nAgg || !segAggOutputsAreBare(segAggPlanOf(in[end-2-nAgg])) {
+	if nAgg == 0 || in[end-2].P2 != nAgg {
+		return false
+	}
+	results, ok := segServedResults(in[end-2-nAgg : end-2])
+	if !ok {
 		return false
 	}
 	const rewindA, rewindB = 4, 5
@@ -112,7 +116,7 @@ func segSeriesPairPeephole(prog *Program) bool {
 	// As segProgPeephole: the outer Rewind becomes a Goto to a guard past the
 	// Halt, and nothing moves.
 	guardAt := len(in)
-	out := make([]Instruction, len(in), len(in)+7)
+	out := make([]Instruction, len(in), len(in)+7+len(results))
 	copy(out, in)
 	out[rewindA] = Instruction{Op: OpGoto, P2: guardAt}
 	out = append(out,
@@ -121,6 +125,9 @@ func segSeriesPairPeephole(prog *Program) bool {
 		Instruction{Op: OpGoto, P2: rewindB},
 		in[closeB],
 		in[closeA],
+	)
+	out = append(out, results...)
+	out = append(out,
 		Instruction{Op: OpResultRow, P1: dstBase, P2: nAgg},
 		Instruction{Op: OpHalt},
 	)
