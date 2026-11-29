@@ -325,7 +325,16 @@ func (p *ReadOnlyPager) resolveFrom(items []FromItem, params []Value) ([]joinedT
 					// view both fail -- so a real table/view of the same name
 					// always shadows the module (SQLite's eponymous rule).
 					if isEponymousVtabName(it.Table) {
-						vcols, vrows, vrowids, mverr := rp.materializeVtab(it, params, nil, nil, nil, nil)
+						var vcols []columnInfo
+						var vrows [][]Value
+						var vrowids []int64
+						mverr := errVtabArgNotConstant
+						if p.fromColumnsOnly {
+							vcols, mverr = rp.vtabScopeColumns(it)
+						}
+						if mverr != nil {
+							vcols, vrows, vrowids, mverr = rp.materializeVtab(it, params, nil, nil, nil, nil)
+						}
 						if mverr != nil {
 							return nil, mverr
 						}
