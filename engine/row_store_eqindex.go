@@ -130,7 +130,7 @@ func (s *rowStore) segEqRowids(col int, probe Value) ([]uint64, bool) {
 	if !ok {
 		return nil, false
 	}
-	hits, ok := segIndexRowids(segs, col, probe)
+	hits, ok := segIndexRowids(segs, col, probe, false)
 	if !ok {
 		return nil, false
 	}
