@@ -61,6 +61,7 @@ func TestOrderSatisfiedNoSorter(t *testing.T) {
 		{`SELECT rowid, a FROM u ORDER BY a`, render(asc, ra, 0, -1)},
 		{`SELECT rowid, a FROM u ORDER BY a DESC`, render(desc, ra, 0, -1)},
 		{`SELECT rowid, a FROM u ORDER BY a LIMIT 5 OFFSET 40000`, render(asc, ra, 40000, 5)},
+		{`SELECT rowid, a FROM u ORDER BY a DESC LIMIT 5 OFFSET 40000`, render(desc, ra, 40000, 5)},
 		{`SELECT b FROM u ORDER BY rowid`, render(rows, b, 0, -1)},
 		{`SELECT b FROM u ORDER BY rowid DESC`, render(ridDesc, b, 0, -1)},
 		{`SELECT b FROM u ORDER BY rowid LIMIT 3 OFFSET 89990`, render(rows, b, 89990, 3)},

@@ -105,8 +105,8 @@ func (s *segment) ascendingOn(cols []int) ([][]int64, bool) {
 // key's order -- the outermost scan OpAutoIndexOrder would otherwise build and
 // sort -- where segRowsInKeyOrder's rules hold but for the rows' own order:
 // each segment's rows sorted on the key columns (kept with the segment), the
-// segments one after another, their key ranges following each other. nil
-// where that is not so.
+// segments' runs merged, rows tied across them in rowid order. nil where that
+// is not so.
 func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into *segRowSource) *segRowSource {
 	if !p.segSeekable(cur) || key == nil || key.multiOr != nil || !p.segs.cleanFor(cur.tbl.root) {
 		return nil
@@ -119,12 +119,15 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 			return nil
 		}
 	}
+	// A key descending throughout is the ascending walk backwards: ties on
+	// the columns then come in descending rowid order, as the key says.
 	n := len(key.cols) - 1
-	if n < 1 || len(key.desc) != n+1 || key.cols[n] != -1 || key.desc[n] {
+	if n < 0 || len(key.desc) != n+1 || key.cols[n] != -1 {
 		return nil
 	}
+	desc := key.desc[n]
 	for j := range n {
-		if key.cols[j] < 0 || key.desc[j] {
+		if key.cols[j] < 0 || key.desc[j] != desc {
 			return nil
 		}
 	}
@@ -166,6 +169,10 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 				lsegs, lrows = append(lsegs, r.s), append(lrows, int(i))
 			}
 		}
+	}
+	if desc {
+		slices.Reverse(lsegs)
+		slices.Reverse(lrows)
 	}
 	*into = segRowSource{list: true, listSegs: lsegs, listRows: lrows, listOne: oneSegment(lsegs), listKeys: into.listKeys, listPerm: into.listPerm,
 		listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
