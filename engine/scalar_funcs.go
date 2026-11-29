@@ -351,8 +351,8 @@ func fnInstr(x, y Value) Value {
 		}
 		return Value{Typ: Int, I: int64(i + 1)}
 	}
-	xs, ys := valueToText(x), valueToText(y)
-	if ys == "" {
+	hay, ys := textBytes(x), textBytes(y)
+	if len(ys) == 0 {
 		return Value{Typ: Int, I: 1}
 	}
 	// The TEXT search matches on CHARACTER boundaries, not raw bytes: a
@@ -367,15 +367,33 @@ func fnInstr(x, y Value) Value {
 	// one per byte. Ranging over the string counted each rejected byte
 	// separately, so instr(cast(x'e28241' as text),'A') answered 3 where real
 	// SQLite answers 2 (verified against 3.53.3).
-	hay := []byte(xs)
+	//
+	// The first byte match, with only ASCII before it, is at a character
+	// boundary and its position is its offset: no earlier boundary matches.
+	i := bytes.Index(hay, ys)
+	if i < 0 {
+		return Value{Typ: Int, I: 0}
+	}
+	if !hasNonASCII(hay[:i]) {
+		return Value{Typ: Int, I: int64(i + 1)}
+	}
 	pos := int64(1)
 	for i := 0; i < len(hay); pos++ {
-		if bytes.HasPrefix(hay[i:], []byte(ys)) {
+		if bytes.HasPrefix(hay[i:], ys) {
 			return Value{Typ: Int, I: pos}
 		}
 		i += sqliteUTF8Skip(hay[i:])
 	}
 	return Value{Typ: Int, I: 0}
+}
+
+func hasNonASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func bytesIndex(hay, needle []byte) int {

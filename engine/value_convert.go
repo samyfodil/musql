@@ -365,6 +365,15 @@ func parseFloatSaturating(sub string) (float64, bool) {
 // INTEGER/REAL are formatted per SQLite's number->text rules, and TEXT/BLOB
 // are passed through their raw bytes (a BLOB's bytes reinterpreted as text,
 // exactly what "CAST(blob AS TEXT)" and "blob || ..." do).
+// textBytes is valueToText as bytes, for a caller that only reads them: a TEXT
+// or BLOB's own, anything else rendered.
+func textBytes(v Value) []byte {
+	if v.Typ == Text || v.Typ == Blob {
+		return v.S
+	}
+	return []byte(valueToText(v))
+}
+
 func valueToText(v Value) string {
 	switch v.Typ {
 	case Int:

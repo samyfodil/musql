@@ -287,7 +287,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if args[0].Typ == Null {
 			return args[0], nil
 		}
-		return Value{Typ: Text, S: []byte(asciiFold(valueToText(args[0]), true))}, nil
+		return Value{Typ: Text, S: foldBytes(textBytes(args[0]), true)}, nil
 
 	case "upper":
 		if len(args) != 1 {
@@ -296,7 +296,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if args[0].Typ == Null {
 			return args[0], nil
 		}
-		return Value{Typ: Text, S: []byte(asciiFold(valueToText(args[0]), false))}, nil
+		return Value{Typ: Text, S: foldBytes(textBytes(args[0]), false)}, nil
 
 	case "substr", "substring":
 		if len(args) != 2 && len(args) != 3 {
@@ -337,7 +337,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if len(args) != 1 {
 			return Value{}, fmt.Errorf("engine: typeof() takes exactly 1 argument")
 		}
-		return Value{Typ: Text, S: []byte(typeName(args[0]))}, nil
+		return Value{Typ: Text, S: typeNameBytes(args[0])}, nil
 
 	case "sqlite_compileoption_used":
 		if len(args) != 1 {
@@ -700,6 +700,41 @@ func asciiFold(s string, toLower bool) string {
 		}
 	}
 	return string(b)
+}
+
+// foldBytes is src with its ASCII letters folded, in a slice of its own.
+func foldBytes(src []byte, toLower bool) []byte {
+	b := make([]byte, len(src))
+	for i, c := range src {
+		if toLower && c >= 'A' && c <= 'Z' {
+			c += 32
+		} else if !toLower && c >= 'a' && c <= 'z' {
+			c -= 32
+		}
+		b[i] = c
+	}
+	return b
+}
+
+// typeNames are typeof()'s answers, shared by every call: a Value's bytes are
+// never written in place, and each slice is full, so an append copies.
+var typeNames = [...][]byte{
+	Null:  fullBytes("null"),
+	Int:   fullBytes("integer"),
+	Float: fullBytes("real"),
+	Text:  fullBytes("text"),
+	Blob:  fullBytes("blob"),
+}
+
+func fullBytes(s string) []byte {
+	return []byte(s)[:len(s):len(s)]
+}
+
+func typeNameBytes(v Value) []byte {
+	if v.Typ <= Blob {
+		return typeNames[v.Typ]
+	}
+	return typeNames[Null]
 }
 
 func typeName(v Value) string {
