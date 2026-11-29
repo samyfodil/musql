@@ -156,3 +156,26 @@ func TestOrderSatisfiedBigNull(t *testing.T) {
 		}
 	}
 }
+
+// TestOrderSatisfiedCollate: an ORDER BY term with its own COLLATE, naming a
+// result column by name or ordinal, sorts by that collation; an equality on
+// the column under its declared one, or an index in it, does not order it.
+func TestOrderSatisfiedCollate(t *testing.T) {
+	p := newSegPair(t,
+		`CREATE TABLE t4(b COLLATE nocase)`,
+		`INSERT INTO t4 VALUES('abc'), ('ABC'), ('aBC')`,
+		`CREATE TABLE t5(a INTEGER PRIMARY KEY, b COLLATE nocase)`,
+		`INSERT INTO t5 VALUES(1, 'abc'), (2, 'ABC'), (3, 'aBC'), (4, 'b'), (5, 'A')`,
+		`CREATE INDEX t5b ON t5(b)`)
+	for _, c := range []struct{ q, want string }{
+		{`SELECT * FROM t4 WHERE b='abc' ORDER BY b COLLATE binary`, "ABC|aBC|abc"},
+		{`SELECT b FROM t4 WHERE b='abc' ORDER BY 1 COLLATE binary DESC`, "abc|aBC|ABC"},
+		{`SELECT * FROM t5 WHERE b='abc' ORDER BY b COLLATE binary`, "2 ABC|3 aBC|1 abc"},
+		{`SELECT b FROM t5 ORDER BY b COLLATE binary`, "A|ABC|aBC|abc|b"},
+		{`SELECT b FROM t5 ORDER BY b`, "A|abc|ABC|aBC|b"},
+	} {
+		if got := renderPlain(p.mustFast(c.q)); got != c.want {
+			t.Errorf("%s: %s, want %s", c.q, got, c.want)
+		}
+	}
+}

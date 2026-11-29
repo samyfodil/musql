@@ -1460,11 +1460,20 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 	if e == nil {
 		return nil, false
 	}
+	// resolveAlias keeps the term's own COLLATE around the select-list
+	// expression it substitutes: "SELECT * ... ORDER BY b COLLATE binary"
+	// sorts by BINARY whatever b's declared collation.
+	alias := func(x Expr) Expr {
+		if c, ok := e.(CollateExpr); ok {
+			return CollateExpr{X: x, Name: c.Name}
+		}
+		return x
+	}
 	if n, ok := orderByOrdinal(whereSkipCollate(e)); ok {
 		if n < 1 || int(n) > len(outExprs) {
 			return nil, false
 		}
-		return outExprs[n-1], true
+		return alias(outExprs[n-1]), true
 	}
 	if ce, ok := whereSkipCollate(e).(ColumnExpr); ok && ce.Qualifier == "" {
 		// resolveAsName is tried FIRST and matches only an EXPLICIT result-column
@@ -1472,7 +1481,7 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 		// is an outer reference or an error, and either way not this table's
 		// ordering.
 		if j := wherePlanAliasIndex(ce.Name, outAlias); j >= 0 {
-			return outExprs[j], true
+			return alias(outExprs[j]), true
 		}
 		if _, _, found := wherePlanColumnRef(jts, scopes, ce); !found {
 			return nil, false
