@@ -250,6 +250,20 @@ func (r *windowRows) identical(ri, rj int) bool {
 	return r.cellsIdentical(a, b)
 }
 
+// identicalSlots is windowEntriesIdentical over the given slots of rows ri and
+// rj, or over every slot when slots is nil.
+func (r *windowRows) identicalSlots(ri, rj int, slots []int) bool {
+	if slots == nil {
+		return r.identical(ri, rj)
+	}
+	for _, s := range slots {
+		if !r.identicalRange(ri, rj, s, s+1) {
+			return false
+		}
+	}
+	return true
+}
+
 // identicalRange is windowEntriesIdentical over values [lo, hi) of rows ri
 // and rj.
 func (r *windowRows) identicalRange(ri, rj, lo, hi int) bool {

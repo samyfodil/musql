@@ -107,6 +107,29 @@ func TestWindowPeerOrderLoopImmune(t *testing.T) {
 	})
 }
 
+// TestWindowPeerOrderUnreadSlots: a window over a join whose loop order is not
+// proven answers as C does when its output reads nothing two peers differ in
+// (#416), and the controls, whose output reads a source or a second level, are
+// declined or answered as C.
+func TestWindowPeerOrderUnreadSlots(t *testing.T) {
+	from := " FROM generate_series(1,4) a, generate_series(1,5) b"
+	for _, q := range []string{
+		"SELECT max(i), min(i), count(*) FROM (SELECT row_number() OVER () i FROM generate_series(1,1000) a, generate_series(1,1000) b)",
+		"SELECT row_number() OVER ()" + from,
+		"SELECT ntile(3) OVER (), count(*) OVER (), row_number() OVER () * 2" + from,
+		"SELECT row_number() OVER () FROM generate_series(1,4) a, generate_series(1,5) b WHERE a.value + b.value > 4",
+	} {
+		differ(t, "unread slots", []string{q})
+	}
+	for _, q := range []string{
+		"SELECT a.value, row_number() OVER ()" + from,
+		"SELECT row_number() OVER (), lead(b.value) OVER ()" + from,
+		"SELECT row_number() OVER (), row_number() OVER (ORDER BY 1 + 0)" + from,
+	} {
+		differAllowingDeclines(t, "read slots", []string{q})
+	}
+}
+
 // TestWindowPeerOrderFuzz is the measurement: random schemas, random index
 // sets, random window shapes. Every query carries a total ORDER BY so the
 // comparison is order-sensitive on purpose (the corpus is not, and cannot see
