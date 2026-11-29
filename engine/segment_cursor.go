@@ -370,7 +370,7 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 			return nil, false
 		}
 		var have bool
-		if hits, have = sg.seekRows(cur.idxSeekCol, probe, hits[:0]); !have {
+		if hits, have = sg.seekRows(cur.idxSeekCol, probe, cur.idxSeekStrict, hits[:0]); !have {
 			return nil, false
 		}
 		for _, i := range hits {

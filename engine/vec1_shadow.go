@@ -315,7 +315,7 @@ func (s *vec1PagerShadow) bucketLists(bucket int64) ([]vec1IdxRow, error) {
 		return nil, err
 	}
 	var out []vec1IdxRow
-	if rids, ok := s.p.SeekIndexRowidsSegments(root, 1, Value{Typ: Int, I: bucket}, "BINARY"); ok {
+	if rids, ok := s.p.SeekIndexRowidsSegments(root, 1, Value{Typ: Int, I: bucket}, "BINARY", false); ok {
 		for _, rid := range rids {
 			row, found, err := s.get("_idx", rid)
 			if err != nil {

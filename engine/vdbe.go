@@ -4564,9 +4564,9 @@ func (m *vdbe) execSeekIndexHint(op *Instruction) error {
 			case !cur.idxSeekConfigured:
 				cur.idxSeekConfigured = true
 				cur.idxSeekProbe, cur.idxSeekColl, cur.idxSeekCol, cur.idxSeekSet = probe, h.coll, h.leadingCol, set
-				cur.idxSeekRange = rng
+				cur.idxSeekRange, cur.idxSeekStrict = rng, h.aff == affNone
 			default:
-				cur.idxSeekMore = append(cur.idxSeekMore, idxSeekKey{col: h.leadingCol, probe: probe, coll: h.coll, set: set, rng: rng})
+				cur.idxSeekMore = append(cur.idxSeekMore, idxSeekKey{col: h.leadingCol, probe: probe, coll: h.coll, strict: h.aff == affNone, set: set, rng: rng})
 			}
 		}
 	default:
