@@ -79,6 +79,7 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 	if rw := countOfViewRewrite(p, stmt, outer, rowOuter); rw != stmt {
 		return compileSelectNoFromTrig(p, rw, outer, enclosingTriggerCtx(outer), rowOuter, nil)
 	}
+	stmt = minMaxSubqueryLimit(stmt)
 	// Attempt 1 compiles the statement as written. If a subquery inside holds an
 	// aggregate C associates with this query (vdbe_agg_hoist.go), that compile
 	// records it in the box and fails; attempt 2 compiles the same statement as
