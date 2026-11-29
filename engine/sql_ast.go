@@ -1157,6 +1157,11 @@ type SelectStmt struct {
 	Limit    *int64
 	Offset   *int64
 
+	// selID numbers this core in the order the parser finished it, so a
+	// subquery nested in another is numbered first: C's Select.selId, the N of
+	// EXPLAIN QUERY PLAN's "SCALAR SUBQUERY N". 0 for a core built by a rewrite.
+	selID int
+
 	// ValuesArms is the number of leading Compound arms carrying the second and
 	// later rows of a multi-row VALUES (0 otherwise). parseValuesSelectCore
 	// desugars "VALUES(a),(b),(c)" into row a plus one UNION ALL arm per further

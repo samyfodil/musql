@@ -1384,6 +1384,9 @@ type Program struct {
 	// compileScalarSubquery (vdbe_codegen.go).
 	Correlated bool
 
+	// SelID is the SelectStmt.selID this sub-Program was compiled from.
+	SelID int
+
 	// Compound is non-nil only for a Program standing in for a compound SELECT
 	// used as a subquery body (compileSubProgramCompound): only this field and
 	// NResultCol/ColNames are set, with no Insns. exec/execOuter check it first

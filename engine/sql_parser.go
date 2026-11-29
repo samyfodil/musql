@@ -35,6 +35,7 @@ type parser struct {
 	inLits      []int
 	betweenLits [2]int
 	coreDepth int
+	selIDs    int // the last SelectStmt.selID handed out
 
 	// sawIfNotExists records that the DDL prefix just parsed carried an
 	// "IF NOT EXISTS" clause, so the caller can turn a name collision into a
@@ -565,17 +566,21 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 	stmt.CTEs = ctes
 
 	compoundWritten := false
+	last := stmt
 	for {
 		op, matched := p.tryParseCompoundOp()
 		if !matched {
 			break
 		}
 		compoundWritten = true
+		p.selIDs++
+		last.selID = p.selIDs
 		arm, err := p.parseSelectCore()
 		if err != nil {
 			return nil, err
 		}
 		stmt.Compound = append(stmt.Compound, CompoundArm{Op: op, Stmt: arm})
+		last = arm
 	}
 
 	// A bare VALUES (no compound operator written) takes no ORDER BY or LIMIT: it is
@@ -663,7 +668,10 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 			return nil, fmt.Errorf("engine: %s clause should come after %s not before", clause, op)
 		}
 	}
-
+	// The last core takes its number after the ORDER BY and LIMIT, which C's
+	// grammar parses as part of it (parse.y's oneselect).
+	p.selIDs++
+	last.selID = p.selIDs
 	return stmt, nil
 }
 
