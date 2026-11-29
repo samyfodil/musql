@@ -410,6 +410,9 @@ func (p *ReadOnlyPager) materializeVtab(it FromItem, params []Value, outer *eval
 	for i, c := range vcols {
 		cols[i] = columnInfo{Name: c.Name, DeclType: c.Type, Aff: vtabColumnAffinity(c), Hidden: c.Hidden, Unindexed: c.Unindexed}
 	}
+	if p.fromColumnsOnly {
+		return cols, nil, nil, nil
+	}
 
 	// A WRITABLE virtual table (rtree) persists its rows under its own name
 	// (vtab_write.go): read them by table name, presenting each row as its full

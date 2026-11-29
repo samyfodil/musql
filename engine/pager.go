@@ -215,9 +215,9 @@ type ReadOnlyPager struct {
 	// not computed yet. See ReadOnlyPager.schemaFingerprint.
 	schemaFP uint64
 
-	// fromColumnsOnly makes resolveFrom resolve a base table's columns without
-	// reading its rows, for a caller that needs only the column metadata
-	// (derivedSelectScope).
+	// fromColumnsOnly makes resolveFrom resolve a base or virtual table's
+	// columns without reading its rows, for a caller that needs only the
+	// column metadata (derivedSelectScope).
 	fromColumnsOnly bool
 	// runFold says the statement being compiled built a value of this run into
 	// its program (noteRunFold).
