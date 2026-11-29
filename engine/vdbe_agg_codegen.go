@@ -93,15 +93,6 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 			return nil, herr
 		}
 		allAggs = append(allAggs, hoistAggs...)
-		// A hoisted min()/max() is one of THIS query's aggregates, so it is a
-		// census site for the anchor row every bare column and correlated
-		// subquery in the same item reads from -- and minMaxCensus could not
-		// have seen it. See honoredWithHoisted for the wrong answer this
-		// prevents.
-		magnet, herr = honoredWithHoisted(stmt, c.hoisted, magnet)
-		if herr != nil {
-			return nil, herr
-		}
 	}
 	// Resolve outer references in the aggregate arguments and items. A correlated
 	// sub-Program reached via execWithParent rebuilds its outer chain from the live
@@ -186,7 +177,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 		// too -- see checkItemSubqueries' own doc for what it gates. c.outer is
 		// this compile's own enclosing compiler chain, threaded the same way
 		// planGroupByStmt's own outerCompiler parameter is.
-		hp, herr := planGroupItem(stmt.Having, nil, nil, nil, scopes, true, stmt.Columns, stmt.From, c.pager, selectIsAggregateQuery(stmt), c.outer, true)
+		hp, herr := planGroupItem(stmt.Having, nil, nil, nil, scopes, true, stmt.Columns, stmt.From, c.pager, selectIsAggregateQuery(stmt), c.outer)
 		if herr != nil {
 			return nil, declineOrSemantic(herr)
 		}
@@ -219,6 +210,17 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 			withFromPlanTrust(c, savedNQueryLoop, savedNQueryLoopKnown, func() bool {
 				return aggPlanOrderProvable(c.pager, c, srcs, scopes, stmt)
 			}), hp.aggTemplates)
+	}
+	// A hoisted min()/max() is one of THIS query's aggregates, so it is a census
+	// site for the anchor row every bare column and correlated subquery reads,
+	// one minMaxCensus cannot see (honoredWithHoisted).
+	calls := itemHoistedCalls(append(append([]*itemPlan(nil), items...), plan.havingPlan)...)
+	for _, sp := range c.hoisted {
+		calls = append(calls, sp.call)
+	}
+	var herr error
+	if plan.magnet, herr = honoredWithHoisted(stmt, calls, plan.magnet, false); herr != nil {
+		return nil, herr
 	}
 	if needAnchorCert {
 		chk, ok := anchorCheckFor(append(append([]*itemPlan(nil), items...), plan.havingPlan))

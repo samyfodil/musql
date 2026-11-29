@@ -295,8 +295,8 @@ type itemPlan struct {
 // query (resolve.c:1976). outerCompiler is the live compiler chain enclosing
 // the owning query, so a call this item does not own can be escalated further
 // out (recordSpec).
-func planGroupItem(e Expr, groupExprs []Expr, groupAffs []affinity, groupColls []groupKeyCollation, scopes []tableScope, allowBare bool, outerCols []SelectColumn, outerFrom []FromItem, pager *ReadOnlyPager, aggregateOwnedHere bool, outerCompiler *compiler, anchorObservable bool) (*itemPlan, error) {
-	hoists, err := checkItemSubqueries(e, scopes, outerCols, outerFrom, pager, aggregateOwnedHere, outerCompiler, anchorObservable)
+func planGroupItem(e Expr, groupExprs []Expr, groupAffs []affinity, groupColls []groupKeyCollation, scopes []tableScope, allowBare bool, outerCols []SelectColumn, outerFrom []FromItem, pager *ReadOnlyPager, aggregateOwnedHere bool, outerCompiler *compiler) (*itemPlan, error) {
+	hoists, err := checkItemSubqueries(e, scopes, outerCols, outerFrom, pager, aggregateOwnedHere, outerCompiler)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +327,7 @@ func planGroupItem(e Expr, groupExprs []Expr, groupAffs []affinity, groupColls [
 // directly, so this AST walk is the only chance to place the hoist, while a
 // non-aggregate query gets a row-mode attempt whose aggAssociationError triggers
 // hoistOwnerFor's retry. outerCompiler: see itemAggHoists.outerCompiler.
-func checkItemSubqueries(e Expr, scopes []tableScope, outerCols []SelectColumn, outerFrom []FromItem, pager *ReadOnlyPager, aggregateOwnedHere bool, outerCompiler *compiler, anchorObservable bool) ([]hoistSpec, error) {
+func checkItemSubqueries(e Expr, scopes []tableScope, outerCols []SelectColumn, outerFrom []FromItem, pager *ReadOnlyPager, aggregateOwnedHere bool, outerCompiler *compiler) ([]hoistSpec, error) {
 	if !exprContainsSubquery(e) {
 		return nil, nil
 	}
@@ -338,17 +338,7 @@ func checkItemSubqueries(e Expr, scopes []tableScope, outerCols []SelectColumn, 
 	// enclosing query's columns is this query's own aggregate and is hoisted here
 	// when this query's FROM supplies the column; one belonging further out
 	// declines (see materializedOuterRefInAggArg).
-	h := &itemAggHoists{scopes: scopes, pager: pager, aggregateOwnedHere: aggregateOwnedHere, outerCompiler: outerCompiler, anchorObservable: anchorObservable}
-	// Same walk minMaxCensus itself uses over the select list (it also folds
-	// in HAVING/ORDER BY, which this function has no access to -- an
-	// under-approximation, not an over-approximation, and therefore still
-	// safe; see recordSpec's own doc comment for why only an under-count
-	// matters here).
-	for _, sc := range outerCols {
-		if !sc.Star {
-			collectMinMaxCalls(sc.Expr, &h.census)
-		}
-	}
+	h := &itemAggHoists{scopes: scopes, pager: pager, aggregateOwnedHere: aggregateOwnedHere, outerCompiler: outerCompiler}
 	// seedChain is this query's own level -- the ONE enclosing level a bare
 	// alias inside a subquery written DIRECTLY in e can reach -- carried as
 	// the seed of outerAliasAggCall's chain walk. A subquery nested further
@@ -446,20 +436,6 @@ type itemAggHoists struct {
 	// out from h.scopes.
 	outerCompiler *compiler
 
-	// anchorObservable is false when NOTHING in the owning statement can see
-	// the min()/max() ANCHOR ROW (stmtReadsAnchorRow), in which case
-	// recordSpec's census gate cannot matter and is skipped. Left TRUE at
-	// every call site that cannot compute it, so behaviour there is unchanged.
-	anchorObservable bool
-
-	// census is the owning query's own TOP-LEVEL min()/max() call sites --
-	// collectMinMaxCalls applied to outerCols alone, deliberately never
-	// descending into a SubqueryExpr/ExistsExpr (collectMinMaxCalls' own
-	// rule) -- so a call found only INSIDE the subquery this walk is
-	// currently examining is never trivially "found" in its own text. See
-	// recordSpec's own doc comment for what membership in this list proves.
-	census []FuncExpr
-
 	// aggregateOwnedHere is checkItemSubqueries' parameter of the same name, constant
 	// for the whole walk. When false, this query became aggregate only via a hoist,
 	// so hoistOwnerFor's retry is reachable and handles a min/max call. When true,
@@ -500,30 +476,14 @@ func callOwnedByScope(call FuncExpr, scopes []tableScope) bool {
 	return false
 }
 
-// isMinMaxAggName reports whether name is min or max: recordSpec refuses to
-// hoist these through itemPlan.hoisted, since that would make the call one of the
-// owning query's census sites, which this per-item collector cannot reconcile
-// (hoistOwnerFor's compiler-chain delivery does, via honoredWithHoisted). The
-// non-compound escape case also leaves min/max unclaimed so hoistOwnerFor's
-// working path is not pre-empted (window_r24_fromless_assoc_test.go: "SELECT
+// isMinMaxAggName reports whether name is min or max. The non-compound escape
+// case leaves min/max unclaimed so hoistOwnerFor's working path is not
+// pre-empted (window_r24_fromless_assoc_test.go: "SELECT
 // (SELECT max(a) + row_number() OVER ()) FROM t1").
 func isMinMaxAggName(name string) bool {
 	switch r33sFoldIdent(name) {
 	case "min", "max":
 		return true
-	}
-	return false
-}
-
-// minMaxCallInCensus reports whether call is sameAggCall to one of census --
-// see recordSpec's own doc comment for why this membership test is the one
-// narrow, provably-safe exception to that function's otherwise-unconditional
-// min/max hoist refusal.
-func minMaxCallInCensus(call FuncExpr, census []FuncExpr) bool {
-	for _, c := range census {
-		if sameAggCall(call, c) {
-			return true
-		}
 	}
 	return false
 }
@@ -537,10 +497,6 @@ func minMaxCallInCensus(call FuncExpr, census []FuncExpr) bool {
 // delivering through oc.hoist.recordHoist and compileSelectScanRow's retry;
 // hoistBodyInExpr checks reachability first (aggnested.test 9.1). Bare
 // outer-alias references (aliasName != "") are not escalated.
-//
-// Known gap (TestAggNestedMultihopMinMaxStillDeclines): when escalation is what
-// triggers the retry and the call is min()/max(), the retry's recompile of the
-// owner sees the call as a new census site and declines. Safe, not yet fixed.
 func (h *itemAggHoists) recordSpec(call FuncExpr, body *SelectStmt, aliasName string) {
 	if !callOwnedByScope(call, h.scopes) {
 		if aliasName == "" && h.outerCompiler != nil {
@@ -551,25 +507,6 @@ func (h *itemAggHoists) recordSpec(call FuncExpr, body *SelectStmt, aliasName st
 				}
 			}
 		}
-		h.blocked = true
-		return
-	}
-	// A hoisted min()/max() would be a census site for the anchor row that bare
-	// columns and correlated subqueries in the item read, which minMaxCensus cannot
-	// see (it does not descend into subqueries). This per-item collector cannot
-	// reconcile that, so it declines: "SELECT k, v, (SELECT max(g1.v) FROM g2) FROM
-	// g1 GROUP BY k" makes the bare v follow max's row.
-	//
-	// Except when the call is already, verbatim, in h.census (the query's own select
-	// list): C reuses the same AggInfo slot for an equal call (expr.c:7478), and a
-	// separate accumulator over the same rows reaches the same value, so no census
-	// changes (aggnested-3.11: "SELECT max(value1), (SELECT count(*) FROM t2 WHERE
-	// value2=max(value1)) FROM t1 GROUP BY id1").
-	if isMinMaxAggName(call.Name) && !minMaxCallInCensus(call, h.census) && h.anchorObservable {
-		// ...unless the ANCHOR ROW is unobservable in this statement, in which
-		// case the census cannot be wrong about anything: the magnet only
-		// changes which row a BARE column read reports, and there is none.
-		// See stmtReadsAnchorRow.
 		h.blocked = true
 		return
 	}
@@ -811,8 +748,8 @@ func materializedOuterRefInAggArgArm(stmt *SelectStmt, local map[string]bool, ow
 				escaped(nil, false, false)
 			case own == nil && isAggregateCall(t) && !isCompoundMember && len(local) == 0 && len(stmt.From) == 0 && h != nil && (!isMinMaxAggName(t.Name) || h.aggregateOwnedHere) && callOwnedByScope(t, h.scopes):
 				// A min()/max() is claimed only when this query is already aggregate: then
-				// hoistOwnerFor's retry never runs, and recordSpec's census gate guards it
-				// ("SELECT (SELECT max(x)) FROM t3 GROUP BY x"). The non-compound sibling of the
+				// hoistOwnerFor's retry never runs, and honoredWithHoisted reconciles the
+				// census ("SELECT (SELECT max(x)) FROM t3 GROUP BY x"). The non-compound sibling of the
 				// case above; see the matching ColumnExpr branch.
 				fc := t
 				o, hr = &fc, true
@@ -1984,7 +1921,7 @@ type groupByPlan struct {
 	// the GROUP BY key does not already fix -- subqueries walked into, and a
 	// subquery's own tables counted (walkSelectForAnchor's over-approximation).
 	// The anchor-order guard (compileScanGroupBy, vdbe_agg_codegen.go) reads it
-	// for the same reason recordSpec's min()/max() census does: with nothing
+	// for the same reason the hoisted min()/max() census does: with nothing
 	// able to observe WHICH row of the group the anchor is, the arrival order
 	// need not be provable.
 	anchorObservable bool
@@ -2247,7 +2184,7 @@ func (p *ReadOnlyPager) planGroupByStmt(stmt *SelectStmt, scopes []tableScope, o
 	usesGroupBare := false
 	selectHasSubquery := false
 	for i, oc := range outCols {
-		it, ierr := planGroupItem(oc.expr, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler, anchorObservable)
+		it, ierr := planGroupItem(oc.expr, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -2267,7 +2204,7 @@ func (p *ReadOnlyPager) planGroupByStmt(stmt *SelectStmt, scopes []tableScope, o
 		//
 		//	HAVING v=50                   -> group 1  (anchor is the FIRST row)
 		//	SELECT min(v) ... HAVING v=10 -> group 1  (anchor MOVED to min's row)
-		havingPlan, err = planGroupItem(stmt.Having, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler, anchorObservable)
+		havingPlan, err = planGroupItem(stmt.Having, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler)
 		if err != nil {
 			return nil, err
 		}
@@ -2307,7 +2244,7 @@ func (p *ReadOnlyPager) planGroupByStmt(stmt *SelectStmt, scopes []tableScope, o
 		// the select list -- "SELECT k FROM t GROUP BY k ORDER BY v" sorts the
 		// groups by each one's anchor v, which C SQLite answers and this
 		// used to decline.
-		it, ierr := planGroupItem(ot.Expr, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler, anchorObservable)
+		it, ierr := planGroupItem(ot.Expr, groupExprs, groupAffs, groupColls, scopes, true, stmt.Columns, stmt.From, p, aggregateOwnedHere, outerCompiler)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -2315,6 +2252,17 @@ func (p *ReadOnlyPager) planGroupByStmt(stmt *SelectStmt, scopes []tableScope, o
 			usesGroupBare = true
 		}
 		orderPlans[i] = orderPlan{item: it, desc: ot.Desc, nulls: ot.Nulls, coll: coll}
+	}
+
+	// With nothing able to read the anchor, a hoisted min()/max() cannot move it.
+	if anchorObservable {
+		planned := append([]*itemPlan{havingPlan}, outPlans...)
+		for _, op := range orderPlans {
+			planned = append(planned, op.item)
+		}
+		if magnet, err = honoredWithHoisted(stmt, itemHoistedCalls(planned...), magnet, true); err != nil {
+			return nil, err
+		}
 	}
 
 	gp := &groupByPlan{
@@ -2459,8 +2407,8 @@ func keywordLiteralNotInScope(e ColumnExpr, scopes []tableScope) bool {
 
 // stmtReadsAnchorRow reports whether anything in stmt could observe the anchor
 // row: a bare column read outside any aggregate argument that is not exactly a
-// GROUP BY key. Lets recordSpec skip its census gate when nothing could see the
-// magnet. Over-approximates (a spurious true keeps the decline); walks the select
+// GROUP BY key. Lets a hoisted min()/max() leave the census alone when nothing
+// could see the magnet. Over-approximates (a spurious true keeps the decline); walks the select
 // list, HAVING and ORDER BY.
 func stmtReadsAnchorRow(stmt *SelectStmt, groupExprs []Expr, scopes []tableScope, alone func(*SelectStmt) bool) bool {
 	isKey := func(c ColumnExpr) bool {
