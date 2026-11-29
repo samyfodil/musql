@@ -14,6 +14,11 @@ func TestVMJITKeepsCursorsAcrossInlinedAggregate(t *testing.T) {
 	if !vmJITEnabled {
 		t.Skip("JIT off")
 	}
+	// js/wasm's entry figure leaves the body's loop to the VDBE: the
+	// mechanism is what is tested, at the native one.
+	oldWork := vmJITMinWork
+	vmJITMinWork = 3
+	t.Cleanup(func() { vmJITMinWork = oldWork })
 	stmts := []string{
 		`CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)`,
 		`CREATE TABLE b (id INTEGER PRIMARY KEY, g INTEGER, w REAL)`,
