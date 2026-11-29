@@ -77,6 +77,9 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 		if ae, ok := asAggAssociationError(perr); ok && hoistAggregatesOutward(c.outer, stmt, ae) {
 			return nil, fmt.Errorf("%w: aggregate belongs to an enclosing query", errVDBEUnsupported)
 		}
+		if err := c.aggNoSuchColumn(perr); err != nil {
+			return nil, err
+		}
 		// A real planning error (correlated aggregate argument, unsupported/
 		// wrong-arity aggregate, ...): surfaced as a compile decline, which
 		// (there is no fallback) reaches the caller as an error.
@@ -107,7 +110,10 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	// sub-Program reached via execWithParent rebuilds its outer chain from the live
 	// parent frames (Program.OuterFrames / buildOuterEvalCtx). What still declines
 	// is what has no faithful runtime answer; see bindAggOuterRefs.
-	if !bindAggOuterRefs(c, allAggs, itemExprsOf(items)...) {
+	if ok, missing := bindAggOuterRefs(c, allAggs, itemExprsOf(items)...); !ok {
+		if missing != nil {
+			return nil, missing
+		}
 		return nil, fmt.Errorf("%w: aggregate argument correlated to an enclosing query this compiler cannot reach", errVDBEUnsupported)
 	}
 
@@ -200,6 +206,9 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 		// t2(b1)=(4,5): "SELECT (SELECT sum(b1) FROM t2 HAVING sum(a1)>0) FROM
 		// t1" is ONE row (9) there and was THREE here.
 		if err := checkAggregateAssociation(hp.aggTemplates, scopes, nil, c.outer); err != nil {
+			if nerr := c.aggNoSuchColumn(err); nerr != nil {
+				return nil, nerr
+			}
 			return nil, declineOrSemantic(err)
 		}
 		// The HAVING clause's own aggregates and its rewritten expression go
@@ -207,7 +216,10 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 		// exactly as groupPlanRefs feeds them for a GROUP BY query, so a
 		// correlated reference in HAVING is SERVED where bindAggOuterRefs can
 		// reach it and declined only where it cannot.
-		if !bindAggOuterRefs(c, hp.aggTemplates, hp.rewritten) {
+		if ok, missing := bindAggOuterRefs(c, hp.aggTemplates, hp.rewritten); !ok {
+			if missing != nil {
+				return nil, missing
+			}
 			return nil, fmt.Errorf("%w: HAVING aggregate argument correlated to an enclosing query", errVDBEUnsupported)
 		}
 		// A HAVING accumulator is stepped over the same rows the select list's
@@ -1391,8 +1403,10 @@ func aggDrainProgReadsFrame(prog *Program, level int) bool {
 // resolution error (ambiguity), a RIGHT/FULL JOIN coalesced outer column
 // (OpOuterColumn's own decline, mirrored -- gatherFrameRow reads the raw
 // cursor, not the coalesced chain), and an outer scope whose cursors are not
-// row-live where this sub-Program runs.
-func bindAggOuterRefs(c *compiler, allAggs []*aggItem, items ...Expr) bool {
+// row-live where this sub-Program runs. The error is C's "no such column" for
+// a declined reference no scope holds (noSuchColumn), the statement's error
+// rather than a decline.
+func bindAggOuterRefs(c *compiler, allAggs []*aggItem, items ...Expr) (bool, error) {
 	// regRow TRUE: an aggregate query's references are COMPILED now, on both
 	// halves. Each item's rewritten tree is a program (compileAggItemProgram),
 	// and each aggregate's per-row expressions are compiled into registers by
@@ -1411,8 +1425,8 @@ func bindAggOuterRefs(c *compiler, allAggs []*aggItem, items ...Expr) bool {
 	// register row then promised a value that walk could not find, and it does
 	// not fail quietly: it keeps going, so an enclosing cursor scope offering
 	// the same NAME would answer instead. That arm is deleted.
-	ok, _ := bindAggOuterRefsReason(c, allAggs, true, items...)
-	return ok
+	ok, _, missing := bindAggOuterRefsReason(c, allAggs, true, items...)
+	return ok, missing
 }
 
 // bindAggOuterRefsReason is bindAggOuterRefs plus whether a failure was a real
@@ -1426,7 +1440,7 @@ func bindAggOuterRefs(c *compiler, allAggs []*aggItem, items ...Expr) bool {
 // references are compiled and can also reach register-backed rows. Mixing them
 // would let a compile succeed on a value the outward walk then finds elsewhere,
 // under the same name.
-func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items ...Expr) (ok, hardErr bool) {
+func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items ...Expr) (ok, hardErr bool, missing error) {
 	allLocal := true
 	var walk func(Expr)
 	walk = func(e Expr) {
@@ -1508,6 +1522,7 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 				if c.enclosingRetRowAnswers(x) {
 					return
 				}
+				missing = c.noSuchColumn(x)
 				allLocal = false
 			}
 		case FuncExpr:
@@ -1583,16 +1598,67 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 			walk(agg.filter)
 		}
 		if !allLocal {
-			return false, hardErr
+			return false, hardErr, missing
 		}
 	}
 	for _, it := range items {
 		walk(it)
 		if !allLocal {
-			return false, hardErr
+			return false, hardErr, missing
 		}
 	}
-	return allLocal, hardErr
+	return allLocal, hardErr, nil
+}
+
+// noSuchColumn is C's "no such column" (lookupName) for a reference no scope
+// of c or of an enclosing compile holds; nil where one might, through a
+// trigger's, an upsert's or a live enclosing row this walk cannot list.
+func (c *compiler) noSuchColumn(x ColumnExpr) error {
+	if x.Qualifier == "" && x.FallbackLiteral != nil || c.outerRowCtx() != nil || c.enclosingExcl() != nil || c.enclosingRetRowAnswers(x) {
+		return nil
+	}
+	for cc := c; cc != nil; cc = cc.outer {
+		if cc.trig != nil {
+			return nil
+		}
+		if _, _, _, found, _, hard := resolveInScopes(cc.scopes, x, cc.pager); found || hard != nil {
+			return nil
+		}
+		if len(cc.regScopes) != 0 {
+			if _, found, amb := cc.resolveRowReg(x); found || amb != nil {
+				return nil
+			}
+		}
+	}
+	name := x.Name
+	if x.Qualifier != "" {
+		name = x.Qualifier + "." + name
+	}
+	if x.Schema != "" {
+		name = x.Schema + "." + name
+	}
+	return semanticf("engine: no such column: %s", name)
+}
+
+// aggNoSuchColumn is noSuchColumn for the arguments of the aggregates perr
+// found no query for (aggAssociationError.movers), nil where every reference
+// in them is held somewhere.
+func (c *compiler) aggNoSuchColumn(perr error) error {
+	ae, ok := asAggAssociationError(perr)
+	if !ok {
+		return nil
+	}
+	var err error
+	for _, agg := range ae.movers {
+		for _, e := range aggArgExprs(agg) {
+			forEachColumnRef(e, func(x ColumnExpr) {
+				if err == nil {
+					err = c.noSuchColumn(x)
+				}
+			})
+		}
+	}
+	return err
 }
 
 // markSubqueryCorrelated marks c and every enclosing compile correlated because
@@ -1964,6 +2030,9 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		if ae, ok := asAggAssociationError(perr); ok && hoistAggregatesOutward(c.outer, stmt, ae) {
 			return nil, fmt.Errorf("%w: aggregate belongs to an enclosing query", errVDBEUnsupported)
 		}
+		if err := c.aggNoSuchColumn(perr); err != nil {
+			return nil, err
+		}
 		return nil, declineOrSemantic(perr)
 	}
 	// Every column reference still standing in a rewritten item must be
@@ -1971,7 +2040,10 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// correlated sub-Program carries. See bindAggOuterRefs, and itemExprsOf
 	// for the wrong answer this check exists to prevent.
 	aggs, items := groupPlanRefs(gp)
-	if !bindAggOuterRefs(c, aggs, items...) {
+	if ok, missing := bindAggOuterRefs(c, aggs, items...); !ok {
+		if missing != nil {
+			return nil, missing
+		}
 		return nil, fmt.Errorf("%w: column reference in a GROUP BY query that resolves to no reachable scope", errVDBEUnsupported)
 	}
 	// A select-list subquery is served (see compileScanAggregate): a correlated one
@@ -3057,6 +3129,10 @@ func compileNoFromAggregate(pager *ReadOnlyPager, stmt *SelectStmt, outer *compi
 		if ae, ok := asAggAssociationError(perr); ok && hoistAggregatesOutward(outer, stmt, ae) {
 			return nil, fmt.Errorf("%w: aggregate belongs to an enclosing query", errVDBEUnsupported)
 		}
+		probe := &compiler{pager: pager, outer: outer, trig: enclosingTriggerCtx(outer)}
+		if err := probe.aggNoSuchColumn(perr); err != nil {
+			return nil, err
+		}
 		// A real planning error (bare column reference -- there is no FROM
 		// clause for one to name a column of -- wrong-arity aggregate, ...):
 		// a genuine rejection, never silently guessed at.
@@ -3097,7 +3173,10 @@ func compileNoFromAggregate(pager *ReadOnlyPager, stmt *SelectStmt, outer *compi
 	// compile: rejected at top level, bound to the enclosing cursor in a subquery
 	// ("SELECT (SELECT count(*)+a1) FROM t1" is 2,3,4 over a1=1,2,3; count(*) stays
 	// in the subquery by C's association rule).
-	if !bindAggOuterRefs(c, allAggs, itemExprsOf(items)...) {
+	if ok, missing := bindAggOuterRefs(c, allAggs, itemExprsOf(items)...); !ok {
+		if missing != nil {
+			return nil, missing
+		}
 		return nil, fmt.Errorf("%w: column reference in a FROM-less aggregate", errVDBEUnsupported)
 	}
 	initAddr := c.emit(Instruction{Op: OpInit})
