@@ -223,9 +223,6 @@ func segPeephole(prog *Program) bool {
 		}
 		break
 	}
-	if (len(semis) > 0 || len(insubs) > 0 || len(likes) > 0) && isSum {
-		return false // the semi-join answers a count only
-	}
 	// Zero, one or two. One was excluded only because the first scalar kernel
 	// could not beat Go's loop at a single compare, which is no longer true on
 	// any architecture measured. Zero is `SELECT count(*) FROM t`, where C

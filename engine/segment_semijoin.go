@@ -24,11 +24,15 @@ import "math"
 // segPlanSemi is one EXISTS of the filtered count: the outer key column, and
 // the inner table with the predicates its rows must satisfy.
 type segPlanSemi struct {
-	keyCol int // column of the OUTER table compared with the inner rowid
+	keyCol int // column of the OUTER table compared with the inner key
 	bRoot  uint32
 	bTbl   *resolvedTable
+	bCol   int           // the inner key: its rowid alias, or an INTEGER column
 	bPreds []segPlanPred // over the inner table; on its rowid alias they read the rowid
 	anti   bool          // NOT EXISTS: the row passes when its key is NOT in the set
+	// notIn is a NOT IN, which a NULL in the set makes NULL for every row
+	// outside it; a NOT EXISTS only never matches a NULL.
+	notIn bool
 }
 
 // segParseSemiGroup reads, at pc, "Gosub to an inlined EXISTS subroutine; IfNot
@@ -47,6 +51,10 @@ type segPlanSemi struct {
 //	done:  Return
 //
 // where none/some are 0/1 for EXISTS and 1/0 for NOT EXISTS.
+//
+// Over another column of B, "SeekIndexHint B k [; AutoIndexOrder B]" takes the
+// SeekRowidHint's place and that column B.ipk's. Neither hint changes which
+// rows of B match; they only narrow the rows a probe reads.
 func segParseSemiGroup(in []Instruction, pc, limit, cursor, nextAt int) (segPlanSemi, int, bool) {
 	var no segPlanSemi
 	if pc+1 >= limit {
@@ -105,22 +113,37 @@ func segParseSemiGroup(in []Instruction, pc, limit, cursor, nextAt int) (segPlan
 	if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5) {
 		return no, 0, false
 	}
+	top := s + 6
+	if rew.Op == OpAutoIndexOrder && rew.P1 == open.P1 && seek.Op == OpSeekIndexHint {
+		if rew, ok5 = at(s + 6); !ok5 {
+			return no, 0, false
+		}
+		top++
+	}
 	dest := test.P1
 	if i0.Op != OpInteger || (i0.P1 != 0 && i0.P1 != 1) || i0.P2 != dest || i1.Op != OpGoto || i1.P2 != s+2 {
 		return no, 0, false
 	}
 	bt, okT := open.P4.(*resolvedTable)
-	if open.Op != OpOpenRead || open.P3 != 0 || !okT || bt == nil || bt.withoutRowid || bt.ipkIndex < 0 {
+	if open.Op != OpOpenRead || open.P3 != 0 || !okT || bt == nil || bt.withoutRowid || bt.ipkIndex < 0 && seek.Op == OpSeekRowidHint {
 		return no, 0, false
 	}
 	b := open.P1
-	if key.Op != OpColumn || key.P1 != cursor || seek.Op != OpSeekRowidHint || seek.P1 != b || seek.P2 != key.P3 || seek.P3 != 0 {
+	if key.Op != OpColumn || key.P1 != cursor || seek.P1 != b || seek.P2 != key.P3 || seek.P3 != 0 {
+		return no, 0, false
+	}
+	switch seek.Op {
+	case OpSeekRowidHint:
+	case OpSeekIndexHint:
+		if h, ok := seek.P4.(*indexSeekHint); !ok || h.in > 0 || h.slot != 0 {
+			return no, 0, false
+		}
+	default:
 		return no, 0, false
 	}
 	if rew.Op != OpRewind || rew.P1 != b || rew.P4 != nil {
 		return no, 0, false
 	}
-	top := s + 6
 	// The equality: the inner rowid alias against the same outer column.
 	ca, okA := at(top)
 	cb, okB := at(top + 1)
@@ -133,7 +156,7 @@ func segParseSemiGroup(in []Instruction, pc, limit, cursor, nextAt int) (segPlan
 	if inner.P1 != b {
 		inner, outer = cb, ca
 	}
-	if inner.Op != OpColumn || inner.P1 != b || inner.P2 != bt.ipkIndex ||
+	if inner.Op != OpColumn || inner.P1 != b || inner.P2 < 0 || inner.P2 >= len(bt.cols) || (inner.P2 == bt.ipkIndex) != (seek.Op == OpSeekRowidHint) ||
 		outer.Op != OpColumn || outer.P1 != cursor || outer.P2 != key.P2 {
 		return no, 0, false
 	}
@@ -179,7 +202,7 @@ func segParseSemiGroup(in []Instruction, pc, limit, cursor, nextAt int) (segPlan
 	if antiF && parentNot {
 		return no, 0, false // negated twice: not a shape anything compiles
 	}
-	return segPlanSemi{keyCol: key.P2, bRoot: uint32(open.P2), bTbl: bt, bPreds: preds, anti: antiF || parentNot}, pc + width, true
+	return segPlanSemi{keyCol: key.P2, bRoot: uint32(open.P2), bTbl: bt, bCol: inner.P2, bPreds: preds, anti: antiF || parentNot}, pc + width, true
 }
 
 // segSemis resolves each semi-join's inner bounds, as segPlanPreds resolves
@@ -191,7 +214,7 @@ func (m *vdbe) segSemis(plan []segPlanSemi) ([]segSemi, bool) {
 		if !ok {
 			return nil, false
 		}
-		out[i] = segSemi{keyCol: sj.keyCol, bRoot: sj.bRoot, bTbl: sj.bTbl, bPreds: preds, anti: sj.anti}
+		out[i] = segSemi{keyCol: sj.keyCol, bRoot: sj.bRoot, bTbl: sj.bTbl, bCol: sj.bCol, bPreds: preds, anti: sj.anti, notIn: sj.notIn}
 	}
 	return out, true
 }
@@ -201,8 +224,10 @@ type segSemi struct {
 	keyCol int
 	bRoot  uint32
 	bTbl   *resolvedTable
+	bCol   int
 	bPreds []segPred
 	anti   bool
+	notIn  bool
 }
 
 // segCleanSegments is the segments that are the whole of rootPage's rows: a
@@ -225,28 +250,57 @@ func (p *ReadOnlyPager) segCleanSegments(rootPage uint32) ([]*segment, bool) {
 // segSemiCountTable counts the rows of tRoot (whose table is tTbl) satisfying
 // preds and every semi-join, or reports false to decline.
 func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, preds []segPred, semis []segSemi, ins []segIn, likes []segLike) (int, bool) {
+	n, _, ok := p.segSemiAggTable(tRoot, tTbl, preds, semis, ins, likes, -1)
+	return n, ok
+}
+
+// segSemiSumTable is segSemiCountTable's sum(sumCol): NULL over no row, and a
+// decline unless every value summed is a clean INTEGER whose magnitudes add up
+// within int64, so that no order of addition overflows (segFilterSumTable).
+func (p *ReadOnlyPager) segSemiSumTable(tRoot uint32, tTbl *resolvedTable, preds []segPred, semis []segSemi, ins []segIn, likes []segLike, sumCol int) (Value, bool) {
+	n, sum, ok := p.segSemiAggTable(tRoot, tTbl, preds, semis, ins, likes, sumCol)
+	switch {
+	case !ok:
+		return Value{}, false
+	case n == 0:
+		return Value{Typ: Null}, true
+	}
+	return Value{Typ: Int, I: sum}, true
+}
+
+// segSemiAggTable is the count of the rows satisfying preds and every
+// semi-join and, when sumCol is not -1, the sum of that column over them.
+func (p *ReadOnlyPager) segSemiAggTable(tRoot uint32, tTbl *resolvedTable, preds []segPred, semis []segSemi, ins []segIn, likes []segLike, sumCol int) (int, int64, bool) {
 	tSegs, ok := p.segCleanSegments(tRoot)
 	if !ok || tTbl == nil {
-		return 0, false
+		return 0, 0, false
 	}
 	for i := range preds {
 		if preds[i].Val.Typ == Text && p.meta.encoding != UTF8 {
-			return 0, false
+			return 0, 0, false
 		}
 	}
 	sets := make([]*segRowidSet, len(semis))
 	for i, sj := range semis {
 		set, ok := p.segSemiBuild(sj)
 		if !ok {
-			return 0, false
+			return 0, 0, false
 		}
 		sets[i] = set
 	}
 	total := 0
+	var sum int64
+	var abs uint64
 	var flags [segFilterBatch]uint8
 	for _, s := range tSegs {
 		if len(s.cols) != len(tTbl.cols) || !segPredColsFilterable(s, preds) {
-			return 0, false
+			return 0, 0, false
+		}
+		var sumVals []int64
+		if sumCol >= 0 && sumCol != tTbl.ipkIndex {
+			if sumVals, ok = segCleanInt64Column(s, sumCol); !ok || len(sumVals) < s.nRows {
+				return 0, 0, false
+			}
 		}
 		// Each key column: the rowid itself, or a clean int64 block -- a NULL
 		// or a value of another class could compare equal to a rowid through
@@ -257,11 +311,11 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 				continue // nil: read the rowid
 			}
 			if !segPredColsFilterable(s, []segPred{{Col: sj.keyCol}}) {
-				return 0, false
+				return 0, 0, false
 			}
 			col, ok := s.Int64Column(sj.keyCol)
 			if !ok {
-				return 0, false
+				return 0, 0, false
 			}
 			keys[i] = col
 		}
@@ -276,7 +330,7 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 		for i, sl := range likes {
 			cells, heap, nulls, ok := s.BytesColumnNulls(sl.col)
 			if !ok || s.cols[sl.col].phys != PhysText {
-				return 0, false
+				return 0, 0, false
 			}
 			likeCols[i] = likeCol{cells, heap, nulls}
 		}
@@ -286,11 +340,11 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 				continue // nil: read the rowid
 			}
 			if !segPredColsFilterable(s, []segPred{{Col: si.col}}) {
-				return 0, false
+				return 0, 0, false
 			}
 			col, ok := s.Int64Column(si.col)
 			if !ok {
-				return 0, false
+				return 0, 0, false
 			}
 			inCols[i] = col
 		}
@@ -308,6 +362,10 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 				}
 				in := true
 				for i, set := range sets {
+					if semis[i].notIn && set.hasNull {
+						in = false
+						break
+					}
 					var k int64
 					if keys[i] == nil {
 						k = int64(s.Rowid(lo + r))
@@ -330,7 +388,7 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 					raw := likeCols[i].cells[lo+r]
 					o, n := uint32(raw), uint32(raw>>32)
 					if int(o)+int(n) > len(likeCols[i].heap) {
-						return 0, false
+						return 0, 0, false
 					}
 					in = sl.plan.match(likeCols[i].heap[o:o+n], sl.cs) != sl.not
 				}
@@ -346,21 +404,41 @@ func (p *ReadOnlyPager) segSemiCountTable(tRoot uint32, tTbl *resolvedTable, pre
 					}
 					in = si.passes(k)
 				}
-				if in {
-					total++
+				if !in {
+					continue
 				}
+				total++
+				if sumCol < 0 {
+					continue
+				}
+				var v int64
+				if sumVals == nil {
+					v = int64(s.Rowid(lo + r))
+				} else {
+					v = sumVals[lo+r]
+				}
+				u := uint64(v)
+				if v < 0 {
+					u = -u
+				}
+				if abs+u < abs || abs+u > 1<<63-1 {
+					return 0, 0, false
+				}
+				abs += u
+				sum += v
 			}
 		}
 	}
-	return total, true
+	return total, sum, true
 }
 
 // segRowidSet is the inner side of a semi-join: the qualifying rowids, as a
 // bitmap over their range when that is dense enough, else a map.
 type segRowidSet struct {
-	lo   int64
-	bits []uint64
-	m    map[int64]struct{}
+	lo      int64
+	bits    []uint64
+	m       map[int64]struct{}
+	hasNull bool // a qualifying row's key was NULL; it is in no set
 }
 
 func (s *segRowidSet) has(k int64) bool {
@@ -398,28 +476,52 @@ func (p *ReadOnlyPager) segSemiBuild(sj segSemi) (*segRowidSet, bool) {
 		}
 		colPreds = append(colPreds, pr)
 	}
+	// A key column other than the rowid is an int64 block in every segment,
+	// with no value of another class, which could equal an integer through
+	// affinity. Its NULLs equal nothing, and are noted for a NOT IN.
+	byRowid := sj.bCol == sj.bTbl.ipkIndex
+	keys := make([][]int64, len(segs))
+	nullable := make([]bool, len(segs))
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
-	for _, s := range segs {
+	for i, s := range segs {
 		if s.nRows == 0 {
 			continue
 		}
 		if len(s.cols) != len(sj.bTbl.cols) || !segPredColsFilterable(s, colPreds) {
 			return nil, false
 		}
-		lo, hi = min(lo, int64(s.Rowid(0))), max(hi, int64(s.Rowid(s.nRows-1)))
+		if byRowid {
+			lo, hi = min(lo, int64(s.Rowid(0))), max(hi, int64(s.Rowid(s.nRows-1)))
+			continue
+		}
+		if s.cols[sj.bCol].phys != PhysInt64 || s.hasException(sj.bCol) {
+			return nil, false
+		}
+		col, ok := s.Int64Column(sj.bCol)
+		if !ok || len(col) < s.nRows {
+			return nil, false
+		}
+		keys[i], nullable[i] = col, s.cols[sj.bCol].nullOff != 0
+		for r, v := range col[:s.nRows] {
+			if !nullable[i] || !s.isNull(sj.bCol, r) {
+				lo, hi = min(lo, v), max(hi, v)
+			}
+		}
 	}
 	set := &segRowidSet{lo: lo}
 	if lo > hi {
+		// No key: an empty set, though a NULL key may still be noted.
 		set.m = map[int64]struct{}{}
-		return set, true
-	}
-	if span := uint64(hi - lo); span < 1<<28 {
+		if byRowid {
+			return set, true
+		}
+	} else if span := uint64(hi - lo); span < 1<<28 {
 		set.bits = make([]uint64, span/64+1)
 	} else {
 		set.m = map[int64]struct{}{}
 	}
 	var flags [segFilterBatch]uint8
-	for _, s := range segs {
+	for si, s := range segs {
 		for blo := 0; blo < s.nRows; blo += segFilterBatch {
 			live := flags[:min(blo+segFilterBatch, s.nRows)-blo]
 			for i := range live {
@@ -443,10 +545,18 @@ func (p *ReadOnlyPager) segSemiBuild(sj segSemi) (*segRowidSet, bool) {
 				if !match {
 					continue
 				}
+				k := rid
+				if !byRowid {
+					if nullable[si] && s.isNull(sj.bCol, blo+r) {
+						set.hasNull = true
+						continue
+					}
+					k = keys[si][blo+r]
+				}
 				if set.m != nil {
-					set.m[rid] = struct{}{}
+					set.m[k] = struct{}{}
 				} else {
-					i := uint64(rid - lo)
+					i := uint64(k - lo)
 					set.bits[i/64] |= 1 << (i % 64)
 				}
 			}
@@ -519,12 +629,12 @@ func (si segIn) passes(v int64) bool {
 	return r.Typ == Int && r.I != 0
 }
 
-// segInAsSemi recognizes "col IN (SELECT <rowid alias> FROM b WHERE <plain
-// predicates>)" as the semi-join it is: the set is b's qualifying rowids, built
-// from b's blocks without materializing the subquery's rows. NOT IN is the
-// anti-join, which is exact because the set holds no NULL (a rowid never is)
-// and the probe's key column, which segSemiCountTable requires to be a clean
-// int64 block, holds none either. A TEXT comparison affinity, which would turn
+// segInAsSemi recognizes "col IN (SELECT <column> FROM b WHERE <plain
+// predicates>)" as the semi-join it is: the set is the column's values over b's
+// qualifying rows, built from b's blocks without materializing the subquery's
+// rows. NOT IN is the anti-join, and no row passes it when the set holds a
+// NULL; the probe's key column, which segSemiAggTable requires to be a clean
+// int64 block, holds none. A TEXT comparison affinity, which would turn
 // the key into text, keeps the hashed set.
 func segInAsSemi(pi segPlanIn) (segPlanSemi, bool) {
 	var no segPlanSemi
@@ -538,7 +648,7 @@ func segInAsSemi(pi segPlanIn) (segPlanSemi, bool) {
 	}
 	open, rew := sub[1], sub[2]
 	bt, ok := open.P4.(*resolvedTable)
-	if open.Op != OpOpenRead || open.P3 != 0 || !ok || bt == nil || bt.withoutRowid || bt.ipkIndex < 0 ||
+	if open.Op != OpOpenRead || open.P3 != 0 || !ok || bt == nil || bt.withoutRowid ||
 		rew.Op != OpRewind || rew.P1 != open.P1 {
 		return no, false
 	}
@@ -561,14 +671,15 @@ func segInAsSemi(pi segPlanIn) (segPlanSemi, bool) {
 	if sub[p].Op == OpSCopy && sub[p].P2 == out {
 		out, p = sub[p].P1, p-1
 	}
-	if c := sub[p]; c.Op != OpColumn || c.P1 != b || c.P2 != bt.ipkIndex || c.P3 != out {
-		if c.Op != OpRowid || c.P1 != b || c.P2 != out {
-			return no, false
-		}
+	bCol := bt.ipkIndex
+	if c := sub[p]; c.Op == OpColumn && c.P1 == b && c.P3 == out && c.P2 >= 0 && c.P2 < len(bt.cols) {
+		bCol = c.P2
+	} else if c.Op != OpRowid || c.P1 != b || c.P2 != out {
+		return no, false
 	}
 	preds, end, ok := segParsePredBlock(sub, 3, p, b, nextAt)
 	if !ok || end != p {
 		return no, false
 	}
-	return segPlanSemi{keyCol: pi.col, bRoot: uint32(open.P2), bTbl: bt, bPreds: preds, anti: plan.not}, true
+	return segPlanSemi{keyCol: pi.col, bRoot: uint32(open.P2), bTbl: bt, bCol: bCol, bPreds: preds, anti: plan.not, notIn: plan.not}, true
 }
