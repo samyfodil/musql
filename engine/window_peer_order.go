@@ -75,7 +75,7 @@ func (m *vdbe) windowPeerAmbiguous(plan *windowPlan, lvl windowCall, parts [][]i
 			// against its first is enough to decide the whole run.
 			ambiguous := false
 			for k := i + 1; k < j; k++ {
-				if !batch.identical(part[i], part[k]) {
+				if !batch.identicalSlots(part[i], part[k], plan.peerSlots) {
 					ambiguous = true
 					break
 				}
@@ -92,6 +92,62 @@ func (m *vdbe) windowPeerAmbiguous(plan *windowPlan, lvl windowCall, parts [][]i
 		}
 	}
 	return false, nil
+}
+
+// windowPeerSlots is the batch-entry slots a swap of two peers could show
+// through, when they are fewer than all of them; nil means every slot. With
+// one window level, an output row is what the projection reads of its entry
+// and the level's results, and those read the entry's operands only. So two
+// peers that agree on the operands and on what the projection reads give the
+// same output rows in either order, whatever else their entries hold: over
+// "SELECT row_number() OVER () FROM a, b" every peer differs in a's and b's
+// columns and rowids, and none of them shows. A second level pairs its own
+// results with this one's, which a swap does show, and a projection with an
+// instruction whose reads are not known is read as reading everything.
+func windowPeerSlots(plan *windowPlan) []int {
+	p := plan.proj
+	if p == nil || p.prog == nil || len(windowLevels(plan.calls)) != 1 {
+		return nil
+	}
+	for _, call := range plan.calls {
+		if call.stepArgs != nil {
+			return nil
+		}
+	}
+	read := make([]bool, plan.nCols+plan.nRowids)
+	mark := func(r int) {
+		switch {
+		case r >= p.colBase && r < p.colBase+plan.nCols:
+			read[r-p.colBase] = true
+		case r >= p.rowidReg && r < p.rowidReg+plan.nRowids:
+			read[plan.nCols+r-p.rowidReg] = true
+		}
+	}
+	for _, in := range p.prog.Insns {
+		reads, _, ok := recArmOperands(in)
+		if !ok {
+			return nil
+		}
+		for _, r := range reads {
+			mark(r)
+		}
+	}
+	for _, r := range p.resultReg {
+		mark(r)
+	}
+	slots := []int{}
+	for i, r := range read {
+		if r {
+			slots = append(slots, i)
+		}
+	}
+	if len(slots) == len(read) {
+		return nil
+	}
+	for i := range plan.nOps {
+		slots = append(slots, len(read)+i)
+	}
+	return slots
 }
 
 // windowEntriesIdentical reports whether two batch entries are byte-identical

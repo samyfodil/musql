@@ -186,6 +186,9 @@ type windowPlan struct {
 	// access path having been proved. That is the case windowPeerLoopImmune
 	// can still answer at run time from the rows themselves.
 	loopOnlyStrict bool
+	// peerSlots is the batch-entry slots the guard compares two peers on, nil
+	// for all of them (windowPeerSlots).
+	peerSlots []int
 	// srcColOfs is the prefix-sum of each source's column count within the
 	// [cols..] block, len(srcs)+1 long, so srcColOfs[i]:srcColOfs[i+1] is
 	// source i's own slice of a batch entry and nCols+i is its rowid slot.
@@ -1995,6 +1998,9 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	opExprs, operr := planWindowOperands(c.pager, plan)
 	if operr != nil {
 		return nil, operr
+	}
+	if plan.orderStrict {
+		plan.peerSlots = windowPeerSlots(plan)
 	}
 
 	colBase := c.allocN(plan.nCols)

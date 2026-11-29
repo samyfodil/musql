@@ -430,3 +430,28 @@ func TestWindowPlanDistinctCollations(t *testing.T) {
 		}
 	}
 }
+
+// TestWindowProjectionReadsDirect: a projection that computes nothing reads
+// each result straight from the batch entry or the window results, a column,
+// a rowid, a buffered reference or a window call alike; one that computes
+// runs its program.
+func TestWindowProjectionReadsDirect(t *testing.T) {
+	p := windowProjFixture(t)
+	for _, c := range []struct {
+		sql    string
+		direct bool
+	}{
+		{`SELECT a, sum(d) OVER () FROM w`, true},
+		{`SELECT row_number() OVER (), a FROM w`, true},
+		{`SELECT u.rowid, w.rowid, count(*) OVER () FROM w, u`, true},
+		{`SELECT a, v, k, b, sum(d) OVER (ORDER BY a) FROM w, u`, true},
+		{`SELECT a + 1, sum(d) OVER () FROM w`, false},
+		{`SELECT a, sum(d) OVER () * 2 FROM w`, false},
+		{`SELECT ?1, a, sum(d) OVER () FROM w`, false},
+	} {
+		plan := windowPlanOf(t, p, c.sql)
+		if got := plan.proj.direct != nil; got != c.direct {
+			t.Errorf("%s: direct %v, want %v", c.sql, got, c.direct)
+		}
+	}
+}
