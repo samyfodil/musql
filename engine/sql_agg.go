@@ -1651,7 +1651,7 @@ func planNoGroupAggregate(stmt *SelectStmt, scopes []tableScope, outer *evalCtx,
 		// threaded, independent of the pager gap above: it unlocks a DIFFERENT
 		// hoist (recordSpec's escalation to an enclosing compiler), not
 		// outerAliasAggCall's pager-gated one.
-		it, ierr := planGroupItem(oc.expr, nil, nil, nil, scopes, true, nil, nil, nil, aggregateOwnedHere, outerCompiler, true)
+		it, ierr := planGroupItem(oc.expr, nil, nil, nil, scopes, true, nil, nil, nil, aggregateOwnedHere, outerCompiler)
 		if ierr != nil {
 			return nil, nil, nil, nil, false, ierr
 		}
