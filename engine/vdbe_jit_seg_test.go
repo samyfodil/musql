@@ -128,6 +128,10 @@ func TestVMJITSegmentModeDifferential(t *testing.T) {
 		return out, SegRowsServedForTest()
 	}
 	want, wantServed := run(false)
+	// With no GC cycle running, whose write barrier sends every native seek
+	// back to the VDBE while it lasts (js/wasm).
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC()
 	walks, seeks := vmJITSegWalks.Load(), vmJITTabSeeks.Load()
 	got, gotServed := run(true)
 	walks, seeks = vmJITSegWalks.Load()-walks, vmJITTabSeeks.Load()-seeks
