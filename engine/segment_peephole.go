@@ -136,9 +136,8 @@ func segPeephole(prog *Program) bool {
 		in[end-3].Op != OpAggResult || in[end-4].Op != OpClose {
 		return false
 	}
-	// The output item must BE the aggregate, not an expression around it -- see
-	// segAggOutputsAreBare for the wrong answers this omission produced.
-	if !segAggOutputsAreBare(segAggPlanOf(in[end-3])) {
+	results, ok := segServedResults(in[end-3 : end-2])
+	if !ok {
 		return false
 	}
 	closeAt := end - 4
@@ -247,13 +246,15 @@ func segPeephole(prog *Program) bool {
 	//
 	// The guard jumps to a DUPLICATED tail (close, emit, halt) rather than into
 	// the original one, because the original runs AggResult, which would
-	// overwrite the count with the accumulators the loop never filled.
+	// overwrite the count with the accumulators the loop never filled. An
+	// output that is an expression around the count gets an AggResult that
+	// reads the count from its register (segServedResults).
 	dst := in[end-3].P1
 	var fallback *segProgPlan
 	if len(semis) == 0 && len(insubs) == 0 && len(likes) == 0 {
 		fallback = segProgPlanFor(in[rewindAt+1:aggAt], rewindAt+1, in[rewindAt].P1, aggAt, plan, 1, nil)
 	}
-	out := make([]Instruction, 0, len(in)+4)
+	out := make([]Instruction, 0, len(in)+4+len(results))
 	out = append(out, in[0], in[1], in[2])
 	guardTarget := len(in) + 1 // the duplicated tail, after every shifted insn
 	out = append(out, Instruction{Op: OpSegFilterCount, P1: dst, P2: in[rewindAt].P1, P3: guardTarget,
@@ -267,8 +268,10 @@ func segPeephole(prog *Program) bool {
 		}
 		out = append(out, ins)
 	}
-	out = append(out, in[closeAt], in[end-2], in[end-1])
-	if len(out) != len(in)+4 || out[guardTarget].Op != OpClose {
+	out = append(out, in[closeAt])
+	out = append(out, results...)
+	out = append(out, in[end-2], in[end-1])
+	if len(out) != len(in)+4+len(results) || out[guardTarget].Op != OpClose {
 		return false // the arithmetic and the program disagree; change nothing
 	}
 	prog.Insns = out
@@ -724,25 +727,36 @@ func segPlanIsPlainSum(plan *aggPlan) bool {
 	return a != nil && segPlanNoMagnet(plan) && a.kind == aggSum && a.expr != nil
 }
 
-// segAggOutputsAreBare reports whether every output item is a bare aggregate
-// (the groupAggExpr placeholder rewriteGroupExpr substitutes) with nothing
-// around it. OpAggResult evaluates every output item into the result
-// registers, so for "SELECT count(*) + 1" a recogniser answering only the
-// aggregate would publish 5 where the answer is 6.
-func segAggOutputsAreBare(plan *aggPlan) bool {
-	if plan == nil || len(plan.outPlans) == 0 {
-		return false
-	}
-	for _, it := range plan.outPlans {
-		if it == nil || len(it.aggTemplates) != 1 {
-			return false
+// segServedResults returns the AggResults the tail a served guard jumps to
+// runs, given the original ones: one for each output item that is more than
+// its aggregate ("SELECT count(*) + 1"), evaluating the item over the value the
+// guard left in its register, as the loop's AggResult would over the
+// accumulators. A bare item needs none. ok is false when an item reads
+// anything else -- a row, an enclosing frame, a second aggregate -- that the
+// guard does not compute.
+func segServedResults(results []Instruction) (out []Instruction, ok bool) {
+	for _, in := range results {
+		info, isInfo := in.P4.(*aggResultInfo)
+		if !isInfo || info.set != aggSetOut || in.P3 >= 0 {
+			return nil, false
 		}
-		g, ok := it.rewritten.(groupAggExpr)
-		if !ok || g.accIdx != 0 {
-			return false
+		plan := info.plan
+		if !plan.rowFree || !plan.itemsReadNoFrame() || info.idx >= len(plan.outPlans) {
+			return nil, false
 		}
+		it := plan.outPlans[info.idx]
+		if it == nil || len(it.aggTemplates) != 1 || it.usesGroupBare || len(it.hoisted) != 0 {
+			return nil, false
+		}
+		if g, bare := it.rewritten.(groupAggExpr); bare && g.accIdx == 0 {
+			continue
+		}
+		pre := *info
+		pre.preset = true
+		in.P4 = &pre
+		out = append(out, in)
 	}
-	return true
+	return out, true
 }
 
 // segAggPlanOf pulls the plan out of an OpAggResult's payload.

@@ -354,8 +354,8 @@ func segProgPeephole(prog *Program) bool {
 	if nAgg == 0 || in[end-2].P2 != nAgg {
 		return false
 	}
-	// Every output item must be its aggregate, not wrapped in an expression.
-	if !segAggOutputsAreBare(segAggPlanOf(in[end-2-nAgg])) {
+	results, ok := segServedResults(in[end-2-nAgg : end-2])
+	if !ok {
 		return false
 	}
 	// Halt, ResultRow, then nAgg AggResults, then Close.
@@ -419,7 +419,7 @@ func segProgPeephole(prog *Program) bool {
 	// then a Goto back to the body. Every existing address stays exactly what it
 	// was, including the ones this recogniser never learned to recognise.
 	guardAt := len(in)
-	out := make([]Instruction, len(in), len(in)+6)
+	out := make([]Instruction, len(in), len(in)+6+len(results))
 	copy(out, in)
 	out[rewindAt] = Instruction{Op: OpGoto, P2: guardAt}
 	out = append(out,
@@ -428,9 +428,14 @@ func segProgPeephole(prog *Program) bool {
 			P4: pplan},
 		in[rewindAt], // its P2 (the empty-table exit) still holds
 		Instruction{Op: OpGoto, P2: rewindAt + 1}, // where the Rewind used to fall through
-		// guardAt+3: the served tail. AggResult is deliberately NOT repeated --
-		// it would overwrite dst with accumulators the loop never filled.
+		// guardAt+3: the served tail. AggResult is repeated only for an item
+		// that is more than its aggregate, reading the value the guard left
+		// (segServedResults): the original would overwrite dst with
+		// accumulators the loop never filled.
 		in[closeAt],
+	)
+	out = append(out, results...)
+	out = append(out,
 		Instruction{Op: OpResultRow, P1: dstBase, P2: nAgg},
 		Instruction{Op: OpHalt},
 	)
