@@ -41,6 +41,12 @@ const seriesColRowid = -1
 
 var seriesOpBit = [...]int{VtabEQ: seriesValueEq, VtabGT: seriesValueGT, VtabLE: seriesValueLE, VtabLT: seriesValueLT, VtabGE: seriesValueGE}
 
+// isSeriesBoundFn reports one of the series bound functions, which are
+// deterministic and raise no error.
+func isSeriesBoundFn(name string) bool {
+	return name == seriesValueBoundFn || name == seriesIntBoundFn || name == seriesStepBoundFn
+}
+
 // seriesValueBound is the bound seriesFilter reads from "value op v", as an
 // INTEGER: the value an equality selects, the smallest value a lower bound
 // lets through, or the largest an upper bound does. NULL when it lets nothing

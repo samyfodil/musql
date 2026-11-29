@@ -745,7 +745,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if containsAggregate(body.Where) {
 			return nil, false
 		}
-		w, ok := r41Rewrite(body.Where, inBody)
+		w, ok := r41RewriteS(body.Where, inBody, f.bodySub(bName))
 		if !ok {
 			return nil, false
 		}
@@ -1308,7 +1308,21 @@ type r41Scope struct {
 // the subquery defines no CTE of its own; a FROM-clause subquery sees no
 // sibling of its own select, so a name it does not bind itself is not
 // followed further out.
-func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) {
+func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) { return f.substSubIn(s, "") }
+
+// bodySub is substSub for a subquery of the BODY, which moves into the parent
+// with the body's WHERE: every reference that reaches the body's base table,
+// named bName there, is renamed onto the name the base takes in the parent.
+// false for any other reference no scope of s binds -- it read an enclosing
+// query, past the body, and in the parent the parent's own FROM items come
+// first -- and for one through a scope whose names are not all known.
+func (f *r41Flat) bodySub(bName string) func(*SelectStmt) (*SelectStmt, bool) {
+	return func(s *SelectStmt) (*SelectStmt, bool) { return f.substSubIn(s, bName) }
+}
+
+// substSubIn is substSub, or bodySub for a base named bName.
+func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
+	inBody := bName != ""
 	var stack []r41Scope
 	// bound is 1 when a scope of s binds ce, 0 when none does, -1 when that
 	// is not known.
@@ -1342,6 +1356,22 @@ func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) {
 	col := func(ce ColumnExpr) (Expr, bool) {
 		if ce.UsingRepr || ce.UsingPinned {
 			return nil, false
+		}
+		if inBody {
+			switch bound(ce) {
+			case 1:
+				return ce, true
+			case -1:
+				return nil, false
+			}
+			if ce.Qualifier != "" && !equalFoldName(ce.Qualifier, bName) {
+				return nil, false
+			}
+			decl, isBase := f.base[r33sFoldIdent(ce.Name)]
+			if !isBase || aliasShadowed() {
+				return nil, false
+			}
+			return ColumnExpr{Qualifier: f.alias, Name: decl}, true
 		}
 		l := r33sFoldIdent(ce.Name)
 		_, isBase := f.base[l]
@@ -1394,11 +1424,13 @@ func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) {
 			return nil, true
 		}
 		ok := true
-		if !r41WalkQ(e, func(n Expr) {
+		// A renamed base column collates as it did; only a copy can move a
+		// sequence (copyColl).
+		if !inBody && (!r41WalkQ(e, func(n Expr) {
 			if w, d := f.copyColl(n, innerBinary); w || d {
 				ok = false
 			}
-		}, func(*SelectStmt) bool { return true }) || !ok {
+		}, func(*SelectStmt) bool { return true }) || !ok) {
 			return e, false
 		}
 		return r41RewriteS(e, col, func(q *SelectStmt) (*SelectStmt, bool) { return walk(q, false) })
@@ -1415,7 +1447,7 @@ func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) {
 			if !sc.known {
 				break
 			}
-			if it.TableFunc || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.GroupAlias != "" {
+			if it.TableFunc && !inBody || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.GroupAlias != "" {
 				sc.known = false
 				break
 			}
@@ -1447,7 +1479,8 @@ func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) {
 		for k, c := range s.Columns {
 			if c.Star {
 				if c.StarQualifier != "" && !sc.quals[r33sFoldIdent(c.StarQualifier)] &&
-					((f.dName != "" && equalFoldName(c.StarQualifier, f.dName)) || equalFoldName(c.StarQualifier, f.alias)) {
+					((f.dName != "" && equalFoldName(c.StarQualifier, f.dName)) || equalFoldName(c.StarQualifier, f.alias) ||
+						inBody && equalFoldName(c.StarQualifier, bName)) {
 					return s, false
 				}
 			} else {

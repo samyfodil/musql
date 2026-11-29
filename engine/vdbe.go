@@ -51,8 +51,9 @@ type vdbe struct {
 
 	// vtKept is the streamed virtual-table scans a correlated source opens
 	// again for every outer row, kept filtered across the machine's runs
-	// (keptVtabStream).
-	vtKept []keptVtab
+	// (keptVtabStream); vtKeptBy is the program they are of.
+	vtKept   []keptVtab
+	vtKeptBy *Program
 
 	// memberSeen is the rows an IN subquery's program has returned
 	// (Program.memberRows), nil on any other.
