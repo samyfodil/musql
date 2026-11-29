@@ -2458,9 +2458,19 @@ func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
 }
 
 // plainOrderBy reports a sort that is the statement's ORDER BY alone, not a
-// GROUP BY, DISTINCT or min/max one.
+// GROUP BY, DISTINCT or min/max one, with no term placing NULLs against its
+// direction: C walks such a loop in two passes, NULLs apart
+// (WHERE_BIGNULL_SORT), which the plain scan does not.
 func (s *whereSortCtl) plainOrderBy() bool {
-	return s != nil && !s.groupBy && !s.distinctBy && !s.distinctCandidate && !s.minMax && !s.sortByGroup && s.nOrderBy() > 0
+	if s == nil || s.groupBy || s.distinctBy || s.distinctCandidate || s.minMax || s.sortByGroup || s.nOrderBy() == 0 {
+		return false
+	}
+	for i := range s.ob {
+		if s.ob[i].bigNull {
+			return false
+		}
+	}
+	return true
 }
 
 // computeMxChoice ports the where.c routine of that name: how many partial

@@ -137,3 +137,22 @@ func TestSeriesOrderNoSorter(t *testing.T) {
 		vmJITEnabled = old
 	}
 }
+
+// TestOrderSatisfiedBigNull: an ORDER BY placing NULLs against its direction,
+// over an index that walks them the other way, keeps its sorter: C walks such
+// a loop in two passes (WHERE_BIGNULL_SORT).
+func TestOrderSatisfiedBigNull(t *testing.T) {
+	p := newSegPair(t,
+		`CREATE TABLE f(a INTEGER PRIMARY KEY, o TEXT NOT NULL, c INT)`,
+		`INSERT INTO f VALUES(10,'r0',2),(20,'r1',NULL),(30,'r2',2),(40,'r3',3),(50,'r4',1),(60,'r5',2)`,
+		`CREATE INDEX fc ON f(c, a DESC)`)
+	for _, c := range []struct{ q, want string }{
+		{`SELECT o FROM f ORDER BY c ASC NULLS LAST`, "r4|r5|r2|r0|r3|r1"},
+		{`SELECT o FROM f ORDER BY c DESC NULLS FIRST`, "r1|r3|r0|r2|r5|r4"},
+		{`SELECT o FROM f ORDER BY c`, "r1|r4|r5|r2|r0|r3"},
+	} {
+		if got := renderPlain(p.mustFast(c.q)); got != c.want {
+			t.Errorf("%s: %s, want %s", c.q, got, c.want)
+		}
+	}
+}
