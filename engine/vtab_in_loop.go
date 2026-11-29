@@ -53,6 +53,7 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 		if err != nil {
 			return 0, nil, err
 		}
+		vals = make([]Value, 0, len(rows))
 		for _, r := range rows {
 			if len(r) != 1 {
 				return 0, nil, fmt.Errorf("%w: an IN subquery of %d columns", errVDBEUnsupported, len(r))
@@ -97,6 +98,15 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 	}
 	enc := p.encoding()
 	cmp := func(a, b Value) int { return compareValuesCollatedEnc(a, b, coll, enc) }
+	// Values already strictly ascending -- a series, an index's order -- are
+	// the index as they are.
+	ascending := true
+	for i := 1; i < len(out) && ascending; i++ {
+		ascending = cmp(out[i-1], out[i]) < 0
+	}
+	if ascending {
+		return col, out, nil
+	}
 	// A key equal to one already in the index replaces it.
 	slices.SortStableFunc(out, cmp)
 	keep := out[:0]

@@ -65,3 +65,33 @@ func TestSeriesInSubqueryReadingEnclosingRow(t *testing.T) {
 		t.Errorf("counts %s", got)
 	}
 }
+
+// TestSeriesInListOrder: the IN list a series loops over is its distinct
+// values in order, whether the subquery hands them over ascending, with a
+// repeat, or descending. '3' and 3 are two values, both 3 to the series, as in
+// C SQLite.
+func TestSeriesInListOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "o.musq")
+	buildDB(t, path, `CREATE TABLE t(x)`, `INSERT INTO t VALUES(4),(2),(2),(7)`)
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT group_concat(value) FROM generate_series(1,10) WHERE value IN (SELECT value FROM generate_series(2,8,3))`, "2,5,8"},
+		{`SELECT group_concat(value) FROM generate_series(1,10) WHERE value IN (SELECT x FROM t ORDER BY x)`, "2,4,7"},
+		{`SELECT group_concat(value) FROM generate_series(1,10) WHERE value IN (SELECT x FROM t ORDER BY x DESC)`, "2,4,7"},
+		{`SELECT group_concat(value) FROM generate_series(1,10) WHERE value IN (SELECT x FROM t)`, "2,4,7"},
+		{`SELECT CAST(count(*) AS TEXT) FROM generate_series(1,10) WHERE value IN (SELECT '3' UNION ALL SELECT 3)`, "2"},
+	} {
+		p, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rows, err := p.Query(tc.q)
+		p.Close()
+		if err != nil {
+			t.Errorf("%s: %v", tc.q, err)
+			continue
+		}
+		if got := string(rows[0][0].S); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.q, got, tc.want)
+		}
+	}
+}
