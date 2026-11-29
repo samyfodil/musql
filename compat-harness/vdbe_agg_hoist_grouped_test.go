@@ -223,6 +223,10 @@ var aggGroupedHoistServed = []struct {
 	// (1,20),(2,60),(3,80) -- twice the group's FIRST v, summed over g2's two
 	// rows -- not twice the group's sum.
 	{`SELECT k, (SELECT sum(g1.v) OVER () FROM g2) FROM g1 GROUP BY k`, 3},
+	// A hoisted min()/max() is one of the enclosing query's aggregates, so the
+	// bare v follows max's row: cgo answers (1,20,20),(2,30,30),(3,40,40).
+	{`SELECT k, v, (SELECT max(g1.v) FROM g2) FROM g1 GROUP BY k`, 3},
+	{`SELECT count(*), (SELECT max(g1.v) FROM g2) FROM g1`, 1},
 }
 
 // aggGroupedHoistStaysLocal: the mirror direction. The inner aggregate's
@@ -265,18 +269,6 @@ var aggGroupedHoistDeclines = []struct {
 	wantRows int
 	why      string
 }{
-	// A hoisted min()/max() is one of the enclosing query's aggregates, so it
-	// is a candidate for the HONORED row every bare column and every
-	// correlated subquery in the same item reads from -- and findHonoredMinMax
-	// cannot see it, because it walks the select list without descending into
-	// subqueries. cgo answers (1,20,20),(2,30,30),(3,40,40) for the first of
-	// these: the bare v follows max's WINNING row, not the group's first. This
-	// collector sees one item at a time and has no statement to reconcile
-	// against (honoredWithHoisted's job for the outward hoist), so it declines.
-	{`SELECT k, v, (SELECT max(g1.v) FROM g2) FROM g1 GROUP BY k`, 3,
-		"hoisted max() would move the honored anchor row"},
-	{`SELECT count(*), (SELECT max(g1.v) FROM g2) FROM g1`, 1,
-		"hoisted max() would move the honored anchor row"},
 	// GROUP BY and ORDER BY: C SQLite ACCEPTS an aggregate there (3 rows of
 	// (k,1) for the first), but the substitution delivers the value as an
 	// integer LITERAL, which either clause reads as an ORDINAL reference to a

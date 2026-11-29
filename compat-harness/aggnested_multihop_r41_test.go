@@ -105,56 +105,11 @@ func TestAggNestedMultihopOverRealTable(t *testing.T) {
 		`SELECT (SELECT sum(t1.a) + (SELECT sum(t1.a)) FROM (SELECT 1)) FROM t1`)
 }
 
-// TestAggNestedMultihopMinMaxStillDeclines checks that min/max two-hop
-// escapes remain declined (known limitation).
-func TestAggNestedMultihopMinMaxStillDeclines(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "aggnested_multihop_r41_minmax.sqlite")
-	db, err := engine.Create(path)
-	if err != nil {
-		t.Fatalf("engine.Create: %v", err)
-	}
-	for _, q := range []string{
-		`CREATE TABLE t1(a INTEGER)`,
-		`INSERT INTO t1 VALUES(5),(3),(9)`,
-	} {
-		if err := db.Exec(q); err != nil {
-			t.Fatalf("Exec(%s): %v", q, err)
-		}
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	sqlText := `SELECT (SELECT max(t1.a) + (SELECT max(t1.a)) FROM (SELECT 1)) FROM t1`
-
-	// The ORACLE reads the EXPORT: the file this engine built is a segment file
-	// (convert_for_oracle_test.go explains the seam).
-	cdb, err := sql.Open("sqlite3", exportedForOracle(t, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cdb.Close()
-	p, err := engine.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Close()
-
-	cCols, cRows, cErr := cgoSelect(t, cdb, sqlText, nil)
-	if cErr != nil {
-		t.Fatalf("expected the real oracle to ANSWER this, got %v", cErr)
-	}
-	if len(cCols) == 0 || len(cRows) == 0 {
-		t.Fatalf("real oracle returned no rows -- fixture assumption broken")
-	}
-	if _, _, err := p.QueryArgs(sqlText, nil); err == nil {
-		t.Fatalf("QueryVDBE now ANSWERS this min/max two-hop shape -- either it was closed " +
-			"(move this case into a real result-parity gate, verifying against the oracle) " +
-			"or it is answering WRONG")
-	}
-	if _, eVals, err := p.Query(sqlText); err == nil {
-		t.Fatalf("p.Query now ANSWERS this min/max two-hop shape (%v) -- either it was closed "+
-			"(move this case into a real result-parity gate) or it is answering WRONG", eVals)
-	}
+// TestAggNestedMultihopMinMax checks a min/max two-hop escape.
+func TestAggNestedMultihopMinMax(t *testing.T) {
+	path := buildAggNestedMultihopDB(t, 4096)
+	checkAggNestedMultihop(t, path,
+		`SELECT (SELECT max(t1.a) + (SELECT max(t1.a)) FROM (SELECT 1)) FROM t1`)
 }
 
 // TestAggNestedMultihopGroupBy checks escapes in GROUP BY queries.

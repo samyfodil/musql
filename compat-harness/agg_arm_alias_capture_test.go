@@ -97,10 +97,7 @@ func TestAggArmAliasCaptureMatrix(t *testing.T) {
 		` UNION ALL SELECT 1234 ORDER BY 1`,
 		` UNION SELECT b ORDER BY c`,
 	}
-	// min()/max() are deliberately absent: isMinMaxAggName (sql_group.go)
-	// refuses to claim one through this collector at all, so the whole family
-	// DECLINES -- pinned as such by TestAggArmMinMaxStillDeclines below.
-	aggs := []string{"sum", "total", "count", "avg", "group_concat"}
+	aggs := []string{"sum", "total", "count", "avg", "group_concat", "min", "max"}
 	schema := []string{`CREATE TABLE t1(b, x)`}
 	rows := append(append([]string{}, schema...), `INSERT INTO t1 VALUES(10,1),(20,2),(30,NULL)`)
 	for _, setup := range [][]string{schema, rows} {
@@ -111,25 +108,6 @@ func TestAggArmAliasCaptureMatrix(t *testing.T) {
 					differ(t, sql, append(append([]string{}, setup...), sql))
 				}
 			}
-		}
-	}
-}
-
-// TestAggArmMinMaxStillDeclines pins min/max aggregates in FROM-less subqueries.
-// These are intentionally unclaimed because a min/max hoist is not reachable through
-// this collector's path. Declining with an error is correct; the alternative would be
-// a per-row answer instead of a single aggregated result.
-func TestAggArmMinMaxStillDeclines(t *testing.T) {
-	setup := []string{`CREATE TABLE t1(b, x)`, `INSERT INTO t1 VALUES(10,1),(20,2),(30,NULL)`}
-	for _, sql := range []string{
-		`SELECT (SELECT max((SELECT x AS c))) FROM t1`,
-		`SELECT (SELECT min((SELECT x AS c))) FROM t1`,
-		`SELECT (SELECT max((SELECT x))) FROM t1`,
-		`SELECT (SELECT max((SELECT x AS c UNION SELECT 1234 ORDER BY c))) FROM t1`,
-	} {
-		res := run(t, "musql", append(append([]string{}, setup...), sql))
-		if res[len(res)-1]["kind"] != "error" {
-			t.Errorf("min/max hoist now answers -- close the pin and fold this case into the matrix above: %s -> %v", sql, res[len(res)-1])
 		}
 	}
 }
