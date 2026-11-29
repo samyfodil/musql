@@ -172,7 +172,7 @@ func (p *ReadOnlyPager) SeekRowidSegmentsCols(rootPage uint32, rid int64, cols c
 // so overestimating is slow but safe. Results are ascending rowid. textExact
 // says a TEXT probe's bytes decide its equality, which a UTF-16 database's
 // malformed text does not promise (two byte strings may translate alike).
-func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, textExact bool) (rowids []int64, served bool) {
+func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, textExact, strict bool) (rowids []int64, served bool) {
 	// A table the session holds live is answered from ITS rows, never from the
 	// committed segments in byRoot: the live store is this session's view --
 	// a transaction's snapshot, its own writes -- and byRoot may be a newer
@@ -191,7 +191,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 		if !ok {
 			return nil, false
 		}
-		out, ok := segIndexRowids(segs, col, probe)
+		out, ok := segIndexRowids(segs, col, probe, strict)
 		if !ok {
 			return nil, false
 		}
@@ -224,7 +224,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 			return out, true
 		}
 	}
-	if out, ok := rows.snapshotIndexRowids(col, probe); ok {
+	if out, ok := rows.snapshotIndexRowids(col, probe, strict); ok {
 		return out, true
 	}
 	if !listed {
@@ -245,7 +245,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 // col = probe: its base segments' index hits, the base's delta rows, and every
 // rowid written over them. false when the store is not over segments, has
 // spilled, or a segment cannot index col.
-func (s *rowStore) snapshotIndexRowids(col int, probe Value) ([]int64, bool) {
+func (s *rowStore) snapshotIndexRowids(col int, probe Value, strict bool) ([]int64, bool) {
 	if s == nil || s.seg == nil || s.spill != nil || s.seg.rp == nil || s.seg.rp.segs == nil {
 		return nil, false
 	}
@@ -254,7 +254,7 @@ func (s *rowStore) snapshotIndexRowids(col int, probe Value) ([]int64, bool) {
 	if !ok {
 		return nil, false
 	}
-	out, ok := segIndexRowids(segs, col, probe)
+	out, ok := segIndexRowids(segs, col, probe, strict)
 	if !ok {
 		return nil, false
 	}
@@ -335,13 +335,13 @@ var idxSeekRowsBuilt atomic.Int64
 
 // segIndexRowids finds rowids holding probe across a table's segments from each
 // segment's equality index. Returns false when any segment cannot answer.
-func segIndexRowids(segs []*segment, col int, probe Value) ([]int64, bool) {
+func segIndexRowids(segs []*segment, col int, probe Value, strict bool) ([]int64, bool) {
 	var out []int64
 	for _, sg := range segs {
 		if col < 0 || col >= len(sg.cols) {
 			return nil, false
 		}
-		pos, have := sg.seekRows(col, probe, nil)
+		pos, have := sg.seekRows(col, probe, strict, nil)
 		if !have {
 			return nil, false // this column is not indexable; scan instead
 		}
@@ -421,14 +421,17 @@ func strictlyAscending[T int64 | uint64](rowids []T) bool {
 // RTRIM is refused, and the scan's own comparison decides. Measured over
 // "s TEXT COLLATE NOCASE" holding 'b','B','c','b': "WHERE s='B'" answered one
 // row here, the exact 'B', where C answers three.
-func (p *ReadOnlyPager) SeekIndexRowidsSegments(rootPage uint32, col int, probe Value, coll string) ([]int64, bool) {
+//
+// strict is a comparison that converts neither side (BLOB affinity): only a
+// value of the probe's own class can equal it.
+func (p *ReadOnlyPager) SeekIndexRowidsSegments(rootPage uint32, col int, probe Value, coll string, strict bool) ([]int64, bool) {
 	if p == nil || p.segs == nil {
 		return nil, false
 	}
 	if probe.Typ == Text && !equalFoldName(effectiveCollation(coll), "BINARY") {
 		return nil, false
 	}
-	return p.segs.seekIndexRowids(rootPage, col, probe, !isUTF16(p.encoding()))
+	return p.segs.seekIndexRowids(rootPage, col, probe, !isUTF16(p.encoding()), strict)
 }
 
 // idxSeekKey is one equality an index seek can be answered from: the table
@@ -438,6 +441,8 @@ type idxSeekKey struct {
 	col   int
 	probe Value
 	coll  string
+	// strict is a comparison applying no affinity (SeekIndexRowidsSegments).
+	strict bool
 	// set, when not nil, is an IN list's values, each coerced like probe: the
 	// key matches any of them, and probe is unused.
 	set []Value
@@ -475,11 +480,11 @@ func (p *ReadOnlyPager) seekIndexKeyRowids(rootPage uint32, k idxSeekKey) ([]int
 		return p.segs.seekIndexRangeRowids(rootPage, k.col, *k.rng)
 	}
 	if k.set == nil {
-		return p.SeekIndexRowidsSegments(rootPage, k.col, k.probe, k.coll)
+		return p.SeekIndexRowidsSegments(rootPage, k.col, k.probe, k.coll, k.strict)
 	}
 	var out []int64
 	for _, v := range k.set {
-		rids, ok := p.SeekIndexRowidsSegments(rootPage, k.col, v, k.coll)
+		rids, ok := p.SeekIndexRowidsSegments(rootPage, k.col, v, k.coll, k.strict)
 		if !ok {
 			return nil, false
 		}

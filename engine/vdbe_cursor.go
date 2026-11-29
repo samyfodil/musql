@@ -26,6 +26,11 @@ import (
 // below); OpNullRow puts it into the synthetic all-NULL state a LEFT JOIN's
 // unmatched row needs; OpClose releases its materialized rows.
 type vdbeCursor struct {
+	// scrubbed marks a shell putMachine cleared, or a new one, not yet opened:
+	// openCursorInto and openRowStoreCursorInto fill it without clearing it
+	// again.
+	scrubbed bool
+
 	// rjByRowid marks a correlated RIGHT/FULL JOIN operand, whose matches are
 	// kept by rowid on the machine (vdbe.rjMatched) rather than in matched.
 	rjByRowid bool
@@ -162,6 +167,7 @@ type vdbeCursor struct {
 	idxSeekConfigured bool
 	idxSeekProbe      Value
 	idxSeekColl       string
+	idxSeekStrict     bool // idxSeekKey.strict
 	// idxSeekSet is the first key's IN list, when it is one (idxSeekKey.set),
 	// and idxSeekRange its range (idxSeekKey.rng).
 	idxSeekSet   []Value
@@ -430,7 +436,7 @@ func (cur *vdbeCursor) listsOnce() bool {
 
 // firstSeekKey is the cursor's first index seek key.
 func (cur *vdbeCursor) firstSeekKey() idxSeekKey {
-	return idxSeekKey{col: cur.idxSeekCol, probe: cur.idxSeekProbe, coll: cur.idxSeekColl, set: cur.idxSeekSet, rng: cur.idxSeekRange}
+	return idxSeekKey{col: cur.idxSeekCol, probe: cur.idxSeekProbe, coll: cur.idxSeekColl, strict: cur.idxSeekStrict, set: cur.idxSeekSet, rng: cur.idxSeekRange}
 }
 
 // seekPins reports whether the index seek holds table column c to one number.

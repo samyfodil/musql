@@ -3751,7 +3751,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				groupKey = m.recRegs[op.P3]
 			}
 			m.aggSlotSwap(info.plan.slot)
-			v, rerr := m.aggResult(info, groupKey)
+			v, rerr := m.aggResult(info, groupKey, m.regs[op.P1])
 			m.aggSlotSwap(info.plan.slot)
 			if rerr != nil {
 				return nil, rerr
@@ -3897,7 +3897,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			// REAL converts), else jump to P2 -- or, with P2 == 0, halt with
 			// "datatype mismatch" exactly as C SQLite does for a rowid that
 			// cannot be an integer.
-			if v := applyAffinityToValue(m.regs[op.P1], affInteger); v.Typ == Int {
+			if m.regs[op.P1].Typ == Int {
+				// Already an INTEGER: nothing to coerce.
+			} else if v := applyAffinityToValue(m.regs[op.P1], affInteger); v.Typ == Int {
 				m.regs[op.P1] = v
 			} else if v.Typ == Float && v.F == float64(int64(v.F)) && v.F != -9223372036854775808.0 { // sqlite3VdbeIntegerAffinity: ix>SMALLEST_INT64
 				m.regs[op.P1] = Value{Typ: Int, I: int64(v.F)}
@@ -4564,9 +4566,9 @@ func (m *vdbe) execSeekIndexHint(op *Instruction) error {
 			case !cur.idxSeekConfigured:
 				cur.idxSeekConfigured = true
 				cur.idxSeekProbe, cur.idxSeekColl, cur.idxSeekCol, cur.idxSeekSet = probe, h.coll, h.leadingCol, set
-				cur.idxSeekRange = rng
+				cur.idxSeekRange, cur.idxSeekStrict = rng, h.aff == affNone
 			default:
-				cur.idxSeekMore = append(cur.idxSeekMore, idxSeekKey{col: h.leadingCol, probe: probe, coll: h.coll, set: set, rng: rng})
+				cur.idxSeekMore = append(cur.idxSeekMore, idxSeekKey{col: h.leadingCol, probe: probe, coll: h.coll, strict: h.aff == affNone, set: set, rng: rng})
 			}
 		}
 	default:

@@ -367,25 +367,41 @@ func itemAlreadyHoists(it *itemPlan, sp hoistSpec) bool {
 // -- so with the hoisted max() ignored, "SELECT b, (SELECT max(a1) FROM t2) FROM
 // t1" answered 10 where SQLite answers 30.
 //
-// WHERE a hoisted call sits in the census ORDER (minMaxCensus) is not something
-// this plumbing knows -- and the census order is exactly what decides the anchor
-// once a query has more than one site -- so anything beyond a single distinct
-// min/max call across the whole statement declines rather than guesses.
-func honoredWithHoisted(stmt *SelectStmt, specs []hoistSpec, existing *magnetPlan) (*magnetPlan, error) {
+// A hoisted call equal to one the query already has changes nothing: C reuses
+// the AggInfo slot (expr.c:7478). WHERE a new one sits in the census ORDER is not
+// something this plumbing knows, and the order decides the anchor once a query
+// has more than one site, so a new call beside any other min/max declines.
+//
+// calls are the hoisted calls: the retry's (compiler.hoisted) and the items'
+// own (itemPlan.hoisted).
+func honoredWithHoisted(stmt *SelectStmt, calls []FuncExpr, existing *magnetPlan, hasGroupBy bool) (*magnetPlan, error) {
+	census := minMaxCensus(stmt)
 	var hoisted []FuncExpr
-	for _, sp := range specs {
-		collectMinMaxCalls(sp.call, &hoisted)
+	for _, call := range calls {
+		collectMinMaxCalls(call, &hoisted)
 	}
-	if len(hoisted) == 0 {
+	all := dedupMinMaxCalls(append(census[:len(census):len(census)], hoisted...))
+	if len(all) == len(census) {
 		return existing, nil
 	}
-	all := dedupMinMaxCalls(append(minMaxCensus(stmt), hoisted...))
 	if len(all) != 1 {
 		return nil, fmt.Errorf("%w: hoisted min/max combined with another min/max call", errVDBEUnsupported)
 	}
-	// A hoist only ever happens for a whole-table aggregate (a GROUP BY query's
-	// own hoist path declines earlier), so hasGroupBy is false here.
-	return magnetPlanForCalls(all, false), nil
+	return magnetPlanForCalls(all, hasGroupBy), nil
+}
+
+// itemHoistedCalls is every call hoisted into items (nil entries skipped).
+func itemHoistedCalls(items ...*itemPlan) []FuncExpr {
+	var calls []FuncExpr
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		for _, h := range it.hoisted {
+			calls = append(calls, h.call)
+		}
+	}
+	return calls
 }
 
 // hoistedAggRef records, for one planned item, that body's `call` is THIS

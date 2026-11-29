@@ -1360,7 +1360,7 @@ const maxSeekKeys = 8
 // the rowid's: stored NULL, no column index holds it.
 func columnSeekPlan(c *compiler, s joinSource, cands []indexSeekCandidate, be BinaryExpr, colExpr, keyExpr Expr) (*indexSeekPlan, bool) {
 	colIdx, ok := scopeColumnIndex(c, s, colExpr)
-	if !ok || colIdx == s.tbl.ipkIndex || !isSeekKeyCandidate(keyExpr) && !isOuterSeekKey(c, keyExpr) {
+	if !ok || colIdx == s.tbl.ipkIndex || !isSeekKeyCandidate(keyExpr) && !isOuterSeekExpr(c, keyExpr) {
 		return nil, false
 	}
 	plan, ok := planForColumn(c, cands, colIdx, colExpr, keyExpr)
@@ -1403,6 +1403,34 @@ func isOuterSeekKey(c *compiler, e Expr) bool {
 	}
 	_, _, _, found, _, hard := resolveInScopes(c.scopes, ce, c.pager)
 	return hard == nil && !found
+}
+
+// isOuterSeekExpr reports a seek key built from literals, bound parameters and
+// enclosing-query columns (isOuterSeekKey) by operators that cannot raise --
+// "t.s = CAST(u.w AS TEXT)", "t.s = 's' || u.w" -- which is as constant for one
+// run of this program as a bare one: C codes any term whose right side reads
+// no table of this loop as the index key (codeEqualityTerm, wherecode.c).
+// Arithmetic gives NULL on a zero divisor and REAL on overflow, so evaluating
+// it once ahead of the scan raises nothing the scan would not.
+func isOuterSeekExpr(c *compiler, e Expr) bool {
+	switch x := e.(type) {
+	case LiteralExpr, ParamExpr:
+		return true
+	case ColumnExpr:
+		return isOuterSeekKey(c, x)
+	case CastExpr:
+		return isOuterSeekExpr(c, x.X)
+	case CollateExpr:
+		return isOuterSeekExpr(c, x.X)
+	case UnaryExpr:
+		return x.Op != "NOT" && isOuterSeekExpr(c, x.X)
+	case BinaryExpr:
+		switch x.Op {
+		case "||", "+", "-", "*", "/", "%":
+			return x.row == nil && isOuterSeekExpr(c, x.L) && isOuterSeekExpr(c, x.R)
+		}
+	}
+	return false
 }
 
 // outerSeekCollationAgrees: a literal key contributes no collation, so the

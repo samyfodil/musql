@@ -40,8 +40,9 @@ func (s *segment) segEqualityCount(col int, v int64) (int, bool) {
 // position -- which is ascending by ROWID too, because a segment stores its
 // rows in rowid order (see segment_seek.go): those the column's index holds
 // probe in, and those of another storage class that might equal it. false
-// when col has no index probe can ask.
-func (s *segment) seekRows(col int, probe Value, dst []int32) ([]int32, bool) {
+// when col has no index probe can ask, unless strict: the comparison converts
+// neither side, so an index of another class than the probe's holds no match.
+func (s *segment) seekRows(col int, probe Value, strict bool, dst []int32) ([]int32, bool) {
 	s.eqMu.Lock()
 	x, exc, ok := s.seekIndexFor(col)
 	s.eqMu.Unlock()
@@ -59,7 +60,9 @@ func (s *segment) seekRows(col int, probe Value, dst []int32) ([]int32, bool) {
 			// double finds the REALs nearest it, which the seek tests again.
 			dst, _ = x.rowsForFloat(float64(probe.I), dst)
 		default:
-			return dst, false
+			if !strict {
+				return dst, false
+			}
 		}
 	case Float:
 		switch x.codec {
@@ -72,10 +75,12 @@ func (s *segment) seekRows(col int, probe Value, dst []int32) ([]int32, bool) {
 				dst = x.rowsFor(int64(f), dst)
 			}
 		default:
-			return dst, false
+			if !strict {
+				return dst, false
+			}
 		}
 	case Text, Blob:
-		if dst, ok = x.rowsForBytes(probe.S, dst); !ok {
+		if dst, ok = x.rowsForBytes(probe.S, dst); !ok && !strict {
 			return dst, false
 		}
 	default:

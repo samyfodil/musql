@@ -14,11 +14,6 @@ func TestMinMaxSubqueryAnchor(t *testing.T) {
 		`CREATE TABLE u(c)`, `INSERT INTO u VALUES(1),(2)`,
 		`CREATE TABLE m(k COLLATE NOCASE, v)`, `INSERT INTO m VALUES('A',1),('a',2),('B',3),('b',4)`,
 	}
-	declines := map[string]bool{
-		`SELECT a, (SELECT max(t.b) FROM u WHERE u.c=t.a) FROM t GROUP BY a`: true,
-		`SELECT a, b, (SELECT max(t.b) FROM u) FROM t GROUP BY a`:            true,
-		`SELECT a, (SELECT max(t.b) FROM u) FROM t GROUP BY a ORDER BY b`:    true,
-	}
 	for qi, q := range []string{
 		`SELECT a, (SELECT max(t.b) FROM u) FROM t GROUP BY a`,
 		`SELECT a, (SELECT max(t.b)+1 FROM u) FROM t GROUP BY a`,
@@ -52,12 +47,6 @@ func TestMinMaxSubqueryAnchor(t *testing.T) {
 				}
 				out[i] = renderQuery(db, q)
 				db.Close()
-			}
-			if declines[q] {
-				if out[1] != "ERR" {
-					t.Errorf("%s: expected a DECLINE (the anchor row is observable here), got %s", q, out[1])
-				}
-				return
 			}
 			if out[0] != out[1] {
 				t.Errorf("%s\n  cgo: %s\n  mus: %s", q, out[0], out[1])
