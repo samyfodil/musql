@@ -150,6 +150,28 @@ func recInline(prog *Program, at int, arm *Program) {
 		Instruction{Op: OpRecQueueCheck},
 		Instruction{Op: OpGoto, P2: back})
 	out[at] = Instruction{Op: OpGoto, P2: newAddr[0]}
+	// Each self column the step reads loads once, as the step enters, into a
+	// register of its own, and every read copies that register: the popped
+	// row holds still for the step, and native code, which has no
+	// RecSelfColumn, then runs a loop over the step's reads without leaving.
+	var cols []int
+	for i := len(prog.Insns); i < done; i++ {
+		if in := &out[i]; in.Op == OpRecSelfColumn {
+			k := slices.Index(cols, in.P2)
+			if k < 0 {
+				k = len(cols)
+				cols = append(cols, in.P2)
+			}
+			*in = Instruction{Op: OpSCopy, P1: prog.NReg + arm.NReg + k, P2: in.P3}
+		}
+	}
+	if len(cols) > 0 {
+		out[at].P2 = len(out)
+		for k, c := range cols {
+			out = append(out, Instruction{Op: OpRecSelfColumn, P2: c, P3: prog.NReg + arm.NReg + k, P4: spec})
+		}
+		out = append(out, Instruction{Op: OpGoto, P2: newAddr[0]})
+	}
 	// The constants load once, ahead of the program's first instruction, which
 	// moves to after them and goes on to where it fell through to.
 	if len(hoist) > 0 {
@@ -164,7 +186,7 @@ func recInline(prog *Program, at int, arm *Program) {
 		}
 	}
 	prog.Insns = out
-	prog.NReg += arm.NReg
+	prog.NReg += arm.NReg + len(cols)
 	prog.NCursors += arm.NCursors
 	prog.NSubCache += arm.NSubCache
 }

@@ -161,6 +161,49 @@ func TestRecInlineReadsTheSelfRowDirectly(t *testing.T) {
 	}
 }
 
+// TestRecInlineSelfColumnsLoadOnce: an inlined step whose correlated NOT
+// EXISTS reads the popped row in its loop loads each self column once per
+// row, so native code runs the loop without leaving at every read (#442).
+func TestRecInlineSelfColumnsLoadOnce(t *testing.T) {
+	if !vmJITEnabled {
+		t.Skip("JIT off")
+	}
+	oldWork := vmJITMinWork
+	vmJITMinWork = 3
+	vmJITCountCursorEnters = true
+	t.Cleanup(func() { vmJITMinWork, vmJITCountCursorEnters = oldWork, false })
+	path := filepath.Join(t.TempDir(), "s.musq")
+	buildDB(t, path, `CREATE TABLE t1(x)`)
+	const rows = 300
+	q := fmt.Sprintf(`WITH RECURSIVE d(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM d WHERE n < 9),
+		c(i, s) AS (SELECT 1, 'abcdefghi' UNION ALL SELECT i + 1, s FROM c WHERE i < %d
+		  AND NOT EXISTS (SELECT 1 FROM d WHERE d.n + i = 100000 OR substr(s, d.n, 1) = 'q'))
+		SELECT count(*), sum(i) FROM c`, rows)
+	run := func(inline bool) (string, int64) {
+		recInlineOffForTest = !inline
+		defer func() { recInlineOffForTest = false }()
+		n, err := OpenWrite(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.Discard()
+		before := vmJITCursorEnters.Load()
+		_, got, err := n.Query(q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(typedRows(got)), vmJITCursorEnters.Load() - before
+	}
+	want, _ := run(false)
+	got, enters := run(true)
+	if got != want {
+		t.Errorf("inlined %s, sub-program %s", got, want)
+	}
+	if enters > rows {
+		t.Errorf("native code was entered %d times over %d rows: it leaves at each self read", enters, rows)
+	}
+}
+
 // TestRecInlineWalksATable: a step that joins a table, by a scan, an index
 // seek or a rowid seek -- a graph or tree walk -- is inlined like any other,
 // with the same answers as its sub-program.
