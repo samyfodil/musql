@@ -63,9 +63,9 @@ import "fmt"
 // after that sort. windowPeerEnds is the same peer-boundary computation
 // computeWindowCall itself uses (same keys, same collations), so the runs
 // walked here are exactly the peer groups the functions will see.
-func (m *vdbe) windowPeerAmbiguous(plan *windowPlan, lvl windowCall, parts [][]int, batch *windowRows, vals [][]Value) (bool, error) {
-	for _, part := range parts {
-		ends, err := m.windowPeerEnds(plan, lvl, part, batch, vals)
+func (m *vdbe) windowPeerAmbiguous(plan *windowPlan, lvl windowCall, parts [][]int, peers *windowLevelPeers, batch *windowRows, vals [][]Value) (bool, error) {
+	for pi, part := range parts {
+		ends, err := m.levelPeerEnds(peers, pi, plan, lvl, part, batch, vals)
 		if err != nil {
 			return false, err
 		}
