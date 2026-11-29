@@ -160,22 +160,12 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 	if len(runs) == 0 {
 		return nil
 	}
-	lsegs, lrows := into.listSegs[:0], into.listRows[:0]
-	if overlap {
-		lsegs, lrows = mergeSegKeyRuns(runs, lsegs, lrows)
-	} else {
-		for _, r := range runs {
-			for _, i := range r.perm {
-				lsegs, lrows = append(lsegs, r.s), append(lrows, int(i))
-			}
-		}
+	more := newSegKeyMerge(runs, overlap, desc)
+	*into = segRowSource{list: true, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listMore: more, listKeys: into.listKeys,
+		listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
+	if len(runs) == 1 {
+		into.listOne = runs[0].s
 	}
-	if desc {
-		slices.Reverse(lsegs)
-		slices.Reverse(lrows)
-	}
-	*into = segRowSource{list: true, listSegs: lsegs, listRows: lrows, listOne: oneSegment(lsegs), listKeys: into.listKeys, listPerm: into.listPerm,
-		listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
 	return into
 }
 
@@ -342,47 +332,110 @@ func (r *segKeyRun) cmp(i int, o *segKeyRun, j int) int {
 	return 0
 }
 
-// mergeSegKeyRuns appends the rows of runs merged into key order. The runs'
-// rowids follow each other, so of rows equal on the key the earlier run's
-// come first, which is rowid order, the index's own among them.
-func mergeSegKeyRuns(runs []segKeyRun, lsegs []*segment, lrows []int) ([]*segment, []int) {
-	pos := make([]int, len(runs))
-	less := func(a, b int) bool {
-		c := runs[a].cmp(pos[a], &runs[b], pos[b])
-		return c < 0 || c == 0 && a < b
-	}
-	heap := make([]int, len(runs))
-	for i := range heap {
-		heap[i] = i
-	}
-	down := func(i int) {
-		for {
-			m, l, r := i, 2*i+1, 2*i+2
-			if l < len(heap) && less(heap[l], heap[m]) {
-				m = l
-			}
-			if r < len(heap) && less(heap[r], heap[m]) {
-				m = r
-			}
-			if m == i {
-				return
-			}
-			heap[i], heap[m] = heap[m], heap[i]
-			i = m
+// segKeyMerge lists a key-order list's rows as they are asked for
+// (segRowSource.pull), so a walk that stops early -- a LIMIT, min() or max()
+// -- merges only the rows it reads. The runs' rowids follow each other, so of
+// rows equal on the key the earlier run's come first, which is rowid order,
+// the index's own among them; a descending key walks it all backwards.
+type segKeyMerge struct {
+	runs []segKeyRun
+	// pos is each run's next row in its perm, counting down when desc.
+	pos []int
+	// heap is the runs with rows left, a heap on their next rows when the
+	// runs' keys overlap, else in walk order.
+	heap  []int
+	merge bool
+	desc  bool
+	chunk int
+}
+
+const (
+	segKeyMergeFirst = 64
+	segKeyMergeMax   = 1 << 16
+)
+
+// segKeyRowsListed counts the rows segKeyMerge listed, for tests.
+var segKeyRowsListed atomic.Int64
+
+func newSegKeyMerge(runs []segKeyRun, merge, desc bool) *segKeyMerge {
+	m := &segKeyMerge{runs: runs, pos: make([]int, len(runs)), heap: make([]int, len(runs)), merge: merge, desc: desc, chunk: segKeyMergeFirst}
+	for i := range runs {
+		m.heap[i] = i
+		if desc {
+			m.pos[i] = len(runs[i].perm) - 1
 		}
 	}
-	for i := len(heap)/2 - 1; i >= 0; i-- {
-		down(i)
+	if !merge && desc {
+		slices.Reverse(m.heap)
 	}
-	for len(heap) > 0 {
-		k := heap[0]
-		r := &runs[k]
-		lsegs, lrows = append(lsegs, r.s), append(lrows, int(r.perm[pos[k]]))
-		if pos[k]++; pos[k] == len(r.perm) {
-			heap[0] = heap[len(heap)-1]
-			heap = heap[:len(heap)-1]
+	if merge {
+		for i := len(m.heap)/2 - 1; i >= 0; i-- {
+			m.down(i)
 		}
-		down(0)
 	}
-	return lsegs, lrows
+	return m
+}
+
+func (m *segKeyMerge) less(a, b int) bool {
+	c := m.runs[a].cmp(m.pos[a], &m.runs[b], m.pos[b])
+	if m.desc {
+		return c > 0 || c == 0 && a > b
+	}
+	return c < 0 || c == 0 && a < b
+}
+
+func (m *segKeyMerge) down(i int) {
+	h := m.heap
+	for {
+		j, l, r := i, 2*i+1, 2*i+2
+		if l < len(h) && m.less(h[l], h[j]) {
+			j = l
+		}
+		if r < len(h) && m.less(h[r], h[j]) {
+			j = r
+		}
+		if j == i {
+			return
+		}
+		h[i], h[j] = h[j], h[i]
+		i = j
+	}
+}
+
+// fill appends the list's next rows to src's, more each time, and lets go of
+// m once none are left.
+func (m *segKeyMerge) fill(src *segRowSource) {
+	segs, rows := src.listSegs, src.listRows
+	want := len(rows) + m.chunk
+	m.chunk = min(2*m.chunk, segKeyMergeMax)
+	for len(rows) < want && len(m.heap) > 0 {
+		k := m.heap[0]
+		r := &m.runs[k]
+		segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
+		done := false
+		if m.desc {
+			m.pos[k]--
+			done = m.pos[k] < 0
+		} else {
+			m.pos[k]++
+			done = m.pos[k] == len(r.perm)
+		}
+		switch {
+		case !m.merge:
+			if done {
+				m.heap = m.heap[1:]
+			}
+		case done:
+			m.heap[0] = m.heap[len(m.heap)-1]
+			m.heap = m.heap[:len(m.heap)-1]
+			m.down(0)
+		default:
+			m.down(0)
+		}
+	}
+	segKeyRowsListed.Add(int64(len(rows) - len(src.listRows)))
+	src.listSegs, src.listRows = segs, rows
+	if len(m.heap) == 0 {
+		src.listMore = nil
+	}
 }

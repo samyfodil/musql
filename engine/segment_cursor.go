@@ -146,6 +146,9 @@ type segRowSource struct {
 	// listOne is the one segment every row of the list is in, or nil: then
 	// native code walks the list in place (vmJIT.segMode).
 	listOne *segment
+	// listMore lists the rest of the rows, as pull reaches the end of those
+	// listed (segKeyOrderList); nil once there are none.
+	listMore *segKeyMerge
 	// listKeys and listPerm are sortListBy's, and listHits segListSeekIndex's,
 	// kept across seeks as the list is.
 	listKeys []int64
@@ -396,6 +399,9 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 // A key column pinned is one the seek holds to a single number: every row the
 // re-checked WHERE keeps ties on it, so it is not read.
 func (src *segRowSource) sortListBy(key *autoIndexKey, pinned func(c int) bool, enc TextEncoding) bool {
+	for src.listMore != nil {
+		src.listMore.fill(src)
+	}
 	n := len(src.listRows)
 	if key == nil || n < 2 {
 		return true
@@ -708,7 +714,10 @@ func (src *segRowSource) pull() (s *segment, row int, rowid uint64, ok bool) {
 	}
 	if src.list {
 		if src.listPos >= len(src.listRows) {
-			return nil, 0, 0, false
+			if src.listMore == nil {
+				return nil, 0, 0, false
+			}
+			src.listMore.fill(src)
 		}
 		k := src.listPos
 		src.listPos++

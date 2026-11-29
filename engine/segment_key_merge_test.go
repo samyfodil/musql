@@ -1,0 +1,78 @@
+package engine
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// TestKeyOrderListLazy: an outermost scan walked in an index's order over
+// several segments lists the rows as it reaches them, so a LIMIT merges only
+// the first few; a walk to the end answers every row in the index's order
+// either way, whether the segments' keys interleave or each follows the one
+// before.
+func TestKeyOrderListLazy(t *testing.T) {
+	const n = 150000
+	for _, c := range []struct {
+		name string
+		key  func(v int64) int64
+		expr string
+	}{
+		{"interleaved", func(v int64) int64 { return v * 7919 % 1009 }, `(value * 7919) % 1009`},
+		{"one after another", func(v int64) int64 { return (v-1)/segmentRows*1000000 + v*7919%segmentRows },
+			fmt.Sprintf(`((value - 1) / %d) * 1000000 + (value * 7919) %% %d`, segmentRows, segmentRows)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newSegPair(t,
+				`CREATE TABLE u(a, b)`,
+				fmt.Sprintf(`INSERT INTO u SELECT %s, value * 3 FROM generate_series(1, %d)`, c.expr, n),
+				`CREATE INDEX ua ON u(a)`)
+			type row struct{ rowid, a int64 }
+			asc := make([]row, n)
+			for i := range asc {
+				v := int64(i + 1)
+				asc[i] = row{v, c.key(v)}
+			}
+			slices.SortFunc(asc, func(x, y row) int { return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(x.rowid, y.rowid)) })
+			desc := slices.Clone(asc)
+			slices.Reverse(desc)
+			render := func(rs []row) string {
+				var sb strings.Builder
+				for i, r := range rs {
+					if i > 0 {
+						sb.WriteByte('|')
+					}
+					fmt.Fprintf(&sb, "%d %d", r.rowid, r.a)
+				}
+				return sb.String()
+			}
+			for _, jitOn := range []bool{true, false} {
+				old := vmJITEnabled
+				vmJITEnabled = jitOn
+				for _, q := range []struct {
+					q, want string
+					few     bool
+				}{
+					{`SELECT rowid, a FROM u ORDER BY a LIMIT 3`, render(asc[:3]), true},
+					{`SELECT rowid, a FROM u ORDER BY a DESC LIMIT 3`, render(desc[:3]), true},
+					{`SELECT rowid, a FROM u ORDER BY a LIMIT 2 OFFSET 100000`, render(asc[100000:100002]), false},
+					{`SELECT rowid, a FROM u ORDER BY a DESC LIMIT 2 OFFSET 149990`, render(desc[149990:149992]), false},
+					{`SELECT rowid, a FROM u ORDER BY a`, render(asc), false},
+					{`SELECT rowid, a FROM u ORDER BY a DESC`, render(desc), false},
+				} {
+					before := segKeyRowsListed.Load()
+					if got := renderPlain(p.mustFast(q.q)); got != q.want {
+						t.Errorf("jit=%v %s:\n%.300s\nwant %.300s", jitOn, q.q, got, q.want)
+					}
+					listed := segKeyRowsListed.Load() - before
+					if q.few && (listed == 0 || listed > 1000) {
+						t.Errorf("jit=%v %s: listed %d rows", jitOn, q.q, listed)
+					}
+				}
+				vmJITEnabled = old
+			}
+		})
+	}
+}

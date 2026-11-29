@@ -2060,6 +2060,7 @@ func (jx *vmJIT) seekCopy(c int, cur *vdbeCursor, sn *jitSnap, at int) bool {
 	switch {
 	case src.list:
 		n = len(src.listRows) - at
+		sn.more = src.listMore != nil
 	case scan:
 		if sn.owner != cur || sn.gen != cur.seekGen {
 			sn.win = jitScanRows
@@ -2244,6 +2245,9 @@ func (jx *vmJIT) segMode(c int, cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) b
 		v := s.vmSegFor(cur.segSrcCols, jx.segNeed[c])
 		k := src.listPos - 1
 		jc.N, jc.Pos, jc.Last, jc.Ok, jc.Dirty, jc.Rewind, jc.Adv, jc.Mask = int64(len(src.listRows)), int64(k), -1, 1, 0, 0, 1, v.mask
+		if src.listMore != nil {
+			jc.Adv = 2 // the rows past those listed are listed by the VDBE's OP_Next
+		}
 		jc.Reopen, jc.State = 0, 0
 		if seg := unsafe.Pointer(&v.seg); jc.Seg != seg {
 			jc.Seg = seg
@@ -2462,10 +2466,15 @@ func (t *vmTab) seekSync(cur *vdbeCursor, jc *jit.VCursor) {
 // cur's seek made.
 func (sn *jitSnap) listSegs(cur *vdbeCursor, src *segRowSource, need uint64) (unsafe.Pointer, uint64) {
 	if sn.segsCur != cur || sn.segsGen != cur.seekGen || len(sn.segPtrs) != len(src.listSegs) {
-		sn.segPtrs, sn.segsMask = sn.segPtrs[:0], ^uint64(0)
+		from := len(sn.segPtrs)
+		if sn.segsCur != cur || sn.segsGen != cur.seekGen || from > len(src.listSegs) {
+			// A list grows only at its end (listMore): a longer one keeps
+			// the rows' VSegs already made.
+			from, sn.segPtrs, sn.segsMask = 0, sn.segPtrs[:0], ^uint64(0)
+		}
 		var last *segment
 		var v *vmSeg
-		for _, sg := range src.listSegs {
+		for _, sg := range src.listSegs[from:] {
 			if sg != last {
 				last, v = sg, sg.vmSegFor(cur.segSrcCols, need)
 				sn.segsMask &= v.mask
