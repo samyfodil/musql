@@ -87,6 +87,11 @@ type aggPlan struct {
 	// anchorCheck arms the run-time anchor certificate (anchor_certificate.go)
 	// where the compiler could not prove the row order; nil otherwise.
 	anchorCheck *anchorCheck
+
+	// slot is where the accumulators of a body inlined into its enclosing
+	// program live (vdbe.aggSlots), so they stay apart from that program's
+	// own; 0 is the machine's own set.
+	slot int
 }
 
 // aggRowSplit splits a [cols.., rowids.., ...] record (OpAggStep's P3==1
@@ -330,9 +335,11 @@ type aggAccumulators struct {
 	// lean is the segment-0 accumulators in aggStep's order when every one is
 	// a count, sum, total or avg of a register with no FILTER, ORDER BY or
 	// DISTINCT, and leanState says whether it was worked out (1) or cannot
-	// be (-1). See aggStepLean.
+	// be (-1). See aggStepLean. leanOf is the plan they were worked out for:
+	// reuseAggAccs resets the same items from the same plan, so they stand.
 	lean      []*aggItem
 	leanState int8
+	leanOf    *aggPlan
 }
 
 // magnetWalk runs the query's min()/max() census over one row and reports
@@ -529,8 +536,13 @@ func reuseAggAccs(a *aggAccumulators, plan *aggPlan) *aggAccumulators {
 			return newAggAccs(plan)
 		}
 	}
+	lean, leanState := a.lean[:0], int8(0)
+	if a.leanOf == plan {
+		lean, leanState = a.lean, a.leanState
+	}
 	*a = aggAccumulators{out: a.out, having: a.having, order: a.order, magnets: a.magnets,
-		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep}
+		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep,
+		lean: lean, leanState: leanState, leanOf: plan}
 	if plan.magnet != nil {
 		a.magnetS = plan.magnet.allocS
 	}
@@ -618,36 +630,7 @@ var aggStepLeanOff bool
 // avg of a register (aggAccumulators.lean). It reports false, having done
 // nothing, for any other row.
 func (a *aggAccumulators) aggStepLean(regs []Value) bool {
-	if aggStepLeanOff || !a.seenRow || len(a.magnets) != 0 || a.check != nil {
-		return false
-	}
-	if a.leanState == 0 {
-		a.leanState = -1
-		var lean []*aggItem
-		sets := append(append(slices.Clone(a.out), a.having), a.order...)
-		for _, accs := range sets {
-			for _, it := range accs {
-				if it.stepSeg != 0 {
-					continue
-				}
-				if it.filter != nil || it.orderBy != nil || it.distinct {
-					return false
-				}
-				switch it.kind {
-				case aggCountStar:
-				case aggCount, aggSum, aggTotal, aggAvg:
-					if r := it.rowRegs[aggExprArg]; r <= 0 || r > len(regs) {
-						return false
-					}
-				default:
-					return false
-				}
-				lean = append(lean, it)
-			}
-		}
-		a.lean, a.leanState = lean, 1
-	}
-	if a.leanState < 0 {
+	if !a.leanReady(len(regs)) {
 		return false
 	}
 	for _, it := range a.lean {
@@ -655,20 +638,100 @@ func (a *aggAccumulators) aggStepLean(regs []Value) bool {
 			it.cnt++
 			continue
 		}
-		v := regs[it.rowRegs[aggExprArg]-1]
-		if v.Typ == Null {
+		it.leanStep(regs[it.rowRegs[aggExprArg]-1])
+	}
+	return true
+}
+
+// leanReady reports whether aggStepLean steps a's accumulators over a file
+// of nregs registers, working out which they are the first time.
+func (a *aggAccumulators) leanReady(nregs int) bool {
+	if aggStepLeanOff || !a.seenRow || len(a.magnets) != 0 || a.check != nil {
+		return false
+	}
+	if a.leanState == 0 {
+		a.leanState = -1
+		lean, ok := a.lean[:0], true
+		for _, accs := range a.out {
+			if lean, ok = leanItems(lean, accs, nregs); !ok {
+				return false
+			}
+		}
+		if lean, ok = leanItems(lean, a.having, nregs); !ok {
+			return false
+		}
+		for _, accs := range a.order {
+			if lean, ok = leanItems(lean, accs, nregs); !ok {
+				return false
+			}
+		}
+		a.lean, a.leanState = lean, 1
+	}
+	return a.leanState > 0
+}
+
+// leanStep is a lean accumulator's step over its argument's value.
+func (it *aggItem) leanStep(v Value) {
+	if v.Typ == Null {
+		return
+	}
+	it.cnt++
+	if it.kind != aggCount {
+		asInt, i, f := aggNumericContribution(v)
+		if it.orderStrict {
+			it.sumWatch(asInt, i, f)
+		}
+		it.sumStep(asInt, i, f)
+	}
+}
+
+// aggStepLeanRows is aggStepLean over each of rows in turn, rows of the
+// registers from lo that native code gathered (stepGathered), once
+// leanReady. Each accumulator takes every row before the next takes any: a
+// lean one reads only its own register and its own state, so that is the
+// order aggStepLean steps each one in. It reports false, having done
+// nothing, when some accumulator's register is not in the rows.
+func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int) bool {
+	for _, it := range a.lean {
+		if at := it.rowRegs[aggExprArg] - 1 - lo; it.kind != aggCountStar && (at < 0 || at >= width) {
+			return false
+		}
+	}
+	for _, it := range a.lean {
+		if it.kind == aggCountStar {
+			it.cnt += int64(len(rows))
 			continue
 		}
-		it.cnt++
-		if it.kind != aggCount {
-			asInt, i, f := aggNumericContribution(v)
-			if it.orderStrict {
-				it.sumWatch(asInt, i, f)
-			}
-			it.sumStep(asInt, i, f)
+		at := it.rowRegs[aggExprArg] - 1 - lo
+		for _, r := range rows {
+			it.leanStep(r[at])
 		}
 	}
 	return true
+}
+
+// leanItems appends accs' segment-0 accumulators to lean, reporting false
+// when one is not a plain count, sum, total or avg of one of nregs registers.
+func leanItems(lean, accs []*aggItem, nregs int) ([]*aggItem, bool) {
+	for _, it := range accs {
+		if it.stepSeg != 0 {
+			continue
+		}
+		if it.filter != nil || it.orderBy != nil || it.distinct {
+			return lean, false
+		}
+		switch it.kind {
+		case aggCountStar:
+		case aggCount, aggSum, aggTotal, aggAvg:
+			if r := it.rowRegs[aggExprArg]; r <= 0 || r > nregs {
+				return lean, false
+			}
+		default:
+			return lean, false
+		}
+		lean = append(lean, it)
+	}
+	return lean, true
 }
 
 // stepAccs steps every accumulator in one item's set that belongs to step
@@ -892,4 +955,118 @@ func aggPlanReadsOnlyLoweredColsExceptOrder(plan *aggPlan) bool {
 		}
 	}
 	return true
+}
+
+// execAggStep is OpAggStep's body over the machine's live set.
+func (m *vdbe) execAggStep(op *Instruction, plan *aggPlan) error {
+	if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs) {
+		return nil
+	}
+	var row, rowids []Value
+	if op.P3 == 0 && plan.rowFree {
+		row, rowids = m.aggStepNullRow(plan)
+	} else if op.P3 == 0 { // source: plan.cursors (one or more joined table cursors)
+		var err error
+		if row, rowids, err = m.gatherCursorRow(plan); err != nil {
+			return err
+		}
+	} else { // source: record register [cols.., rowids..] -- see aggRowSplit
+		row, rowids = aggRowSplit(plan, m.recRegs[op.P1])
+	}
+	return m.aggStep(m.aggRowCtx(plan, row, rowids), op.P2)
+}
+
+// aggSlotSwap exchanges the machine's live set with slot's, an inlined
+// body's (aggPlan.slot): called around each of the body's aggregate opcodes,
+// it leaves the program's own set live between them. Slot 0 is the
+// machine's own, which it leaves where it is.
+func (m *vdbe) aggSlotSwap(slot int) {
+	if slot == 0 {
+		return
+	}
+	if len(m.aggSlots) < slot {
+		m.aggSlots = append(m.aggSlots, make([]*aggAccumulators, slot-len(m.aggSlots))...)
+	}
+	m.aggAccs, m.aggSlots[slot-1] = m.aggSlots[slot-1], m.aggAccs
+}
+
+// registersKnown reports whether every per-row value plan's accumulators
+// read comes from a register the compiled body stamped (rowRegs, obRegs),
+// so moving the registers moves all of them.
+func (plan *aggPlan) registersKnown() bool {
+	for _, it := range aggPlanTemplates(plan) {
+		for which := range it.rowRegs {
+			if it.rowExpr(which) != nil && it.rowRegs[which] <= 0 {
+				return false
+			}
+		}
+		if len(it.obRegs) != len(it.orderBy) {
+			return false
+		}
+		for _, r := range it.obRegs {
+			if r <= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// moved is plan for a body whose registers moved regOff up, stepping in
+// slot: its templates copied with their registers moved, a template two
+// item sets share still shared.
+func (plan *aggPlan) moved(regOff, slot int) *aggPlan {
+	cp := *plan
+	cp.slot = slot
+	seen := map[*aggItem]*aggItem{}
+	items := func(ts []*aggItem) []*aggItem {
+		if ts == nil {
+			return nil
+		}
+		out := make([]*aggItem, len(ts))
+		for i, t := range ts {
+			if t == nil {
+				continue
+			}
+			n, ok := seen[t]
+			if !ok {
+				n = &aggItem{aggItemPlan: t.aggItemPlan}
+				for w, r := range n.rowRegs {
+					if r > 0 {
+						n.rowRegs[w] = r + regOff
+					}
+				}
+				n.obRegs = make([]int, len(t.obRegs))
+				for k, r := range t.obRegs {
+					n.obRegs[k] = r + regOff
+				}
+				seen[t] = n
+			}
+			out[i] = n
+		}
+		return out
+	}
+	item := func(p *itemPlan) *itemPlan {
+		if p == nil {
+			return nil
+		}
+		c := *p
+		c.aggTemplates = items(p.aggTemplates)
+		return &c
+	}
+	if plan.magnet != nil {
+		mg := *plan.magnet
+		mg.sites = items(mg.sites)
+		cp.magnet = &mg
+	}
+	cp.outPlans = make([]*itemPlan, len(plan.outPlans))
+	for i, p := range plan.outPlans {
+		cp.outPlans[i] = item(p)
+	}
+	cp.havingPlan = item(plan.havingPlan)
+	cp.orderPlans = slices.Clone(plan.orderPlans)
+	for i := range cp.orderPlans {
+		cp.orderPlans[i].item = item(plan.orderPlans[i].item)
+	}
+	return &cp
 }

@@ -1305,6 +1305,7 @@ type Program struct {
 	NCursors   int      // table cursors to allocate (cursors[0..NCursors-1]); 0 for a cursor-free (FROM-less) program.
 	NRecRegs   int      // record registers to allocate (rr[0..NRecRegs-1]); 0 for a program with no ORDER BY (see the sorter opcodes above).
 	NSorters   int      // sorter cursors to allocate (sorters[0..NSorters-1]); 0 for a program with no ORDER BY.
+	NAggSlots  int      // accumulator slots the aggregate bodies inlined into this program step in (aggPlan.slot)
 	NSubCache  int      // run-once subquery cache slots to allocate (subCache[0..NSubCache-1]); 0 for a program with no compiled subquery. See the subquery opcodes (vdbe_op.go).
 	NDistinct  int      // distinct-set trackers to allocate (distinctSets[0..NDistinct-1]); 0 for a program with no SELECT DISTINCT. See the DISTINCT opcodes (vdbe_op.go).
 	NResultCol int      // columns per emitted result row.

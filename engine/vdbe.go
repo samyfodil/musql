@@ -140,6 +140,7 @@ type vdbe struct {
 	// to the pool, so a program run again on it skips the walk; holding the
 	// instructions keeps their address from being reused by another program.
 	colMasks     []columnMask
+	colLists     []uint8 // listScan and listIdx, per cursor, beside colMasks
 	colMasksOf   *Instruction
 	colMasksN    int
 	colMasksCurs int
@@ -148,6 +149,10 @@ type vdbe struct {
 	// kept through its return to the pool for the next OpAggReset to rebuild
 	// (reuseAggAccs) instead of allocating.
 	aggSpare *aggAccumulators
+	// aggSlots is the accumulator set of each aggregate body inlined into
+	// the program (aggPlan.slot), swapped in by aggSlotSwap around each of
+	// its opcodes.
+	aggSlots []*aggAccumulators
 
 	// aggRowBuf/aggRowidBuf are gatherCursorRow's reusable per-row buffers --
 	// see its doc comment for why reuse is safe here.
@@ -213,6 +218,9 @@ type vdbe struct {
 	// are stored as their own copy.
 	gatherChunk []Value
 	keptChunk   []Value
+	// chunkUsed is how far into gatherChunk native code has written, all the
+	// pool clears.
+	chunkUsed int
 	// aggRows is the hashed GROUP BY steps native code gathered
 	// (gatherAggStep), and aggSaved the registers stepGathered borrows.
 	aggRows  [][]Value
@@ -1492,6 +1500,17 @@ func (prog *Program) outerCtxVerdict() *outerCtxVerdict {
 			OpInteger, OpVariable, OpNull, OpString8, OpReal, OpSCopy, OpCopy,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIf, OpIfNot, OpIsNull, OpNotNull,
 			OpSeekRowidHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek, OpResultRow:
+		case OpAggReset, OpAggStep, OpAggResult:
+			var plan *aggPlan
+			switch p4 := prog.Insns[i].P4.(type) {
+			case *aggPlan:
+				plan = p4
+			case *aggResultInfo:
+				plan = p4.plan
+			}
+			if !plan.outerFree() {
+				v.unread, others = false, true
+			}
 		case OpOpenDerived:
 			v.unread = false
 			if ds, ok := prog.Insns[i].P4.(*derivedSource); ok && ds.vtabStream && len(ds.vtabCorr) > 0 && isSeriesSource(ds) {
@@ -1508,6 +1527,116 @@ func (prog *Program) outerCtxVerdict() *outerCtxVerdict {
 	}
 	atomic.StorePointer(&prog.outerCtx, unsafe.Pointer(v))
 	return v
+}
+
+// outerFree reports whether the aggregate opcodes over plan read nothing of
+// the machine's enclosing evalCtx. The context reaches them three ways: the
+// row context a step hands each accumulator (aggRowCtx), the anchor walks,
+// and the item programs aggResult runs (aggItemVM). So every accumulator must
+// step from registers alone, a min()/max() must find its argument's collation
+// in its own scopes, nothing may keep an anchor, and every item program must
+// itself leave the context unread.
+func (plan *aggPlan) outerFree() bool {
+	if plan == nil || plan.anchorCheck != nil {
+		return false
+	}
+	reads := func(acc *aggItem) bool {
+		if acc.distinct || acc.orderBy != nil {
+			return true
+		}
+		switch acc.kind {
+		case aggCountStar, aggCount, aggSum, aggTotal, aggAvg:
+			return false
+		case aggMin, aggMax:
+			return !collationLocal(plan.scopes, acc.expr)
+		}
+		return true
+	}
+	if plan.magnet != nil && slices.ContainsFunc(plan.magnet.sites, reads) {
+		return false
+	}
+	items := append([]*itemPlan{plan.havingPlan}, plan.outPlans...)
+	for _, o := range plan.orderPlans {
+		items = append(items, o.item)
+	}
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.prog == nil || it.prog.prog == nil || !it.prog.prog.outerCtxVerdict().unread || slices.ContainsFunc(it.aggTemplates, reads) {
+			return false
+		}
+	}
+	return true
+}
+
+// itemsReadNoFrame reports whether no result, HAVING or ORDER BY item of
+// plan reads a frame above its own: neither the enclosing row (an item's
+// OpOuterColumn reads the frame its aggregate's program runs beneath) nor
+// anything through a subquery of its own.
+func (plan *aggPlan) itemsReadNoFrame() bool {
+	items := append([]*itemPlan{plan.havingPlan}, plan.outPlans...)
+	for _, o := range plan.orderPlans {
+		items = append(items, o.item)
+	}
+	for _, it := range items {
+		if it == nil || it.prog == nil || it.prog.prog == nil {
+			continue
+		}
+		for _, in := range it.prog.prog.Insns {
+			switch in.Op {
+			case OpOuterColumn, OpOuterRowid, OpOuterAggReg:
+				return false
+			}
+			if len(explainSubPrograms(in)) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// collationLocal reports whether topExprCollation's answer for e cannot come
+// from an enclosing scope: a column it reads is found in scopes, which
+// resolveColumnEx searches before any outer level.
+func collationLocal(scopes []tableScope, e Expr) bool {
+	switch x := e.(type) {
+	case CastExpr:
+		return collationLocal(scopes, x.X)
+	case UnaryExpr:
+		return x.Op != "+" || collationLocal(scopes, x.X)
+	case ColumnExpr:
+		if x.UsingPinned {
+			return true
+		}
+		lname := r33sFoldIdent(x.Name)
+		for i := range scopes {
+			ts := &scopes[i]
+			if spanHidesName(ts) {
+				continue
+			}
+			if x.Qualifier != "" {
+				if !equalFoldName(ts.name, x.Qualifier) {
+					continue
+				}
+			} else {
+				if ts.unqualifiedHidden {
+					continue
+				}
+				if _, hidden := ts.coalesced[lname]; hidden {
+					continue
+				}
+				if _, skip := ts.usingSkip[lname]; skip {
+					continue
+				}
+			}
+			if _, ok := ts.colIndex[lname]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // outerCtxVerdict is outerCtxUnread's cached answer and the instructions it is
@@ -1676,14 +1805,34 @@ func (m *vdbe) cursorMask(insns []Instruction, c int) columnMask {
 	if len(insns) == 0 {
 		return allColumns
 	}
-	if m.colMasksOf != &insns[0] || m.colMasksN != len(insns) || m.colMasksCurs != len(m.cursors) {
-		m.colMasks = cursorColumnMasks(insns, len(m.cursors))
-		m.colMasksOf, m.colMasksN, m.colMasksCurs = &insns[0], len(insns), len(m.cursors)
-	}
+	m.cursorFacts(insns)
 	if c < 0 || c >= len(m.colMasks) {
 		return allColumns
 	}
 	return m.colMasks[c]
+}
+
+// cursorFacts derives colMasks and colLists from insns, unless they are
+// insns' already.
+func (m *vdbe) cursorFacts(insns []Instruction) {
+	if m.colMasksOf == &insns[0] && m.colMasksN == len(insns) && m.colMasksCurs == len(m.cursors) {
+		return
+	}
+	m.colMasks = cursorColumnMasks(insns, len(m.cursors))
+	m.colLists = cursorListFacts(insns, len(m.cursors), m.colLists)
+	m.colMasksOf, m.colMasksN, m.colMasksCurs = &insns[0], len(insns), len(m.cursors)
+}
+
+// cursorLists is cursor c's listScan and listIdx bits over insns.
+func (m *vdbe) cursorLists(insns []Instruction, c int) uint8 {
+	if len(insns) == 0 {
+		return 0
+	}
+	m.cursorFacts(insns)
+	if c < 0 || c >= len(m.colLists) {
+		return 0
+	}
+	return m.colLists[c]
 }
 
 // run executes the instruction stream on m, returning the rows its OpResultRow
@@ -1795,16 +1944,16 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if jitScore {
 				jitScoreEnter()
 			}
-			if jx.aggGathers(pc) {
+			if g := jx.gatherFor(pc); g != nil {
 				// Room for a batch of steps, gathered into a list of their own
-				// and stepped before the VDBE runs anything (gatherAggStep).
+				// and stepped before the VDBE runs anything (gatherAggSteps).
 				const batch = 256
 				m.aggRows = slices.Grow(m.aggRows[:0], batch)
-				if n := batch * (jx.aggHi - jx.aggLo); len(m.gatherChunk) < n {
+				if n := batch * (g.hi - g.lo); len(m.gatherChunk) < n {
 					m.gatherChunk = make([]Value, n)
 				}
-				if jx.aggKey >= 0 {
-					m.recRegs[jx.aggKey] = m.regs[jx.aggKeyLo : jx.aggKeyLo+jx.aggKeyN : jx.aggKeyLo+jx.aggKeyN]
+				if g.key >= 0 {
+					m.recRegs[g.key] = m.regs[g.keyLo : g.keyLo+g.keyN : g.keyLo+g.keyN]
 				}
 				next, n := jx.enter(m, pc, &m.aggRows)
 				pc = next
@@ -1816,7 +1965,8 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				if n >= 0 {
 					gathered = append(gathered, m.gatherChunk[:n:n])
 				}
-				err := m.stepGathered(jx, &insns[jx.aggAt], gathered)
+				err := m.stepGathered(g, &insns[g.at], gathered)
+				m.chunkUsed = min(len(m.gatherChunk), max(m.chunkUsed, n, len(gathered)*(g.hi-g.lo)))
 				clear(gathered)
 				m.aggRows = gathered[:0]
 				if err != nil {
@@ -1836,6 +1986,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				if n := batch * (insns[jx.updAt-1].P2 + 1); len(m.gatherChunk) < n {
 					m.gatherChunk = make([]Value, n)
 				}
+				m.chunkUsed = len(m.gatherChunk)
 			}
 			next, n := jx.enter(m, pc, &rows)
 			pc = next
@@ -3163,8 +3314,17 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 		case OpAggReset:
 			// The set the machine's last execution left, rebuilt, for the first
 			// group; every later group gets its own, since a finished group's
-			// set may still be referenced (a hash bucket keeps its own).
-			m.aggAccs = reuseAggAccs(m.aggSpare, op.P4.(*aggPlan))
+			// set may still be referenced (a hash bucket keeps its own). An
+			// inlined body's set is its last run's, which nothing references
+			// once its one row was read.
+			plan := op.P4.(*aggPlan)
+			if plan.slot != 0 {
+				m.aggSlotSwap(plan.slot)
+				m.aggAccs = reuseAggAccs(m.aggAccs, plan)
+				m.aggSlotSwap(plan.slot)
+				break
+			}
+			m.aggAccs = reuseAggAccs(m.aggSpare, plan)
 			m.aggSpare = nil
 
 		case OpSegFilterCount:
@@ -3512,22 +3672,16 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 
 		case OpAggStep:
 			plan := op.P4.(*aggPlan)
-			if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs) {
+			if plan.slot != 0 {
+				m.aggSlotSwap(plan.slot)
+				serr := m.execAggStep(op, plan)
+				m.aggSlotSwap(plan.slot)
+				if serr != nil {
+					return nil, serr
+				}
 				break
 			}
-			var row, rowids []Value
-			if op.P3 == 0 && plan.rowFree {
-				row, rowids = m.aggStepNullRow(plan)
-			} else if op.P3 == 0 { // source: plan.cursors (one or more joined table cursors)
-				var gerr error
-				row, rowids, gerr = m.gatherCursorRow(plan)
-				if gerr != nil {
-					return nil, gerr
-				}
-			} else { // source: record register [cols.., rowids..] -- see aggRowSplit
-				row, rowids = aggRowSplit(plan, m.recRegs[op.P1])
-			}
-			if serr := m.aggStep(m.aggRowCtx(plan, row, rowids), op.P2); serr != nil {
+			if serr := m.execAggStep(op, plan); serr != nil {
 				return nil, serr
 			}
 
@@ -3595,7 +3749,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if op.P3 >= 0 {
 				groupKey = m.recRegs[op.P3]
 			}
+			m.aggSlotSwap(info.plan.slot)
 			v, rerr := m.aggResult(info, groupKey)
+			m.aggSlotSwap(info.plan.slot)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -4314,8 +4470,9 @@ func (m *vdbe) execOpenRead(op *Instruction, insns []Instruction) error {
 	cur := m.openCursorInto(op.P1, rp, op.P4.(*resolvedTable))
 	cur.streamable = op.P5&1 != 0
 	cur.streamIfOrdered = op.P5&4 != 0
-	cur.scanList = op.P5&5 == 0 && scanListCursor(insns, op.P1)
-	cur.idxList = idxListCursor(insns, op.P1)
+	lists := m.cursorLists(insns, op.P1)
+	cur.scanList = op.P5&5 == 0 && lists&listScan != 0
+	cur.idxList = lists&listIdx != 0
 	// A cursor native code seeks never rewinds here, but may step here. A
 	// table's rows count (billedCursors).
 	cur.billLeft = math.MaxInt64
@@ -4476,37 +4633,39 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 	return m.orderCursor(cur, op.P4.(*autoIndexKey), false)
 }
 
-// scanListCursor reports whether nothing in insns seeks cursor c, orders its
-// rows, or marks them by position, so that its rows may be a segment list.
-func scanListCursor(insns []Instruction, c int) bool {
-	for i := range insns {
-		if insns[i].P1 != c {
-			continue
-		}
-		switch insns[i].Op {
-		case OpSeekRowidHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek,
-			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
-			return false
-		}
-	}
-	return true
-}
+const (
+	// listScan: nothing in the program seeks the cursor, orders its rows, or
+	// marks them by position, so that its rows may be a segment list.
+	listScan uint8 = 1 << iota
+	// listIdx: nothing but its index seek seeks the cursor, orders its
+	// rows, or marks them by position, so that the rows of a seek that runs
+	// once may be a segment list, as a correlated seek's are.
+	listIdx
+)
 
-// idxListCursor reports whether nothing in insns but its index seek seeks
-// cursor c, orders its rows, or marks them by position, so that the rows of
-// a seek that runs once may be a segment list, as a correlated seek's are.
-func idxListCursor(insns []Instruction, c int) bool {
+// cursorListFacts is each of n cursors' listScan and listIdx bits over
+// insns, into buf.
+func cursorListFacts(insns []Instruction, n int, buf []uint8) []uint8 {
+	facts := slices.Grow(buf[:0], n)[:n]
+	for i := range facts {
+		facts[i] = listScan | listIdx
+	}
 	for i := range insns {
-		if insns[i].P1 != c {
+		c := insns[i].P1
+		if c < 0 || c >= n {
 			continue
 		}
 		switch insns[i].Op {
-		case OpSeekRowidHint, OpSeekRowidRangeHint, OpRowidReadBound, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek, OpNotExists,
+		case OpSeekRowidHint, OpSeekRowidRangeHint, OpSeekRowidSetHint, OpAutoIndexOrder, OpSortedSeek,
 			OpMultiOrTag, OpMultiOrSort, OpRightJoinMark, OpRightJoinSweepRewind, OpRightJoinSweepNext, OpRightJoinSweepOrder:
-			return false
+			facts[c] = 0
+		case OpSeekIndexHint:
+			facts[c] &^= listScan
+		case OpRowidReadBound, OpNotExists:
+			facts[c] &^= listIdx
 		}
 	}
-	return true
+	return facts
 }
 
 // applyPendingOrder puts cur's rows in the order an OpAutoIndexOrder left

@@ -25,7 +25,7 @@ func subqueryInlinePeephole(prog *Program) {
 			continue
 		}
 		sub, ok := op.P4.(*Program)
-		if !ok || sub.OrderUnproven || !bodyInlinable(sub) || op.P5&p5SubKeep != 0 && !seeksEveryCursor(sub) {
+		if !ok || sub.OrderUnproven || !bodyInlinableAggs(sub, true) || op.P5&p5SubKeep != 0 && !seeksEveryCursor(sub) {
 			continue
 		}
 		subqueryInline(prog, i, sub)
@@ -64,7 +64,8 @@ func subqueryInline(prog *Program, at int, sub *Program) {
 
 	base := len(prog.Insns)
 	body := base + width // sub address a lands at body+a
-	x := inlineReloc{regOff: prog.NReg, curOff: prog.NCursors, slotOff: prog.NSubCache, jump: func(a int) int { return body + a }}
+	x := inlineReloc{regOff: prog.NReg, curOff: prog.NCursors, slotOff: prog.NSubCache, jump: func(a int) int { return body + a },
+		aggs: &aggReloc{prog: prog, plans: map[*aggPlan]*aggPlan{}}}
 
 	// Past the body: one copy per result row, then the exit that closes the
 	// cursors, then the one the Halt takes.
@@ -114,7 +115,7 @@ func subqueryInline(prog *Program, at int, sub *Program) {
 	out = append(out, Instruction{Op: OpReturn, P1: retReg})
 	out = append(out, Instruction{Op: OpReturn, P1: retReg})
 
-	out[at] = Instruction{Op: OpGosub, P1: retReg, P2: base}
+	out[at] = inlinedCall(retReg, base, sub, prog.NCursors)
 	prog.Insns = out
 	prog.NReg += sub.NReg + 1
 	prog.NCursors += sub.NCursors

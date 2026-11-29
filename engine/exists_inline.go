@@ -44,14 +44,18 @@ func existsInlinePeephole(prog *Program) {
 
 // bodyInlinable reports whether sub, a correlated EXISTS or scalar subquery,
 // is a body these passes can relocate.
-func bodyInlinable(sub *Program) bool {
+func bodyInlinable(sub *Program) bool { return bodyInlinableAggs(sub, false) }
+
+// bodyInlinableAggs is bodyInlinable, admitting the aggregate opcodes
+// relocate can move (aggInlineMoves) when aggs is set.
+func bodyInlinableAggs(sub *Program, aggs bool) bool {
 	if sub == nil || sub.Compound != nil || sub.LiveSource != nil ||
 		sub.NSorters != 0 || sub.NDistinct != 0 || sub.NRecRegs != 0 ||
 		len(sub.Insns) == 0 || sub.Insns[0].Op != OpInit {
 		return false
 	}
 	for _, in := range sub.Insns {
-		if !inlineOperands(in) {
+		if !inlineOperands(in) && !(aggs && aggInlineMoves(in)) {
 			return false
 		}
 		switch in.Op {
@@ -211,7 +215,7 @@ func existsInline(prog *Program, at int, sub *Program) {
 	// done: no row; the body closed its cursors before its Halt.
 	out = append(out, Instruction{Op: OpReturn, P1: retReg})
 
-	out[at] = Instruction{Op: OpGosub, P1: retReg, P2: base}
+	out[at] = inlinedCall(retReg, base, sub, curOff)
 	prog.Insns = out
 	prog.NReg += sub.NReg + 1
 	prog.NCursors += sub.NCursors

@@ -58,12 +58,12 @@ type vmJIT struct {
 	// VDBE applies them as soon as the call returns (vdbe.applyGathered).
 	updAt int
 
-	// aggAt is the pc of the OpHashAggStep whose registers native code
-	// gathers (gatherAggStep), or -1: entries before aggSort gather into
-	// vdbe.aggRows, and the VDBE steps each row as soon as the call returns.
-	// aggLo..aggHi are the registers gathered, aggKey the key's record and
-	// aggKeyLo its registers' first.
-	aggAt, aggSort, aggLo, aggHi, aggKey, aggKeyLo, aggKeyN int
+	// gathers is each aggregate whose steps native code gathers
+	// (gatherAggSteps), and gatherAt[pc] the one an entry at pc gathers for,
+	// plus one (0: none): such an entry gathers into vdbe.aggRows, and the
+	// VDBE steps each row as soon as the call returns.
+	gathers  []stepGather
+	gatherAt []uint8
 
 	// updSkip is the gathered record's Skip (gatherSkip): the columns whose
 	// registers may be stale when the record is made, which updateRow then
@@ -514,11 +514,16 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		entry[updAt-1] = true
 		native++
 	}
-	agg := stepGather{at: -1}
+	var gathers []stepGather
+	var gatherAt []uint8
 	if updAt < 0 {
-		agg = gatherAggStep(prog, vp)
+		gathers, gatherAt = gatherAggSteps(prog, vp)
 	}
-	for _, at := range agg.ats {
+	var ats []int
+	for _, g := range gathers {
+		ats = append(ats, g.ats...)
+	}
+	for _, at := range ats {
 		// Where the VDBE goes on after stepping a row native code could not
 		// gather.
 		entry[at+1] = true
@@ -536,7 +541,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	entries := 0
 	loops, vdbeLoops := jit.VLoopReach(vp), programLoops(prog)
 	for pc := range entry {
-		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc]) {
+		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc], ats) {
 			entry[pc] = false
 		}
 		if entry[pc] {
@@ -573,9 +578,18 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	// keeping its cursors (vdbe.jDefer) goes on. Only that enters there: an
 	// entry that hands the cursors over anew is the one worthEntering
 	// weighed, and found not worth it.
+	// So too past a stop the VDBE runs touching no cursor, and the run of
+	// such instructions after it (cursorFreeRun).
 	var resumeOnly []bool
 	for pc, in := range vp {
-		if q := pc + 1; in.Op == jit.VResultRow && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt {
+		q := -1
+		switch {
+		case in.Op == jit.VResultRow:
+			q = pc + 1
+		case in.Op == jit.VExit && cursorFreeOp(&prog.Insns[pc]):
+			q = cursorFreeRun(prog.Insns, entry, pc+1)
+		}
+		if q >= 0 && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt {
 			if resumeOnly == nil {
 				resumeOnly = make([]bool, len(vp))
 			}
@@ -594,7 +608,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	}
 	jx := &vmJIT{code: code, insns: &prog.Insns[0], n: len(prog.Insns), nReg: prog.NReg + nParams + len(outer) + 2*len(subs), params: nParams, outer: outer, subs: subs, entry: entry, resumeOnly: resumeOnly, marked: marked, native: native, updAt: updAt,
 		segCap: segCap, segNeed: segNeed, rowidSeeks: rowidSeeks, walkScan: walkScan, inSlots: inSlots, idxSpecs: idxSpecs, sortSeeks: sortSeeks, sortKeys: sortKeys,
-		aggAt: agg.at, aggSort: agg.sort, aggLo: agg.lo, aggHi: agg.hi, aggKey: agg.key, aggKeyLo: agg.keyLo, aggKeyN: agg.keyN, intTexts: intTexts}
+		gathers: gathers, gatherAt: gatherAt, intTexts: intTexts}
 	if segCap != nil {
 		jx.tabs = make([]atomic.Pointer[vmTab], len(segCap))
 	}
@@ -607,11 +621,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		if !cursorFreeOp(&prog.Insns[pc]) && prog.Insns[pc].Op != OpResultRow {
 			continue
 		}
-		q := pc + 1
-		for q < len(prog.Insns) && !entry[q] && cursorFreeOp(&prog.Insns[q]) {
-			q++
-		}
-		if q < len(prog.Insns) && entry[q] {
+		if q := cursorFreeRun(prog.Insns, entry, pc+1); q < len(prog.Insns) && entry[q] {
 			jx.safeExit[pc] = int32(q)
 		}
 	}
@@ -987,7 +997,7 @@ func gatherAggStep(prog *Program, vp []jit.VInsn) stepGather {
 	}
 	step := &prog.Insns[ats[0]]
 	plan, _ := step.P4.(*aggPlan)
-	if plan == nil || !plan.rowFree && !plan.rowFromKeys() {
+	if plan == nil || !plan.rowFree && !plan.rowFromKeys() || plan.slot != 0 {
 		return none
 	}
 	if step.Op == OpAggStep {
@@ -1020,29 +1030,8 @@ func gatherAggStep(prog *Program, vp []jit.VInsn) stepGather {
 // gather, keyN of them from keyLo the key's record at key, and the rewrite.
 func gatherSteps(prog *Program, vp []jit.VInsn, plan *aggPlan, ats []int, sort int, mrAts []int, key, keyLo, keyN int) stepGather {
 	none := stepGather{at: -1}
-	lo, hi := keyLo, keyLo+keyN
-	if keyN == 0 {
-		lo, hi = prog.NReg, -1
-	}
-	for _, it := range aggPlanTemplates(plan) {
-		for which := range it.rowRegs {
-			if it.rowExpr(which) != nil && it.rowRegs[which] <= 0 {
-				return none
-			}
-		}
-		if len(it.obRegs) != len(it.orderBy) {
-			return none
-		}
-		for _, r := range it.obRegs {
-			if r <= 0 {
-				return none
-			}
-		}
-		for _, r := range segJoinStepRegs(it) {
-			lo, hi = min(lo, r), max(hi, r+1)
-		}
-	}
-	if lo < 0 || hi > prog.NReg || hi <= lo || hi-lo > 32 {
+	lo, hi, ok := gatherRegs(prog, plan, keyLo, keyN)
+	if !ok {
 		return none
 	}
 	for pc, in := range vp {
@@ -1062,9 +1051,170 @@ func gatherSteps(prog *Program, vp []jit.VInsn, plan *aggPlan, ats []int, sort i
 	return stepGather{at: ats[0], ats: ats, sort: sort, lo: lo, hi: hi, key: key, keyLo: keyLo, keyN: keyN}
 }
 
-// aggGathers is whether an entry at pc gathers OpHashAggStep's rows
-// (gatherAggStep).
-func (jx *vmJIT) aggGathers(pc int) bool { return jx.aggAt >= 0 && pc < jx.aggSort }
+// gatherRegs is the registers a gathered row of plan's steps holds: the
+// key's keyN from keyLo and every register an accumulator steps from.
+func gatherRegs(prog *Program, plan *aggPlan, keyLo, keyN int) (lo, hi int, ok bool) {
+	lo, hi = keyLo, keyLo+keyN
+	if keyN == 0 {
+		lo, hi = prog.NReg, -1
+	}
+	if !plan.registersKnown() {
+		return 0, 0, false
+	}
+	for _, it := range aggPlanTemplates(plan) {
+		for _, r := range segJoinStepRegs(it) {
+			lo, hi = min(lo, r), max(hi, r+1)
+		}
+	}
+	if hi <= lo && keyN == 0 && prog.NReg > 0 {
+		// Steps that read no register, count(*)'s: native code exits on an
+		// empty row, so one register stands for the row, and stepGathered
+		// puts back what it copies.
+		lo, hi = 0, 1
+	}
+	return lo, hi, lo >= 0 && hi <= prog.NReg && hi > lo && hi-lo <= 32
+}
+
+// gatherAggSteps is the aggregates whose steps native code gathers, and the
+// one each entry gathers for (vmJIT.gatherAt). A program no aggregate body
+// was inlined into has at most one, gathered by the entries before its sort
+// (gatherAggStep); one with inlined bodies, several (gatherInlinedSteps).
+func gatherAggSteps(prog *Program, vp []jit.VInsn) ([]stepGather, []uint8) {
+	if prog.NAggSlots != 0 {
+		return gatherInlinedSteps(prog, vp)
+	}
+	g := gatherAggStep(prog, vp)
+	if g.at < 0 {
+		return nil, nil
+	}
+	at := make([]uint8, len(vp))
+	for pc := range min(g.sort, len(at)) {
+		at[pc] = 1
+	}
+	return []stepGather{g}, at
+}
+
+// gatherInlinedSteps lowers the steps of the plain aggregates of a program
+// aggregate bodies were inlined into, each stepping from registers alone,
+// to VResultRows that gather them. A plan's steps are gathered by the
+// entries whose native run reaches them and neither another plan's steps
+// nor a row the program answers: what such an entry gathers is that plan's
+// alone, and the VDBE steps it before running anything, so before the
+// plan's OpAggReset or OpAggResult, which native code never runs. A plan
+// some entry reaches with another, or with a row, keeps its steps in the
+// VDBE. Gosub and Return make the program's order no guide to what runs
+// after what; the native runs themselves are (jit.VReachMarks).
+func gatherInlinedSteps(prog *Program, vp []jit.VInsn) ([]stepGather, []uint8) {
+	var live []stepGather
+	of := map[*aggPlan]int{}
+	bad := map[*aggPlan]bool{}
+	for pc := range prog.Insns {
+		in := &prog.Insns[pc]
+		switch in.Op {
+		case OpAggReset, OpAggResult:
+			if vp[pc].Op != jit.VExit {
+				return nil, nil
+			}
+		case OpAggStep:
+			plan, _ := in.P4.(*aggPlan)
+			if plan == nil {
+				return nil, nil
+			}
+			k, ok := of[plan]
+			if !ok {
+				k = len(live)
+				of[plan] = k
+				lo, hi, regsOK := gatherRegs(prog, plan, -1, 0)
+				live = append(live, stepGather{at: pc, sort: -1, lo: lo, hi: hi, key: -1, keyLo: -1})
+				if !regsOK {
+					bad[plan] = true
+				}
+			}
+			g := &live[k]
+			if first := &prog.Insns[g.at]; in.P1 != first.P1 || in.P2 != first.P2 || in.P3 != 0 || !plan.rowFree || vp[pc].Op != jit.VExit {
+				bad[plan] = true
+			}
+			g.ats = append(g.ats, pc)
+		}
+	}
+	live = slices.DeleteFunc(live, func(g stepGather) bool { return bad[prog.Insns[g.at].P4.(*aggPlan)] })
+	for len(live) > 0 {
+		if len(live) > 254 {
+			live = live[:254]
+		}
+		w := slices.Clone(vp)
+		mark := make([]int, len(vp))
+		for pc := range mark {
+			mark[pc] = -1
+		}
+		for k, g := range live {
+			for _, at := range g.ats {
+				w[at] = jit.VInsn{Op: jit.VResultRow, A: g.lo, B: g.hi - g.lo}
+				mark[at] = k
+			}
+		}
+		rowMark := len(live)
+		for pc, in := range w {
+			if in.Op == jit.VResultRow && mark[pc] < 0 {
+				mark[pc] = rowMark
+			}
+		}
+		reach := jit.VReachMarks(w, mark, rowMark+1)
+		drop := make([]bool, len(live))
+		dropped := false
+		for pc := range reach {
+			var seen []int
+			for k := 0; k <= rowMark; k++ {
+				if reach[pc][k/64]&(1<<uint(k%64)) != 0 {
+					seen = append(seen, k)
+				}
+			}
+			if len(seen) < 2 {
+				continue
+			}
+			for _, k := range seen {
+				if k < rowMark {
+					drop[k], dropped = true, true
+				}
+			}
+		}
+		if !dropped {
+			at := make([]uint8, len(vp))
+			for pc := range reach {
+				for k := range live {
+					if reach[pc][k/64]&(1<<uint(k%64)) != 0 {
+						at[pc] = uint8(k + 1)
+					}
+				}
+			}
+			for _, g := range live {
+				for _, a := range g.ats {
+					vp[a] = jit.VInsn{Op: jit.VResultRow, A: g.lo, B: g.hi - g.lo}
+				}
+			}
+			return live, at
+		}
+		kept := live[:0]
+		for k, g := range live {
+			if !drop[k] {
+				kept = append(kept, g)
+			}
+		}
+		live = kept
+	}
+	return nil, nil
+}
+
+// gatherFor is the aggregate an entry at pc gathers the steps of
+// (gatherAggSteps), or nil.
+func (jx *vmJIT) gatherFor(pc int) *stepGather {
+	if pc >= 0 && pc < len(jx.gatherAt) {
+		if k := jx.gatherAt[pc]; k != 0 {
+			return &jx.gathers[k-1]
+		}
+	}
+	return nil
+}
 
 func gatherSkip(prog *Program, at int) uint64 {
 	mr := &prog.Insns[at-1]
@@ -1352,9 +1502,10 @@ const vmJITCursorEntryWork = 5
 // cannot loop itself (repeated), may be made again on every pass and pays an
 // entry's whole bookkeeping each time -- registers, rows, cursors handed over
 // and back -- which in a recursive CTE's step cost more than the VDBE took for
-// the run: it must do vmJITCopyWork past vmJITMinWork.
-func worthEntering(vp []jit.VInsn, pc int, repeated bool) bool {
-	w, cursor, _ := nativeRun(vp, pc, vmJITMinWork+vmJITCopyWork)
+// the run: it must do vmJITCopyWork past vmJITMinWork. gathers are the rows
+// native code gathers (gatherAggStep) and goes on past.
+func worthEntering(vp []jit.VInsn, pc int, repeated bool, gathers []int) bool {
+	w, cursor, _ := nativeRun(vp, pc, vmJITMinWork+vmJITCopyWork, gathers)
 	if repeated {
 		return w >= vmJITMinWork+vmJITCopyWork
 	}
@@ -1387,7 +1538,7 @@ const vmJITMathWork = 24
 // be entered (light): 0 when it does less than vmJITCopyWorkOne besides
 // reading columns, 1 when less than vmJITCopyWork, -1 when it pays for any.
 func copyLimit(vp []jit.VInsn, pc int) int {
-	w, _, reads := nativeRun(vp, pc, vmJITCopyWork+64)
+	w, _, reads := nativeRun(vp, pc, vmJITCopyWork+64, nil)
 	switch {
 	case w-reads < vmJITCopyWorkOne:
 		return 0
@@ -1401,7 +1552,8 @@ func copyLimit(vp []jit.VInsn, pc int) int {
 // unconditional-jump path, up to limit: a copy or a constant is 1, a jump
 // nothing, anything that computes or tests 2. It reports whether the run
 // includes a cursor instruction, and the weight of its column and rowid reads.
-func nativeRun(vp []jit.VInsn, pc, limit int) (w int, cursor bool, reads int) {
+// A row of gathers does not return to Go: the run goes on past it.
+func nativeRun(vp []jit.VInsn, pc, limit int, gathers []int) (w int, cursor bool, reads int) {
 	for steps := 0; w < limit && steps < 64 && pc >= 0 && pc < len(vp) && vp[pc].Op != jit.VExit; steps++ {
 		switch vp[pc].Op {
 		case jit.VGoto:
@@ -1417,7 +1569,10 @@ func nativeRun(vp []jit.VInsn, pc, limit int) (w int, cursor bool, reads int) {
 			w += 2
 			cursor = true
 		case jit.VResultRow:
-			return w + 2, cursor, reads // native code returns to Go there
+			if !slices.Contains(gathers, pc) {
+				return w + 2, cursor, reads // native code returns to Go there
+			}
+			w += 2
 		case jit.VMath, jit.VSubstr:
 			w += vmJITMathWork
 		default:
@@ -2466,7 +2621,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 		args.IntTexts = jx.fillIntTexts(m)
 	}
 	args.RowBuf, args.RowCap, args.RowUsed, args.RowsBuf, args.RowsCap, args.Yield = nil, -1, 0, nil, 0, 0
-	gather := jx.updAt >= 0 || jx.aggGathers(pc)
+	gather := jx.updAt >= 0 || jx.gatherFor(pc) != nil
 	switch {
 	case jx.rows == nil || !jx.rows[pc] || m.firstRow:
 		// No OpResultRow native code runs; or the VDBE's stops the run with an
@@ -2490,7 +2645,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 			args.RowCap = 0
 		}
 		// A step's rows are the VDBE's own, never handed over one by one.
-		if !m.yield || jx.aggGathers(pc) {
+		if !m.yield || jx.gatherFor(pc) != nil {
 			if cap(*rows) == len(*rows) {
 				// Grown as append would grow it, so a subquery that returns one
 				// row allocates for one; native code gathers rows only as far as
@@ -2548,7 +2703,9 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 			if !gather && !m.firstRow && m.maxRows <= 0 && (m.yield && m.yieldHolds || args.RowsBuf != nil && !m.yield) {
 				resumeAt = int(jx.safeExit[exit])
 			}
-		case keep && args.Yield == 0:
+		case keep && (args.Yield == 0 || jx.gatherFor(pc) != nil):
+			// Aggregate steps native code gathered are stepped before the
+			// VDBE runs anything (vdbe.stepGathered).
 			resumeAt = int(jx.safeExit[exit])
 		}
 		if resumeAt >= 0 {
@@ -2917,14 +3074,39 @@ func (jx *vmJIT) syncCursor(m *vdbe, c, exit int) {
 	}
 }
 
+// cursorFreeRun is where the VDBE, from q, first reaches an entry or an
+// instruction that touches a cursor, running only instructions that touch
+// none and unconditional jumps.
+func cursorFreeRun(insns []Instruction, entry []bool, q int) int {
+	for range insns {
+		if q < 0 || q >= len(insns) || entry[q] {
+			break
+		}
+		if in := &insns[q]; in.Op == OpGoto {
+			q = in.P2
+		} else if cursorFreeOp(in) {
+			q++
+		} else {
+			break
+		}
+	}
+	return q
+}
+
 // cursorFreeOp reports whether the VDBE's run of in reads or moves no cursor:
 // it reads and writes registers only, so native code may keep its cursors
 // across it.
 func cursorFreeOp(in *Instruction) bool {
 	switch in.Op {
 	case OpMakeRecord, OpConcat, OpSCopy, OpCopy, OpInteger, OpInt64, OpReal, OpString8, OpNull, OpClearSubtype, OpLike, OpGlob, OpSorterInsert,
-		OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder, OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight, OpBitNot, OpNegative:
+		OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder, OpBitAnd, OpBitOr, OpShiftLeft, OpShiftRight, OpBitNot, OpNegative,
+		OpAggReset:
 		return true
+	case OpAggResult:
+		// A plan that keeps no row, and whose items read no enclosing row,
+		// answers from its accumulators and the group's key alone.
+		info, ok := in.P4.(*aggResultInfo)
+		return ok && info.plan.rowFree && info.plan.itemsReadNoFrame()
 	case OpFunction:
 		switch name, _ := in.P4.(string); name {
 		case "date", "time", "datetime", "julianday", "unixepoch", "strftime", "printf", "format",
