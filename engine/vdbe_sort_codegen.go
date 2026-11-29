@@ -136,7 +136,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// The planned scan already walks the rows in this order, and the plain
 	// scan walks it as planned: C codes no sorter, and its LIMIT stops the
 	// scan.
-	if len(srcs) == 1 && srcs[0].orderSat && c.planNRowOK {
+	if len(srcs) == 1 && srcs[0].orderSat && (c.planNRowOK || srcs[0].vtabItem != nil) {
 		return compileScanPlain(c, stmt, srcs, outCols)
 	}
 	// Same bump/restore as compileScanPlain's identical guard, for the same

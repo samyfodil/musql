@@ -2454,8 +2454,13 @@ type wherePlanResult struct {
 // in full: neither a GROUP BY, a DISTINCT's result set nor min()/max() asked
 // the ordering question.
 func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
-	return s != nil && !s.groupBy && !s.distinctBy && !s.distinctCandidate && !s.minMax && !s.sortByGroup &&
-		s.nOrderBy() > 0 && int(r.isOrdered) == s.nOrderBy()
+	return s.plainOrderBy() && int(r.isOrdered) == s.nOrderBy()
+}
+
+// plainOrderBy reports a sort that is the statement's ORDER BY alone, not a
+// GROUP BY, DISTINCT or min/max one.
+func (s *whereSortCtl) plainOrderBy() bool {
+	return s != nil && !s.groupBy && !s.distinctBy && !s.distinctCandidate && !s.minMax && !s.sortByGroup && s.nOrderBy() > 0
 }
 
 // computeMxChoice ports the where.c routine of that name: how many partial

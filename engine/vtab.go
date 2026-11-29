@@ -201,7 +201,7 @@ type VtabConstraintUsage struct {
 type VtabIndexInfo struct {
 	Constraints []VtabConstraint      // input: candidate constraints
 	Usage       []VtabConstraintUsage // output: parallel to Constraints
-	OrderBy     []VtabOrderBy         // input: the statement's ORDER BY, offered with a VtabLimit only
+	OrderBy     []VtabOrderBy         // input: the statement's ORDER BY, when its FROM is this table alone
 	omitOffset  bool                  // the module took the VtabOffset and omits it
 	IdxNum      int                   // output: opaque plan number for Filter
 	IdxStr      string                // output: opaque plan string for Filter
@@ -570,9 +570,13 @@ func (p *ReadOnlyPager) vtabFilterArgs(it FromItem, cols []columnInfo, tab Virtu
 		return nil, nil, nil, err
 	}
 	var orderBy []VtabOrderBy
+	if len(loops) == 0 {
+		// whereLoopAddVirtualOne clears orderByConsumed under an IN loop.
+		orderBy, _ = vtabOrderOffer(it, cols)
+	}
 	if _, ok := tab.(vtabLimitTaker); ok && len(loops) == 0 {
 		var n int64
-		if n, orderBy, ok = vtabRowBound(it, cols, constraints, offset); ok {
+		if n, _, ok = vtabRowBound(it, cols, constraints, offset); ok {
 			constraints = append(constraints, VtabConstraint{Column: -1, Op: VtabLimit, Usable: true, Omitted: true})
 			rhsVals = append(rhsVals, Value{Typ: Int, I: n})
 			rhsFrom = append(rhsFrom, -1)
@@ -656,13 +660,11 @@ func vtabRowBound(it FromItem, cols []columnInfo, cs []VtabConstraint, offset in
 		}
 	}
 	var orderBy []VtabOrderBy
-	for _, o := range s.OrderBy {
-		// KEYINFO_ORDER_BIGNULL: NULLs placed against the direction.
-		ci, ok := vtabColMatch(o.Expr, cols, name)
-		if !ok || o.NullsFirst() == o.Desc {
+	if len(s.OrderBy) > 0 {
+		var ok bool
+		if orderBy, ok = vtabOrderOffer(it, cols); !ok {
 			return 0, nil, false
 		}
-		orderBy = append(orderBy, VtabOrderBy{Column: ci, Desc: o.Desc})
 	}
 	n := *s.Limit
 	if offset > 0 {
@@ -681,6 +683,33 @@ func vtabRowBound(it FromItem, cols []columnInfo, cs []VtabConstraint, offset in
 		n += *s.Offset
 	}
 	return n, orderBy, true
+}
+
+// vtabOrderOffer is the ORDER BY allocateIndexInfo hands a virtual table: the
+// statement's, when its FROM is this one item and every term is a column of
+// it with no NULLS placement against the direction. Not for an aggregate,
+// DISTINCT, compound or window query, whose sorter takes other keys. false
+// where there is none to offer.
+func vtabOrderOffer(it FromItem, cols []columnInfo) ([]VtabOrderBy, bool) {
+	s := it.vtabSelect
+	if s == nil || len(s.OrderBy) == 0 || len(s.From) != 1 || len(s.Compound) != 0 || s.Distinct ||
+		selectIsAggregateQuery(s) || cHasWindow(s) {
+		return nil, false
+	}
+	name := it.Alias
+	if name == "" {
+		name = it.Table
+	}
+	orderBy := make([]VtabOrderBy, 0, len(s.OrderBy))
+	for _, o := range s.OrderBy {
+		// KEYINFO_ORDER_BIGNULL: NULLs placed against the direction.
+		ci, ok := vtabColMatch(o.Expr, cols, name)
+		if !ok || o.NullsFirst() == o.Desc {
+			return nil, false
+		}
+		orderBy = append(orderBy, VtabOrderBy{Column: ci, Desc: o.Desc})
+	}
+	return orderBy, true
 }
 
 // materializeWritableVtab reads a writable virtual table's rows from the real

@@ -88,3 +88,52 @@ func TestOrderSatisfiedNoSorter(t *testing.T) {
 	p.delta(`UPDATE u SET b = b WHERE rowid = 7`)
 	run("delta")
 }
+
+// TestSeriesOrderNoSorter: a generate_series ordered by its value, either way,
+// walks the series in that order and runs no sorter, as in C; an IN the module
+// loops over leaves the sorter, whose order the loops do not give.
+func TestSeriesOrderNoSorter(t *testing.T) {
+	p := newSegPair(t, `CREATE TABLE z(a)`)
+	seq := func(lo, hi, step int, desc bool, keep func(int) bool) []string {
+		var out []string
+		for v := lo; v <= hi; v += step {
+			if keep == nil || keep(v) {
+				out = append(out, fmt.Sprint(v))
+			}
+		}
+		if desc {
+			slices.Reverse(out)
+		}
+		return out
+	}
+	join := func(vs []string, sep string) string { return strings.Join(vs, sep) }
+	all := func(int) bool { return true }
+	cases := []struct {
+		q, want string
+		sorts   bool
+	}{
+		{`SELECT value FROM generate_series(1, 3000) ORDER BY value`, join(seq(1, 3000, 1, false, nil), "|"), false},
+		{`SELECT value FROM generate_series(1, 3000) ORDER BY value DESC`, join(seq(1, 3000, 1, true, nil), "|"), false},
+		{`SELECT value FROM generate_series(1, 3000, 7) ORDER BY value DESC LIMIT 3 OFFSET 5`, join(seq(1, 3000, 7, true, nil)[5:8], "|"), false},
+		{`SELECT value FROM generate_series(1, 90) WHERE value % 3 = 0 ORDER BY value DESC`, join(seq(1, 90, 1, true, func(v int) bool { return v%3 == 0 }), "|"), false},
+		{`SELECT group_concat(value) FROM (SELECT value FROM generate_series(1, 40) ORDER BY value DESC)`, join(seq(1, 40, 1, true, all), ","), false},
+		{`SELECT value FROM generate_series(1, 10) WHERE step IN (2, 3) ORDER BY value DESC`, "10|9|7|7|5|4|3|1|1", true},
+	}
+	for _, jitOn := range []bool{true, false} {
+		old := vmJITEnabled
+		vmJITEnabled = jitOn
+		for _, c := range cases {
+			if got := renderPlain(p.mustFast(c.q)); got != c.want {
+				t.Errorf("jit=%v %s:\n%.300s\nwant %.300s", jitOn, c.q, got, c.want)
+			}
+			sorts := false
+			for _, op := range p.mustFast("EXPLAIN " + c.q) {
+				sorts = sorts || op[1].Typ == Text && string(op[1].S) == "SorterOpen"
+			}
+			if sorts != c.sorts {
+				t.Errorf("%s: sorts=%v, want %v", c.q, sorts, c.sorts)
+			}
+		}
+		vmJITEnabled = old
+	}
+}

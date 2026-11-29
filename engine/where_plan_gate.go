@@ -591,6 +591,10 @@ func whereReversedScanKey(k *autoIndexKey) *autoIndexKey {
 func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) {
 	// The winning loop's EXPLAIN line rides on the source's seek; a write
 	// compile brings its own winner (compiler.planWinner).
+	if srcs[0].vtabItem != nil {
+		srcs[0].orderSat = wherePlanSeriesOrderSat(p, c, srcs, stmt)
+		return
+	}
 	var won wherePlanWinner
 	if c.planWinner == nil {
 		c.planWinner = &won
@@ -620,6 +624,37 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].idxOrderKey = key
+}
+
+// wherePlanSeriesOrderSat reports a lone generate_series that consumes the
+// ORDER BY (seriesOrderConsumed): its one loop satisfies all of it
+// (WHERE_VIRTUALTABLE), so C codes no sorter, and the module, offered the
+// ORDER BY (vtabOrderOffer), walks the series that way. An IN the module loops
+// over makes C clear orderByConsumed.
+func wherePlanSeriesOrderSat(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) bool {
+	s := &srcs[0]
+	if c.rowOuter != nil || len(stmt.From) != 1 || len(stmt.Compound) > 0 {
+		return false
+	}
+	if vt, ok := wherePlanVtabItem(p, *s); !ok || !vt.series {
+		return false
+	}
+	for _, e := range s.vtabItem.tvfWhere {
+		if f, ok := e.(FuncExpr); ok && f.Name == vtabInLoopFn {
+			return false
+		}
+	}
+	if ob, ok := vtabOrderOffer(*s.vtabItem, s.tbl.cols); !ok || ob[0].Column != seriesColValue {
+		return false
+	}
+	scopes := tableScopesOf(srcs)
+	wherePlanBindOuter(c, scopes)
+	sort, ok := wherePlanSortCtlForOpt([]joinedTable{{tbl: s.tbl}}, scopes, stmt, true)
+	if !ok || !sort.plainOrderBy() {
+		return false
+	}
+	ordered, ok := seriesOrderConsumed(sort, 0, len(s.vtabItem.TableFuncArgs))
+	return ok && ordered
 }
 
 // markWherePlanExistsEligibility is markWherePlanEligibility's verdict for a
@@ -2966,11 +3001,9 @@ func seriesBestIndexCost(nArgs int) (rRun, nOut logEst) {
 // with nArgs arguments. allocateIndexInfo hands a module the ORDER BY only when
 // every term but a constant is a bare column of it, none NULLS FIRST; the
 // module consumes it when START and STOP are given and the first is its VALUE,
-// in either direction. C then walks the series descending (idxNum 0x08); this
-// engine does only under a LIMIT the module takes (vtabRowBound), and
-// otherwise walks it ascending and sorts. A series repeats no value, so both
-// hand on the same rows in the same order. ok is false for a COLLATE on the
-// item's column, not modelled.
+// in either direction, and walks the series that way (idxNum 0x08 or 0x10),
+// as this engine's does where it is offered the ORDER BY (vtabOrderOffer).
+// ok is false for a COLLATE on the item's column, not modelled.
 func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 	if sort == nil || nArgs < 2 {
 		return false, true
