@@ -129,8 +129,8 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		}
 	}
 	cols := key.cols[:n]
-	lsegs, lrows := into.listSegs[:0], into.listRows[:0]
-	var prev []int64
+	var runs []segKeyRun
+	overlap := false
 	var prevRid uint64
 	for _, s := range segs {
 		if s == nil || len(s.cols) != len(cur.tbl.cols) {
@@ -143,34 +143,29 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		if s.nRows == 0 {
 			continue
 		}
-		if prev != nil {
+		r := segKeyRun{s: s, blocks: blocks, perm: perm}
+		if len(runs) > 0 {
 			if s.Rowid(0) <= prevRid {
 				return nil
 			}
-			first := int(perm[0])
-			for j, b := range blocks {
-				if b[first] != prev[j] {
-					if b[first] < prev[j] {
-						return nil
-					}
-					break
-				}
-			}
-		}
-		if prev == nil {
-			prev = make([]int64, n)
-		}
-		last := int(perm[len(perm)-1])
-		for j, b := range blocks {
-			prev[j] = b[last]
+			last := &runs[len(runs)-1]
+			overlap = overlap || last.cmp(len(last.perm)-1, &r, 0) > 0
 		}
 		prevRid = s.Rowid(s.nRows - 1)
-		for _, r := range perm {
-			lsegs, lrows = append(lsegs, s), append(lrows, int(r))
-		}
+		runs = append(runs, r)
 	}
-	if prev == nil {
+	if len(runs) == 0 {
 		return nil
+	}
+	lsegs, lrows := into.listSegs[:0], into.listRows[:0]
+	if overlap {
+		lsegs, lrows = mergeSegKeyRuns(runs, lsegs, lrows)
+	} else {
+		for _, r := range runs {
+			for _, i := range r.perm {
+				lsegs, lrows = append(lsegs, r.s), append(lrows, int(i))
+			}
+		}
 	}
 	*into = segRowSource{list: true, listSegs: lsegs, listRows: lrows, listOne: oneSegment(lsegs), listKeys: into.listKeys, listPerm: into.listPerm,
 		listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
@@ -316,4 +311,71 @@ func (p *ReadOnlyPager) segStoresReal(root uint32, col int) bool {
 		}
 	}
 	return false
+}
+
+// segKeyRun is one segment's rows in key order: perm lists its rows sorted on
+// the key columns' blocks, rows equal on them in rowid order.
+type segKeyRun struct {
+	s      *segment
+	blocks [][]int64
+	perm   []int32
+}
+
+// cmp compares the key of r's i-th row in key order with o's j-th.
+func (r *segKeyRun) cmp(i int, o *segKeyRun, j int) int {
+	a, b := int(r.perm[i]), int(o.perm[j])
+	for k, bl := range r.blocks {
+		if x, y := bl[a], o.blocks[k][b]; x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// mergeSegKeyRuns appends the rows of runs merged into key order. The runs'
+// rowids follow each other, so of rows equal on the key the earlier run's
+// come first, which is rowid order, the index's own among them.
+func mergeSegKeyRuns(runs []segKeyRun, lsegs []*segment, lrows []int) ([]*segment, []int) {
+	pos := make([]int, len(runs))
+	less := func(a, b int) bool {
+		c := runs[a].cmp(pos[a], &runs[b], pos[b])
+		return c < 0 || c == 0 && a < b
+	}
+	heap := make([]int, len(runs))
+	for i := range heap {
+		heap[i] = i
+	}
+	down := func(i int) {
+		for {
+			m, l, r := i, 2*i+1, 2*i+2
+			if l < len(heap) && less(heap[l], heap[m]) {
+				m = l
+			}
+			if r < len(heap) && less(heap[r], heap[m]) {
+				m = r
+			}
+			if m == i {
+				return
+			}
+			heap[i], heap[m] = heap[m], heap[i]
+			i = m
+		}
+	}
+	for i := len(heap)/2 - 1; i >= 0; i-- {
+		down(i)
+	}
+	for len(heap) > 0 {
+		k := heap[0]
+		r := &runs[k]
+		lsegs, lrows = append(lsegs, r.s), append(lrows, int(r.perm[pos[k]]))
+		if pos[k]++; pos[k] == len(r.perm) {
+			heap[0] = heap[len(heap)-1]
+			heap = heap[:len(heap)-1]
+		}
+		down(0)
+	}
+	return lsegs, lrows
 }

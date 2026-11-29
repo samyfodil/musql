@@ -216,6 +216,10 @@ const orderedUnknown int8 = -128
 // loop's EXPLAIN QUERY PLAN line.
 type wherePlanWinner struct {
 	auto, oneRow bool
+	// orderSat is select.c's "sSort.nOBSat==sSort.pOrderBy->nExpr": the loop
+	// walks its rows in the written ORDER BY's order, as this engine reproduces
+	// that walk, so C codes no sorter.
+	orderSat bool
 	// flagsOnly asks for auto and oneRow alone: wherePlanSeedInvariant's later
 	// seeds, which compare nothing else.
 	flagsOnly bool

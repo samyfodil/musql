@@ -2450,6 +2450,14 @@ type wherePlanResult struct {
 	nRow logEst
 }
 
+// orderBySatisfied reports a written ORDER BY that the winning path satisfies
+// in full: neither a GROUP BY, a DISTINCT's result set nor min()/max() asked
+// the ordering question.
+func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
+	return s != nil && !s.groupBy && !s.distinctBy && !s.distinctCandidate && !s.minMax && !s.sortByGroup &&
+		s.nOrderBy() > 0 && int(r.isOrdered) == s.nOrderBy()
+}
+
 // computeMxChoice ports the where.c routine of that name: how many partial
 // paths wherePathSolver keeps per generation, plus the star-query cost rewrite
 // that decides it.
@@ -3059,6 +3067,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 	}
 	if in.winner != nil {
 		in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
+		in.winner.orderSat = !w.autoIdx && res.orderBySatisfied(in.sort)
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)

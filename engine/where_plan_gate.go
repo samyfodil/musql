@@ -601,6 +601,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].singlePlanOK = true
+	srcs[0].orderSat = c.planWinner.orderSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if won.explain.verb != "" {
@@ -890,7 +891,7 @@ func wherePlanSeedInvariant(in wherePlanInput, solve func(wherePlanInput) (*auto
 	// statement only, which never comes here.
 	agrees := func(seed logEst) bool {
 		k, ok := solveAt(seed)
-		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && sameAutoIndexKey(k, first)
+		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && w.orderSat == firstWin.orderSat && sameAutoIndexKey(k, first)
 	}
 	verified, done := false, false
 	if c := in.loops; c.populated && len(c.loops) == 1 && !c.loops[0].autoIdx && !c.loops[0].multiOr {
@@ -1092,6 +1093,8 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 		if in.winner != nil && len(res.loops) == 1 {
 			w := &fb.loops[res.loops[0]]
 			in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
+			// The rowid scan is walked forward here whatever revMask says.
+			in.winner.orderSat = !w.autoIdx && !res.rev[0] && res.orderBySatisfied(in.sort)
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)
 				in.winner.access = fb.accessOf(w)
@@ -1357,6 +1360,12 @@ func wherePlanSortTermFromResolved(jts []joinedTable, scopes []tableScope, resol
 			return t, false
 		}
 		t.uses |= whereMask(1) << uint(i)
+	}
+	if ce, ok := whereSkipCollate(resolved).(ColumnExpr); ok {
+		// The rowid pseudo-column, which no scope lists, is still its table's.
+		if tab, col, found := wherePlanColumnRef(jts, scopes, ce); found && col == -1 && tab < 63 {
+			t.uses |= whereMask(1) << uint(tab)
+		}
 	}
 	hasSub := containsSubquery(resolved)
 	if hasSub {
