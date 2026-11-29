@@ -11,7 +11,10 @@
 // are coded into registers (window.c:2940, :2944).
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // windowOperandLowerable reports whether e may be compiled as an ordinary
 // per-row scalar expression.
@@ -406,6 +409,11 @@ type windowProjection struct {
 	// column's row register), which is why run copies values out rather than
 	// handing the register file over.
 	resultReg []int
+
+	// direct is, when the program computes nothing, where each result is
+	// read from instead: batch slot d for d >= 0, window result -d-1 below.
+	// The program then never runs (compileWindowRowProgram).
+	direct []int
 }
 
 // windowProjScopeLowerable reports whether a window query's row scope can be
@@ -722,7 +730,35 @@ func compileWindowRowProgram(parent *compiler, plan *windowPlan, exprs []Expr, n
 	// per row of the batch.
 	c.emit(Instruction{Op: OpHalt})
 	p.prog = &Program{Insns: c.insns, NReg: c.nReg, NSubCache: c.nSub}
+	p.direct = p.directReads()
 	return p, nil
+}
+
+// directReads is direct for a program of only its Init and Halt, whose
+// results are registers seeded straight from the batch entry or the window
+// results; nil otherwise.
+func (p *windowProjection) directReads() []int {
+	if len(p.prog.Insns) != 2 {
+		return nil
+	}
+	d := make([]int, len(p.resultReg))
+	for i, r := range p.resultReg {
+		switch {
+		case r >= p.winBase && r < p.winBase+p.nWin:
+			d[i] = -(r - p.winBase) - 1
+		case r >= p.colBase && r < p.colBase+p.nCols:
+			d[i] = r - p.colBase
+		case r >= p.rowidReg && r < p.rowidReg+p.nRowids:
+			d[i] = p.nCols + r - p.rowidReg
+		default:
+			k := slices.Index(p.bufRegs, r)
+			if k < 0 {
+				return nil
+			}
+			d[i] = p.nCols + p.nRowids + k
+		}
+	}
+	return d
 }
 
 // machine returns the register machine p's program runs on, built once per
@@ -754,9 +790,25 @@ func (p *windowProjection) machine(m *vdbe) *vdbe {
 // when out is nil. Registers are cleared first so no value from a previous row
 // is ever readable.
 func (p *windowProjection) run(pm *vdbe, batch *windowRows, ri int, winVals, out []Value) ([]Value, error) {
-	clear(pm.regs)
 	cs := batch.cellsOf(ri)
 	w := len(cs)
+	if p.direct != nil {
+		if out == nil {
+			out = make([]Value, len(p.direct))
+		}
+		for i, d := range p.direct {
+			switch {
+			case d < 0:
+				out[i] = winVals[-d-1]
+			case d < w:
+				out[i] = batch.value(&cs[d])
+			default:
+				out[i] = Value{Typ: Null}
+			}
+		}
+		return out, nil
+	}
+	clear(pm.regs)
 	// The batch entry's trailing rowid block, one slot per joined table
 	// (compileScanWindow emits one OpRowid per source into it). Bounded by what
 	// the entry actually carries, since a shorter entry must leave the tail
