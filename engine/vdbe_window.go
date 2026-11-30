@@ -2081,19 +2081,14 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	annotateJoinSeeks(c, srcs, jplan)
 	deferredWhere := andConjuncts(jplan.deferred)
 
-	// realCols marks the payload columns read with OP_RealAffinity
-	// (windowRows.appendRow).
-	realCols := make([]bool, plan.nCols+len(srcs))
-	for _, s := range srcs {
-		for j, col := range s.tbl.cols {
-			if k := s.scope.offset + j; k < plan.nCols {
-				realCols[k] = col.Aff == affReal && !col.noRealRead
-			}
-		}
-	}
+	intReals := windowIntRealPlan(plan, srcs)
 	stored := windowStoredSlots(plan, srcs)
-	shape := &windowAppendShape{realCols: realCols}
+	shape := &windowAppendShape{intReals: intReals}
 	if stored != nil {
+		// appendRow tests a guarded column's register, so it is loaded.
+		for _, i := range intReals.guard {
+			stored[i] = true
+		}
 		for i, ok := range stored {
 			if ok {
 				shape.keep = append(shape.keep, i)
@@ -2208,11 +2203,11 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	}, nil
 }
 
-// windowAppendShape is OpWindowAppend's P4: which payload columns read as
-// REAL (windowRows.appendRow), and which of the row's values the batch
-// stores, nil for all of them.
+// windowAppendShape is OpWindowAppend's P4: how the row's values keep a
+// MEM_IntReal (windowRows.appendRow), and which of them the batch stores, nil
+// for all of them.
 type windowAppendShape struct {
-	realCols []bool
+	intReals *windowIntReals
 	keep     []int
 }
 

@@ -86,25 +86,24 @@ const (
 
 func (r *windowRows) len() int { return r.n }
 
-// appendRow buffers one row: its first len(realCols) values are the scanned
-// columns and rowids, the rest its operands.
-//
-// A MEM_IntReal (which a VIRTUAL generated column of REAL affinity makes, and
-// a copy of one carries) is the one value whose reading back C decides by
-// where it is read. The outer select reads a column through the window
-// sub-select's result column, which has that column's affinity
-// (sqlite3WindowRewrite, selectWindowRewriteExprCb), and reading a REAL one
-// applies OP_RealAffinity (sqlite3ColumnDefault): such a payload value is
-// stored as the REAL it reads as (realCols), any other as the integer a
-// record holds (recordValue). What a window function's operand reads depends
-// on which nested sub-select its window is coded in and on the operands
-// beside it, which this batch does not reproduce, so an IntReal operand
-// declines.
-func (r *windowRows) appendRow(vals []Value, realCols []bool) error {
-	payload := len(realCols)
-	for i := payload; i < len(vals); i++ {
+// How appendRow stores a MEM_IntReal (record.go's intReal), per column: as the
+// integer a record holds, as the REAL a read under REAL affinity gives
+// (sqlite3ColumnDefault's OP_RealAffinity), or not at all, which declines. See
+// windowIntRealPlan.
+const (
+	winReadRecord uint8 = iota
+	winReadReal
+	winReadDecline
+)
+
+var errWindowIntReal = fmt.Errorf("%w: a window operand holding a REAL generated column's integer value", errVDBEUnsupported)
+
+// appendRow buffers one row: its first values are the scanned columns and
+// rowids, the rest its operands.
+func (r *windowRows) appendRow(vals []Value, ir *windowIntReals) error {
+	for _, i := range ir.guard {
 		if vals[i].intReal {
-			return fmt.Errorf("%w: a window operand holding a REAL generated column's integer value", errVDBEUnsupported)
+			return errWindowIntReal
 		}
 	}
 	n := len(vals)
@@ -129,8 +128,11 @@ func (r *windowRows) appendRow(vals []Value, realCols []bool) error {
 			continue
 		}
 		v := vals[i]
-		if v.intReal && i < payload && realCols[i] {
-			v.intReal = false
+		if v.intReal {
+			if i >= len(ir.reads) || ir.reads[i] == winReadDecline {
+				return errWindowIntReal
+			}
+			v.intReal = ir.reads[i] != winReadReal
 		}
 		cs[c] = r.cell(recordValue(v))
 	}

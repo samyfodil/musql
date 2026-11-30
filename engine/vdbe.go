@@ -2561,7 +2561,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if m.windowBatch == nil {
 				m.windowBatch = newWindowRows(op.P2, shape.keep)
 			}
-			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], shape.realCols); aerr != nil {
+			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], shape.intReals); aerr != nil {
 				return nil, aerr
 			}
 

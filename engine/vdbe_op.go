@@ -55,8 +55,8 @@ const (
 	// otherwise always an INTEGER result; SQLite unary "~", compileUnary's
 	// "~" case).
 	// OpWindowAppend (P1: first register, P2: count, P4: *windowAppendShape,
-	// which of the cols and rowids read as REAL and which values are stored)
-	// appends one scanned row's [cols..,
+	// how the values keep a MEM_IntReal and which are stored) appends one
+	// scanned row's [cols..,
 	// rowids.., operands..] payload to the window batch; OpWindowFinal
 	// (P4: *windowPlan) resolves the whole batch into the query's result rows
 	// at once. See vdbe_window.go -- a window function is defined over a
