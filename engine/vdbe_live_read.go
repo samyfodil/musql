@@ -263,6 +263,14 @@ func (m *vdbe) liveLower(prog *Program, pager *ReadOnlyPager) (*Program, *ReadOn
 // ordinary frozen route otherwise. Every subquery emitter goes through it so
 // there is exactly one place the two routes are chosen between.
 func (c *compiler) liveSubSelect(sel *SelectStmt) (*Program, error) {
+	prog, err := c.liveSubSelectProgram(sel)
+	if prog != nil {
+		prog.SelID = sel.selID
+	}
+	return prog, err
+}
+
+func (c *compiler) liveSubSelectProgram(sel *SelectStmt) (*Program, error) {
 	if c.retWith != nil && c.retRow != nil && c.liveDB != nil {
 		if prog, done, err := c.returningWithSubSelect(sel); done {
 			return prog, err

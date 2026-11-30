@@ -513,8 +513,12 @@ func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []e
 		if correlated {
 			kind = "CORRELATED " + kind
 		}
-		st.subs++
-		out = append(out, explainPlanLine{detail: fmt.Sprintf("%s %d", kind, st.subs)})
+		n := sub.SelID
+		if n == 0 {
+			st.subs++
+			n = st.subs
+		}
+		out = append(out, explainPlanLine{detail: fmt.Sprintf("%s %d", kind, n)})
 		appendPlanUnder(&out, len(out), p.explainProgPlan(sub, st))
 	}
 	return out
