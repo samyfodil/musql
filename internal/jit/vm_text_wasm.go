@@ -131,6 +131,23 @@ func (e *vmEmitWasm) textCmp(pc int, in VInsn) {
 		}
 		w.op(opElse)
 	}
+	k := in.IntText
+	if k != nil {
+		kr, other := in.B, in.A
+		if k.OnA {
+			kr, other = in.A, in.B
+		}
+		e.loadTyp(other)
+		w.I32(int32(L.TypText))
+		w.op(opI32Eq)
+		e.loadTyp(kr)
+		w.I32(int32(L.TypText))
+		w.op(opI32Ne)
+		w.op(opI32And)
+		w.op(opIf, opVoid)
+		e.intText(pc, in, k)
+		w.op(opElse)
+	}
 	numeric := in.Imm&(1|VTextCmpNoAff) != 0
 	e.loadTyp(in.A)
 	w.I32(int32(L.TypInt))
@@ -188,15 +205,14 @@ func (e *vmEmitWasm) textCmp(pc int, in VInsn) {
 		e.numericTextExit(pc, in.B)
 		e.numericTextExit(pc, in.A)
 	}
-	if in.Cond != CondE && in.Cond != CondNE {
-		e.orderedText(in)
-	} else {
-		e.equalText(in)
-	}
+	e.cmpText(in, e.regText(in.A), e.regText(in.B))
 	if numeric {
 		w.op(opEnd) // a number and a TEXT
 	}
 	w.op(opEnd) // INTEGERs or TEXTs
+	if k != nil {
+		w.op(opEnd) // the IntText number and a TEXT
+	}
 	w.Get(e.t1)
 	w.I64(0)
 	w.op(scalarCmp(in.Cond))
@@ -259,23 +275,108 @@ func (e *vmEmitWasm) mixedNumberText(pc int, in VInsn) {
 	w.op(opEnd)
 }
 
-// equalText sets t1 to 0 when r[A]'s and r[B]'s TEXTs are the same bytes,
-// else 1.
-func (e *vmEmitWasm) equalText(in VInsn) {
+// textSide pushes a compare operand's TEXT: its length (n), else its bytes'
+// address, as an i64.
+type textSide func(n bool)
+
+// regText is r[r]'s TEXT.
+func (e *vmEmitWasm) regText(r int) textSide {
+	return func(n bool) {
+		off := e.lay.OffS
+		if n {
+			off += 8
+		}
+		e.loadI64(r, off)
+	}
+}
+
+// cmpText sets t1 to b's TEXT against a's, as in's condition needs it.
+func (e *vmEmitWasm) cmpText(in VInsn, a, b textSide) {
+	if in.Cond != CondE && in.Cond != CondNE {
+		e.orderedText(a, b)
+	} else {
+		e.equalText(a, b)
+	}
+}
+
+// intText sets t1 for an operand holding IntText's number against a TEXT, as
+// vm_text_amd64.go's textCmp does: the number reads as the slot's text. Any
+// other number, or a UTF-16 database, exits.
+func (e *vmEmitWasm) intText(pc int, in VInsn, k *VIntText) {
 	w, L := e.w, e.lay
+	kr, other := in.B, in.A
+	if k.OnA {
+		kr, other = in.A, in.B
+	}
+	slot, _, _ := e.textLocals()
+	off := uint32(k.Slot * VIntTextSize)
+	w.LoadPtr(POffIntTexts)
+	w.Set(slot)
+	// t1 is the number's kind, t2 the INTEGER or the REAL's bits.
+	e.loadTyp(kr)
+	w.I32(int32(L.TypInt))
+	w.op(opI32Eq)
+	w.op(opIf, opVoid)
+	w.I64(VIntTextInt)
+	w.Set(e.t1)
+	e.loadI64(kr, L.OffI)
+	w.Set(e.t2)
+	w.op(opElse)
+	e.loadTyp(kr)
+	w.I32(int32(L.TypFloat))
+	w.op(opI32Ne)
+	e.exitIf(pc)
+	w.I64(VIntTextReal)
+	w.Set(e.t1)
+	e.loadI64(kr, L.OffF)
+	w.Set(e.t2)
+	w.op(opEnd)
+	w.Get(slot)
+	w.LoadI64(off + VIntTextOffOk)
+	w.Get(e.t1)
+	w.op(opI64Ne)
+	w.Get(slot)
+	w.LoadI64(off + VIntTextOffK)
+	w.Get(e.t2)
+	w.op(opI64Ne)
+	w.op(opI32Or)
+	w.Get(0)
+	w.LoadI64(POffUTF16)
+	w.op(opI64Eqz)
+	w.op(opI32Eqz)
+	w.op(opI32Or)
+	e.exitIf(pc)
+	num := textSide(func(n bool) {
+		w.Get(slot)
+		if n {
+			w.LoadI64(off + VIntTextOffLen)
+		} else {
+			w.LoadI64(off + VIntTextOffText)
+		}
+	})
+	a, b := num, e.regText(other)
+	if !k.OnA {
+		a, b = b, a
+	}
+	e.cmpText(in, a, b)
+}
+
+// equalText sets t1 to 0 when a's and b's TEXTs are the same bytes, else 1.
+func (e *vmEmitWasm) equalText(a, b textSide) {
+	w := e.w
 	w.I64(1)
 	w.Set(e.t1)
-	e.loadI64(in.A, L.OffS+8)
-	e.loadI64(in.B, L.OffS+8)
+	a(true)
+	b(true)
 	w.op(opI64Eq)
 	w.op(opIf, opVoid)
-	e.loadI64(in.A, L.OffS)
+	a(false)
 	w.op(opI32WrapI64)
 	w.Set(e.txa)
-	e.loadI64(in.B, L.OffS)
+	b(false)
 	w.op(opI32WrapI64)
 	w.Set(e.txb)
-	e.loadI64(in.A, L.OffS+8)
+	a(true)
 	w.Set(e.t2)
 	w.I64(0)
 	w.Set(e.t1)
@@ -295,20 +396,20 @@ func (e *vmEmitWasm) equalText(in VInsn) {
 	w.op(opEnd)        // equal lengths
 }
 
-// orderedText sets t1 to r[B]'s TEXT against r[A]'s: their bytes unsigned up
-// to the shorter's length, then their lengths.
-func (e *vmEmitWasm) orderedText(in VInsn) {
-	w, L := e.w, e.lay
-	e.loadI64(in.B, L.OffS)
+// orderedText sets t1 to b's TEXT against a's: their bytes unsigned up to
+// the shorter's length, then their lengths.
+func (e *vmEmitWasm) orderedText(a, b textSide) {
+	w := e.w
+	b(false)
 	w.op(opI32WrapI64)
 	w.Set(e.txa)
-	e.loadI64(in.A, L.OffS)
+	a(false)
 	w.op(opI32WrapI64)
 	w.Set(e.txb)
-	e.loadI64(in.B, L.OffS+8)
-	e.loadI64(in.A, L.OffS+8)
-	e.loadI64(in.B, L.OffS+8)
-	e.loadI64(in.A, L.OffS+8)
+	b(true)
+	a(true)
+	b(true)
+	a(true)
 	w.op(opI64LtS)
 	w.op(opSelect)
 	w.Set(e.t2) // the shorter length
@@ -336,11 +437,11 @@ func (e *vmEmitWasm) orderedText(in VInsn) {
 	w.Get(e.t1)
 	w.op(opI64Eqz)
 	w.op(opIf, opVoid)
-	e.loadI64(in.B, L.OffS+8)
-	e.loadI64(in.A, L.OffS+8)
+	b(true)
+	a(true)
 	w.op(opI64GtS)
-	e.loadI64(in.B, L.OffS+8)
-	e.loadI64(in.A, L.OffS+8)
+	b(true)
+	a(true)
 	w.op(opI64LtS)
 	w.op(opI32Sub)
 	w.op(opI64ExtendI32S)
