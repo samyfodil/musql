@@ -90,3 +90,53 @@ func TestStreamBatchRowsOutliveNoBatch(t *testing.T) {
 		vmJITEnabled = old
 	}
 }
+
+// TestStreamBatchWalkedNatively: native code walks a co-routine's batch past
+// the row it was handed, and answers as the VDBE does: a REAL column's
+// integers read as REALs, a subtype cleared, an error met where the reader
+// meets it.
+func TestStreamBatchWalkedNatively(t *testing.T) {
+	if !vmJITEnabled {
+		t.Skip("JIT not enabled on this platform")
+	}
+	lowEntryThreshold(t)
+	countSyncs(t)
+	p := newSegPair(t,
+		`CREATE TABLE u(a, b, r REAL)`,
+		`INSERT INTO u SELECT value % 7, value, value % 11 FROM generate_series(1, 20000)`,
+		`CREATE TABLE w(t TEXT)`,
+		`INSERT INTO w SELECT printf('%05d', value * 7919 % 20011) FROM generate_series(1, 20000)`)
+	queries := []string{
+		`SELECT max(t), min(t) FROM (SELECT printf('%05d', b * 7919 % 20011) t FROM u LIMIT 15000)`,
+		`SELECT max(t), min(t), max(CAST(t AS BLOB)) FROM w`,
+		`SELECT max(b), sum(b), count(*) FROM (SELECT b FROM u LIMIT 15000)`,
+		`SELECT max(i), min(i) FROM (SELECT value i FROM generate_series(1, 30000) LIMIT -1)`,
+		`SELECT sum(r), typeof(sum(r)), max(r), typeof(max(r)) FROM (SELECT r FROM u LIMIT 12000)`,
+		`SELECT count(*), sum(a * b) FROM (SELECT a, b FROM u WHERE b % 3 = 1 LIMIT 5000)`,
+		`SELECT max(j), count(*) FROM (SELECT json_array(b) j FROM u LIMIT 3000)`,
+		`SELECT sum(v) FROM (SELECT CASE WHEN b = 19000 THEN abs(-9223372036854775808) ELSE b END v FROM u)`,
+		`SELECT sum(v) FROM (SELECT CASE WHEN b = 19000 THEN abs(-9223372036854775808) ELSE b END v FROM u LIMIT 18000)`,
+	}
+	run := func(on bool) []string {
+		old := vmJITEnabled
+		vmJITEnabled = on
+		defer func() { vmJITEnabled = old }()
+		var out []string
+		for _, q := range queries {
+			_, rows, err := p.fast(fmt.Sprintf("%s -- %v", q, on))
+			out = append(out, fmt.Sprint(typedRows(rows), err))
+		}
+		return out
+	}
+	off := run(false)
+	vmJITStreamWalks.Store(0)
+	on := run(true)
+	for i := range queries {
+		if off[i] != on[i] {
+			t.Errorf("%s:\n JIT off %.300s\n JIT on  %.300s", queries[i], off[i], on[i])
+		}
+	}
+	if vmJITStreamWalks.Load() == 0 {
+		t.Error("native code walked no batch")
+	}
+}

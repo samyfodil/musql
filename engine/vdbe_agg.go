@@ -19,6 +19,7 @@
 package engine
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"unsafe"
@@ -744,11 +745,6 @@ func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int, enc Tex
 		if at := it.rowRegs[aggExprArg] - 1 - lo; it.kind != aggCountStar && (at < 0 || at >= width) {
 			return false
 		}
-		// A min() or max() keeps the value itself, and the rows' memory is
-		// gathered into again.
-		if it.kind == aggMin || it.kind == aggMax {
-			return false
-		}
 	}
 	for _, it := range a.lean {
 		if it.kind == aggCountStar {
@@ -756,8 +752,14 @@ func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int, enc Tex
 			continue
 		}
 		at := it.rowRegs[aggExprArg] - 1 - lo
+		was := unsafe.SliceData(it.best.S)
 		for _, r := range rows {
 			it.leanStep(r[at], enc)
+		}
+		// A min() or max() keeps the value itself, and the rows' memory is
+		// gathered into again once they are stepped.
+		if p := unsafe.SliceData(it.best.S); p != nil && p != was {
+			it.best.S = bytes.Clone(it.best.S)
 		}
 	}
 	return true
