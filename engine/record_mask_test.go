@@ -561,6 +561,23 @@ func TestCursorColumnMasksDerivation(t *testing.T) {
 		}
 	}
 
+	// A derived open may read every other cursor's row, but not the one it
+	// opens: alone, that cursor keeps its mask.
+	derived := []Instruction{
+		{Op: OpOpenRead, P1: 0},
+		{Op: OpColumn, P1: 0, P2: 1},
+		{Op: OpOpenDerived, P1: 1},
+		{Op: OpColumn, P1: 1, P2: 2},
+		{Op: OpNext, P1: 1},
+	}
+	if got := cursorColumnMasks(derived, 2); got == nil || got[0] != allColumns || got[1] != 1<<2 {
+		t.Fatalf("one derived open: %v, want [all, {2}]", got)
+	}
+	two := append(append([]Instruction(nil), derived...), Instruction{Op: OpOpenDerived, P1: 0})
+	if got := cursorColumnMasks(two, 2); got != nil {
+		t.Fatalf("two derived opens must decline, got %v", got)
+	}
+
 	// A sub-program that reads nothing of this one's rows leaves the mask: one
 	// neither correlated nor compiled against an enclosing frame, or a CTE's
 	// body, which runs on its own.

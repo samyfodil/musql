@@ -1697,6 +1697,10 @@ func (m *vdbe) outerFrame(levels int) *vdbe {
 // row. That list is for performance, not correctness: a masked row read via
 // vdbeCursor.fullRow re-decodes rather than return undecoded slots.
 func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
+	// opened is the one cursor an OpOpenDerived that may read the frame's
+	// rows opens, which that open cannot read: no FROM item reads its own
+	// rows. Every other cursor is then read whole.
+	opened := -1
 	for i := range insns {
 		if readsWholeCursorRows(insns[i].Op) {
 			if p, ok := insns[i].P4.(*aggPlan); ok && (insns[i].Op == OpAggStep || insns[i].Op == OpHashAggStep) && (p.rowFree || p.rowCols != nil) {
@@ -1708,10 +1712,26 @@ func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
 			if subReadsNoRow(&insns[i]) {
 				continue
 			}
+			if in := &insns[i]; in.Op == OpOpenDerived && in.P1 >= 0 && in.P1 < ncursors && (opened < 0 || opened == in.P1) {
+				opened = in.P1
+				continue
+			}
 			return nil
 		}
 	}
 	masks := make([]columnMask, ncursors)
+	if opened >= 0 {
+		for i := range insns {
+			if in := &insns[i]; in.P1 == opened && in.Op != OpOpenDerived && isCursorOpen(in.Op) {
+				return nil // the number names another source too
+			}
+		}
+		for c := range masks {
+			if c != opened {
+				masks[c] = allColumns
+			}
+		}
+	}
 	// What reorders or searches a cursor's rows reads their key columns
 	// without an OpColumn.
 	keyCols := func(cur int, k *autoIndexKey) bool {
@@ -2824,6 +2844,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 						}
 						cur := m.openCursorInto(op.P1, nil, ds.tbl)
 						cur.pos, cur.vt = -1, vs
+						vs.unread = ^m.cursorMask(insns, op.P1)
 						break
 					}
 					corr := make([]vtabCorrValue, len(ds.vtabCorr))
@@ -2833,6 +2854,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					if ds.vtabStream {
 						vt, params, outer := *ds.vtab, m.params, m.outer
 						vs := &vtabStream{
+							unread: ^m.cursorMask(insns, op.P1),
 							fallback: func() ([][]Value, []int64, error) {
 								_, rows, rowids, err := dsPager.materializeVtab(vt, params, outer, ds.vtabTrig, m, corr)
 								return rows, rowids, err
@@ -2867,6 +2889,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				slot := op.P2
 				if ds.vtabStream && ds.lazy {
 					m.cursors[op.P1] = openVtabStreamCursor(ds.tbl, &vtabStream{
+						unread: ^m.cursorMask(insns, op.P1),
 						start: func() (*vtabScan, error) {
 							return dsPager.startVtabStream(*ds.vtab, m.params, m.outer, ds.vtabTrig, m, nil, ds.vtabOffset)
 						},

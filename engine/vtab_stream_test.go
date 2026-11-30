@@ -151,3 +151,56 @@ func TestVtabStreamRewindsAndErrors(t *testing.T) {
 		t.Error("a failing start: no error")
 	}
 }
+
+// columnCountingCursor is a stubVtabCursor of three columns that counts the
+// xColumn calls each column gets.
+type columnCountingCursor struct {
+	stubVtabCursor
+	calls [3]int
+}
+
+func (c *columnCountingCursor) Column(i int) (Value, error) {
+	c.calls[i]++
+	return Value{Typ: Int, I: c.at*10 + int64(i)}, nil
+}
+
+// TestVtabStreamAsksOnlyForReadColumns: a streamed virtual table is asked
+// for the columns the program reads, as C's OP_VColumn asks, and a column it
+// was not asked for is fetched when something reads it after all.
+func TestVtabStreamAsksOnlyForReadColumns(t *testing.T) {
+	vc := &columnCountingCursor{stubVtabCursor: stubVtabCursor{n: 3}}
+	tbl := &resolvedTable{cols: []columnInfo{{Name: "a"}, {Name: "b"}, {Name: "c"}}}
+	cur := openVtabStreamCursor(tbl, &vtabStream{
+		unread: ^columnMask(1),
+		start: func() (*vtabScan, error) {
+			if err := vc.Filter(0, "", nil); err != nil {
+				return nil, err
+			}
+			return &vtabScan{cur: vc}, nil
+		},
+	})
+	if err := cur.rewind(); err != nil {
+		t.Fatal(err)
+	}
+	for r := int64(1); cur.advance(); r++ {
+		if v, err := cur.col(0); err != nil || v.I != r*10 {
+			t.Fatalf("row %d column 0: %v %v", r, v, err)
+		}
+		if vc.calls != [3]int{int(r), int(r) - 1, int(r) - 1} {
+			t.Fatalf("row %d: xColumn calls %v", r, vc.calls)
+		}
+		if v, err := cur.col(2); err != nil || v.I != r*10+2 {
+			t.Fatalf("row %d column 2: %v %v", r, v, err)
+		}
+		row, err := cur.fullRow()
+		if err != nil || row[1].I != r*10+1 || row[2].I != r*10+2 {
+			t.Fatalf("row %d whole: %v %v", r, row, err)
+		}
+		if vc.calls != [3]int{int(r), int(r), int(r)} {
+			t.Fatalf("row %d after the late reads: xColumn calls %v", r, vc.calls)
+		}
+	}
+	if cur.streamErrPending != nil || vc.calls[0] != 3 {
+		t.Fatalf("%v, %v calls", cur.streamErrPending, vc.calls)
+	}
+}

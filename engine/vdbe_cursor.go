@@ -740,8 +740,12 @@ func (cur *vdbeCursor) oddSlot(i int, dst *Value) error {
 }
 
 // fillUnread replaces the current row, which a masked scan decoded only in
-// part (scanTableCols), with the whole row, in the cursor's list too.
+// part (scanTableCols, or a virtual table's unread columns), with the whole
+// row, in the cursor's list too.
 func (cur *vdbeCursor) fillUnread() error {
+	if cur.vt != nil {
+		return cur.fillUnreadVtab()
+	}
 	vals, found, served := cur.pager.SeekRowidSegments(cur.tbl.root, int64(cur.rowid))
 	if !served || !found {
 		return fmt.Errorf("engine: internal: row %d of %s, read in part, is not there whole", cur.rowid, cur.tbl.name)
