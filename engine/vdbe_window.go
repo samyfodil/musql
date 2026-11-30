@@ -431,7 +431,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	for li := len(levels) - 1; li >= 0; li-- {
 		lvl := plan.calls[levels[li]]
 		spec := lvl.spec
-		parts, err := m.partitionAndOrder(plan, lvl, batch, vals, order)
+		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order)
 		if err != nil {
 			return nil, err
 		}
@@ -442,7 +442,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 		// pay for it.
 		peerAmbiguous := false
 		if plan.orderStrict {
-			peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, batch, vals)
+			peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals)
 			if err != nil {
 				return nil, err
 			}
@@ -455,7 +455,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 			if cs != spec && !sameWindowSpec(cs, spec) {
 				continue
 			}
-			if err := m.computeWindowCall(plan, call, ci, parts, batch, vals, peerAmbiguous); err != nil {
+			if err := m.computeWindowCall(plan, call, ci, parts, peers, batch, vals, peerAmbiguous); err != nil {
 				return nil, err
 			}
 			clearWindowCallSubtype(call.name, ci, parts, vals)
@@ -918,7 +918,10 @@ func (m *vdbe) outerOrderCollations(plan *windowPlan, batch *windowRows, vals []
 // computeWindowLevels. Both sorts here are STABLE, so that incoming order is
 // what breaks a tie under this spec's own keys, exactly as it does for real
 // SQLite's nested sub-selects.
-func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int) ([][]int, error) {
+//
+// With an ORDER BY it also returns each partition's peer groups, found on the
+// keys it sorted by (windowLevelPeers).
+func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int) ([][]int, *windowLevelPeers, error) {
 	spec := lvl.spec
 	if spec == nil {
 		spec = &WindowSpec{}
@@ -945,14 +948,20 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 	// are PEERS -- and the rows come out in that NOCASE order (window9.test,
 	// verified directly). Derived once from any row's scope; an empty batch
 	// needs none.
-	partColls := m.windowKeyCollations(plan, spec.PartitionBy, batch, vals)
 	var parts [][]int
+	if len(spec.PartitionBy) == 0 && len(order) > 0 {
+		parts = [][]int{slices.Clone(order)}
+	}
+	partColls := m.windowKeyCollations(plan, spec.PartitionBy, batch, vals)
 	byKey := map[string]int{}
 	var buf []byte
 	for _, i := range order {
+		if len(spec.PartitionBy) == 0 {
+			break
+		}
 		pk, err := keyOf(i, spec.PartitionBy, lvl.partCols)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		buf = appendCollatedKeyBytes(buf[:0], pk, partColls, m.encoding())
 		if j, seen := byKey[string(buf)]; seen {
@@ -978,13 +987,15 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 		nk := len(orderExprs)
 		flat := make([]Value, 0, len(order)*nk)
 		ks := make([]keyed, 0, len(order))
-		for _, part := range parts {
+		peers := &windowLevelPeers{cols: lvl.orderCols, ends: make([][]int, len(parts))}
+		endsBuf := make([]int, len(order))
+		for pi, part := range parts {
 			ks = ks[:0]
 			for at, i := range part {
 				for j := range nk {
 					v, err := m.windowOperand(plan, batch, i, atCol(lvl.orderCols, j))
 					if err != nil {
-						return nil, err
+						return nil, nil, err
 					}
 					flat = append(flat, v)
 				}
@@ -1021,9 +1032,42 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 			for j, e := range ks {
 				part[j] = e.row
 			}
+			// The peer groups, as windowPeerEnds finds them, on these keys.
+			ends := endsBuf[:len(ks):len(ks)]
+			endsBuf = endsBuf[len(ks):]
+			for i := 0; i < len(ks); {
+				j := i + 1
+				for j < len(ks) && keysEqualCollated(ks[i].k, ks[j].k, orderColls, enc) {
+					j++
+				}
+				for k := i; k < j; k++ {
+					ends[k] = j
+				}
+				i = j
+			}
+			peers.ends[pi] = ends
 		}
+		return parts, peers, nil
 	}
-	return parts, nil
+	return parts, nil, nil
+}
+
+// windowLevelPeers is a level's peer groups (partitionAndOrder): for each
+// partition, the index one past the last row tied with each position, under
+// the ORDER BY read from the operand columns cols.
+type windowLevelPeers struct {
+	cols []int
+	ends [][]int
+}
+
+// levelPeerEnds is windowPeerEnds for partition pi of a level: the ends the
+// level's sort found, for a call ordering by the same operand columns.
+func (m *vdbe) levelPeerEnds(peers *windowLevelPeers, pi int, plan *windowPlan, call windowCall, part []int, batch *windowRows, vals [][]Value) ([]int, error) {
+	if peers != nil && pi < len(peers.ends) && call.spec != nil && len(call.spec.OrderBy) > 0 &&
+		len(peers.cols) == len(call.spec.OrderBy) && slices.Equal(peers.cols, call.orderCols) {
+		return peers.ends[pi], nil
+	}
+	return m.windowPeerEnds(plan, call, part, batch, vals)
 }
 
 // windowKeyCollations returns each key expression's effective collating
@@ -1155,7 +1199,7 @@ func clearWindowCallSubtype(name string, ci int, parts [][]int, vals [][]Value) 
 // computeWindowCall fills vals[row][ci] for every row, per call's function.
 // parts is this call's LEVEL's partitioning (computeWindowLevels): every call
 // sharing one specification shares one partition/order pass.
-func (m *vdbe) computeWindowCall(plan *windowPlan, call windowCall, ci int, parts [][]int, batch *windowRows, vals [][]Value, peerAmbiguous bool) error {
+func (m *vdbe) computeWindowCall(plan *windowPlan, call windowCall, ci int, parts [][]int, peers *windowLevelPeers, batch *windowRows, vals [][]Value, peerAmbiguous bool) error {
 	if err := checkWindowFuncArity(call.name, call.written, len(call.args)); err != nil {
 		return err
 	}
@@ -1175,8 +1219,8 @@ func (m *vdbe) computeWindowCall(plan *windowPlan, call windowCall, ci int, part
 		// C SQLite refuses to run at all.
 		return semanticf("DISTINCT is not supported for window functions")
 	}
-	for _, part := range parts {
-		ends, err := m.windowPeerEnds(plan, call, part, batch, vals)
+	for pi, part := range parts {
+		ends, err := m.levelPeerEnds(peers, pi, plan, call, part, batch, vals)
 		if err != nil {
 			return err
 		}
