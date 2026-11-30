@@ -553,6 +553,11 @@ type autoIndexKey struct {
 	// autoEq is how many leading key columns an automatic index's equalities
 	// constrain (constructAutomaticIndex's nKeyCol).
 	autoEq int
+
+	// noNulls is this key without the "IS NULL" column wherePlanBigNullKey put
+	// before a column whose NULLs sort against its direction: the same order
+	// over rows where that column holds no NULL.
+	noNulls *autoIndexKey
 }
 
 // wherePlanAutoIndexKey ports constructAutomaticIndex's key construction

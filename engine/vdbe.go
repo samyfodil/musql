@@ -4604,7 +4604,12 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 	}
 	if cur.streamIfOrdered && !cur.materialized && !cur.hasGeneratedCols() &&
 		!cur.seekConfigured && !cur.idxSeekConfigured && !cur.seekSetConfigured {
-		if cur.pager.segRowsInKeyOrder(cur.tbl.root, op.P4.(*autoIndexKey)) {
+		// Both read only key columns no row holds a NULL in.
+		key := op.P4.(*autoIndexKey)
+		if key.noNulls != nil {
+			key = key.noNulls
+		}
+		if cur.pager.segRowsInKeyOrder(cur.tbl.root, key) {
 			// The rows already run in the key's order: the outermost scan
 			// streams them as it would with no key. (A seek's few rows are
 			// sorted for less than asking.)
@@ -4613,7 +4618,7 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		}
 		// Or they are put in that order without being built: positioned
 		// on the segment rows, sorted, every rewind after walking them.
-		if src := cur.pager.segKeyOrderList(cur, op.P4.(*autoIndexKey), &cur.pointSrc); src != nil {
+		if src := cur.pager.segKeyOrderList(cur, key, &cur.pointSrc); src != nil {
 			cur.seekGen = seekGens.Add(1)
 			cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
 			cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols

@@ -2458,19 +2458,11 @@ func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
 }
 
 // plainOrderBy reports a sort that is the statement's ORDER BY alone, not a
-// GROUP BY, DISTINCT or min/max one, with no term placing NULLs against its
-// direction: C walks such a loop in two passes, NULLs apart
-// (WHERE_BIGNULL_SORT), which the plain scan does not.
+// GROUP BY, DISTINCT or min/max one. A term placing NULLs against its
+// direction is walked as C's two passes do (WHERE_BIGNULL_SORT), by the key
+// wherePlanBigNullKey builds.
 func (s *whereSortCtl) plainOrderBy() bool {
-	if s == nil || s.groupBy || s.distinctBy || s.distinctCandidate || s.minMax || s.sortByGroup || s.nOrderBy() == 0 {
-		return false
-	}
-	for i := range s.ob {
-		if s.ob[i].bigNull {
-			return false
-		}
-	}
-	return true
+	return s != nil && !s.groupBy && !s.distinctBy && !s.distinctCandidate && !s.minMax && !s.sortByGroup && s.nOrderBy() > 0
 }
 
 // computeMxChoice ports the where.c routine of that name: how many partial
@@ -3129,8 +3121,55 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		}
 		k.groupsSorted = in.sort != nil && in.sort.groupBy &&
 			in.sort.nOrderBy() > 0 && int(res.isOrdered) == in.sort.nOrderBy()
+		if res.orderBySatisfied(in.sort) {
+			if k, ok = wherePlanBigNullKey(k, w, in); !ok {
+				return nil, 0, false
+			}
+		}
 	}
 	return k, nRow, true
+}
+
+// wherePlanBigNullKey is WHERE_BIGNULL_SORT: an ORDER BY term the loop's
+// first unconstrained index column satisfies, its NULLs placed against its
+// direction, which C walks in two passes -- the non-NULL keys, then the NULLs
+// (wherecode.c, regBignull). The key orders the same rows by putting "col IS
+// NULL" before that column, in its direction.
+func wherePlanBigNullKey(k *autoIndexKey, w *whereIdxLoop, in wherePlanInput) (*autoIndexKey, bool) {
+	j := w.nEq
+	if w.idx == nil || w.idx.ipk || j >= len(k.cols) || k.cols[j] < 0 || in.sort == nil {
+		return k, true
+	}
+	big := false
+	for _, t := range in.sort.ob {
+		if t.bigNull && !t.isConst && t.tab == w.iTab && t.col == k.cols[j] {
+			big = true
+		}
+	}
+	if !big {
+		return k, true
+	}
+	it := in.items[w.iTab]
+	c := k.cols[j]
+	if c >= len(it.cols) {
+		return nil, false
+	}
+	e := IsNullExpr{X: ColumnExpr{Name: it.cols[c].Name}}
+	prog := compileSelfRowExpr(tableScope{name: it.tabName, cols: it.cols, colIndex: buildColIndex(it.cols)}, e, false, 0)
+	if prog.prog == nil {
+		return nil, false
+	}
+	nk := *k
+	nk.cols = slices.Insert(slices.Clone(k.cols), j, xnExpr)
+	nk.colls = slices.Insert(slices.Clone(k.colls), j, "BINARY")
+	nk.desc = slices.Insert(slices.Clone(k.desc), j, k.desc[j])
+	exprs := k.exprs
+	if exprs == nil {
+		exprs = make([]*selfRowExpr, len(k.cols))
+	}
+	nk.exprs = slices.Insert(slices.Clone(exprs), j, prog)
+	nk.noNulls = k
+	return &nk, true
 }
 
 // whereIdxConstantPrefix is autoIndexKey.nEq's contract: how many leading key
