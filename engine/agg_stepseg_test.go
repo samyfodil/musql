@@ -68,8 +68,10 @@ func TestAggStepSegments(t *testing.T) {
 			"both JSON aggregates raise through jsonValueArg"},
 
 		// The min()/max() census block cannot be split by a segment boundary.
-		{`SELECT max(v), group_concat(s), sum(v) FROM t`, []int{0, 0, 0, 1}, []int{0, 1},
+		{`SELECT max(v), group_concat(s), sum(v), k FROM t`, []int{0, 0, 0, 1}, []int{0, 1},
 			"the census site, then max's own accumulator, then group_concat -- all segment 0 -- and sum below the cut"},
+		{`SELECT max(v), group_concat(s), sum(v) FROM t`, []int{0, 0, 1}, []int{0, 1},
+			"...and with no bare column to read the census's row there is no census: max's own accumulator, group_concat, then sum below the cut"},
 
 		// The three other row sources: the hash GROUP BY, the sorted drain, and
 		// the FROM-less shape (which has its own entry point, below).

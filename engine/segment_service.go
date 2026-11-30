@@ -427,7 +427,7 @@ func (m *vdbe) segEvalInsn(op *Instruction, column func(*Instruction) Value) (ta
 	case OpReal:
 		w[op.P2] = Value{Typ: Float, F: op.P4.(float64)}
 	case OpString8:
-		w[op.P2] = Value{Typ: Text, S: []byte(op.P4.(string))}
+		w[op.P2] = string8Value(op.P4.(string))
 	case OpNull:
 		w[op.P2] = Value{Typ: Null}
 	case OpVariable:

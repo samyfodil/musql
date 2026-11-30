@@ -282,6 +282,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	// Aggregate argument lowering (planAggArgRegs): the registers are reserved
 	// here, ONCE, and computed into from the body below -- which a LEFT/FULL
 	// JOIN emits more than once.
+	plan.rowFree = !usesGroupBare && !subRead && stmt.Having == nil && plan.anchorCheck == nil && !anyAggOrderBy(allAggs)
 	loweredArgs, argsErr := planAggArgRegs(c, plan, false, srcs, nil)
 	if argsErr != nil {
 		return nil, argsErr
@@ -319,7 +320,6 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	// A bare column in HAVING reads the anchor row as one in the select list
 	// does, but usesGroupBare counts only the select list: so no HAVING at all.
 	c.rowOrderFree = !usesGroupBare && !subRead && stmt.Having == nil && !anyOrderSensitive(allAggs)
-	plan.rowFree = !usesGroupBare && !subRead && stmt.Having == nil && plan.anchorCheck == nil && !anyAggOrderBy(allAggs)
 	err := aggLoopNQueryLoop(c, savedNQueryLoopKnown, func() error { return emitJoinLoops(c, srcs, jplan, body) })
 	c.rowLive, c.rowOrderFree = savedRowLive, savedOrderFree
 	if err != nil {
@@ -488,6 +488,12 @@ func planAggArgRegs(c *compiler, plan *aggPlan, grouped bool, srcs []joinSource,
 			return nil
 		}
 		return fmt.Errorf("%w: an aggregate's per-row expression over a sorted GROUP BY drain reads something the sorter record cannot serve (%T)", errVDBEUnsupported, e)
+	}
+	if plan.rowFree && plan.magnet != nil && len(plan.magnet.sites) > 0 {
+		// The census only picks the anchor row, and with rowFree nothing reads
+		// it: its sites are neither coded nor stepped, so a min() or max()
+		// evaluates its argument once a row, as C's, which is its own census.
+		plan.magnet = &magnetPlan{allocS: true}
 	}
 	var lowered []*aggItem
 	tmpls, nMagnet := aggPlanStepOrder(plan)

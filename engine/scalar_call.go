@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -231,17 +232,55 @@ func funcArity(name string) (min, max int, ok bool) {
 // "non-deterministic use of %s() in %s" (vdbeaux.c:5643) instead of a value.
 // Empty everywhere else, which is every ordinary statement.
 func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc TextEncoding, pureCtx uint16) (Value, error) {
-	if v, ok, err := callMathFunc(name, args, enc); ok {
-		return v, err
+	return callScalarFuncIn(familyAny, name, args, caseSensitiveLike, enc, pureCtx)
+}
+
+// scalarFamily is which of callScalarFuncIn's dispatchers can answer a name,
+// so a call worked out once skips the others: each is a call that answers
+// only its own names.
+type scalarFamily uint8
+
+const (
+	familyAny scalarFamily = iota
+	familyMath
+	familyVector
+	familyVec1
+	familyCore
+)
+
+// scalarFamilyOf is name's family, by the test each dispatcher makes first.
+func scalarFamilyOf(name string) scalarFamily {
+	if _, ok, _ := callMathFunc(name, nil, UTF8); ok {
+		return familyMath
+	}
+	if strings.HasPrefix(name, "vector") || name == "libsql_vector_idx" {
+		return familyVector
+	}
+	if strings.HasPrefix(name, "vec1_") {
+		return familyVec1
+	}
+	return familyCore
+}
+
+// callScalarFuncIn is callScalarFuncEnc for a name of family fam.
+func callScalarFuncIn(fam scalarFamily, name string, args []Value, caseSensitiveLike bool, enc TextEncoding, pureCtx uint16) (Value, error) {
+	if fam == familyAny || fam == familyMath {
+		if v, ok, err := callMathFunc(name, args, enc); ok {
+			return v, err
+		}
 	}
 	if err := coerceUTF16BlobArgs(name, args, enc); err != nil {
 		return Value{}, err
 	}
-	if v, ok, err := callVectorFunc(name, args); ok {
-		return v, err
+	if fam == familyAny || fam == familyVector {
+		if v, ok, err := callVectorFunc(name, args); ok {
+			return v, err
+		}
 	}
-	if v, ok, err := callVec1Func(name, args); ok {
-		return v, err
+	if fam == familyAny || fam == familyVec1 {
+		if v, ok, err := callVec1Func(name, args); ok {
+			return v, err
+		}
 	}
 	switch name {
 	case "abs":
@@ -287,7 +326,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if args[0].Typ == Null {
 			return args[0], nil
 		}
-		return Value{Typ: Text, S: []byte(asciiFold(valueToText(args[0]), true))}, nil
+		return Value{Typ: Text, S: foldBytes(textBytes(args[0]), true)}, nil
 
 	case "upper":
 		if len(args) != 1 {
@@ -296,7 +335,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if args[0].Typ == Null {
 			return args[0], nil
 		}
-		return Value{Typ: Text, S: []byte(asciiFold(valueToText(args[0]), false))}, nil
+		return Value{Typ: Text, S: foldBytes(textBytes(args[0]), false)}, nil
 
 	case "substr", "substring":
 		if len(args) != 2 && len(args) != 3 {
@@ -337,7 +376,7 @@ func callScalarFuncEnc(name string, args []Value, caseSensitiveLike bool, enc Te
 		if len(args) != 1 {
 			return Value{}, fmt.Errorf("engine: typeof() takes exactly 1 argument")
 		}
-		return Value{Typ: Text, S: []byte(typeName(args[0]))}, nil
+		return Value{Typ: Text, S: typeNameBytes(args[0])}, nil
 
 	case "sqlite_compileoption_used":
 		if len(args) != 1 {
@@ -700,6 +739,41 @@ func asciiFold(s string, toLower bool) string {
 		}
 	}
 	return string(b)
+}
+
+// foldBytes is src with its ASCII letters folded, in a slice of its own.
+func foldBytes(src []byte, toLower bool) []byte {
+	b := make([]byte, len(src))
+	for i, c := range src {
+		if toLower && c >= 'A' && c <= 'Z' {
+			c += 32
+		} else if !toLower && c >= 'a' && c <= 'z' {
+			c -= 32
+		}
+		b[i] = c
+	}
+	return b
+}
+
+// typeNames are typeof()'s answers, shared by every call: a Value's bytes are
+// never written in place, and each slice is full, so an append copies.
+var typeNames = [...][]byte{
+	Null:  fullBytes("null"),
+	Int:   fullBytes("integer"),
+	Float: fullBytes("real"),
+	Text:  fullBytes("text"),
+	Blob:  fullBytes("blob"),
+}
+
+func fullBytes(s string) []byte {
+	return []byte(s)[:len(s):len(s)]
+}
+
+func typeNameBytes(v Value) []byte {
+	if v.Typ <= Blob {
+		return typeNames[v.Typ]
+	}
+	return typeNames[Null]
 }
 
 func typeName(v Value) string {

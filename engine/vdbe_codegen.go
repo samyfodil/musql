@@ -4579,7 +4579,7 @@ func (c *compiler) compileFunc(x FuncExpr) (int, error) {
 		// where date() is not. See FuncExpr.CurrentTimeKw.
 		pure = pureCtxNone
 	}
-	c.emit(Instruction{Op: OpFunction, P1: base, P2: len(x.Args), P3: d, P4: x.Name, P5: pure})
+	c.emit(Instruction{Op: OpFunction, P1: base, P2: len(x.Args), P3: d, P4: x.Name, P5: pure, family: scalarFamilyOf(x.Name)})
 	return d, nil
 }
 
