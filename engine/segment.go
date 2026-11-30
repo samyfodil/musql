@@ -142,6 +142,9 @@ type segment struct {
 	// keyPerm is, per list of int64 columns, the rows in the order of those
 	// columns, ties in row order (sortedOn).
 	keyPerm map[string][]int32
+	// keyFirst is, per list of int64 columns, the first one's values in
+	// keyPerm's order (sortedFirst).
+	keyFirst map[string][]int64
 	// vseg is native code's view of this segment (segment_vseg.go), built on
 	// first use.
 	vsegMu eqCountMu
