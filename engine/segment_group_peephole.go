@@ -127,8 +127,8 @@ func segGroupPeephole(prog *Program) bool {
 	}
 	// The walk hands each step the cells it read, or with bare columns the
 	// group's whole last row (segGroupBulk), which an order other than the
-	// rowids' would move. ORDER BY excluded: OpHashAggSort emits only for keys
-	// ascending (no evaluation).
+	// rowids' would move. ORDER BY excluded: OpHashAggSort emits only for the
+	// group keys (no evaluation).
 	bare := false
 	if !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
 		if series || !aggPlanBareOnly(agg) {

@@ -24,7 +24,9 @@ func TestGroupByReadsRealColumnsAsTheSorterDoes(t *testing.T) {
 		`CREATE TABLE t1(x)`, `INSERT INTO t1 SELECT max(b) FROM g GROUP BY p`,
 		`CREATE TABLE t2(x)`, `INSERT INTO t2 SELECT b FROM g GROUP BY p`,
 		`CREATE TABLE t3(x)`, `INSERT INTO t3 SELECT max(b) FROM h GROUP BY p`,
-		`CREATE TABLE t4(x)`, `INSERT INTO t4 SELECT max(b) FROM g`)
+		`CREATE TABLE t4(x)`, `INSERT INTO t4 SELECT max(b) FROM g`,
+		`CREATE TABLE t5(x)`, `INSERT INTO t5 SELECT max(b) FROM h GROUP BY p ORDER BY p DESC`,
+		`CREATE TABLE t6(x)`, `INSERT INTO t6 SELECT max(b) FROM g GROUP BY p ORDER BY p DESC`)
 	for _, jitOn := range []bool{true, false} {
 		old := vmJITEnabled
 		vmJITEnabled = jitOn
@@ -51,6 +53,13 @@ func TestGroupByReadsRealColumnsAsTheSorterDoes(t *testing.T) {
 			{`SELECT typeof(m), m FROM (SELECT DISTINCT max(b) m FROM g GROUP BY p)`, "real 2,real 3,real 4"},
 			{`SELECT typeof(m) FROM (SELECT max(b) m FROM g GROUP BY p UNION SELECT 9)`, "real,real,real,integer"},
 			{`SELECT quote(group_concat(b)) FROM g GROUP BY p`, "'1.0,2.0','3.0,2.5','4.0'"},
+			{`SELECT typeof(x) FROM t5`, "integer,integer,integer"},
+			{`SELECT typeof(x) FROM t6`, "real,real,real"},
+			{`SELECT typeof(m) FROM (SELECT max(b) m FROM g GROUP BY k ORDER BY k DESC)`, "real,real,null,real,real,real"},
+			{`SELECT typeof(m) FROM (SELECT max(b) m FROM h GROUP BY p ORDER BY p DESC)`, "real,real,real"},
+			{`SELECT typeof(m) FROM (SELECT max(b) m FROM h GROUP BY p ORDER BY p DESC NULLS LAST)`, "real,real,real"},
+			{`SELECT typeof(m) FROM (SELECT max(b) m FROM h GROUP BY p ORDER BY p DESC NULLS FIRST)`, "integer,integer,integer"},
+			{`SELECT p FROM h GROUP BY p ORDER BY p DESC`, "3,2,1"},
 		} {
 			_, rows, err := p.fast(c.q)
 			if err != nil {

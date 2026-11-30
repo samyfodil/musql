@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,10 +44,14 @@ func TestGroupByOrderKeyUsesHashDrain(t *testing.T) {
 		{`SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k`, true, false},
 		{`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k, j`, true, false},
 		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k LIMIT 2`, true, false},
-		// Not the hash drain's order: sorted after it. The DESC the ORDER BY
-		// pushes onto the keys reverses the drain, which emits the groups in
-		// the order the sorted GROUP BY would.
-		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC`, true, true},
+		// The DESC the ORDER BY pushes onto the keys reverses the drain, which
+		// then emits the groups in the ORDER BY's order.
+		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC`, true, false},
+		{`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k DESC, j`, true, false},
+		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS LAST`, true, false},
+		// Not the hash drain's order: sorted after it.
+		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`, true, true},
+		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k NULLS LAST`, true, true},
 		{`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY j, k`, true, true},
 		// A PREFIX of the keys leaves the rest unordered, so it is not the same
 		// order and must not be claimed.
@@ -123,9 +128,23 @@ func TestGroupByOrderKeyAnswersIdentically(t *testing.T) {
 		}
 		for i := range asc {
 			if asc[i] != desc[len(desc)-1-i] {
-				t.Errorf("%s row %d: hash drain %q, sorter (reversed) %q",
+				t.Errorf("%s row %d: %q, DESC twin (reversed) %q",
 					pair[0], i, asc[i], desc[len(desc)-1-i])
 			}
+		}
+	}
+
+	// Mixed directions against the ORDER BY sorter, which an expression that
+	// is not the group key forces.
+	for _, pair := range [][2]string{
+		{`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k DESC, j`,
+			`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k+0 DESC, j+0`},
+		{`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k, j DESC`,
+			`SELECT k, j, count(*) FROM t GROUP BY k, j ORDER BY k+0, j+0 DESC`},
+	} {
+		got, want := renderQuery(t, rp, pair[0]), renderQuery(t, rp, pair[1])
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s:\n%v\nsorted:\n%v", pair[0], got, want)
 		}
 	}
 }

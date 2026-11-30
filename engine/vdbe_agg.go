@@ -974,8 +974,8 @@ func aggPlanBareOnly(plan *aggPlan) bool {
 
 // aggPlanReadsOnlyLoweredColsExceptOrder is the same test without the ORDER BY
 // exclusion, for the columnar GROUP BY recognizer, which accepts only an
-// OpHashAggSort drain, emitted only when ORDER BY is the group keys ascending
-// (orderIsGroupKeyAscending), so no order expression is evaluated. Without it
+// OpHashAggSort drain, emitted only when ORDER BY is the group keys
+// (orderIsGroupKeyOrder), so no order expression is evaluated. Without it
 // "... GROUP BY k ORDER BY k" declined while the same query without ORDER BY was
 // served.
 func aggPlanReadsOnlyLoweredColsExceptOrder(plan *aggPlan) bool {

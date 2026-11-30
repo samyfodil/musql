@@ -2179,7 +2179,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 
 	// Hash-aggregate fast path (vdbe_hashagg.go): O(n) instead of sort+drain, only
 	// when byte-identical (see compileScanGroupByHash). Excluded: DISTINCT,
-	// ORDER BY other than ascending group key, non-BINARY key collations,
+	// ORDER BY other than the group keys, non-BINARY key collations,
 	// scan-ordered groups (hashAggSort drains ascending), select-list subqueries
 	// and bare columns reading the anchor through state only the sorter path has,
 	// and RIGHT/FULL coalesced columns in aggregate arguments, which only the drain
@@ -2192,7 +2192,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// this path's drain would feed: the hash drain emits them in sorter1's
 	// key order, descending in the keys the ORDER BY pushed DESC onto
 	// (groupDesc), so the emission ordinals that break its ties are the same.
-	ordered := hasOrder && !orderIsGroupKeyAscending(stmt, gp)
+	ordered := hasOrder && !orderIsGroupKeyOrder(stmt, gp)
 	if !useDistinctBatch && !gp.selectHasSubquery &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
@@ -4717,14 +4717,16 @@ func anchorSubqueryWalk(e Expr, reads func(*SelectStmt) bool) bool {
 	}
 }
 
-// orderIsGroupKeyAscending reports whether ORDER BY asks for exactly what
-// compileScanGroupByHash emits (group keys ascending, NULLs first, BINARY), so
-// the sort can be skipped. Without it "GROUP BY k ORDER BY k" sorted every row.
-// Narrow on purpose: the group keys positionally and completely, all ascending
-// with no NULLS clause, matched by expression equality (not ordinals or
-// aliases). Collation is excluded by the caller; LIMIT/OFFSET are applied by
-// the hash path.
-func orderIsGroupKeyAscending(stmt *SelectStmt, gp *groupByPlan) bool {
+// orderIsGroupKeyOrder reports whether ORDER BY asks for exactly what
+// compileScanGroupByHash emits (group keys in sorter1's order, descending where
+// the ORDER BY pushed DESC onto them, NULLs smallest, BINARY), so the sort can
+// be skipped, as select.c drops it on orderByGrp. Without it "GROUP BY k ORDER
+// BY k" sorted every row, and under DESC the sorter's record turned a REAL
+// generated column's integer value into an integer where C hands it on as a
+// REAL. Narrow on purpose: the group keys positionally and completely, matched
+// by expression equality (not ordinals or aliases). Collation is excluded by
+// the caller; LIMIT/OFFSET are applied by the hash path.
+func orderIsGroupKeyOrder(stmt *SelectStmt, gp *groupByPlan) bool {
 	if stmt == nil || gp == nil || len(gp.groupExprs) == 0 {
 		return false
 	}
@@ -4732,7 +4734,10 @@ func orderIsGroupKeyAscending(stmt *SelectStmt, gp *groupByPlan) bool {
 		return false
 	}
 	for i, ot := range stmt.OrderBy {
-		if ot.Desc || ot.Nulls != NullsDefault || ot.Expr == nil {
+		if ot.Expr == nil || ot.Desc != (i < len(gp.groupDesc) && gp.groupDesc[i]) {
+			return false
+		}
+		if ot.Nulls != NullsDefault && (ot.Nulls == NullsFirst) == ot.Desc {
 			return false
 		}
 		if !exprEqual(ot.Expr, gp.groupExprs[i]) {
