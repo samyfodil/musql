@@ -406,6 +406,13 @@ type vdbeRun struct {
 	yieldBatch int
 	batchRows  [][]Value
 	batchBuf   [][]Value
+	// batchReuse carves a batch's rows from batchMem, again every resume
+	// (rowArena): the consumer, a cursor, copies out of a row before it
+	// advances (yieldReuse's contract), so a batch is dead once the next is
+	// asked for. batchChunk is batchMem's unused tail.
+	batchReuse bool
+	batchMem   []Value
+	batchChunk []Value
 
 	// likePlan is the last LIKE pattern this machine analysed (likePlanFor).
 	likePlan *likePlan
@@ -1913,6 +1920,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			rows = m.batchBuf[:0:m.yieldBatch]
 			m.batchRows = rows
+			m.batchChunk = m.batchMem
 		}
 	}
 	// The program's native code, when it has some (vdbe_jit.go). Dispatch
@@ -2094,7 +2102,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			row := []Value{}
 			if n > 0 {
-				row = m.recAlloc(n) // the n Values at the head of the chunk, which hold the row
+				row = m.rowAlloc(n) // the n Values at the head of the chunk, which hold the row
 			}
 			rows = append(rows, row)
 			if m.countHeld {
@@ -2269,7 +2277,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			row := []Value{}
 			if op.P2 > 0 {
-				row = m.recAlloc(op.P2)
+				row = m.rowAlloc(op.P2)
 			}
 			copy(row, m.regs[op.P1:op.P1+op.P2])
 			rows = append(rows, row)
@@ -4527,6 +4535,31 @@ func (m *vdbe) recAlloc(n int) []Value {
 	}
 	out := m.recChunk[:n:n]
 	m.recChunk = m.recChunk[n:]
+	return out
+}
+
+// rowArena is the memory a result row is carved from: a batch's own
+// (batchReuse), or the record arena.
+func (m *vdbe) rowArena() *[]Value {
+	if m.batchReuse && m.yieldBatch > 0 {
+		return &m.batchChunk
+	}
+	return &m.recChunk
+}
+
+// rowAlloc is recAlloc for a result row, from rowArena. A batch that outgrows
+// its memory moves to more, leaving the rows already carved where they are.
+func (m *vdbe) rowAlloc(n int) []Value {
+	a := m.rowArena()
+	if a == &m.recChunk {
+		return m.recAlloc(n)
+	}
+	if len(*a) < n {
+		m.batchMem = make([]Value, max(2*cap(m.batchMem), n*m.yieldBatch))
+		*a = m.batchMem
+	}
+	out := (*a)[:n:n]
+	*a = (*a)[n:]
 	return out
 }
 

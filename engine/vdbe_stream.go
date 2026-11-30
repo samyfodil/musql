@@ -121,7 +121,7 @@ func (m *vdbe) newSubStream(ds *derivedSource, pager *ReadOnlyPager, insns []Ins
 	if ds.batch && child.yieldHolds {
 		// A body that is deterministic, read by a statement that changes
 		// nothing between two of its rows, gives the same rows read ahead.
-		child.yieldReuse, child.yieldBatch = false, 1
+		child.yieldReuse, child.yieldBatch, child.batchReuse = false, 1, true
 	}
 	child.sink = m.sink
 	child.holder = m.streamHolder(insns)
@@ -179,7 +179,7 @@ func (s *subStream) next() (row []Value, ok bool, err error) {
 				s.rest = s.rest[1:]
 				child := prog.newMachine(s.pager, nil, s.parent.params, s.parent)
 				child.yield, child.yieldReuse, child.yieldHolds = true, s.m.yieldBatch == 0, s.m.yieldHolds
-				child.yieldBatch = s.m.yieldBatch
+				child.yieldBatch, child.batchReuse = s.m.yieldBatch, s.m.batchReuse
 				child.sink, child.holder = s.parent.sink, s.m.holder
 				s.m, s.prog = child, prog
 			}
