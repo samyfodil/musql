@@ -152,7 +152,7 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 				return nil
 			}
 			last := &runs[len(runs)-1]
-			overlap = overlap || last.cmp(len(last.perm)-1, &r, 0) > 0
+			overlap = overlap || last.cmp(len(last.perm)-1, &r, 0, 0) > 0
 		}
 		prevRid = s.Rowid(s.nRows - 1)
 		runs = append(runs, r)
@@ -318,11 +318,12 @@ type segKeyRun struct {
 	perm   []int32
 }
 
-// cmp compares the key of r's i-th row in key order with o's j-th.
-func (r *segKeyRun) cmp(i int, o *segKeyRun, j int) int {
+// cmp compares the key of r's i-th row in key order with o's j-th, from
+// key column from on.
+func (r *segKeyRun) cmp(i int, o *segKeyRun, j int, from int) int {
 	a, b := int(r.perm[i]), int(o.perm[j])
-	for k, bl := range r.blocks {
-		if x, y := bl[a], o.blocks[k][b]; x != y {
+	for k := from; k < len(r.blocks); k++ {
+		if x, y := r.blocks[k][a], o.blocks[k][b]; x != y {
 			if x < y {
 				return -1
 			}
@@ -339,8 +340,11 @@ func (r *segKeyRun) cmp(i int, o *segKeyRun, j int) int {
 // the index's own among them; a descending key walks it all backwards.
 type segKeyMerge struct {
 	runs []segKeyRun
-	// pos is each run's next row in its perm, counting down when desc.
-	pos []int
+	// pos is each run's next row in its perm, counting down when desc, and
+	// head that row's first key column, so the heap compares the runs without
+	// reaching into their blocks.
+	pos  []int
+	head []int64
 	// heap is the runs with rows left, a heap on their next rows when the
 	// runs' keys overlap, else in walk order.
 	heap  []int
@@ -349,21 +353,25 @@ type segKeyMerge struct {
 	chunk int
 }
 
+// A chunk grows to segKeyMergeMax rows and no further: the walk reads each
+// chunk's rows while the merge's reads of them are still in cache.
 const (
 	segKeyMergeFirst = 64
-	segKeyMergeMax   = 1 << 16
+	segKeyMergeMax   = 1 << 12
 )
 
 // segKeyRowsListed counts the rows segKeyMerge listed, for tests.
 var segKeyRowsListed atomic.Int64
 
 func newSegKeyMerge(runs []segKeyRun, merge, desc bool) *segKeyMerge {
-	m := &segKeyMerge{runs: runs, pos: make([]int, len(runs)), heap: make([]int, len(runs)), merge: merge, desc: desc, chunk: segKeyMergeFirst}
+	m := &segKeyMerge{runs: runs, pos: make([]int, len(runs)), head: make([]int64, len(runs)), heap: make([]int, len(runs)), merge: merge,
+		desc: desc, chunk: segKeyMergeFirst}
 	for i := range runs {
 		m.heap[i] = i
 		if desc {
 			m.pos[i] = len(runs[i].perm) - 1
 		}
+		m.head[i] = runs[i].key0(m.pos[i])
 	}
 	if !merge && desc {
 		slices.Reverse(m.heap)
@@ -376,8 +384,25 @@ func newSegKeyMerge(runs []segKeyRun, merge, desc bool) *segKeyMerge {
 	return m
 }
 
+// key0 is the first key column of r's i-th row in key order, 0 for a key of
+// the rowid alone.
+func (r *segKeyRun) key0(i int) int64 {
+	if len(r.blocks) == 0 {
+		return 0
+	}
+	return r.blocks[0][r.perm[i]]
+}
+
 func (m *segKeyMerge) less(a, b int) bool {
-	c := m.runs[a].cmp(m.pos[a], &m.runs[b], m.pos[b])
+	c := 0
+	if x, y := m.head[a], m.head[b]; x != y {
+		c = 1
+		if x < y {
+			c = -1
+		}
+	} else if len(m.runs[a].blocks) > 1 {
+		c = m.runs[a].cmp(m.pos[a], &m.runs[b], m.pos[b], 1)
+	}
 	if m.desc {
 		return c > 0 || c == 0 && a > b
 	}
@@ -419,6 +444,9 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 		} else {
 			m.pos[k]++
 			done = m.pos[k] == len(r.perm)
+		}
+		if !done {
+			m.head[k] = r.key0(m.pos[k])
 		}
 		switch {
 		case !m.merge:
