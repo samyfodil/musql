@@ -195,9 +195,17 @@ func TestRecInlineSelfColumnsLoadOnce(t *testing.T) {
 		return fmt.Sprint(typedRows(got)), vmJITCursorEnters.Load() - before
 	}
 	want, _ := run(false)
-	got, enters := run(true)
-	if got != want {
-		t.Errorf("inlined %s, sub-program %s", got, want)
+	// The counter is the process's, which other work can add to but never
+	// take from, so the least of a few runs is this query's.
+	var enters int64 = -1
+	for range 5 {
+		got, n := run(true)
+		if got != want {
+			t.Fatalf("inlined %s, sub-program %s", got, want)
+		}
+		if enters < 0 || n < enters {
+			enters = n
+		}
 	}
 	if enters > rows {
 		t.Errorf("native code was entered %d times over %d rows: it leaves at each self read", enters, rows)
