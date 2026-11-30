@@ -491,6 +491,9 @@ func planAggArgRegs(c *compiler, plan *aggPlan, grouped bool, srcs []joinSource,
 	// subtype (OpSorterData's P3), and a row block that cannot carry one has
 	// nothing to lose (aggRowCanCarrySubtype). It applies at the leaves, as in C.
 	stripLeaves := grouped && drain == nil && aggRowCanCarrySubtype(srcs)
+	// Likewise the REAL a sorter read gives a REAL column (aggPlan.realCols):
+	// the drain applies it as it loads the record, the hash path at the leaves.
+	realLeaves := grouped && drain == nil && plan.realCols != nil
 	// The drain is the only row source that refuses anything, and after a
 	// refusal there is nowhere else to go: RULE #1 makes an expression the
 	// compiler cannot lower the STATEMENT's error, not a route to something
@@ -583,7 +586,7 @@ func planAggArgRegs(c *compiler, plan *aggPlan, grouped bool, srcs []joinSource,
 			raised = true
 		}
 	}
-	return aggArgPlan{lowered: lowered, nSeg: seg + 1, stripLeaves: stripLeaves}, nil
+	return aggArgPlan{lowered: lowered, nSeg: seg + 1, stripLeaves: stripLeaves, realLeaves: realLeaves}, nil
 }
 
 // aggSameRowInputs returns the earlier template whose per-row expressions are
@@ -754,6 +757,9 @@ type aggArgPlan struct {
 	// (which row sources it reads) and a fact the EMISSION has to act on. See
 	// compiler.stripRowSubtype.
 	stripLeaves bool
+	// realLeaves is the hash-grouped plan's sorter read of a REAL column
+	// (compiler.realRowLeaves).
+	realLeaves bool
 }
 
 // emitDrainStepsWithoutRow is the sorted drain's path when no row block could
@@ -827,8 +833,8 @@ func emitAggArgRegs(c *compiler, ap aggArgPlan, seg int) error {
 	// (select.c:8601-8607 / expr.c:4995-4997). Restored on the way out so the
 	// step opcode, the GROUP BY key and everything else the scan body codes
 	// still see a live subtype -- C codes those BEFORE the sorter.
-	defer func(prev bool) { c.stripRowSubtype = prev }(c.stripRowSubtype)
-	c.stripRowSubtype = ap.stripLeaves
+	defer func(prev, real bool) { c.stripRowSubtype, c.realRowLeaves = prev, real }(c.stripRowSubtype, c.realRowLeaves)
+	c.stripRowSubtype, c.realRowLeaves = ap.stripLeaves, ap.realLeaves
 	for _, it := range ap.lowered {
 		if it.stepSeg != seg {
 			continue // another of this row's step opcodes owns it
@@ -901,8 +907,9 @@ func emitAggSteps(c *compiler, ap aggArgPlan, step func(seg int)) error {
 //	                        pCol->iSorterColumn, target);
 //
 // Differences, because records here are native []Value: no pseudo-cursor
-// (OpRecordColumn reads the record register directly), and no
-// OP_RealAffinity (nothing was serialized). The block is [cols.., rowids..],
+// (OpRecordColumn reads the record register directly). OP_RealAffinity stays:
+// a REAL VIRTUAL generated column's MEM_IntReal comes back from C's record an
+// integer, which it makes a REAL, and so here. The block is [cols.., rowids..],
 // matching the record's leading blocks (aggRowSplit); only slots the
 // expressions read are loaded.
 type aggDrainRow struct {
@@ -912,6 +919,7 @@ type aggDrainRow struct {
 	srcs   []joinSource // the scan's sources, for slotFor's cursor -> slot mapping
 	scopes []regScope   // one per source, over base -- pushed while the drain's expressions compile
 	need   []bool       // nCols+len(srcs) wide: which slots a lowered expression reads
+	real   []int        // aggPlan.realCols
 	prev   *aggDrainRow // the drain this one displaced on compiler.drain, restored by pop
 }
 
@@ -1268,6 +1276,9 @@ func (d *aggDrainRow) emitLoads(c *compiler, lowered []*aggItem) {
 	for i, want := range d.need {
 		if want {
 			c.emit(Instruction{Op: OpRecordColumn, P1: d.rec, P2: i, P3: d.base + i})
+			if slices.Contains(d.real, i) {
+				c.emit(Instruction{Op: OpRealAffinity, P1: d.base + i})
+			}
 		}
 	}
 }
@@ -2124,6 +2135,9 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		groupExprs:  gp.groupExprs,
 		cStreams:    cStreams,
 	}
+	if cGroupBySorts(srcs) {
+		plan.realCols = groupRealCols(srcs, scopes, nCols)
+	}
 	rowFree := !gp.usesGroupBare && !gp.selectHasSubquery && !gp.anchorObservable && anchorChk == nil &&
 		!anyAggOrderBy(aggs) && !orderBySubqueryReadsRow(c.pager, stmt.OrderBy) && !subqueryReadsRow(c.pager, stmt.Having)
 	// See compileScanAggregate's identical call: this is select.c:8746/:8747's
@@ -2165,7 +2179,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 
 	// Hash-aggregate fast path (vdbe_hashagg.go): O(n) instead of sort+drain, only
 	// when byte-identical (see compileScanGroupByHash). Excluded: DISTINCT,
-	// ORDER BY other than ascending group key, non-BINARY key collations,
+	// ORDER BY other than the group keys, non-BINARY key collations,
 	// scan-ordered groups (hashAggSort drains ascending), select-list subqueries
 	// and bare columns reading the anchor through state only the sorter path has,
 	// and RIGHT/FULL coalesced columns in aggregate arguments, which only the drain
@@ -2178,7 +2192,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// this path's drain would feed: the hash drain emits them in sorter1's
 	// key order, descending in the keys the ORDER BY pushed DESC onto
 	// (groupDesc), so the emission ordinals that break its ties are the same.
-	ordered := hasOrder && !orderIsGroupKeyAscending(stmt, gp)
+	ordered := hasOrder && !orderIsGroupKeyOrder(stmt, gp)
 	if !useDistinctBatch && !gp.selectHasSubquery &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
@@ -2607,6 +2621,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		c.emit(Instruction{Op: OpAggStep, P1: rowRec, P2: seg, P3: 1, P4: plan})
 	}
 	if drain := newAggDrainRow(c, rowRec, srcs, scopes, nCols); drain != nil {
+		drain.real = plan.realCols
 		mark := len(c.insns)
 		drain.push(c)
 		ap, apErr := planAggArgRegs(c, plan, true, srcs, drain)
@@ -4702,14 +4717,16 @@ func anchorSubqueryWalk(e Expr, reads func(*SelectStmt) bool) bool {
 	}
 }
 
-// orderIsGroupKeyAscending reports whether ORDER BY asks for exactly what
-// compileScanGroupByHash emits (group keys ascending, NULLs first, BINARY), so
-// the sort can be skipped. Without it "GROUP BY k ORDER BY k" sorted every row.
-// Narrow on purpose: the group keys positionally and completely, all ascending
-// with no NULLS clause, matched by expression equality (not ordinals or
-// aliases). Collation is excluded by the caller; LIMIT/OFFSET are applied by
-// the hash path.
-func orderIsGroupKeyAscending(stmt *SelectStmt, gp *groupByPlan) bool {
+// orderIsGroupKeyOrder reports whether ORDER BY asks for exactly what
+// compileScanGroupByHash emits (group keys in sorter1's order, descending where
+// the ORDER BY pushed DESC onto them, NULLs smallest, BINARY), so the sort can
+// be skipped, as select.c drops it on orderByGrp. Without it "GROUP BY k ORDER
+// BY k" sorted every row, and under DESC the sorter's record turned a REAL
+// generated column's integer value into an integer where C hands it on as a
+// REAL. Narrow on purpose: the group keys positionally and completely, matched
+// by expression equality (not ordinals or aliases). Collation is excluded by
+// the caller; LIMIT/OFFSET are applied by the hash path.
+func orderIsGroupKeyOrder(stmt *SelectStmt, gp *groupByPlan) bool {
 	if stmt == nil || gp == nil || len(gp.groupExprs) == 0 {
 		return false
 	}
@@ -4717,7 +4734,10 @@ func orderIsGroupKeyAscending(stmt *SelectStmt, gp *groupByPlan) bool {
 		return false
 	}
 	for i, ot := range stmt.OrderBy {
-		if ot.Desc || ot.Nulls != NullsDefault || ot.Expr == nil {
+		if ot.Expr == nil || ot.Desc != (i < len(gp.groupDesc) && gp.groupDesc[i]) {
+			return false
+		}
+		if ot.Nulls != NullsDefault && (ot.Nulls == NullsFirst) == ot.Desc {
 			return false
 		}
 		if !exprEqual(ot.Expr, gp.groupExprs[i]) {
@@ -4896,4 +4916,33 @@ func (plan *aggPlan) converts() bool {
 		}
 	}
 	return false
+}
+
+// cGroupBySorts is select.c's groupBySort: the planner decided the loop and it
+// does not deliver the GROUP BY's groups, so C reads every row back from its
+// sorter. Where the planner did not decide, it is false.
+func cGroupBySorts(srcs []joinSource) bool {
+	return len(srcs) > 0 && srcs[0].groupsKnown && !srcs[0].groupsSorted
+}
+
+// groupRealCols is the [cols..] block's columns of REAL affinity that can hold
+// a MEM_IntReal, as newAggDrainRow lays the block out, or nil for none.
+func groupRealCols(srcs []joinSource, scopes []tableScope, nCols int) []int {
+	var real []int
+	k := 0
+	for i := range srcs {
+		for _, sc := range sourceScopes(srcs[i]) {
+			if k >= len(scopes) {
+				return nil
+			}
+			off := srcs[i].scope.offset + sc.colBase
+			for j, col := range sc.cols {
+				if off+j < nCols && col.readsIntRealAsReal(sc.noRowid) {
+					real = append(real, off+j)
+				}
+			}
+			k++
+		}
+	}
+	return real
 }

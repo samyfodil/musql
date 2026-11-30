@@ -5136,6 +5136,14 @@ type columnInfo struct {
 // GeneratedExpr.
 func (c columnInfo) IsGenerated() bool { return c.GeneratedExpr != "" }
 
+// readsIntRealAsReal is whether OP_RealAffinity on a read of this column can
+// change what it holds: a REAL column holding a MEM_IntReal, which only a
+// VIRTUAL generated column makes and a derived table's column (derived) passes
+// on. Any other REAL column already reads as a plain REAL.
+func (c columnInfo) readsIntRealAsReal(derived bool) bool {
+	return c.Aff == affReal && !c.noRealRead && (derived || c.IsGenerated() && !c.GeneratedStored)
+}
+
 // autoIndexSpec is one inline or table-level UNIQUE / non-rowid-alias PRIMARY
 // KEY constraint that C enforces with an automatic index
 // (sqlite_autoindex_<table>_<N>). cols are column names in constraint order;

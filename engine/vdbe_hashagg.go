@@ -467,6 +467,7 @@ func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowi
 	m.aggAccs = m.hashAgg.accsOf(b)
 	// JSON subtype is cleared here for grouped queries, matching the sorted drain path.
 	clearJSONSubtype(row)
+	plan.readRealCols(row)
 	return m.aggStep(m.aggRowCtx(plan, row, rowids), seg)
 }
 

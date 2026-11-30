@@ -10,25 +10,21 @@ import (
 // TestAggDrainReadsNoCursor verifies that the aggregate drain does not read cursors.
 func TestAggDrainReadsNoCursor(t *testing.T) {
 	p := argRegsFixture(t)
-	// EVERY case orders DESCENDING, deliberately. Ascending group-key order is
-	// now served by the HASH drain -- it is exactly the order hashAggSort
-	// already emits, so no sorter is built at all -- and these cases exist to
-	// exercise the SORTED drain. Descending is the order the hash path is
-	// specifically not allowed to produce, so it still picks the sorter and
-	// every case keeps its teeth. Without this the whole test degrades into
-	// "no OpSorterSort, so the case asserts nothing", which is how it reported
-	// the change rather than silently passing.
+	// EVERY case orders DESC NULLS FIRST, deliberately: these cases exercise
+	// the SORTED drain, and the hash drain emits only the group key's own
+	// order (ascending, or descending with NULLs last), so this order still
+	// builds a sorter. Without it the test degrades into "no OpSorterSort".
 	for _, sql := range []string{
-		`SELECT k, sum(v) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, sum(v * 2 + length(s)) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, sum(v) FILTER (WHERE v > 0) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, group_concat(s, s || 'x') FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, sum(rowid), max(t.rowid) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, max(v), s FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, sum(v) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k DESC`,
-		`SELECT DISTINCT k, count(*) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, sum((SELECT 1)) FROM t GROUP BY k ORDER BY k DESC`,
-		`SELECT k, max(subtype(v)) FROM t GROUP BY k ORDER BY k DESC`,
+		`SELECT k, sum(v) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, sum(v * 2 + length(s)) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, sum(v) FILTER (WHERE v > 0) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, group_concat(s, s || 'x') FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, sum(rowid), max(t.rowid) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, max(v), s FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, sum(v) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k DESC NULLS FIRST`,
+		`SELECT DISTINCT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, sum((SELECT 1)) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
+		`SELECT k, max(subtype(v)) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`,
 	} {
 		prog, _ := compiledAgg(t, p, sql)
 		drain := -1

@@ -2457,6 +2457,12 @@ func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
 	return s.plainOrderBy() && int(r.isOrdered) == s.nOrderBy()
 }
 
+// groupsSorted is select.c's "sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr":
+// the winning path delivers the GROUP BY's groups, so C opens no sorter.
+func (r *wherePlanResult) groupsSorted(s *whereSortCtl) bool {
+	return s != nil && s.groupBy && s.nOrderBy() > 0 && int(r.isOrdered) == s.nOrderBy()
+}
+
 // plainOrderBy reports a sort that is the statement's ORDER BY alone, not a
 // GROUP BY, DISTINCT or min/max one. A term placing NULLs against its
 // direction is walked as C's two passes do (WHERE_BIGNULL_SORT), by the key
@@ -3075,6 +3081,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 	if in.winner != nil {
 		in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
 		in.winner.orderSat = !w.autoIdx && res.orderBySatisfied(in.sort)
+		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)
@@ -3119,8 +3126,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		if w.idx != nil && !w.idx.ipk {
 			k.nEq = b.whereIdxConstantPrefix(w)
 		}
-		k.groupsSorted = in.sort != nil && in.sort.groupBy &&
-			in.sort.nOrderBy() > 0 && int(res.isOrdered) == in.sort.nOrderBy()
+		k.groupsSorted = res.groupsSorted(in.sort)
 		if res.orderBySatisfied(in.sort) {
 			if k, ok = wherePlanBigNullKey(k, w, in); !ok {
 				return nil, 0, false

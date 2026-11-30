@@ -2454,8 +2454,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpRealAffinity:
+			// sqlite3VdbeMemRealify: a MEM_IntReal becomes a plain REAL too.
 			if v := m.regs[op.P1]; v.Typ == Int {
 				m.regs[op.P1] = Value{Typ: Float, F: float64(v.I)}
+			} else if v.intReal {
+				m.regs[op.P1].intReal = false
 			}
 
 		case OpCast:

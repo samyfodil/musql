@@ -125,6 +125,10 @@ type joinSource struct {
 	// orderSat is the planner's verdict that this source's scan walks its rows
 	// in the statement's ORDER BY (wherePlanWinner.orderSat).
 	orderSat bool
+	// groupsKnown is set where the planner decided this source's loop, and
+	// groupsSorted is then its GROUP BY verdict (wherePlanWinner.groupsSorted):
+	// whether C's GROUP BY reads its rows from a sorter (cGroupBySorts).
+	groupsKnown, groupsSorted bool
 
 	// noAutoIndex is "PRAGMA automatic_index is OFF" -- whereLoopAddBtree's
 	// "(pParse->db->flags & SQLITE_AutoIndex)!=0" guard, the one input the ported
