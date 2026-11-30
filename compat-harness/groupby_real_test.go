@@ -69,5 +69,7 @@ func TestGroupByRealColumnParity(t *testing.T) {
 		`CREATE TABLE t7(x)`,
 		`INSERT INTO t7 SELECT max(b) FROM g GROUP BY p ORDER BY p DESC`,
 		`SELECT typeof(x), x FROM t7`,
+		`SELECT quote(min(min(b)) OVER ()) FROM g GROUP BY p`,
+		`SELECT quote(max(b)), quote(sum(max(b)) OVER (ORDER BY p)) FROM g GROUP BY p`,
 	})
 }

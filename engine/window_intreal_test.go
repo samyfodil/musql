@@ -34,6 +34,9 @@ func TestWindowIntRealOperands(t *testing.T) {
 		// the outer one.
 		{`SELECT CASE WHEN quote(max(b) OVER (ORDER BY k)) LIKE quote(min(b) OVER ()) THEN 'eq' ELSE quote(max(b) OVER (ORDER BY k)) || '/' || quote(min(b) OVER ()) END FROM g`, `1/1.0 2/1.0 3/1.0 3/1.0 3/1.0 4/1.0`},
 		{`SELECT quote(max(y/2) OVER (ORDER BY k)) FROM v`, `0.5 1.0 1.5 1.5 1.5 2.0`},
+		// The GROUP BY sorts, so its min(b) reads as a REAL, as C's sorter
+		// reads it.
+		{`SELECT quote(min(min(b)) OVER ()) FROM g GROUP BY p`, `1.0 1.0 1.0`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if err != nil {
@@ -57,13 +60,11 @@ func TestWindowIntRealOperands(t *testing.T) {
 	}
 	// What C reads there is not known: y is not REAL, so outside the innermost
 	// sub-select y/2 computes over the integer the buffer holds (0, not 0.5);
-	// a subquery's value and an aggregate over a GROUP BY's sorter (REAL in C)
-	// do not come through a buffer column of this query.
+	// a subquery's value does not come through a buffer column of this query.
 	for _, q := range []string{
 		`SELECT quote(max(y/2) OVER (ORDER BY k)), quote(min(y) OVER ()) FROM v`,
 		`SELECT quote(max(y/2) OVER (ORDER BY k)), count(*) OVER () FROM v`,
 		`SELECT quote(lag((SELECT b FROM g g2 WHERE g2.k=g.k)) OVER (ORDER BY k)), quote(min(b) OVER ()) FROM g`,
-		`SELECT quote(min(min(b)) OVER ()) FROM g GROUP BY p`,
 	} {
 		if _, rows, err := p.Query(q); !errors.Is(err, errVDBEUnsupported) {
 			t.Errorf("%s: got %v, %v; want a decline", q, rows, err)
