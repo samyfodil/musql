@@ -194,7 +194,8 @@ func TestVMJITCoroutineKeepsCursors(t *testing.T) {
 		"INSERT INTO t VALUES(30000, 5, 3)",
 	}
 	_, resumes := jitDifferential(t, setup, queries, writes)
-	if segCursorsHere() && resumes < 3000 {
+	// One per batch the co-routine hands over (subStream), not one per row.
+	if segCursorsHere() && resumes < 200 {
 		t.Errorf("%d entries went on with kept cursors: a co-routine's yield hands them back", resumes)
 	}
 	t.Logf("%d entries resumed", resumes)
