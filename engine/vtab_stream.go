@@ -21,6 +21,12 @@ type vtabStream struct {
 	scan     *vtabScan
 	row      []Value
 	fresh    bool // just filtered: the cursor is on its first row
+
+	// unread is the columns the program never reads (cursorMask's
+	// complement): xColumn is asked for the others alone, as C's OP_VColumn
+	// is, and these read valueUnread until fetched (fillUnread). Zero reads
+	// every column.
+	unread columnMask
 }
 
 // vtabScan is an open, filtered cursor and what filtering it again takes.
@@ -126,6 +132,12 @@ func (cur *vdbeCursor) advanceVtab() bool {
 		s.row = make([]Value, len(cur.tbl.cols))
 	}
 	for i := range s.row {
+		if s.unread.has(i) {
+			if s.row[i].Typ != valueUnread {
+				s.row[i] = Value{Typ: valueUnread}
+			}
+			continue
+		}
 		v, err := vc.Column(i)
 		if err != nil {
 			cur.streamErrPending = err
@@ -202,4 +214,20 @@ func (m *vdbe) keepsAll(srcs []*derivedSource) bool {
 		}
 	}
 	return true
+}
+
+// fillUnreadVtab asks the module for the columns advanceVtab left unread, the
+// cursor being still on the row.
+func (cur *vdbeCursor) fillUnreadVtab() error {
+	for i, v := range cur.rowVals {
+		if v.Typ != valueUnread {
+			continue
+		}
+		v, err := cur.vt.scan.cur.Column(i)
+		if err != nil {
+			return err
+		}
+		cur.rowVals[i] = v
+	}
+	return nil
 }

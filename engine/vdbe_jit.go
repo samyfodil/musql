@@ -2596,12 +2596,12 @@ func jitReadColumn(cur *vdbeCursor, i int, dst *Value) bool {
 //
 // rows is run's list of result rows. A machine that gathers them (no yield)
 // lets native code append to it: each OpResultRow's row is carved from
-// m.recChunk, as recAlloc would, and its header written into the list's spare
+// rowArena, as rowAlloc would, and its header written into the list's spare
 // capacity; enter takes both over after the call. n is then -1.
 //
 // A machine that hands each row over gets at most one row per call: n is
 // then its width, copied into m.yieldRow's array when the machine reuses it
-// (and rows is empty), else to the head of m.recChunk, and pc is the one after
+// (and rows is empty), else to the head of rowArena, and pc is the one after
 // the OpResultRow. The caller hands it over (run's OpJIT case). n is -1 when
 // native code ran no OpResultRow.
 func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
@@ -2661,7 +2661,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 	default:
 		// An UPDATE's gathered rows (gatherUpdate) go to a buffer of their
 		// own, which the VDBE stores out of and reuses (vdbe.gatherChunk).
-		buf := m.recChunk
+		buf := *m.rowArena()
 		if gather {
 			buf = m.gatherChunk
 		}
@@ -2760,7 +2760,8 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 			k := int(args.Yield)
 			*rows = (*rows)[:len(*rows)+k]
 			if !gather {
-				m.recChunk = m.recChunk[args.RowUsed:]
+				a := m.rowArena()
+				*a = (*a)[args.RowUsed:]
 			}
 			m.jitRows += k
 			if m.memberSeen != nil && !gather {

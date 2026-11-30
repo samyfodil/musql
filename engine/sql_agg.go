@@ -8,6 +8,7 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -1032,7 +1033,12 @@ func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, 
 // minMaxStep is a min() or max() step over a value that is not NULL, once
 // the running best is set.
 func (it *aggItem) minMaxStep(v Value, coll string, enc TextEncoding) {
-	c := compareValuesCollatedEnc(v, it.best, coll, enc)
+	var c int
+	if v.Typ == Int && it.best.Typ == Int {
+		c = cmp.Compare(v.I, it.best.I)
+	} else {
+		c = compareValuesCollatedEnc(v, it.best, coll, enc)
+	}
 	if (it.kind == aggMin && c < 0) || (it.kind == aggMax && c > 0) ||
 		(it.minMaxLastWins && c == 0) {
 		it.best = v

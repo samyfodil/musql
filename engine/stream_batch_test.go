@@ -51,3 +51,42 @@ func TestStreamBatchMeetsErrorsWhereTheReaderDoes(t *testing.T) {
 		vmJITEnabled = old
 	}
 }
+
+// TestStreamBatchRowsOutliveNoBatch: a batch's rows are carved from memory
+// the next batch reuses, so whatever its reader keeps -- a sorter's records,
+// a group's bare columns, an inner loop's matches, a concatenation -- must be
+// its own copy. Each streamed query answers as the same query over the table.
+func TestStreamBatchRowsOutliveNoBatch(t *testing.T) {
+	p := newSegPair(t,
+		`CREATE TABLE u(a, b)`,
+		`INSERT INTO u SELECT value % 7, value FROM generate_series(1, 20000)`,
+		`CREATE TABLE w(k INTEGER PRIMARY KEY, n TEXT)`,
+		`INSERT INTO w SELECT value, 'w' || value FROM generate_series(0, 4)`)
+	for _, jitOn := range []bool{true, false} {
+		old := vmJITEnabled
+		vmJITEnabled = jitOn
+		for _, c := range [][2]string{
+			{`SELECT x, y FROM (SELECT b x, 'r' || b y FROM u LIMIT 3000) ORDER BY y DESC LIMIT 5`,
+				`SELECT b, 'r' || b FROM u WHERE b <= 3000 ORDER BY 'r' || b DESC LIMIT 5`},
+			{`SELECT a, b, max(c), count(*) FROM (SELECT a, 't' || b b, b * 2 c FROM u LIMIT 5000) GROUP BY a`,
+				`SELECT a, 't' || b, max(b * 2), count(*) FROM u WHERE b <= 5000 GROUP BY a`},
+			{`SELECT count(*), sum(s.b), max(w.n) FROM (SELECT b FROM u LIMIT 2000) s JOIN w ON w.k = s.b % 5`,
+				`SELECT count(*), sum(u.b), max(w.n) FROM u JOIN w ON w.k = u.b % 5 WHERE u.b <= 2000`},
+			{`SELECT length(group_concat(y, ',')), min(y), max(y) FROM (SELECT 'v' || b y FROM u LIMIT 4000)`,
+				`SELECT length(group_concat('v' || b, ',')), min('v' || b), max('v' || b) FROM u WHERE b <= 4000`},
+		} {
+			_, got, err := p.fast(c[0])
+			if err != nil {
+				t.Fatalf("jit=%v %s: %v", jitOn, c[0], err)
+			}
+			_, want, err := p.fast(c[1])
+			if err != nil {
+				t.Fatalf("jit=%v %s: %v", jitOn, c[1], err)
+			}
+			if g, w := renderPlain(got), renderPlain(want); g != w {
+				t.Errorf("jit=%v %s:\n%s\nwant\n%s", jitOn, c[0], g, w)
+			}
+		}
+		vmJITEnabled = old
+	}
+}
