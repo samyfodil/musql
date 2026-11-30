@@ -1394,6 +1394,11 @@ type Program struct {
 	// SelID is the SelectStmt.selID this sub-Program was compiled from.
 	SelID int
 
+	// existsJoin is set on the program of an EXISTS that C's existsToJoin
+	// turns into a join, whose table EXPLAIN QUERY PLAN lists as one more loop
+	// of the enclosing statement's.
+	existsJoin *existsJoinLoop
+
 	// Compound is non-nil only for a Program standing in for a compound SELECT
 	// used as a subquery body (compileSubProgramCompound): only this field and
 	// NResultCol/ColNames are set, with no Insns. exec/execOuter check it first

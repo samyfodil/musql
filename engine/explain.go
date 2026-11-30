@@ -482,19 +482,63 @@ func (p *ReadOnlyPager) explainStmtPlan(stmt *SelectStmt, st *explainPlanState) 
 // program of its own here, materialized or run per evaluation, where C may
 // code it as a co-routine of the statement's.
 func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []explainPlanLine {
+	return p.explainProgPlanOf(prog, false, st)
+}
+
+// explainProgPlanOf is explainProgPlan of prog, which joinedBody says is the
+// body of an EXISTS turned into a join: existsToJoin does not revisit the WHERE
+// it moved, so an EXISTS there stays a subquery.
+func (p *ReadOnlyPager) explainProgPlanOf(prog *Program, joinedBody bool, st *explainPlanState) []explainPlanLine {
 	if prog.Compound != nil {
 		cp := prog.Compound
 		return p.explainArmsPlan(cp.arms, cp.ops, len(cp.orderBy) > 0, st)
 	}
+	// An EXISTS turned into a join is one more loop: its table's line, marked
+	// EXISTS (wherecode.c's sqlite3WhereExplainOneScan), sits among the
+	// enclosing tables' at its level.
+	inner := explainInlinedSubs(prog)
+	var joined []*Program
+	if !joinedBody {
+		for _, in := range prog.Insns {
+			if sub := explainJoinedExists(in); sub != nil && !inner[sub] {
+				joined = append(joined, sub)
+			}
+		}
+	}
+	slices.SortStableFunc(joined, func(a, b *Program) int { return a.existsJoin.level - b.existsJoin.level })
 	var out []explainPlanLine
-	for _, sc := range p.explainPlanScans(prog, st) {
+	scans := p.explainPlanScans(prog, st)
+	for i := 0; i <= len(scans); i++ {
+		for _, sub := range joined {
+			if sub.existsJoin.outside == i || i == len(scans) && sub.existsJoin.outside > i {
+				for _, sc := range p.explainPlanScans(sub, st) {
+					verb, rest, _ := strings.Cut(sc.line, " ")
+					if _, using, ok := strings.Cut(rest, " USING "); ok {
+						rest = " USING " + using
+					} else {
+						rest = ""
+					}
+					out = append(out, explainPlanLine{detail: verb + " " + sub.existsJoin.name + " EXISTS" + rest})
+				}
+			}
+		}
+		if i == len(scans) {
+			break
+		}
+		sc := scans[i]
 		if sc.derived != nil {
 			out = append(out, explainPlanLine{detail: "MATERIALIZE " + sc.name})
 			appendPlanUnder(&out, len(out), p.explainProgPlan(sc.derived, st))
 		}
 		out = append(out, explainPlanLine{detail: sc.line})
 	}
-	// An inlined body's own subqueries are its program's, printed under it.
+	p.explainSubLines(&out, prog, inner, joinedBody, st)
+	return out
+}
+
+// explainInlinedSubs is the subqueries of the bodies inlined into prog, which
+// are those bodies' own.
+func explainInlinedSubs(prog *Program) map[*Program]bool {
 	inner := map[*Program]bool{}
 	for _, in := range prog.Insns {
 		if b, ok := in.P4.(*inlinedBody); ok && in.Op == OpGosub {
@@ -505,9 +549,40 @@ func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []e
 			}
 		}
 	}
+	return inner
+}
+
+// explainJoinedExists is the body of the EXISTS in runs, as written or
+// inlined, when existsToJoin turned it into a join.
+func explainJoinedExists(in Instruction) *Program {
+	var sub *Program
+	switch x := in.P4.(type) {
+	case *Program:
+		if in.Op == OpExists {
+			sub = x
+		}
+	case *inlinedBody:
+		if in.Op == OpGosub {
+			sub = x.sub
+		}
+	}
+	if sub == nil || sub.existsJoin == nil {
+		return nil
+	}
+	return sub
+}
+
+// explainSubLines appends a line for each subquery prog's expressions run, with
+// its plan under it. An EXISTS turned into a join has none: what its WHERE runs
+// is the enclosing statement's.
+func (p *ReadOnlyPager) explainSubLines(out *[]explainPlanLine, prog *Program, inner map[*Program]bool, joinedBody bool, st *explainPlanState) {
 	for _, in := range prog.Insns {
 		sub, kind, correlated := explainSubPlan(in)
 		if sub == nil || inner[sub] {
+			continue
+		}
+		if !joinedBody && explainJoinedExists(in) != nil {
+			p.explainSubLines(out, sub, explainInlinedSubs(sub), true, st)
 			continue
 		}
 		if correlated {
@@ -518,10 +593,9 @@ func (p *ReadOnlyPager) explainProgPlan(prog *Program, st *explainPlanState) []e
 			st.subs++
 			n = st.subs
 		}
-		out = append(out, explainPlanLine{detail: fmt.Sprintf("%s %d", kind, n)})
-		appendPlanUnder(&out, len(out), p.explainProgPlan(sub, st))
+		*out = append(*out, explainPlanLine{detail: fmt.Sprintf("%s %d", kind, n)})
+		appendPlanUnder(out, len(*out), p.explainProgPlan(sub, st))
 	}
-	return out
 }
 
 // explainSubPlan is the subquery in runs, as its plan line names it.

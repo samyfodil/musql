@@ -349,6 +349,54 @@ func TestExplainQueryPlanSubqueries(t *testing.T) {
 	}
 }
 
+// TestExplainQueryPlanExistsJoin: an EXISTS that C's existsToJoin turns into a
+// join is a loop of the statement, "SEARCH b EXISTS ...", where it sits in the
+// join; one it leaves alone stays a subquery (#435). The text is C SQLite
+// 3.53.3's for this schema.
+func TestExplainQueryPlanExistsJoin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exists.musq")
+	db, err := engine.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, s := range []string{
+		`CREATE TABLE b(id INTEGER PRIMARY KEY, label TEXT, w REAL, g INTEGER)`,
+		`CREATE INDEX b_g ON b(g)`,
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)`,
+	} {
+		mustExec(t, db, s)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	p, err := engine.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { p.Close() })
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{`SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.g = t.k AND b.w > 3)`, []string{
+			"1|0|SCAN t", "2|0|SEARCH b EXISTS USING INDEX b_g (g=?)",
+		}},
+		{`SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.g = t.k) AND EXISTS (SELECT 1 FROM b AS b2 WHERE b2.id = t.k)`, []string{
+			"1|0|SCAN t", "2|0|SEARCH b EXISTS USING COVERING INDEX b_g (g=?)", "3|0|SEARCH b2 EXISTS USING INTEGER PRIMARY KEY (rowid=?)",
+		}},
+		{`SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.w > 3)`, []string{
+			"1|0|SCAN b EXISTS", "2|0|SCAN t",
+		}},
+		{`SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.g = t.k)`, []string{
+			"1|0|SCAN t", "2|0|CORRELATED SCALAR SUBQUERY 1", "3|2|SEARCH b USING COVERING INDEX b_g (g=?)",
+		}},
+	} {
+		if got := explainPlanRows(t, p, "EXPLAIN QUERY PLAN "+tc.sql); strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("%s:\n got %v\nwant %v", tc.sql, got, tc.want)
+		}
+	}
+}
+
 func explainPlanRows(t *testing.T, p *engine.ReadOnlyPager, sql string) []string {
 	t.Helper()
 	_, rows, err := p.Query(sql)

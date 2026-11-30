@@ -466,3 +466,39 @@ func existsToJoinSubs(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *Se
 	}
 	return subs
 }
+
+// existsJoinLoop is where the table of an EXISTS existsToJoin converts sits in
+// the enclosing join: its nesting level, and how many of the enclosing
+// statement's own tables loop outside it. name is the item as EXPLAIN QUERY
+// PLAN names it.
+type existsJoinLoop struct {
+	level, outside int
+	name           string
+}
+
+// existsJoinTable reports whether the one FROM item of an EXISTS's select is a
+// table rather than a view or CTE, which C has made a subquery by the time
+// existsToJoin tests it ("!pSub->pSrc->a[0].fg.isSubquery").
+func existsJoinTable(p *ReadOnlyPager, sub *SelectStmt) bool {
+	if p == nil {
+		return false
+	}
+	it := sub.From[0]
+	if it.Schema != "" {
+		// An attached database's catalog is not this pager's to look in.
+		if local, err := p.qualifierResolvesLocally(it.Schema); err != nil || !local {
+			return false
+		}
+	} else {
+		for _, cte := range sub.CTEs {
+			if equalFoldName(cte.Name, it.Table) {
+				return false
+			}
+		}
+		if _, isCTE := p.lookupCTE(it.Table); isCTE {
+			return false
+		}
+	}
+	_, isView, err := p.resolveViewByNameIn(fromItemScope(it), it.Table)
+	return err == nil && !isView
+}
