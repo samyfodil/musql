@@ -162,7 +162,7 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 	// A body that never leaves a row early sees every row of a run, which is
 	// then each aggregate's row count: nothing counts them.
 	counted := jit.SkipsRows(base.insns) || base.textVar != nil && jit.SkipsRows(base.textVar.insns)
-	if len(src.aggs) > 1 && src.series == nil {
+	if len(src.aggs) > 1 {
 		one = base.clone()
 		if base.textVar != nil {
 			oneAt = max(oneAt, base.textVar.nRegs)
@@ -285,14 +285,14 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 	return lows, one, true
 }
 
-// segPlanAggs returns the ONE aggregate each of the plan's n output columns
-// computes, in order, or nil when any column is more than that.
+// segPlanAggs returns the aggregates the plan's n output columns compute,
+// each column's in order, or nil when there are none.
 //
 // The per-item checks are segPlanSoleAgg's, applied to every item instead of
 // insisting there be one: no bare group column and no hoist (both read the
-// group's ANCHOR ROW, which these opcodes never touch), exactly one template,
-// no separator. DISTINCT is allowed: segProgPeephole hands its values back to
-// Go. The plan-wide checks -- scopes sources, no HAVING, no ORDER BY, no anchor --
+// group's ANCHOR ROW, which these opcodes never touch), no separator.
+// DISTINCT is allowed: segProgPeephole hands its values back to Go. The
+// plan-wide checks -- scopes sources, no HAVING, no ORDER BY, no anchor --
 // still have to hold once.
 func segPlanAggs(plan *aggPlan, n, scopes int) []*aggItem {
 	if plan == nil || len(plan.scopes) != scopes || len(plan.outPlans) != n ||
@@ -301,14 +301,18 @@ func segPlanAggs(plan *aggPlan, n, scopes int) []*aggItem {
 	}
 	out := make([]*aggItem, 0, n)
 	for _, item := range plan.outPlans {
-		if item == nil || len(item.aggTemplates) != 1 || item.usesGroupBare || len(item.hoisted) != 0 {
+		if item == nil || item.usesGroupBare || len(item.hoisted) != 0 {
 			return nil
 		}
-		a := item.aggTemplates[0]
-		if a == nil || a.sepExpr != nil {
-			return nil
+		for _, a := range item.aggTemplates {
+			if a == nil || a.sepExpr != nil {
+				return nil
+			}
+			out = append(out, a)
 		}
-		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -354,7 +358,7 @@ func segProgPeephole(prog *Program) bool {
 	if nAgg == 0 || in[end-2].P2 != nAgg {
 		return false
 	}
-	results, ok := segServedResults(in[end-2-nAgg : end-2])
+	guard, results, ok := segGuardResults(prog, in[end-2-nAgg:end-2])
 	if !ok {
 		return false
 	}
@@ -399,6 +403,11 @@ func segProgPeephole(prog *Program) bool {
 	if pplan == nil {
 		return false
 	}
+	if guard < 0 {
+		guard = dstBase
+	} else {
+		prog.NReg += len(pplan.src.aggs)
+	}
 	// DISPLACE the Rewind; do not insert the guard.
 	//
 	// The other recognisers splice their guard in at a fixed index and shift
@@ -424,7 +433,7 @@ func segProgPeephole(prog *Program) bool {
 	out[rewindAt] = Instruction{Op: OpGoto, P2: guardAt}
 	out = append(out,
 		// guardAt: serve -> the emit tail; decline -> fall through.
-		Instruction{Op: OpSegProgram, P1: dstBase, P2: cursor, P3: guardAt + 3,
+		Instruction{Op: OpSegProgram, P1: guard, P2: cursor, P3: guardAt + 3,
 			P4: pplan},
 		in[rewindAt], // its P2 (the empty-table exit) still holds
 		Instruction{Op: OpGoto, P2: rewindAt + 1}, // where the Rewind used to fall through

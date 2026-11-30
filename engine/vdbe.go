@@ -3750,7 +3750,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				groupKey = m.recRegs[op.P3]
 			}
 			m.aggSlotSwap(info.plan.slot)
-			v, rerr := m.aggResult(info, groupKey, m.regs[op.P1])
+			v, rerr := m.aggResult(info, groupKey)
 			m.aggSlotSwap(info.plan.slot)
 			if rerr != nil {
 				return nil, rerr
