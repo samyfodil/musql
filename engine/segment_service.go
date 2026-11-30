@@ -151,8 +151,9 @@ func segServiceable(in Instruction, cursor int) bool {
 // segClassifyServices decides which body instructions run in service blocks:
 // every one with no native form, plus any Column, copy, NULL or test whose
 // value only blocks would use or that reads what a block wrote -- so a text
-// column feeding length() is read by the block that calls it, and the IfNot
-// after a LIKE sees its NULL. nil when an instruction can be neither.
+// column feeding length() is read by the block that calls it, the IfNot
+// after a LIKE sees its NULL, and the NotNull of an inline coalesce() whose
+// value a block reads runs with it. nil when an instruction can be neither.
 func segClassifyServices(body []Instruction, cursor int, native func(Instruction) bool) []bool {
 	var rb segRegsBuf
 	svc := make([]bool, len(body))
@@ -228,7 +229,7 @@ func segClassifyServices(body []Instruction, cursor int, native func(Instruction
 			case OpSCopy, OpNot:
 				pull = allSvc(readers[in.P2]) || anySvc(writers[in.P1])
 			case OpIf, OpIfNot, OpIsNull, OpNotNull:
-				pull = anySvc(writers[in.P1])
+				pull = anySvc(writers[in.P1]) || anySvc(readers[in.P1])
 			}
 			if pull {
 				svc[i] = true

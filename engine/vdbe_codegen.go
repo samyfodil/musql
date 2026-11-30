@@ -4554,6 +4554,9 @@ func (c *compiler) compileFunc(x FuncExpr) (int, error) {
 			return 0, semanticf("%v", err)
 		}
 	}
+	if (x.Name == "coalesce" || x.Name == "ifnull") && len(x.Args) >= 2 {
+		return c.compileCoalesce(x.Args)
+	}
 	if nonConstantFuncs[r33sFoldIdent(x.Name)] {
 		c.poisonSubSinks()
 	}
@@ -4580,6 +4583,29 @@ func (c *compiler) compileFunc(x FuncExpr) (int, error) {
 		pure = pureCtxNone
 	}
 	c.emit(Instruction{Op: OpFunction, P1: base, P2: len(x.Args), P3: d, P4: x.Name, P5: pure, family: scalarFamilyOf(x.Name)})
+	return d, nil
+}
+
+// compileCoalesce codes coalesce() and ifnull() inline, as C's
+// exprCodeInlineFunction does (INLINEFUNC_coalesce): each argument into the
+// result in turn, until one is not NULL. An argument past that one is never
+// evaluated, so its error is never raised: "coalesce(1, json('x'))" is 1.
+func (c *compiler) compileCoalesce(args []Expr) (int, error) {
+	d := c.alloc()
+	var ends []int
+	for i, a := range args {
+		if i > 0 {
+			ends = append(ends, c.emit(Instruction{Op: OpNotNull, P1: d}))
+		}
+		r, err := c.compileExpr(a)
+		if err != nil {
+			return 0, err
+		}
+		c.emit(Instruction{Op: OpSCopy, P1: r, P2: d})
+	}
+	for _, j := range ends {
+		c.patch(j, c.here())
+	}
 	return d, nil
 }
 
