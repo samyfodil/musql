@@ -337,10 +337,11 @@ type aggAccumulators struct {
 	anchorRisk bool
 
 	// lean is the segment-0 accumulators in aggStep's order when every one is
-	// a count, sum, total or avg of a register with no FILTER, ORDER BY or
-	// DISTINCT, and leanState says whether it was worked out (1) or cannot
-	// be (-1). See aggStepLean. leanOf is the plan they were worked out for:
-	// reuseAggAccs resets the same items from the same plan, so they stand.
+	// a count, sum, total, avg, min or max of a register with no FILTER,
+	// ORDER BY or DISTINCT, and leanState says whether it was worked out (1)
+	// or cannot be (-1). See aggStepLean. leanOf is the plan they were worked
+	// out for: reuseAggAccs resets the same items from the same plan, so they
+	// stand once their collations are resolved again.
 	lean      []*aggItem
 	leanState int8
 	leanOf    *aggPlan
@@ -540,8 +541,10 @@ func reuseAggAccs(a *aggAccumulators, plan *aggPlan) *aggAccumulators {
 			return newAggAccs(plan)
 		}
 	}
+	// A min() or max() reset from its template resolves its collation again,
+	// which leanReady waits for.
 	lean, leanState := a.lean[:0], int8(0)
-	if a.leanOf == plan {
+	if a.leanOf == plan && !minMaxCollationPending(a.lean) {
 		lean, leanState = a.lean, a.leanState
 	}
 	*a = aggAccumulators{out: a.out, having: a.having, order: a.order, magnets: a.magnets,
