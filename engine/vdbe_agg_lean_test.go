@@ -93,3 +93,35 @@ func TestAggStepLeanKeptPerPlan(t *testing.T) {
 		}
 	}
 }
+
+// A program run again resets its min() and max() to templates whose argument
+// collation is yet to be resolved, which the lean step must wait for as it
+// did the first time.
+func TestAggStepLeanCollationOnRerun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.musq")
+	buildDB(t, path, `CREATE TABLE t(g INTEGER, y TEXT, z TEXT COLLATE NOCASE)`,
+		`INSERT INTO t VALUES (1, 'abc', 'abc'), (1, 'ABC', 'ABC'), (1, 'BCD', 'BCD'), (2, 'def ', 'def '), (2, 'DEF', 'DEF'), (2, NULL, NULL)`)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, q := range []string{
+		`SELECT min(y COLLATE nocase), max(y COLLATE nocase) FROM t`,
+		`SELECT min(y || '' COLLATE nocase) FROM t`,
+		`SELECT min(CAST(y AS TEXT) COLLATE nocase) FROM t`,
+		`SELECT min(z), max(z COLLATE rtrim) FROM t`,
+		`SELECT g, min(y COLLATE nocase), max(z) FROM t GROUP BY g ORDER BY g`,
+	} {
+		var first string
+		for i := range 3 {
+			_, rows, err := p.QueryArgs(q, nil)
+			got := fmt.Sprint(typedRows(rows), err)
+			if i == 0 {
+				first = got
+			} else if got != first {
+				t.Errorf("%s: run %d answered %s, the first %s", q, i+1, got, first)
+			}
+		}
+	}
+}
