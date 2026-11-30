@@ -259,10 +259,10 @@ type aggResultInfo struct {
 	// conv says the items run here in C's order (aggPlan.converts), so an IN
 	// may convert a group value in place as C does.
 	conv bool
-	// preset: the item's one aggregate value is already in the destination
-	// register, computed by a segment guard that ran no steps, and the item
-	// runs over it rather than over its accumulators.
-	preset bool
+	// preset: the registers holding the item's aggregate values, in order,
+	// computed by a segment guard that ran no steps; the item runs over them
+	// rather than over its accumulators.
+	preset []int
 }
 
 // aggAccumulators is the VM's live per-group accumulator state (vdbe.aggAccs):
@@ -764,7 +764,7 @@ func stepAccs(accs []*aggItem, ctx *evalCtx, regs []Value, seg int) error {
 // placeholders out of a register block this function seeds (aggItemProgram,
 // vdbe_agg_item_codegen.go), and an item that did not lower never got this
 // far -- compileAggItemPrograms refused the statement at COMPILE time.
-func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value, preset Value) (Value, error) {
+func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value) (Value, error) {
 	plan := info.plan
 	if m.aggAccs != nil && m.aggAccs.anchorRisk {
 		return Value{}, fmt.Errorf("%w: a bare column in an aggregate query whose row order is not provably C SQLite's, and whose value differs between rows of one group, so which row is the anchor decides the answer", errVDBEUnsupported)
@@ -792,8 +792,8 @@ func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value, preset Value) (V
 	}
 	aggVals := growValues(&m.aggValsBuf, len(accs))
 	for i, acc := range accs {
-		if info.preset {
-			aggVals[i] = preset
+		if info.preset != nil {
+			aggVals[i] = m.regs[info.preset[i]]
 			continue
 		}
 		v, err := acc.finalize()

@@ -87,3 +87,60 @@ func TestSegmentAggregateExpressionServed(t *testing.T) {
 		}
 	}
 }
+
+// TestSegmentAggregateArgumentsAndItemsServed: a sum of an expression that
+// overflows is C's "integer overflow" from the columnar guard -- unless a
+// later row's value is a REAL, which clears sumStep's latch -- and an output
+// over several aggregates is answered over the guard's values, which a
+// series computes in one pass.
+func TestSegmentAggregateArgumentsAndItemsServed(t *testing.T) {
+	p := newSegPair(t,
+		`CREATE TABLE big(v INTEGER)`,
+		`INSERT INTO big SELECT value FROM generate_series(30744573306183, 30744573306183 + 299999)`,
+		`CREATE TABLE top(v INTEGER)`,
+		`INSERT INTO top SELECT value FROM generate_series(9223372036854775807 - 100000, 9223372036854775807)`)
+	const fits = `generate_series(30744573306183, 30744573306183 + 299999)` // sum(value) is 25807 short of overflowing
+	for _, c := range []struct {
+		q      string
+		served bool
+	}{
+		{`SELECT sum(value + 1) FROM ` + fits, true},
+		{`SELECT sum(value * 3 - value - value + 1) FROM ` + fits, true},
+		{`SELECT sum(value) + count(value), typeof(sum(value) + count(value)) FROM ` + fits, true},
+		{`SELECT sum(value), count(value) FROM ` + fits, true},
+		{`SELECT sum(value + 1) FROM ` + fits + ` WHERE value % 7 <> 3`, true},
+		{`SELECT sum(value + 1) FROM generate_series(9223372036854775807 - 100000, 9223372036854775807)`, false},
+		{`SELECT sum(value * 2) FROM generate_series(4611686018427387903 - 10, 4611686018427387903 + 10)`, false},
+		{`SELECT sum(value - 1) FROM generate_series(-9223372036854775807, -9223372036854775807 + 100000)`, true},
+		{`SELECT sum(value + 1), count(*) FROM ` + fits, true},
+		{`SELECT sum(value) + sum(value) FROM generate_series(1, 300000)`, true},
+		{`SELECT 5, sum(value) * 2 + max(value), min(value) FROM generate_series(1, 300000)`, true},
+		{`SELECT min(value) + max(value), avg(value), total(value), sum(value) FROM generate_series(-70000, 200000, 3) WHERE value % 5 = 1`, true},
+		{`SELECT min(value), max(value), count(*) + sum(value) FROM generate_series(1, 100, 7) WHERE value > 1000`, true},
+		{`SELECT sum(v + 1) FROM big`, true},
+		{`SELECT sum(v) + count(v), max(v) - min(v) FROM big`, true},
+		{`SELECT sum(v + 1) FROM top`, false},
+	} {
+		_, prow, perr := p.plain(c.q)
+		served, declined := segFilterServed.Load(), segFilterDeclined.Load()
+		_, frow, ferr := p.fast(c.q)
+		want, got := fmt.Sprint(typedRows(prow), perr), fmt.Sprint(typedRows(frow), ferr)
+		if got != want {
+			t.Errorf("%s:\n fast  %s\n plain %s", c.q, got, want)
+		}
+		if !JITEnabled() || !c.served {
+			continue
+		}
+		if ferr == nil && segFilterServed.Load() == served || ferr != nil && segFilterDeclined.Load() != declined {
+			t.Errorf("%s: not answered by the columnar guard", c.q)
+		}
+	}
+	p.delta(`INSERT INTO big VALUES(7)`)
+	for _, q := range []string{`SELECT sum(v + 1) FROM big`, `SELECT sum(v) + count(v) FROM big`} {
+		_, prow, perr := p.plain(q)
+		_, frow, ferr := p.fast(q)
+		if want, got := fmt.Sprint(typedRows(prow), perr), fmt.Sprint(typedRows(frow), ferr); got != want {
+			t.Errorf("%s (delta):\n fast  %s\n plain %s", q, got, want)
+		}
+	}
+}
