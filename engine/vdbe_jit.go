@@ -547,8 +547,9 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	// nothing for the JIT, not even the check.
 	entries := 0
 	loops, vdbeLoops := jit.VLoopReach(vp), programLoops(prog)
+	batched := batchedCursors(prog)
 	for pc := range entry {
-		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc], ats) {
+		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc], ats) && !walksBatch(vp, pc, batched, ats) {
 			entry[pc] = false
 		}
 		if entry[pc] {
@@ -1318,7 +1319,9 @@ func scannableCursors(insns []Instruction, nCursors int) (rewind, next, streamed
 		case OpOpenDerived:
 			rew, adv = true, true
 			if ds, ok := in.P4.(*derivedSource); ok && (ds.recSelf != nil || derivedAlwaysStreams(ds) || seriesStreamed(ds)) {
-				rew, adv = false, false
+				// A co-routine read in batches is advanced natively through
+				// the batch it handed back last (handStream), never rewound.
+				rew, adv = false, ds.batch && ds.recSelf == nil && !seriesStreamed(ds)
 			}
 		case OpOpenWrite:
 			rew, adv = false, true
@@ -1528,6 +1531,57 @@ func worthEntering(vp []jit.VInsn, pc int, repeated bool, gathers []int) bool {
 		return w >= vmJITMinWork+vmJITCursorEntryWork
 	}
 	return w >= vmJITMinWork
+}
+
+// batchedCursors is, per cursor number, whether every open of it is of a
+// derived source read in batches (derivedSource.batch), which native code
+// walks a batch at a time (handStream); nil when there is none.
+func batchedCursors(prog *Program) []bool {
+	var batched, other []bool
+	for i := range prog.Insns {
+		in := &prog.Insns[i]
+		if !isCursorOpen(in.Op) || in.P1 < 0 || in.P1 >= prog.NCursors {
+			continue
+		}
+		if batched == nil {
+			batched, other = make([]bool, prog.NCursors), make([]bool, prog.NCursors)
+		}
+		if ds, ok := in.P4.(*derivedSource); ok && in.Op == OpOpenDerived && ds.batch {
+			batched[in.P1] = true
+		} else {
+			other[in.P1] = true
+		}
+	}
+	for c := range batched {
+		batched[c] = batched[c] && !other[c]
+	}
+	return batched
+}
+
+// walksBatch reports whether an entry at pc runs on to the VNext of a cursor
+// read in batches: such an entry goes round its loop natively over the rest
+// of a batch, and is worth making however little one pass does.
+func walksBatch(vp []jit.VInsn, pc int, batched []bool, gathers []int) bool {
+	if batched == nil {
+		return false
+	}
+	for steps := 0; steps < 64 && pc >= 0 && pc < len(vp); steps++ {
+		switch in := vp[pc]; in.Op {
+		case jit.VExit, jit.VReturn:
+			return false
+		case jit.VGoto:
+			pc = in.T
+			continue
+		case jit.VResultRow:
+			if !slices.Contains(gathers, pc) {
+				return false
+			}
+		case jit.VNext:
+			return in.A >= 0 && in.A < len(batched) && batched[in.A]
+		}
+		pc++
+	}
+	return false
 }
 
 // vmJITCopyWork is the native work, past its column reads, that an entry must
@@ -1810,6 +1864,8 @@ var (
 	// vmJITSegWalks counts the entries that walked a cursor in segment mode
 	// (segSync), and vmJITTabSeeks those that seeked one natively (seekSync).
 	vmJITSegWalks, vmJITTabSeeks atomic.Int64
+	// vmJITStreamWalks counts the entries that walked a co-routine's batch.
+	vmJITStreamWalks atomic.Int64
 	// vmJITIdxSeeks counts the index seeks native code made (VSeekIdx) and
 	// vmJITIdxSyncs the times the VDBE took such a cursor back (syncIdxSeek).
 	vmJITIdxSeeks, vmJITIdxSyncs atomic.Int64
@@ -1950,6 +2006,10 @@ type jitSnap struct {
 	segLive  bool
 	segSel   bool
 	segEntry int
+	// stream is whether this entry handed a co-routine's batch over
+	// (handStream), at row streamEntry of it.
+	stream      bool
+	streamEntry int
 	// rowCur and the rest name the segment row row copies while it is kept
 	// past the call, and rowMask its columns copied so far.
 	rowCur  *vdbeCursor
@@ -2503,6 +2563,51 @@ func (sn *jitSnap) listSegs(cur *vdbeCursor, src *segRowSource, need uint64) (un
 	return unsafe.Pointer(unsafe.SliceData(sn.segPtrs)), sn.segsMask
 }
 
+// handStream hands a co-routine cursor over on its current row: native code
+// reads and walks the rest of the batch it came in, and off its end exits for
+// the VDBE's OP_Next to resume the co-routine for the next.
+func handStream(cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) bool {
+	s := cur.sub
+	if s == nil || s.fresh || cur.streamErrPending != nil || cur.rowRaw != nil || cur.rowidNull || cur.pos < 0 {
+		return false
+	}
+	k := len(s.batch) - len(s.buf) - 1
+	if k < 0 || len(cur.rowVals) == 0 || unsafe.SliceData(s.batch[k]) != unsafe.SliceData(cur.rowVals) {
+		return false
+	}
+	w := len(cur.rowVals)
+	for _, r := range s.batch[k:] {
+		w = min(w, len(r))
+	}
+	mask := ^uint64(0)
+	if w < 64 {
+		mask = 1<<uint(w) - 1
+	}
+	jc.Rows, jc.Rowids = unsafe.Pointer(unsafe.SliceData(s.batch)), nil
+	jc.N, jc.Pos, jc.Last, jc.Ok, jc.Dirty, jc.Rewind, jc.Adv, jc.Mask = int64(len(s.batch)), int64(k), -1, 1, 0, 0, 2, mask
+	sn.stream, sn.streamEntry = true, k
+	return true
+}
+
+// streamSync brings a co-routine cursor handStream handed over up to date
+// with the rows native code moved it over, as advanceStream would have left
+// it.
+func streamSync(cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) {
+	sn.stream = false
+	if jc.Dirty == 0 || jc.Last < 0 {
+		return
+	}
+	s, last := cur.sub, int(jc.Last)
+	if moved := last - sn.streamEntry; moved > 0 {
+		if vmJITCountSyncs {
+			vmJITStreamWalks.Add(1)
+		}
+		cur.pos += moved
+		cur.rowVals, cur.rowid, cur.rowRaw = s.batch[last], 0, nil
+		s.buf = s.batch[last+1:]
+	}
+}
+
 func segSync(cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) {
 	sn.segLive = false
 	if jc.Dirty == 0 {
@@ -2925,6 +3030,9 @@ func (jx *vmJIT) handCursor(m *vdbe, pc, c int) {
 		}
 		return
 	}
+	if handStream(cur, jc, &m.jsnap[c]) {
+		return
+	}
 	if jx.segMode(c, cur, jc, &m.jsnap[c]) {
 		return
 	}
@@ -3056,6 +3164,10 @@ func (jx *vmJIT) syncCursor(m *vdbe, c, exit int) {
 		if vmJITCountSyncs {
 			vmJITTabSeeks.Add(1)
 		}
+		return
+	}
+	if sn := &m.jsnap[c]; sn.stream {
+		streamSync(m.cursors[c], jc, sn)
 		return
 	}
 	if sn := &m.jsnap[c]; sn.segLive {

@@ -45,9 +45,13 @@ type streamSink struct {
 // subStream is one co-routine: a machine running prog with yield set, plus the
 // rows its last resume returned and not yet handed out.
 type subStream struct {
-	m       *vdbe
-	prog    *Program
-	buf     [][]Value
+	m    *vdbe
+	prog *Program
+	buf  [][]Value
+	// batch is the last resume's rows, buf what is left of it; fresh until
+	// the consumer has read them as a derived row reads (advanceStream).
+	batch   [][]Value
+	fresh   bool
 	done    bool
 	started bool
 	keep    []bool // derivedSource.keepSubtype
@@ -167,7 +171,7 @@ func (s *subStream) next() (row []Value, ok bool, err error) {
 			s.done, s.buf = true, nil
 			return nil, false, rerr
 		}
-		s.buf = rows
+		s.buf, s.batch, s.fresh = rows, rows, true
 		if s.m.done {
 			if len(s.rest) == 0 {
 				s.done = true
@@ -186,7 +190,6 @@ func (s *subStream) next() (row []Value, ok bool, err error) {
 		}
 	}
 	row = s.buf[0]
-	s.buf[0] = nil
 	s.buf = s.buf[1:]
 	return row, true, nil
 }
@@ -252,10 +255,16 @@ func (cur *vdbeCursor) advanceStream() bool {
 	if !ok {
 		return false
 	}
-	// A column read out of a derived row carries no subtype, unless flattening
-	// keeps it -- see openDerivedCursor.
-	clearDerivedSubtypes(row, cur.sub.keep)
-	derivedRealAffinity(row, cur.tbl)
+	if s := cur.sub; s.fresh {
+		// A column read out of a derived row carries no subtype, unless
+		// flattening keeps it -- see openDerivedCursor. The whole batch is
+		// made so at once, for native code, which walks it (handStream).
+		s.fresh = false
+		for _, r := range s.batch {
+			clearDerivedSubtypes(r, s.keep)
+			derivedRealAffinity(r, cur.tbl)
+		}
+	}
 	cur.pos++
 	cur.rowid = 0
 	cur.rowVals = row
