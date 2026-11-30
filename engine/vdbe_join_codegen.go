@@ -119,6 +119,9 @@ type joinSource struct {
 	// singlePlanOK marks the one source of a single-table FROM whose scan
 	// markWherePlanIndexEligibility had the planner decide.
 	singlePlanOK bool
+	// orderSat is the planner's verdict that this source's scan walks its rows
+	// in the statement's ORDER BY (wherePlanWinner.orderSat).
+	orderSat bool
 
 	// noAutoIndex is "PRAGMA automatic_index is OFF" -- whereLoopAddBtree's
 	// "(pParse->db->flags & SQLITE_AutoIndex)!=0" guard, the one input the ported

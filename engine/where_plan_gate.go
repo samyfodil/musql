@@ -591,6 +591,10 @@ func whereReversedScanKey(k *autoIndexKey) *autoIndexKey {
 func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) {
 	// The winning loop's EXPLAIN line rides on the source's seek; a write
 	// compile brings its own winner (compiler.planWinner).
+	if srcs[0].vtabItem != nil {
+		srcs[0].orderSat = wherePlanSeriesOrderSat(p, c, srcs, stmt)
+		return
+	}
 	var won wherePlanWinner
 	if c.planWinner == nil {
 		c.planWinner = &won
@@ -601,6 +605,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].singlePlanOK = true
+	srcs[0].orderSat = c.planWinner.orderSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if won.explain.verb != "" {
@@ -619,6 +624,37 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].idxOrderKey = key
+}
+
+// wherePlanSeriesOrderSat reports a lone generate_series that consumes the
+// ORDER BY (seriesOrderConsumed): its one loop satisfies all of it
+// (WHERE_VIRTUALTABLE), so C codes no sorter, and the module, offered the
+// ORDER BY (vtabOrderOffer), walks the series that way. An IN the module loops
+// over makes C clear orderByConsumed.
+func wherePlanSeriesOrderSat(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) bool {
+	s := &srcs[0]
+	if c.rowOuter != nil || len(stmt.From) != 1 || len(stmt.Compound) > 0 {
+		return false
+	}
+	if vt, ok := wherePlanVtabItem(p, *s); !ok || !vt.series {
+		return false
+	}
+	for _, e := range s.vtabItem.tvfWhere {
+		if f, ok := e.(FuncExpr); ok && f.Name == vtabInLoopFn {
+			return false
+		}
+	}
+	if ob, ok := vtabOrderOffer(*s.vtabItem, s.tbl.cols); !ok || ob[0].Column != seriesColValue {
+		return false
+	}
+	scopes := tableScopesOf(srcs)
+	wherePlanBindOuter(c, scopes)
+	sort, ok := wherePlanSortCtlForOpt([]joinedTable{{tbl: s.tbl}}, scopes, stmt, true)
+	if !ok || !sort.plainOrderBy() {
+		return false
+	}
+	ordered, ok := seriesOrderConsumed(sort, 0, len(s.vtabItem.TableFuncArgs))
+	return ok && ordered
 }
 
 // markWherePlanExistsEligibility is markWherePlanEligibility's verdict for a
@@ -890,7 +926,7 @@ func wherePlanSeedInvariant(in wherePlanInput, solve func(wherePlanInput) (*auto
 	// statement only, which never comes here.
 	agrees := func(seed logEst) bool {
 		k, ok := solveAt(seed)
-		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && sameAutoIndexKey(k, first)
+		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && w.orderSat == firstWin.orderSat && sameAutoIndexKey(k, first)
 	}
 	verified, done := false, false
 	if c := in.loops; c.populated && len(c.loops) == 1 && !c.loops[0].autoIdx && !c.loops[0].multiOr {
@@ -1092,6 +1128,8 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 		if in.winner != nil && len(res.loops) == 1 {
 			w := &fb.loops[res.loops[0]]
 			in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
+			// The rowid scan is walked forward here whatever revMask says.
+			in.winner.orderSat = !w.autoIdx && !res.rev[0] && res.orderBySatisfied(in.sort)
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)
 				in.winner.access = fb.accessOf(w)
@@ -1358,6 +1396,12 @@ func wherePlanSortTermFromResolved(jts []joinedTable, scopes []tableScope, resol
 		}
 		t.uses |= whereMask(1) << uint(i)
 	}
+	if ce, ok := whereSkipCollate(resolved).(ColumnExpr); ok {
+		// The rowid pseudo-column, which no scope lists, is still its table's.
+		if tab, col, found := wherePlanColumnRef(jts, scopes, ce); found && col == -1 && tab < 63 {
+			t.uses |= whereMask(1) << uint(tab)
+		}
+	}
 	hasSub := containsSubquery(resolved)
 	if hasSub {
 		// sqlite3WhereExprUsage reaches into a subquery for the names it
@@ -1416,11 +1460,20 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 	if e == nil {
 		return nil, false
 	}
+	// resolveAlias keeps the term's own COLLATE around the select-list
+	// expression it substitutes: "SELECT * ... ORDER BY b COLLATE binary"
+	// sorts by BINARY whatever b's declared collation.
+	alias := func(x Expr) Expr {
+		if c, ok := e.(CollateExpr); ok {
+			return CollateExpr{X: x, Name: c.Name}
+		}
+		return x
+	}
 	if n, ok := orderByOrdinal(whereSkipCollate(e)); ok {
 		if n < 1 || int(n) > len(outExprs) {
 			return nil, false
 		}
-		return outExprs[n-1], true
+		return alias(outExprs[n-1]), true
 	}
 	if ce, ok := whereSkipCollate(e).(ColumnExpr); ok && ce.Qualifier == "" {
 		// resolveAsName is tried FIRST and matches only an EXPLICIT result-column
@@ -1428,7 +1481,7 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 		// is an outer reference or an error, and either way not this table's
 		// ordering.
 		if j := wherePlanAliasIndex(ce.Name, outAlias); j >= 0 {
-			return outExprs[j], true
+			return alias(outExprs[j]), true
 		}
 		if _, _, found := wherePlanColumnRef(jts, scopes, ce); !found {
 			return nil, false
@@ -2957,11 +3010,9 @@ func seriesBestIndexCost(nArgs int) (rRun, nOut logEst) {
 // with nArgs arguments. allocateIndexInfo hands a module the ORDER BY only when
 // every term but a constant is a bare column of it, none NULLS FIRST; the
 // module consumes it when START and STOP are given and the first is its VALUE,
-// in either direction. C then walks the series descending (idxNum 0x08); this
-// engine does only under a LIMIT the module takes (vtabRowBound), and
-// otherwise walks it ascending and sorts. A series repeats no value, so both
-// hand on the same rows in the same order. ok is false for a COLLATE on the
-// item's column, not modelled.
+// in either direction, and walks the series that way (idxNum 0x08 or 0x10),
+// as this engine's does where it is offered the ORDER BY (vtabOrderOffer).
+// ok is false for a COLLATE on the item's column, not modelled.
 func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 	if sort == nil || nArgs < 2 {
 		return false, true

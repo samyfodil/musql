@@ -101,7 +101,7 @@ func TestColumnarOrderLimitReadsEveryColumnType(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT id, s FROM t ORDER BY s DESC, id DESC LIMIT 10`, // TEXT key and output
 		`SELECT id, n FROM t ORDER BY n DESC, id DESC LIMIT 10`, // NULL-bearing key
-		`SELECT s, n FROM t ORDER BY id LIMIT 10`,               // TEXT output
+		`SELECT s, n FROM t ORDER BY n, id LIMIT 10`,            // TEXT output
 	} {
 		wantRows := typedRows(p.mustPlain(sql))
 		ResetSegFilterCountersForTest()

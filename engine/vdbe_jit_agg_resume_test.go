@@ -38,7 +38,7 @@ func TestVMJITKeepsCursorsAcrossInlinedAggregate(t *testing.T) {
 	for _, q := range []string{
 		`SELECT sum((SELECT count(*) FROM b WHERE b.g = t.k)) FROM t`,
 		`SELECT sum((SELECT sum(b.g) FROM b WHERE b.g = t.k)), max((SELECT total(b.w) FROM b WHERE b.g = t.k)) FROM t`,
-		`SELECT t.id, (SELECT count(b.w) FROM b WHERE b.g = t.k) FROM t ORDER BY t.id`,
+		`SELECT t.id, (SELECT count(b.w) FROM b WHERE b.g = t.k) FROM t ORDER BY t.k, t.id`,
 	} {
 		want := fmt.Sprint(typedRows(p.mustPlain(q)))
 		p.mustFast(q)
