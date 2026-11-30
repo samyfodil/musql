@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
@@ -87,6 +89,10 @@ func TestVMJITTableIndexHandBack(t *testing.T) {
 		return out
 	}
 	off := run(false)
+	// With no GC cycle running, whose write barrier sends every seek back
+	// to the VDBE while it lasts.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC()
 	vmJITIdxSyncs.Store(0)
 	on := run(true)
 	for i := range queries {
