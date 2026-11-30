@@ -2575,12 +2575,8 @@ func handStream(cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) bool {
 	if k < 0 || len(cur.rowVals) == 0 || unsafe.SliceData(s.batch[k]) != unsafe.SliceData(cur.rowVals) {
 		return false
 	}
-	w := len(cur.rowVals)
-	for _, r := range s.batch[k:] {
-		w = min(w, len(r))
-	}
 	mask := ^uint64(0)
-	if w < 64 {
+	if w := min(s.width, len(cur.rowVals)); w < 64 {
 		mask = 1<<uint(w) - 1
 	}
 	jc.Rows, jc.Rowids = unsafe.Pointer(unsafe.SliceData(s.batch)), nil

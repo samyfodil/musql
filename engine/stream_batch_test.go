@@ -103,8 +103,12 @@ func TestStreamBatchWalkedNatively(t *testing.T) {
 	countSyncs(t)
 	p := newSegPair(t,
 		`CREATE TABLE u(a, b, r REAL)`,
-		`INSERT INTO u SELECT value % 7, value, value % 11 FROM generate_series(1, 20000)`)
+		`INSERT INTO u SELECT value % 7, value, value % 11 FROM generate_series(1, 20000)`,
+		`CREATE TABLE w(t TEXT)`,
+		`INSERT INTO w SELECT printf('%05d', value * 7919 % 20011) FROM generate_series(1, 20000)`)
 	queries := []string{
+		`SELECT max(t), min(t) FROM (SELECT printf('%05d', b * 7919 % 20011) t FROM u LIMIT 15000)`,
+		`SELECT max(t), min(t), max(CAST(t AS BLOB)) FROM w`,
 		`SELECT max(b), sum(b), count(*) FROM (SELECT b FROM u LIMIT 15000)`,
 		`SELECT max(i), min(i) FROM (SELECT value i FROM generate_series(1, 30000) LIMIT -1)`,
 		`SELECT sum(r), typeof(sum(r)), max(r), typeof(max(r)) FROM (SELECT r FROM u LIMIT 12000)`,

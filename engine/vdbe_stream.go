@@ -49,8 +49,10 @@ type subStream struct {
 	prog *Program
 	buf  [][]Value
 	// batch is the last resume's rows, buf what is left of it; fresh until
-	// the consumer has read them as a derived row reads (advanceStream).
+	// the consumer has read them as a derived row reads (advanceStream),
+	// width the fewest columns any of them has.
 	batch   [][]Value
+	width   int
 	fresh   bool
 	done    bool
 	started bool
@@ -260,9 +262,11 @@ func (cur *vdbeCursor) advanceStream() bool {
 		// flattening keeps it -- see openDerivedCursor. The whole batch is
 		// made so at once, for native code, which walks it (handStream).
 		s.fresh = false
+		s.width = len(row)
 		for _, r := range s.batch {
 			clearDerivedSubtypes(r, s.keep)
 			derivedRealAffinity(r, cur.tbl)
+			s.width = min(s.width, len(r))
 		}
 	}
 	cur.pos++
