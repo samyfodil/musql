@@ -1548,6 +1548,15 @@ func (c *compiler) compileExistsSubquery(x ExistsExpr, top bool) (int, error) {
 	} else {
 		c.emit(Instruction{Op: OpExists, P1: d, P2: c.allocSub(), P3: not, P4: prog})
 	}
+	if pos := c.existsPos[x.Stmt]; pos != nil && top && !x.Not && existsJoinable(body) && existsJoinTable(c.pager, body) {
+		lp := &existsJoinLoop{level: pos.level, name: explainItemName(body.From[0])}
+		for _, l := range pos.levels {
+			if l < pos.level {
+				lp.outside++
+			}
+		}
+		prog.existsJoin = lp
+	}
 	if pos := c.existsPos[x.Stmt]; pos != nil && pos.cursor >= 0 && top && !x.Not {
 		if h := c.joinHalt; h != nil && h.off == 0 && c.joinLevelNow >= 0 && c.joinLevelNow < len(h.lv) {
 			// Its level reached, an empty EXISTS table ends the join
