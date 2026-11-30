@@ -1977,7 +1977,10 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// where a decline would reword it as a capability gap. Only a reference
 	// that resolves NOWHERE this compile can reach declines -- see
 	// bindAggOuterRefsReason.
-	if ok, hardErr := bindAggOuterRefsReason(c, nil, true, refs...); !ok && !hardErr {
+	if ok, hardErr, missing := bindAggOuterRefsReason(c, nil, true, refs...); !ok && !hardErr {
+		if missing != nil {
+			return nil, missing
+		}
 		return nil, fmt.Errorf("%w: window operand correlated to an enclosing query this compiler cannot reach", errVDBEUnsupported)
 	}
 
