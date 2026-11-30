@@ -101,7 +101,7 @@ func wideWindowRows(n, nCols, nOps int) *windowRows {
 		for j := range row {
 			row[j] = Value{Typ: Int, I: int64(i*1000 + j)}
 		}
-		r.appendRow(row, make([]bool, nCols+1))
+		r.appendRow(row, &windowIntReals{reads: make([]uint8, nCols+1)})
 	}
 	return &r
 }
@@ -215,10 +215,10 @@ func TestWindowHeadRowDecodedOnce(t *testing.T) {
 	}
 }
 
-func allReal(n int) []bool {
-	b := make([]bool, n)
+func allReal(n int) *windowIntReals {
+	b := make([]uint8, n)
 	for i := range b {
-		b[i] = true
+		b[i] = winReadReal
 	}
-	return b
+	return &windowIntReals{reads: b}
 }

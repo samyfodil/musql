@@ -2517,8 +2517,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if m.windowBatch == nil {
 				m.windowBatch = &windowRows{}
 			}
-			realCols, _ := op.P4.([]bool)
-			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], realCols); aerr != nil {
+			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], op.P4.(*windowIntReals)); aerr != nil {
 				return nil, aerr
 			}
 
