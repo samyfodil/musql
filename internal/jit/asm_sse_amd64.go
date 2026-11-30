@@ -105,6 +105,23 @@ func (a *Asm) MovzxByteDisp(dst, base Reg, disp int8) {
 // CmpALImm8 compares AL with imm.
 func (a *Asm) CmpALImm8(imm byte) { a.emit(0x3C, imm) }
 
+// CmpALMemByte is  cmp al, byte [base].
+func (a *Asm) CmpALMemByte(base Reg) {
+	if base >= 8 {
+		a.emit(0x41)
+	}
+	a.emit(0x3A, 0x40|byte(base)&7)
+	if base&7 == RSP {
+		a.emit(0x24)
+	}
+	a.emit(0)
+}
+
+// Bswap is  dst = dst with its eight bytes reversed.
+func (a *Asm) Bswap(dst Reg) {
+	a.emit(0x48|byte(dst)>>3, 0x0F, 0xC8|byte(dst)&7)
+}
+
 // AndRegImm32 is  dst &= imm (sign-extended).
 func (a *Asm) AndRegImm32(dst Reg, imm int32) {
 	a.rex(4, dst)

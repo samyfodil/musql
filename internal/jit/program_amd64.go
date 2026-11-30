@@ -20,7 +20,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
-		if in.CCol && (in.C < 0 || in.C >= nCols) {
+		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.C)
 		}
 	}
@@ -31,7 +31,9 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	// unless a service may resume the run: the flag then lives in the file
 	// the caller reads (POffOverflow), written as the run ends at ovf.
 	pool := append([]Reg(nil), colReg[nCols:]...)
-	text := slices.ContainsFunc(insns, func(in ProgInsn) bool { return in.Op == POpTextLen || in.Op == POpTextMatch })
+	text := slices.ContainsFunc(insns, func(in ProgInsn) bool {
+		return in.Op == POpTextLen || in.Op == POpTextMatch || isTextAcc(in.Op)
+	})
 	flagInFile := !progHasService(insns)
 	if !text {
 		pool = append(pool, R11)
@@ -50,7 +52,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	ps, pred := progPredicated(insns)
 	if !pred && !slices.ContainsFunc(insns, func(in ProgInsn) bool {
 		switch in.Op {
-		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpMath:
+		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpMath, POpTextAccMin, POpTextAccMax:
 			return true
 		}
 		return false
@@ -142,6 +144,8 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.MovRegImm64(R8, math.MaxInt64)
 		case POpAccMax:
 			a.MovRegImm64(R8, math.MinInt64)
+		case POpTextAccMin, POpTextAccMax:
+			a.MovRegImm64(R8, -1)
 		case POpAccSum:
 			a.MovRegMem(R8, RDI, POffOut)
 			a.MovRegMem(R8, R8, 0)
@@ -477,6 +481,9 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		case POpAccSum:
 			a.AddRegReg(R8, val(in.A, RAX))
 			a.Jcc(condOverflow, "ovf")
+			incReg(in.B)
+		case POpTextAccMin, POpTextAccMax:
+			emitTextAccAmd64(a, in, idx, func(dst Reg) { into(dst, in.A) })
 			incReg(in.B)
 		case POpRAccCount:
 			incReg(in.A)
@@ -847,6 +854,72 @@ func emitTextLenAmd64(a *Asm, in ProgInsn, cells Reg, fallback string, idx int) 
 	a.Label(fb)
 	a.Jmp(fallback)
 	a.Label(after)
+}
+
+// emitTextAccAmd64 makes R8 the row's cell, which load puts in a register,
+// when its bytes sort before (POpTextAccMin) or after (POpTextAccMax) those of
+// R8's: eight bytes at a time while eight remain in the shorter, compared as
+// big-endian words, then a byte at a time, and the shorter first when one is
+// a prefix of the other. RAX, RDX, R10 and R11 are scratch.
+func emitTextAccAmd64(a *Asm, in ProgInsn, idx int, load func(Reg)) {
+	sfx := itoa(idx)
+	words, tail, each, wdiff, lens, decide, take, skip := "aw"+sfx, "at"+sfx, "ab"+sfx, "ad"+sfx, "al"+sfx, "ac"+sfx, "ak"+sfx, "as"+sfx
+	load(RAX)
+	a.CmpRegImm32(R8, -1)
+	a.Jcc(CondE, take)
+	a.MovRegMem(R10, RDI, int8(POffHeap+in.C*8))
+	a.MovRegReg32(R11, RAX)
+	a.AddRegReg(R11, R10)
+	a.MovRegReg32(RDX, R8)
+	a.AddRegReg(R10, RDX)
+	a.ShrRegImm8(RAX, 32)
+	a.MovRegReg(RDX, R8)
+	a.ShrRegImm8(RDX, 32)
+	a.CmpRegReg(RDX, RAX)
+	a.Cmovcc(CondG, RDX, RAX)
+	a.Label(words)
+	a.CmpRegImm32(RDX, 8)
+	a.Jcc(CondL, tail)
+	a.MovRegMem(RAX, R11, 0)
+	a.AluRegMemD(AluCmp, RAX, R10, 0)
+	a.Jcc(CondNE, wdiff)
+	a.AddRegImm8(R11, 8)
+	a.AddRegImm8(R10, 8)
+	a.AddRegImm8(RDX, -8)
+	a.Jmp(words)
+	a.Label(wdiff)
+	a.MovRegMem(RDX, R10, 0)
+	a.Bswap(RAX)
+	a.Bswap(RDX)
+	a.CmpRegReg(RAX, RDX)
+	a.Jmp(decide)
+	a.Label(tail)
+	a.TestRegReg(RDX, RDX)
+	a.Jcc(CondE, lens)
+	a.Label(each)
+	a.MovzxByte(RAX, R11)
+	a.CmpALMemByte(R10)
+	a.Jcc(CondNE, decide)
+	a.IncReg(R11)
+	a.IncReg(R10)
+	a.DecReg(RDX)
+	a.Jcc(CondNE, each)
+	a.Label(lens)
+	load(RAX)
+	a.ShrRegImm8(RAX, 32)
+	a.MovRegReg(RDX, R8)
+	a.ShrRegImm8(RDX, 32)
+	a.CmpRegReg(RAX, RDX)
+	a.Label(decide)
+	wins := ccB
+	if in.Op == POpTextAccMax {
+		wins = condAbove
+	}
+	a.Jcc(wins, take)
+	a.Jmp(skip)
+	a.Label(take)
+	load(R8)
+	a.Label(skip)
 }
 
 // emitTextPool lays out the constants POpTextMatch loads RIP-relative: each

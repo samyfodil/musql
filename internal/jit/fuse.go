@@ -267,6 +267,8 @@ func stepOf(in ProgInsn) progStep {
 		s.uses, s.defs = []int{in.A, in.B}, []int{in.B}
 	case POpFAccCount:
 		s.uses = []int{in.A}
+	case POpTextAccMin, POpTextAccMax:
+		s.uses, s.defs = []int{in.A, in.B}, []int{in.B}
 	default:
 		// An opcode this pass does not know: reads and writes anything, so
 		// nothing around it is touched.
@@ -285,6 +287,13 @@ func colFoldable(op POp) bool {
 	return false
 }
 
+// StepRegs is the registers in reads and writes; any is set for a step that
+// may read every register (a service, a math kernel's exit).
+func StepRegs(in ProgInsn) (uses, defs []int, any bool) {
+	st := stepOf(in)
+	return st.uses, st.defs, st.useAll
+}
+
 // SkipsRows reports whether a program can leave a row before its end: a
 // test, a jump, or a step that stops for the caller. Without one, every
 // accumulate at its end sees every row, so a count is the number of rows.
@@ -301,7 +310,7 @@ func SkipsRows(insns []ProgInsn) bool {
 func usesAcc(in ProgInsn) bool {
 	switch in.Op {
 	case POpAccCount, POpAccSum, POpAccMin, POpAccMax, POpEmitRow, POpEmitVal,
-		POpFAccSum, POpFAccMin, POpFAccMax, POpFAccCount:
+		POpFAccSum, POpFAccMin, POpFAccMax, POpFAccCount, POpTextAccMin, POpTextAccMax:
 		return true
 	}
 	return false
@@ -367,7 +376,7 @@ func progLivenessInOut(insns []ProgInsn, nRegs int) (liveOut, liveIn []regSet) {
 	exit := newRegSet(nRegs)
 	for _, in := range insns {
 		switch in.Op {
-		case POpAccSum, POpAccMin, POpAccMax:
+		case POpAccSum, POpAccMin, POpAccMax, POpTextAccMin, POpTextAccMax:
 			exit.add(in.B)
 		case POpRAccCount, POpRAccSum, POpRAccMin, POpRAccMax:
 			exit.add(in.A)

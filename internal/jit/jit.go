@@ -318,7 +318,18 @@ const (
 	POpRAccSum
 	POpRAccMin
 	POpRAccMax
+
+	// POpTextAccMin, POpTextAccMax: the accumulator = r[A], a TEXT cell of
+	// column slot C, when its bytes sort before (after) those of the cell the
+	// accumulator holds, by the BINARY collation (memcmp, then the shorter
+	// first), and r[B]++. The accumulator starts at -1, which no cell is, and
+	// the first row takes its cell.
+	POpTextAccMin
+	POpTextAccMax
 )
+
+// isTextAcc reports whether op is POpTextAccMin or POpTextAccMax.
+func isTextAcc(op POp) bool { return op == POpTextAccMin || op == POpTextAccMax }
 
 // ProgNullDeclines is POpFCmp's Imm for a comparison whose NULL the program
 // cannot represent: one NULL operand declines the statement.

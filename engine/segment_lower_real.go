@@ -24,10 +24,12 @@ import (
 
 // segKinds is what a lowering is specialized to: the table columns whose
 // blocks hold REALs, and the parameters bound to one. The zero value is
-// every column and parameter an INTEGER.
+// every column and parameter an INTEGER. textCol is the columns whose blocks
+// hold TEXT cells, which a min() or max() reads natively (textArgs).
 type segKinds struct {
 	realCol   map[int]bool
 	realParam map[int]bool
+	textCol   map[int]bool
 }
 
 // key names the combination, for the plan's cache.
@@ -36,7 +38,7 @@ func (k *segKinds) key() string {
 		return ""
 	}
 	var b strings.Builder
-	for _, m := range []map[int]bool{k.realCol, k.realParam} {
+	for _, m := range []map[int]bool{k.realCol, k.realParam, k.textCol} {
 		keys := make([]int, 0, len(m))
 		for c, on := range m {
 			if on {
@@ -55,6 +57,7 @@ func (k *segKinds) key() string {
 
 func (k *segKinds) col(c int) bool   { return k != nil && k.realCol[c] }
 func (k *segKinds) param(p int) bool { return k != nil && k.realParam[p] }
+func (k *segKinds) text(c int) bool  { return k != nil && k.textCol[c] }
 
 // segRegReals types the registers body writes: true for one holding a REAL.
 // A register written as a REAL in one place and an INTEGER in another is

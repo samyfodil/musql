@@ -46,7 +46,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
-		if in.CCol && (in.C < 0 || in.C >= nCols) {
+		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.C)
 		}
 		switch in.Op {
@@ -90,6 +90,9 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			w.Set(acc)
 		case POpAccMax:
 			w.I64(math.MinInt64)
+			w.Set(acc)
+		case POpTextAccMin, POpTextAccMax:
+			w.I64(-1)
 			w.Set(acc)
 		case POpAccSum:
 			w.LoadPtr(POffOut)
@@ -457,6 +460,11 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			w.op(opSelect)
 			w.Set(acc)
 			storeReg(in.B, func() { loadReg(in.B); w.I64(1); w.op(opI64Add) })
+		case POpTextAccMin, POpTextAccMax:
+			loadReg(in.A)
+			w.Set(t1)
+			emitTextAccWasm(w, in, acc, t1, tp, te, tl, tb, ts)
+			incReg(in.B)
 		case POpAccSum:
 			loadReg(in.A)
 			w.Set(t2)
@@ -929,6 +937,120 @@ func emitTextLenWasm(w *Wasm, in ProgInsn, regs, colEnd, idx, tp, tl, tc, tb uin
 	w.op(opEnd) // $fb
 	w.Br(fallbackDepth + 1)
 	w.op(opEnd) // $after
+}
+
+// emitTextAccWasm is emitTextAccAmd64's comparison, the row's cell in x: acc
+// = x when x's bytes win. Equal words are skipped eight bytes at a time; the
+// byte loop finds the first difference.
+func emitTextAccWasm(w *Wasm, in ProgInsn, acc, x, p1, p2, n, b1, b2 uint32) {
+	const (
+		i32Load8U = 0x2D
+		i32Sub    = 0x6B
+		i32LtU    = 0x49
+		i32GtU    = 0x4B
+		i64LtU    = 0x54
+		i64GtU    = 0x56
+	)
+	wins32, wins64 := byte(i32LtU), byte(i64LtU)
+	if in.Op == POpTextAccMax {
+		wins32, wins64 = i32GtU, i64GtU
+	}
+	bump := func(l uint32, d int32) {
+		w.Get(l)
+		w.I32(d)
+		w.op(opI32Add)
+		w.Set(l)
+	}
+	b := &wasmBlocks{w: w}
+	b.open(opBlock, "skip")
+	b.open(opBlock, "take")
+	w.Get(acc)
+	w.I64(-1)
+	w.op(opI64Eq)
+	b.brIf("take")
+	for _, s := range [][2]uint32{{p1, x}, {p2, acc}} {
+		w.LoadPtr(uint32(POffHeap + in.C*8))
+		w.Get(s[1])
+		w.op(opI32WrapI64)
+		w.op(opI32Add)
+		w.Set(s[0])
+	}
+	w.Get(x)
+	w.I64(32)
+	w.op(opI64ShrU)
+	w.op(opI32WrapI64)
+	w.Set(b1)
+	w.Get(acc)
+	w.I64(32)
+	w.op(opI64ShrU)
+	w.op(opI32WrapI64)
+	w.Set(b2)
+	w.Get(b1)
+	w.Get(b2)
+	w.Get(b1)
+	w.Get(b2)
+	w.op(i32LtU)
+	w.op(opSelect)
+	w.Set(n)
+	b.open(opBlock, "lens")
+	b.open(opBlock, "bytes")
+	b.open(opLoop, "words")
+	w.Get(n)
+	w.I32(8)
+	w.op(i32LtU)
+	b.brIf("bytes")
+	w.Get(p1)
+	w.LoadI64(0)
+	w.Get(p2)
+	w.LoadI64(0)
+	w.op(opI64Ne)
+	b.brIf("bytes")
+	bump(p1, 8)
+	bump(p2, 8)
+	w.Get(n)
+	w.I32(8)
+	w.op(i32Sub)
+	w.Set(n)
+	b.br("words")
+	b.close()
+	b.close()
+	b.open(opLoop, "each")
+	w.Get(n)
+	w.op(opI32Eqz)
+	b.brIf("lens")
+	w.Get(p1)
+	w.op(i32Load8U, 0, 0)
+	w.Set(b1)
+	w.Get(p2)
+	w.op(i32Load8U, 0, 0)
+	w.Set(b2)
+	w.Get(b1)
+	w.Get(b2)
+	w.op(wins32)
+	b.brIf("take")
+	w.Get(b1)
+	w.Get(b2)
+	w.op(opI32Ne)
+	b.brIf("skip")
+	bump(p1, 1)
+	bump(p2, 1)
+	bump(n, -1)
+	b.br("each")
+	b.close()
+	b.close()
+	w.Get(x)
+	w.I64(32)
+	w.op(opI64ShrU)
+	w.Get(acc)
+	w.I64(32)
+	w.op(opI64ShrU)
+	w.op(wins64)
+	b.brIf("take")
+	b.br("skip")
+	b.close()
+	w.Get(x)
+	w.Set(acc)
+	b.close()
 }
 
 // wasmBlocks names the open blocks of a structured emission so a branch says

@@ -18,7 +18,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
-		if in.CCol && (in.C < 0 || in.C >= nCols) {
+		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.C)
 		}
 	}
@@ -123,6 +123,8 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.MovImm64(X3, math.MaxInt64)
 		case POpAccMax:
 			a.MovImm64(X3, math.MinInt64)
+		case POpTextAccMin, POpTextAccMax:
+			a.MovImm64(X3, -1)
 		case POpAccSum:
 			a.LdrImm(X3, X0, POffOut)
 			a.LdrImm(X3, X3, 0)
@@ -297,6 +299,9 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.Cmp(X9, xzr)
 			a.Csel(X9, X10, X9, CondL)
 			set(in.A, X9)
+		case POpTextAccMin, POpTextAccMax:
+			emitTextAccArm64(a, in, val(in.A, X9), idx)
+			inc(in.B)
 		case POpTextLen:
 			emitTextLenArm64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
 		case POpTextMatch:
@@ -703,6 +708,65 @@ func emitTextLenArm64(a *Arm, in ProgInsn, cells Reg64, fallback string, idx int
 	a.Label(done)
 	a.StrImm(X12, X1, in.A*8)
 	a.Label(after)
+}
+
+// emitTextAccArm64 is emitTextAccAmd64's comparison, the row's cell in x:
+// X3 = x when x's bytes win. X10..X14 are scratch.
+func emitTextAccArm64(a *Arm, in ProgInsn, x Reg64, idx int) {
+	sfx := itoa(idx)
+	words, tail, each, wdiff, lens, decide, take, skip := "aw"+sfx, "at"+sfx, "ab"+sfx, "ad"+sfx, "al"+sfx, "ac"+sfx, "ak"+sfx, "as"+sfx
+	a.AddImm(X10, X3, 1)
+	a.Cbz(X10, take)
+	a.LdrImm(X10, X0, POffHeap+in.C*8)
+	a.MovW(X11, x)
+	a.AddReg(X11, X10, X11)
+	a.MovW(X12, X3)
+	a.AddReg(X10, X10, X12)
+	a.LsrImm(X12, x, 32)
+	a.LsrImm(X13, X3, 32)
+	a.Cmp(X12, X13)
+	a.Csel(X14, X13, X12, CondG)
+	a.Label(words)
+	a.CmpImm(X14, 8)
+	a.Bcond(CondL, tail)
+	a.LdrImm(X12, X11, 0)
+	a.LdrImm(X13, X10, 0)
+	a.Cmp(X12, X13)
+	a.Bcond(CondNE, wdiff)
+	a.AddImm(X11, X11, 8)
+	a.AddImm(X10, X10, 8)
+	a.SubsImm(X14, X14, 8)
+	a.B(words)
+	a.Label(wdiff)
+	a.Rev(X12, X12)
+	a.Rev(X13, X13)
+	a.Cmp(X12, X13)
+	a.B(decide)
+	a.Label(tail)
+	a.Cbz(X14, lens)
+	a.Label(each)
+	a.LdrbImm(X12, X11, 0)
+	a.LdrbImm(X13, X10, 0)
+	a.Cmp(X12, X13)
+	a.Bcond(CondNE, decide)
+	a.AddImm(X11, X11, 1)
+	a.AddImm(X10, X10, 1)
+	a.SubsImm(X14, X14, 1)
+	a.Bcond(CondNE, each)
+	a.Label(lens)
+	a.LsrImm(X12, x, 32)
+	a.LsrImm(X13, X3, 32)
+	a.Cmp(X12, X13)
+	a.Label(decide)
+	wins := uint32(armLO)
+	if in.Op == POpTextAccMax {
+		wins = armHI
+	}
+	a.BcondRaw(wins, take)
+	a.B(skip)
+	a.Label(take)
+	a.MovReg(X3, x)
+	a.Label(skip)
 }
 
 // emitTextPoolArm64 lays out POpTextMatch's constants after the code: each
