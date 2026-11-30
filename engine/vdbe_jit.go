@@ -298,7 +298,14 @@ func (prog *Program) jitSub() int {
 // jitExtra is how many registers past NReg native code keeps: the
 // parameters', the outer columns', then a value and a flag for each of the
 // subqueries'.
-func (prog *Program) jitExtra() int { return prog.jitParams() + prog.jitOuter() + 2*prog.jitSub() }
+func (prog *Program) jitExtra() int {
+	if n := atomic.LoadInt32(&prog.extraRegs); n > 0 {
+		return int(n - 1)
+	}
+	n := prog.jitParams() + prog.jitOuter() + 2*prog.jitSub()
+	atomic.StoreInt32(&prog.extraRegs, int32(n+1))
+	return n
+}
 
 // regFile is regs as prog's register file: NReg long, with room past that for
 // jitExtra. keep says regs' old values may stay; otherwise they are cleared.
@@ -2600,7 +2607,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 	if resume && vmJITCountSyncs {
 		vmJITResumes.Add(1)
 	}
-	args := &m.jargs
+	args := &m.coldState().jargs
 	if jx.params > 0 {
 		// The bound parameters, where native code's OpVariable reads them.
 		regs = regs[:jx.nReg]
