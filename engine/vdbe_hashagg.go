@@ -574,7 +574,7 @@ func (m *vdbe) stepGathered(g *stepGather, step *Instruction, rows [][]Value) er
 		ctx := m.aggRowCtx(plan, row, rowids)
 		lean := step.P2 == 0 && step.P3 == 0 && plan.rowFree
 		for i, r := range rows {
-			if lean && m.aggAccs.leanReady(len(m.regs)) && m.aggAccs.aggStepLeanRows(rows[i:], g.lo, len(regs)) {
+			if lean && m.aggAccs.leanReady(len(m.regs)) && m.aggAccs.aggStepLeanRows(rows[i:], g.lo, len(regs), m.encoding()) {
 				return nil
 			}
 			copy(regs, r)

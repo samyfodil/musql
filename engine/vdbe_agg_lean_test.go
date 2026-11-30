@@ -32,6 +32,11 @@ func TestAggStepLeanMatchesAggStep(t *testing.T) {
 		`SELECT sum(b), count(*) FROM t`,
 		`WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000) SELECT sum(x), count(*), avg(x), total(x * 0.5) FROM r`,
 		`WITH RECURSIVE r(x) AS (SELECT 9223372036854775000 UNION ALL SELECT x + 100 FROM r WHERE x < 9223372036854775700) SELECT sum(x) FROM r`,
+		`SELECT min(a), max(a), min(b), max(b), min(c), max(c), count(*) FROM t`,
+		`SELECT g, min(c), max(a), sum(b) FROM t GROUP BY g ORDER BY g`,
+		`SELECT max(c COLLATE NOCASE), min(c COLLATE NOCASE), max(c) FROM t`,
+		`SELECT max(x), min(x), count(x) FROM (SELECT c || a AS x FROM t LIMIT 100)`,
+		`SELECT max(x), min(x) FROM (SELECT CASE WHEN g = 2 THEN c ELSE a END AS x FROM t)`,
 	}
 	run := func(off bool) []string {
 		old := aggStepLeanOff

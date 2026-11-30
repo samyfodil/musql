@@ -630,10 +630,10 @@ var aggStepLeanOff bool
 // aggStepLean steps a's accumulators over the registers when nothing else
 // in aggStep has work on this row: no min/max census and no anchor
 // certificate, so after the group's first row magnetWalk only re-sets
-// magnetHit to true; and every accumulator is a plain count, sum, total or
-// avg of a register (aggAccumulators.lean). It reports false, having done
-// nothing, for any other row.
-func (a *aggAccumulators) aggStepLean(regs []Value) bool {
+// magnetHit to true; and every accumulator is a plain count, sum, total,
+// avg, min or max of a register (aggAccumulators.lean). It reports false,
+// having done nothing, for any other row.
+func (a *aggAccumulators) aggStepLean(regs []Value, enc TextEncoding) bool {
 	if !a.leanReady(len(regs)) {
 		return false
 	}
@@ -642,7 +642,7 @@ func (a *aggAccumulators) aggStepLean(regs []Value) bool {
 			it.cnt++
 			continue
 		}
-		it.leanStep(regs[it.rowRegs[aggExprArg]-1])
+		it.leanStep(regs[it.rowRegs[aggExprArg]-1], enc)
 	}
 	return true
 }
@@ -654,6 +654,9 @@ func (a *aggAccumulators) leanReady(nregs int) bool {
 		return false
 	}
 	if a.leanState == 0 {
+		if minMaxCollationPending(a.having) || slices.ContainsFunc(a.out, minMaxCollationPending) || slices.ContainsFunc(a.order, minMaxCollationPending) {
+			return false
+		}
 		a.leanState = -1
 		lean, ok := a.lean[:0], true
 		for _, accs := range a.out {
@@ -674,9 +677,26 @@ func (a *aggAccumulators) leanReady(nregs int) bool {
 	return a.leanState > 0
 }
 
+// minMaxCollationPending reports whether a min() or max() among accs has
+// yet to resolve its argument's collation, which its step does on the
+// group's second value.
+func minMaxCollationPending(accs []*aggItem) bool {
+	return slices.ContainsFunc(accs, func(it *aggItem) bool {
+		return (it.kind == aggMin || it.kind == aggMax) && !it.argCollSet
+	})
+}
+
 // leanStep is a lean accumulator's step over its argument's value.
-func (it *aggItem) leanStep(v Value) {
+func (it *aggItem) leanStep(v Value, enc TextEncoding) {
 	if v.Typ == Null {
+		return
+	}
+	if it.kind == aggMin || it.kind == aggMax {
+		if !it.haveBest {
+			it.best, it.haveBest = v, true
+			return
+		}
+		it.minMaxStep(v, it.argColl, enc)
 		return
 	}
 	it.cnt++
@@ -695,9 +715,14 @@ func (it *aggItem) leanStep(v Value) {
 // lean one reads only its own register and its own state, so that is the
 // order aggStepLean steps each one in. It reports false, having done
 // nothing, when some accumulator's register is not in the rows.
-func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int) bool {
+func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int, enc TextEncoding) bool {
 	for _, it := range a.lean {
 		if at := it.rowRegs[aggExprArg] - 1 - lo; it.kind != aggCountStar && (at < 0 || at >= width) {
+			return false
+		}
+		// A min() or max() keeps the value itself, and the rows' memory is
+		// gathered into again.
+		if it.kind == aggMin || it.kind == aggMax {
 			return false
 		}
 	}
@@ -708,7 +733,7 @@ func (a *aggAccumulators) aggStepLeanRows(rows [][]Value, lo, width int) bool {
 		}
 		at := it.rowRegs[aggExprArg] - 1 - lo
 		for _, r := range rows {
-			it.leanStep(r[at])
+			it.leanStep(r[at], enc)
 		}
 	}
 	return true
@@ -726,7 +751,7 @@ func leanItems(lean, accs []*aggItem, nregs int) ([]*aggItem, bool) {
 		}
 		switch it.kind {
 		case aggCountStar:
-		case aggCount, aggSum, aggTotal, aggAvg:
+		case aggCount, aggSum, aggTotal, aggAvg, aggMin, aggMax:
 			if r := it.rowRegs[aggExprArg]; r <= 0 || r > nregs {
 				return lean, false
 			}
@@ -967,7 +992,7 @@ func aggPlanReadsOnlyLoweredColsExceptOrder(plan *aggPlan) bool {
 
 // execAggStep is OpAggStep's body over the machine's live set.
 func (m *vdbe) execAggStep(op *Instruction, plan *aggPlan) error {
-	if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs) {
+	if op.P2 == 0 && op.P3 == 0 && plan.rowFree && m.aggAccs.aggStepLean(m.regs, m.encoding()) {
 		return nil
 	}
 	var row, rowids []Value
