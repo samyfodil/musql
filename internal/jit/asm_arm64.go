@@ -544,6 +544,11 @@ const (
 	armLS = 0x9 // unsigned lower or same
 )
 
+// Rev emits REV Xd, Xn: its eight bytes reversed.
+func (a *Arm) Rev(rd, rn Reg64) {
+	a.emit(0xDAC00C00 | uint32(rn)<<5 | uint32(rd))
+}
+
 // Sdiv emits SDIV Xd, Xn, Xm. It does not trap: a zero divisor gives 0 and
 // MinInt64 / -1 wraps to MinInt64.
 func (a *Arm) Sdiv(rd, rn, rm Reg64) {

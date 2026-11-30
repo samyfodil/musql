@@ -156,13 +156,18 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 			}
 		}
 	}
+	texts := base.textArgs(kinds)
+	var tvTexts map[int]int
+	if base.textVar != nil {
+		tvTexts = base.textVar.textArgs(kinds)
+	}
 	lows := make([]*segLowered, 0, len(src.aggs))
 	var one *segLowered
 	oneAt := base.nRegs
 	// A body that never leaves a row early sees every row of a run, which is
 	// then each aggregate's row count: nothing counts them.
 	counted := jit.SkipsRows(base.insns) || base.textVar != nil && jit.SkipsRows(base.textVar.insns)
-	if len(src.aggs) > 1 && src.series == nil {
+	if len(src.aggs) > 1 && src.series == nil && len(texts) == 0 {
 		one = base.clone()
 		if base.textVar != nil {
 			oneAt = max(oneAt, base.textVar.nRegs)
@@ -190,6 +195,13 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 		low.sumReg, low.rowsReg = argReg, rowsReg
 		// A REAL argument, which may be NULL (a NaN), accumulates in FAcc.
 		isReal := a.kind != aggCountStar && low.real[argReg]
+		// A TEXT cell is a min() or max() argument, or counted; nothing
+		// else reads one.
+		textSlot, isText := texts[argReg]
+		isText = isText && a.kind != aggCountStar
+		if isText && a.kind != aggMin && a.kind != aggMax && (a.kind != aggCount || a.distinct) {
+			return nil, nil, false
+		}
 		if one != nil && (isReal || a.distinct && a.kind != aggMin && a.kind != aggMax) {
 			one = nil
 		}
@@ -235,6 +247,10 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 		case a.kind == aggCount:
 			low.nRegs--
 			low.add(jit.ProgInsn{Op: jit.POpFAccCount, A: argReg})
+		case isText && a.kind == aggMin:
+			low.add(jit.ProgInsn{Op: jit.POpTextAccMin, A: argReg, B: rowsReg, C: textSlot})
+		case isText:
+			low.add(jit.ProgInsn{Op: jit.POpTextAccMax, A: argReg, B: rowsReg, C: textSlot})
 		case a.kind == aggMin && isReal:
 			low.add(jit.ProgInsn{Op: jit.POpFAccMin, A: argReg, B: rowsReg})
 		case a.kind == aggMax && isReal:
@@ -249,10 +265,19 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 			low.add(jit.ProgInsn{Op: jit.POpAccSum, A: argReg, B: rowsReg})
 		}
 		low.fAcc = isReal && a.kind != aggCount && !low.distinct
+		if tvSlot, ok := tvTexts[argReg]; isText && !ok {
+			low.textVar = nil
+		} else if isText {
+			textSlot = tvSlot
+		}
 		if tv := low.textVar; tv != nil {
 			// The same accumulate, on the same registers, in the text variant;
-			// its own row counter sits past its own registers.
+			// its own row counter sits past its own registers, and a TEXT
+			// cell its own slot.
 			acc := low.insns[len(low.insns)-1]
+			if isText {
+				acc.C = textSlot
+			}
 			if a.kind != aggCountStar && a.kind != aggCount && !low.distinct {
 				acc.B = tv.nRegs
 				tv.nRegs++
@@ -283,6 +308,80 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 		}
 	}
 	return lows, one, true
+}
+
+// textArgs makes a TEXT slot of each column kinds says holds TEXT cells whose
+// loads no step of l reads or overwrites, so only an accumulate appended after
+// the body can read them, and returns each such load's register with its
+// slot. A register holding a cell is not a value: one any step reads keeps
+// its column an INTEGER slot, which a TEXT segment declines.
+func (l *segLowered) textArgs(kinds *segKinds) map[int]int {
+	var out map[int]int
+	for k, c := range l.cols {
+		if !kinds.text(c) || l.nullCol[k] || k < len(l.realCol) && l.realCol[k] {
+			continue
+		}
+		// The registers holding a cell: the loads, and copies of them.
+		loads := map[int]bool{}
+		moves := func(in jit.ProgInsn) bool {
+			return in.Op == jit.POpLoadCol && in.B == k || in.Op == jit.POpLoadReg && loads[in.B]
+		}
+		for grown := true; grown; {
+			grown = false
+			for _, in := range l.insns {
+				if moves(in) && !loads[in.A] {
+					loads[in.A], grown = true, true
+				}
+			}
+		}
+		clean := len(loads) > 0
+		for _, in := range l.insns {
+			if !clean {
+				break
+			}
+			if moves(in) {
+				continue
+			}
+			uses, defs, all := jit.StepRegs(in)
+			if in.Op == jit.POpService {
+				if in.A < 0 || in.A >= len(l.blocks) {
+					clean = false
+					break
+				}
+				uses, defs, all = l.blocks[in.A].load, l.blocks[in.A].writeBack, false
+			}
+			clean = !all && !(in.BCol && in.B == k) && !(in.CCol && in.C == k)
+			for _, r := range append(slices.Clip(uses), defs...) {
+				clean = clean && !loads[r]
+			}
+		}
+		if !clean {
+			continue
+		}
+		for len(l.textCol) < len(l.cols) {
+			l.textCol = append(l.textCol, false)
+		}
+		l.textCol[k] = true
+		if out == nil {
+			out = map[int]int{}
+		}
+		for r := range loads {
+			out[r] = k
+		}
+	}
+	return out
+}
+
+// textAccSlot is the slot whose TEXT cells l's min() or max() keeps, -1 for
+// a program with none.
+func (l *segLowered) textAccSlot() int {
+	if l == nil {
+		return -1
+	}
+	if n := len(l.insns); n > 0 && (l.insns[n-1].Op == jit.POpTextAccMin || l.insns[n-1].Op == jit.POpTextAccMax) {
+		return l.insns[n-1].C
+	}
+	return -1
 }
 
 // segPlanAggs returns the ONE aggregate each of the plan's n output columns

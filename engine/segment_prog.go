@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -102,8 +104,11 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 	if len(lows) == 0 {
 		return nil, false, nil
 	}
-	for _, low := range lows {
+	for i, low := range lows {
 		if low != nil && (lowReadsVirtual(tbl.cols, low) || lowReadsVirtual(tbl.cols, low.textVar)) {
+			return nil, false, nil
+		}
+		if c := low.textAccSlot(); c >= 0 && (i >= len(plan.src.aggs) || !segArgBinary(plan.src.aggs[i].expr, tbl.cols, low.cols[c])) {
 			return nil, false, nil
 		}
 	}
@@ -132,20 +137,32 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 }
 
 // segKindsOf is which of the columns src loads hold REALs in every segment of
-// the table now, and which of its parameters are bound to REALs: nil when
-// none do. A column that is REAL in some segments and INTEGER in others
-// declines, since one program reads it one way.
+// the table now, which of its parameters are bound to REALs, and, for a
+// min() or max(), which hold TEXT in every segment: nil when none do. A
+// column that is REAL in some segments and INTEGER in others declines,
+// since one program reads it one way.
 func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSource) (*segKinds, bool) {
 	var kinds *segKinds
+	newKinds := func() {
+		if kinds == nil {
+			kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}, textCol: map[int]bool{}}
+		}
+	}
+	// A min() or max() reads TEXT cells natively only by memcmp, which is the
+	// BINARY collation's order over UTF-8 alone.
+	texts := m.encoding() == UTF8 && slices.ContainsFunc(src.aggs, func(a *aggItem) bool {
+		return a.kind == aggMin || a.kind == aggMax
+	})
 	if p != nil && p.segs != nil {
 		segs := p.segs.byRoot[tbl.root]
 		for _, c := range src.cols {
 			if c == tbl.ipkIndex && c >= 0 {
 				continue
 			}
-			isReal, isInt := false, false
+			isReal, isInt, isText, missing := false, false, false, false
 			for _, s := range segs {
 				if c >= len(s.cols) {
+					missing = true
 					continue
 				}
 				switch s.cols[c].phys {
@@ -153,16 +170,20 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 					isReal = true
 				case PhysInt64:
 					isInt = true
+				case PhysText:
+					isText = true
 				}
 			}
 			if isReal && isInt {
 				return nil, false
 			}
 			if isReal {
-				if kinds == nil {
-					kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}}
-				}
+				newKinds()
 				kinds.realCol[c] = true
+			}
+			if texts && isText && !isReal && !isInt && !missing {
+				newKinds()
+				kinds.textCol[c] = true
 			}
 		}
 	}
@@ -171,9 +192,7 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 			if f := m.params[idx-1].F; f != f {
 				return nil, false // a NaN, which a REAL register holds as NULL
 			}
-			if kinds == nil {
-				kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}}
-			}
+			newKinds()
 			kinds.realParam[idx] = true
 		}
 	}
@@ -364,9 +383,11 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		}
 		s := segs[si]
 		// The text variant over a segment whose text columns are clean TEXT;
-		// the service-only body otherwise.
+		// the service-only body otherwise, whose own TEXT slots (a min() or
+		// max() argument) must be clean too.
 		low, kern := low, kern
 		var heaps [jit.MaxProgCols][]byte
+		viaText := false
 		if tv := low.textVar; tv != nil && (!tv.textLike || tv.textFold == !m.likeCaseSensitive()) {
 			if tk := segProgKernel(tv); tk != nil {
 				clean := true
@@ -382,8 +403,21 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 					heaps[i] = heap
 				}
 				if clean {
-					low, kern = tv, tk
+					low, kern, viaText = tv, tk, true
 				}
+			}
+		}
+		if !viaText {
+			heaps = [jit.MaxProgCols][]byte{}
+			for i, isText := range low.textCol {
+				if !isText {
+					continue
+				}
+				_, heap, okT := segVecColumn(s, low.cols[i])
+				if !okT {
+					return false
+				}
+				heaps[i] = heap
 			}
 		}
 		blocks := make([][]int64, len(low.cols))
@@ -509,6 +543,13 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 				if low.distinct {
 					res.ovf = res.ovf || ovf != 0
 					res.addDistinct(vals[:out])
+					start = end + 1
+					continue
+				}
+				if c := low.textAccSlot(); c >= 0 {
+					if !res.takeText(low.agg, out, local[low.rowsReg], heaps[c]) {
+						return false
+					}
 					start = end + 1
 					continue
 				}
@@ -683,6 +724,9 @@ func segProgAnswer(low *segLowered, results []segRunResult, facc [2]float64) (Va
 	if low.distinct {
 		return segDistinctAnswer(low.agg, results)
 	}
+	if low.textAccSlot() >= 0 {
+		return segTextAnswer(low.agg, results), true
+	}
 	var total int64
 	matched := int64(0)
 	for _, res := range results {
@@ -754,6 +798,10 @@ func segProgAnswer(low *segLowered, results []segRunResult, facc [2]float64) (Va
 // segZoneExtremeHits counts segments answered from a zone map, for tests.
 var segZoneExtremeHits atomic.Int64
 
+// segTextExtremeRuns counts TEXT min() and max() a program answered, for
+// tests.
+var segTextExtremeRuns atomic.Int64
+
 // segOnePassRuns counts statements whose aggregates one program answered, for
 // tests.
 var segOnePassRuns atomic.Int64
@@ -810,6 +858,62 @@ type segRunResult struct {
 	set       *int64Set
 	real      *segRealDistinct
 	multi     []segRunResult // each aggregate's, for a program that computes several
+	text      []byte         // a TEXT min() or max(): the bytes kept, in the segment's heap
+}
+
+// takeText folds a TEXT min() or max() run, which kept cell over rows rows,
+// into r; false when the cell is not in heap.
+func (r *segRunResult) takeText(agg aggKind, cell, rows int64, heap []byte) bool {
+	if rows == 0 {
+		return true
+	}
+	o, n := uint64(uint32(cell)), uint64(cell)>>32
+	if o+n > uint64(len(heap)) {
+		return false
+	}
+	b := heap[o : o+n]
+	if c := bytes.Compare(b, r.text); r.rows == 0 || agg == aggMin && c < 0 || agg == aggMax && c > 0 {
+		r.text = b
+	}
+	r.rows += rows
+	return true
+}
+
+// segTextAnswer is a TEXT min() or max() over the runs' results, in row
+// order: the first of the bytes that sort first (last), or NULL for no rows.
+func segTextAnswer(agg aggKind, results []segRunResult) Value {
+	segTextExtremeRuns.Add(1)
+	var best []byte
+	rows := int64(0)
+	for _, res := range results {
+		if res.rows == 0 {
+			continue
+		}
+		if c := bytes.Compare(res.text, best); rows == 0 || agg == aggMin && c < 0 || agg == aggMax && c > 0 {
+			best = res.text
+		}
+		rows += res.rows
+	}
+	if rows == 0 {
+		return Value{Typ: Null}
+	}
+	return Value{Typ: Text, S: append([]byte{}, best...)}
+}
+
+// segArgBinary reports whether arg, a min() or max() argument that reads
+// table column c, compares by the BINARY collation: an explicit COLLATE
+// BINARY, or the bare column declared with no other collation, through any
+// unary + (sqlite3ExprCollSeq).
+func segArgBinary(arg Expr, cols []columnInfo, c int) bool {
+	switch x := arg.(type) {
+	case CollateExpr:
+		return strings.EqualFold(x.Name, "BINARY")
+	case UnaryExpr:
+		return x.Op == "+" && segArgBinary(x.X, cols, c)
+	case ColumnExpr:
+		return c >= 0 && c < len(cols) && strings.EqualFold(effectiveCollation(cols[c].Collation), "BINARY")
+	}
+	return false
 }
 
 // addDistinct takes the values a DISTINCT aggregate's run handed back.
