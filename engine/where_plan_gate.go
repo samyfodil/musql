@@ -152,6 +152,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		}
 		k.level = level
 		srcs[iTab].idxOrderKey = k
+		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
 	}
 	for level, iTab := range order {
 		if keys[level] != nil && keys[level].rjSweep != nil {
@@ -606,6 +607,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	srcs[0].singlePlanOK = true
 	srcs[0].orderSat = c.planWinner.orderSat
+	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if won.explain.verb != "" {
@@ -698,6 +700,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		}
 		k.level = levels[i]
 		srcs[i].idxOrderKey = k
+		srcs[i].groupsKnown, srcs[i].groupsSorted = true, k.groupsSorted
 		srcs[i].wherePlanOK = true
 		srcs[i].noAutoIndex = noAutoIdx
 		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
@@ -1130,6 +1133,7 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
 			// The rowid scan is walked forward here whatever revMask says.
 			in.winner.orderSat = !w.autoIdx && !res.rev[0] && res.orderBySatisfied(in.sort)
+			in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)
 				in.winner.access = fb.accessOf(w)

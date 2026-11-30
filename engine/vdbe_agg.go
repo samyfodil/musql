@@ -35,6 +35,11 @@ import (
 // (compileScanGroupBy / compileScanGroupByHash) and the drain reads them from the
 // sorter record (select.c:8657).
 type aggPlan struct {
+	// realCols is set on a GROUP BY C reads back from its sorter
+	// (cGroupBySorts): the row block's REAL columns that can hold a
+	// MEM_IntReal, which C's read of the record makes a REAL (OP_RealAffinity).
+	realCols []int
+
 	// cStreams is set on a GROUP BY over one table whose loop C walks in
 	// group order (sqlite3WhereIsOrdered), emitting each group as it ends: what
 	// it reads stops at the LIMIT (hashAggState.streamReads).
@@ -104,7 +109,23 @@ type aggPlan struct {
 func aggRowSplit(plan *aggPlan, rec []Value) (row []Value, rowids []Value) {
 	row = rec[:plan.nCols]
 	clearJSONSubtype(row)
+	plan.readRealCols(row)
 	return row, rec[plan.nCols : plan.nCols+len(plan.scopes)]
+}
+
+// readRealCols gives each of row's realCols the plain REAL a read of C's
+// sorter record gives it: a MEM_IntReal, stored as an integer, comes back a
+// REAL (OP_RealAffinity).
+func (plan *aggPlan) readRealCols(row []Value) {
+	for _, i := range plan.realCols {
+		if i < len(row) {
+			if row[i].Typ == Int {
+				row[i] = Value{Typ: Float, F: float64(row[i].I), Subtype: row[i].Subtype}
+			} else {
+				row[i].intReal = false
+			}
+		}
+	}
 }
 
 // clearJSONSubtype drops the function subtype (Value.Subtype) from every value

@@ -160,6 +160,11 @@ type compiler struct {
 	// the sorter. A sub-program has its own flag; only a correlated reference back
 	// into this frame is stripped (stripsRowSubtypeAt).
 	stripRowSubtype bool
+	// realRowLeaves makes a read of a REAL column in this compile a REAL
+	// (OpRealAffinity after the read), as C's read of its GROUP BY sorter record
+	// does. Set with stripRowSubtype for a hash-grouped aggregate's argument
+	// registers where C sorts (aggPlan.realCols).
+	realRowLeaves bool
 
 	// regScopeStrict makes resolveRowReg reject a name offered by more than one
 	// register scope ("ambiguous column name", resolve.c:784) instead of taking
@@ -2706,7 +2711,23 @@ func (c *compiler) emitColumnRead(cursor, colIdx int, isRowid bool, level int) i
 	if !isRowid && c.stripsRowSubtypeAt(level) {
 		c.emit(Instruction{Op: OpClearSubtype, P1: r})
 	}
+	if !isRowid && level == 0 && c.realRowLeaves && c.cursorColumnIsReal(cursor, colIdx) {
+		c.emit(Instruction{Op: OpRealAffinity, P1: r})
+	}
 	return r
+}
+
+// cursorColumnIsReal is whether column colIdx of the scope cursor reads is a
+// REAL column that can hold a MEM_IntReal (columnInfo.readsIntRealAsReal).
+func (c *compiler) cursorColumnIsReal(cursor, colIdx int) bool {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			if j := colIdx - sc.colBase; j >= 0 && j < len(sc.cols) {
+				return sc.cols[j].readsIntRealAsReal(sc.noRowid)
+			}
+		}
+	}
+	return false
 }
 
 // stripsRowSubtypeAt reports whether a column read LEVEL frames out from this
