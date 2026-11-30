@@ -2514,11 +2514,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.regs[op.P2] = v
 
 		case OpWindowAppend:
+			shape := op.P4.(*windowAppendShape)
 			if m.windowBatch == nil {
-				m.windowBatch = &windowRows{}
+				m.windowBatch = newWindowRows(op.P2, shape.keep)
 			}
-			realCols, _ := op.P4.([]bool)
-			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], realCols); aerr != nil {
+			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], shape.realCols); aerr != nil {
 				return nil, aerr
 			}
 
@@ -2530,7 +2530,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				}
 				return nil, werr
 			}
-			rows = append(rows, extra...)
+			if len(rows) == 0 {
+				rows = extra
+			} else {
+				rows = append(rows, extra...)
+			}
 			if m.yield && len(rows) > 0 {
 				m.resumePC = pc + 1
 				return rows, nil
