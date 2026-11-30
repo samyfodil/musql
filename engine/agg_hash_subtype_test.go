@@ -36,7 +36,7 @@ func TestHashAggLeavesDropSubtype(t *testing.T) {
 			false, []string{"-A-"}, `"s0"`,
 			"a plain b-tree row has nowhere to put a subtype (aggRowCanCarrySubtype), so no clear is emitted at all"},
 		{`SELECT json_quote(max(value)) FROM json_each('[[7],[8]]')`,
-			false, []string{"-A-", "-A-"}, `[8]`,
+			false, []string{"-A-"}, `[8]`,
 			"a WHOLE-TABLE aggregate has no grouping record, so it KEEPS the subtype -- max() returns its argument subtype and all, and json_quote then passes the array through"},
 	} {
 		prog, plan := compiledAgg(t, p, tc.sql)

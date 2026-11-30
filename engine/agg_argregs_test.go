@@ -216,8 +216,10 @@ func TestAggArgRegsLowered(t *testing.T) {
 			"the SORTED DRAIN takes the same loss a whole record at a time (OpSorterData's P3), which is C SQLite's serialized sorter exactly, so the leaves it reads carry no subtype and any expression over them lowers"},
 		{`SELECT k, max(subtype(v)) FROM t GROUP BY k ORDER BY k`, []string{"-A-", "-A-"},
 			"...as it is over a plain table, for the other reason"},
-		{`SELECT max(subtype(v)) FROM t`, []string{"-A-", "-A-"},
-			"a whole-table aggregate has no grouping record and KEEPS the subtype: nothing is stripped there, and it still lowers"},
+		{`SELECT max(subtype(v)) FROM t`, []string{"-A-"},
+			"a whole-table aggregate has no grouping record and KEEPS the subtype: nothing is stripped there, and it still lowers (with no census, since nothing reads its row)"},
+		{`SELECT max(subtype(v)), k FROM t`, []string{"-A-", "-A-"},
+			"...and so does the census a bare column reads"},
 
 		// Other ways a row block can hold a subtype.
 		{`SELECT k, sum(json(s)) FROM (SELECT k, s FROM t) GROUP BY k`, []string{"-A-"},
