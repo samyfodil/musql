@@ -58,7 +58,16 @@ type subStream struct {
 	rest   []*Program
 	parent *vdbe
 	pager  *ReadOnlyPager
+
+	// err is a batch's error, raised when the consumer asks for the row after
+	// the batch's last, which is where the co-routine would have met it.
+	err error
 }
+
+// subStreamBatch is the most rows a batched co-routine hands back a resume.
+// A batch starts at one row and doubles, so a consumer that stops early has
+// had the body run at most as far again as it read.
+const subStreamBatch = 256
 
 // streamsDerived reports whether OpOpenDerived should open ds as a co-routine
 // rather than materialize it. insns is the opening machine's own program.
@@ -109,6 +118,11 @@ func (m *vdbe) newSubStream(ds *derivedSource, pager *ReadOnlyPager, insns []Ins
 	child := prog.newMachine(pager, nil, m.params, m)
 	child.yield, child.yieldReuse = true, true
 	child.yieldHolds = m.wctx == nil && (!m.yield || m.yieldHolds)
+	if ds.batch && child.yieldHolds {
+		// A body that is deterministic, read by a statement that changes
+		// nothing between two of its rows, gives the same rows read ahead.
+		child.yieldReuse, child.yieldBatch = false, 1
+	}
 	child.sink = m.sink
 	child.holder = m.streamHolder(insns)
 	if ds.stream == streamAlways {
@@ -164,7 +178,8 @@ func (s *subStream) next() (row []Value, ok bool, err error) {
 				prog := s.rest[0]
 				s.rest = s.rest[1:]
 				child := prog.newMachine(s.pager, nil, s.parent.params, s.parent)
-				child.yield, child.yieldReuse, child.yieldHolds = true, true, s.m.yieldHolds
+				child.yield, child.yieldReuse, child.yieldHolds = true, s.m.yieldBatch == 0, s.m.yieldHolds
+				child.yieldBatch = s.m.yieldBatch
 				child.sink, child.holder = s.parent.sink, s.m.holder
 				s.m, s.prog = child, prog
 			}
@@ -182,13 +197,25 @@ func (s *subStream) next() (row []Value, ok bool, err error) {
 // co-routines nest last-in first-out, since a resume only ever happens inside
 // its consumer's own.
 func (s *subStream) resume() ([][]Value, error) {
+	if err := s.err; err != nil {
+		s.err = nil
+		return nil, err
+	}
 	pager := s.m.pager
 	if s.prog.CTEScopeSnapshot != nil && pager != nil {
 		saved := pager.cteScopes
 		pager.cteScopes = s.prog.CTEScopeSnapshot
 		defer func() { pager.cteScopes = saved }()
 	}
-	return s.m.run(s.prog.Insns)
+	rows, err := s.m.run(s.prog.Insns)
+	if b := s.m.yieldBatch; b > 0 {
+		if err != nil && len(s.m.batchRows) > 0 {
+			rows, s.err, err = s.m.batchRows, err, nil
+		}
+		s.m.batchRows = nil
+		s.m.yieldBatch = min(2*b, subStreamBatch)
+	}
+	return rows, err
 }
 
 // openStreamCursor opens a derived-table cursor whose rows come from a

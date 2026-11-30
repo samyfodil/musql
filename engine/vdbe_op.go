@@ -1140,6 +1140,9 @@ type derivedSource struct {
 	// vdbe_stream.go). streamNever, the zero value, is every source's behaviour
 	// before this field existed.
 	stream streamMode
+	// batch lets a co-routine of this source hand back several rows a resume:
+	// its body is deterministic (subStream).
+	batch bool
 
 	// sinkPlan is the INSERT whose rows a streamAlways source feeds, handed to
 	// the co-routine chain it starts (streamSink). nil for every other source.

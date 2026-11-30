@@ -374,6 +374,12 @@ type vdbe struct {
 	// a co-routine that holds. Native code then keeps its cursors across a
 	// yield (vdbe.jDefer), since nothing can change what they read.
 	yieldHolds bool
+	// yieldBatch, when positive, lets a co-routine hand back up to that many
+	// rows a resume (subStreamBatch). batchRows is the batch so far, kept
+	// where a return with an error does not drop it, and batchBuf its memory.
+	yieldBatch int
+	batchRows  [][]Value
+	batchBuf   [][]Value
 
 	// likePlan is the last LIKE pattern this machine analysed (likePlanFor).
 	likePlan *likePlan
@@ -1862,6 +1868,13 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 		for i := range m.subCache {
 			m.subCache[i].keep = nil
 		}
+		if m.yieldBatch > 0 {
+			if cap(m.batchBuf) < m.yieldBatch {
+				m.batchBuf = make([][]Value, 0, m.yieldBatch)
+			}
+			rows = m.batchBuf[:0:m.yieldBatch]
+			m.batchRows = rows
+		}
 	}
 	// The program's native code, when it has some (vdbe_jit.go). Dispatch
 	// then reads jx.marked, the same program with OpJIT at each pc that enters
@@ -1991,6 +2004,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			next, n := jx.enter(m, pc, &rows)
 			pc = next
+			if m.yieldBatch > 0 {
+				m.batchRows = rows
+			}
 			if err := m.jitErr; err != nil {
 				m.jitErr = nil
 				return nil, err
@@ -2046,6 +2062,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.heldBytes += recursiveRowFootprint(row)
 			}
 			if m.yield {
+				if m.yieldBatch > 0 && len(rows) < m.yieldBatch {
+					m.batchRows = rows
+					continue
+				}
 				m.resumePC = pc
 				return rows, nil
 			}
@@ -2221,6 +2241,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				return rows, nil
 			}
 			if m.yield {
+				if m.yieldBatch > 0 && len(rows) < m.yieldBatch {
+					m.batchRows = rows
+					break
+				}
 				// OP_Yield: hand this row to the consumer and resume after it.
 				m.resumePC = pc + 1
 				return rows, nil

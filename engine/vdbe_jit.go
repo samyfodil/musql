@@ -2654,7 +2654,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 			args.RowCap = 0
 		}
 		// A step's rows are the VDBE's own, never handed over one by one.
-		if !m.yield || jx.gatherFor(pc) != nil {
+		if !m.yield || m.yieldBatch > 0 || jx.gatherFor(pc) != nil {
 			if cap(*rows) == len(*rows) {
 				// Grown as append would grow it, so a subquery that returns one
 				// row allocates for one; native code gathers rows only as far as
@@ -2662,6 +2662,10 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 				*rows = slices.Grow(*rows, 1)
 			}
 			spare := (*rows)[len(*rows):cap(*rows)]
+			if m.yieldBatch > 0 {
+				// The batch's last row is the VDBE's, which yields it.
+				spare = spare[:max(0, min(len(spare), m.yieldBatch-1-len(*rows)))]
+			}
 			args.RowsBuf, args.RowsCap = (*int64)(unsafe.Pointer(unsafe.SliceData(spare))), int64(len(spare))
 		}
 	}
