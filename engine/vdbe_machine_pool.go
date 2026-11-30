@@ -135,10 +135,6 @@ func (prog *Program) putMachine(m *vdbe) { prog.putMachineTo(m, nil) }
 // The machine is scrubbed the same way either way.
 func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	regs, cursors, recRegs := m.regs, m.cursors, m.recRegs[:cap(m.recRegs)]
-	// The column masks, a pure function of the instructions they are tagged
-	// with (cursorMask), kept as they are.
-	masks, lists, masksOf, masksN, masksCurs := m.colMasks, m.colLists, m.colMasksOf, m.colMasksN, m.colMasksCurs
-	billed, billedOf, bareCount := m.billed, m.billedOf, m.bareCount
 	// The last accumulator set, for the next execution to rebuild: nothing
 	// reads it once this one has finished.
 	aggSpare := m.aggAccs
@@ -189,7 +185,8 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 		ar, as := agg.regs[:cap(agg.regs)], agg.subCache[:cap(agg.subCache)]
 		clear(ar)
 		clear(as)
-		*agg = vdbe{regs: ar[:0], subCache: as[:0]}
+		*agg = vdbe{}
+		agg.regs, agg.subCache = ar[:0], as[:0]
 	}
 	// And the aggregate row context's shell (aggRowCtx), which every use
 	// rebuilds whole.
@@ -219,23 +216,25 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	for _, k := range vtKept {
 		clear(k.s.row)
 	}
-	// Zeroed in place, then the kept slices put back: the same machine as the
-	// composite literal this was, without building that 1 KB literal and
-	// copying it over -- most of what returning a machine cost per statement.
-	*m = vdbe{}
-	m.regs, m.cursors, m.recRegs, m.subCache, m.jcur, m.jsnap, m.jLive = regs, cursors, recRegs, sub[:0], jcur, jsnap, jlive
-	m.aggVM, m.aggCtx, m.aggNullRow = agg, actx, nullRow
-	m.gatherChunk, m.aggRows, m.aggSaved, m.aggValsBuf = chunk, aggRows[:0], saved[:0], aggVals[:0]
-	m.colMasks, m.colLists, m.colMasksOf, m.colMasksN, m.colMasksCurs = masks, lists, masksOf, masksN, masksCurs
+	if m.coldUsed {
+		*m.cold = vdbeCold{}
+	}
+	// The run's state zeroed in place, without building a literal and copying
+	// it over, and the kept slices emptied. The column masks (a pure function
+	// of the instructions they are tagged with, cursorMask), the cursor shells,
+	// the JIT's views and the aggregate shells stay as they are.
+	m.vdbeRun = vdbeRun{}
+	m.recRegs, m.subCache, m.jLive = recRegs, sub[:0], jlive
+	m.aggNullRow, m.gatherChunk, m.aggRows, m.aggSaved, m.aggValsBuf = nullRow, chunk, aggRows[:0], saved[:0], aggVals[:0]
 	m.aggSpare = aggSpare
-	m.billed, m.billedOf, m.bareCount = billed, billedOf, bareCount
 	if spare != nil && *spare == nil {
 		// A session's own slot outlives the pool's cycles, so it keeps no
 		// scan.
+		m.vtKept, m.vtKeptBy = nil, nil
 		*spare = m
 		return
 	}
-	m.vtKept, m.vtKeptBy = vtKept, prog
+	m.vtKeptBy = prog
 	vdbeMachines.Put(m)
 }
 

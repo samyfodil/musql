@@ -816,7 +816,7 @@ func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value, preset Value) (V
 			return v, nil
 		}
 	}
-	bareVals, bareRowids := m.aggAccs.anchorRow(plan, &m.anchorRowBuf, groupKey)
+	bareVals, bareRowids := m.aggAccs.anchorRow(plan, &m.coldState().anchorRowBuf, groupKey)
 	if len(m.aggAccs.conv) > 0 {
 		groupKey, bareVals = m.convertedGroup(plan, it, aggVals, groupKey, bareVals)
 	}
@@ -827,7 +827,7 @@ func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value, preset Value) (V
 	}
 	if len(bareVals) < plan.nCols {
 		// An anchor kept only as wide as anything reads it (aggPlan.rowWidth).
-		pad := growValues(&m.anchorPad, plan.nCols)
+		pad := growValues(&m.coldState().anchorPad, plan.nCols)
 		copy(pad, bareVals)
 		bareVals = pad
 	}
