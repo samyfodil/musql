@@ -2491,6 +2491,7 @@ func (sn *jitSnap) listSegs(cur *vdbeCursor, src *segRowSource, need uint64) (un
 		}
 		var last *segment
 		var v *vmSeg
+		sn.segPtrs = slices.Grow(sn.segPtrs, len(src.listSegs)-from)
 		for _, sg := range src.listSegs[from:] {
 			if sg != last {
 				last, v = sg, sg.vmSegFor(cur.segSrcCols, need)

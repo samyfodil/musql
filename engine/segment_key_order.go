@@ -160,6 +160,11 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 	if len(runs) == 0 {
 		return nil
 	}
+	if overlap && len(cols) > 0 {
+		for i := range runs {
+			runs[i].first = runs[i].s.sortedFirst(cols, runs[i].blocks[0], runs[i].perm)
+		}
+	}
 	more := newSegKeyMerge(runs, overlap, desc)
 	*into = segRowSource{list: true, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listMore: more, listKeys: into.listKeys,
 		listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
@@ -289,6 +294,32 @@ func (s *segment) sortedOn(cols []int) ([][]int64, []int32, bool) {
 	return blocks, perm, true
 }
 
+// sortedFirst is block, the first of cols, read in perm's order, which
+// sortedOn returned for cols; it is kept. A merge reads its runs' next keys
+// from it in order rather than through perm, a cache miss a row.
+func (s *segment) sortedFirst(cols []int, block []int64, perm []int32) []int64 {
+	var kb [64]byte
+	key := kb[:0]
+	for _, c := range cols {
+		key = strconv.AppendInt(append(key, ','), int64(c), 10)
+	}
+	k := string(key)
+	s.keyOrderMu.Lock()
+	defer s.keyOrderMu.Unlock()
+	if first, known := s.keyFirst[k]; known {
+		return first
+	}
+	first := make([]int64, len(perm))
+	for i, r := range perm {
+		first[i] = block[r]
+	}
+	if s.keyFirst == nil {
+		s.keyFirst = map[string][]int64{}
+	}
+	s.keyFirst[k] = first
+	return first
+}
+
 // segStoresReal reports whether a segment of the table at root stores column
 // col as REALs: a PhysFloat64 or PhysNumeric block.
 func (p *ReadOnlyPager) segStoresReal(root uint32, col int) bool {
@@ -316,6 +347,8 @@ type segKeyRun struct {
 	s      *segment
 	blocks [][]int64
 	perm   []int32
+	// first is the first key column in perm's order, for a merge.
+	first []int64
 }
 
 // cmp compares the key of r's i-th row in key order with o's j-th, from
@@ -351,6 +384,8 @@ type segKeyMerge struct {
 	merge bool
 	desc  bool
 	chunk int
+	// left is the rows not yet listed.
+	left int
 }
 
 // A chunk grows to segKeyMergeMax rows and no further: the walk reads each
@@ -358,6 +393,9 @@ type segKeyMerge struct {
 const (
 	segKeyMergeFirst = 64
 	segKeyMergeMax   = 1 << 12
+	// segKeyMergeWhole is the rows listed past which the list makes room
+	// for the rest.
+	segKeyMergeWhole = 1 << 16
 )
 
 // segKeyRowsListed counts the rows segKeyMerge listed, for tests.
@@ -368,6 +406,7 @@ func newSegKeyMerge(runs []segKeyRun, merge, desc bool) *segKeyMerge {
 		desc: desc, chunk: segKeyMergeFirst}
 	for i := range runs {
 		m.heap[i] = i
+		m.left += len(runs[i].perm)
 		if desc {
 			m.pos[i] = len(runs[i].perm) - 1
 		}
@@ -387,6 +426,9 @@ func newSegKeyMerge(runs []segKeyRun, merge, desc bool) *segKeyMerge {
 // key0 is the first key column of r's i-th row in key order, 0 for a key of
 // the rowid alone.
 func (r *segKeyRun) key0(i int) int64 {
+	if r.first != nil {
+		return r.first[i]
+	}
 	if len(r.blocks) == 0 {
 		return 0
 	}
@@ -433,10 +475,16 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 	segs, rows := src.listSegs, src.listRows
 	want := len(rows) + m.chunk
 	m.chunk = min(2*m.chunk, segKeyMergeMax)
+	if len(rows) >= segKeyMergeWhole && cap(rows) < len(rows)+m.left {
+		// A walk this long reads on to the end, as a rule: room for every
+		// row left, rather than doubling the list's copy a few times more.
+		rows, segs = slices.Grow(rows, m.left), slices.Grow(segs, m.left)
+	}
 	for len(rows) < want && len(m.heap) > 0 {
 		k := m.heap[0]
 		r := &m.runs[k]
 		segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
+		m.left--
 		done := false
 		if m.desc {
 			m.pos[k]--
@@ -445,7 +493,7 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 			m.pos[k]++
 			done = m.pos[k] == len(r.perm)
 		}
-		if !done {
+		if !done && m.merge {
 			m.head[k] = r.key0(m.pos[k])
 		}
 		switch {
