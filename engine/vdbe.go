@@ -3378,7 +3378,15 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				ins, okIn := m.segIns(plan.ins)
 				likes, okLike := m.segLikes(plan.likes)
 				if okSemi && okIn && okLike {
-					if total, served := cur.pager.segSemiCountTable(cur.tbl.root, cur.tbl, preds, semis, ins, likes); served {
+					if plan.isSum {
+						if v, served := cur.pager.segSemiSumTable(cur.tbl.root, cur.tbl, preds, semis, ins, likes, plan.sumCol); served {
+							segFilterServed.Add(1)
+							m.regs[op.P1] = v
+							m.nRead += m.segFilterReads(cur, plan, insns, pc, m.regs[op.P1])
+							pc = op.P3
+							continue
+						}
+					} else if total, served := cur.pager.segSemiCountTable(cur.tbl.root, cur.tbl, preds, semis, ins, likes); served {
 						segFilterServed.Add(1)
 						m.regs[op.P1] = Value{Typ: Int, I: int64(total)}
 						m.nRead += m.segFilterReads(cur, plan, insns, pc, m.regs[op.P1])
