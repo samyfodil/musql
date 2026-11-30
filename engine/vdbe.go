@@ -25,15 +25,106 @@ import (
 // vdbe_sorter.go), and the bound parameters (for OpVariable). A fresh vdbe is
 // used per run; registers, cursors, and sorters are not shared across
 // executions.
+// vdbe is a register machine. Its state is in two parts: vdbeRun, which the
+// pool's scrub zeroes whole after every execution (putMachine), and vdbeKept,
+// which survives it and which the scrub clears field by field. A field belongs
+// in vdbeRun unless putMachineTo keeps it on purpose.
 type vdbe struct {
+	vdbeKept
+	vdbeRun
+}
+
+// vdbeKept is the machine state putMachineTo keeps, each field cleared there
+// the way it says.
+type vdbeKept struct {
+	// cold is the state few programs use (vdbeCold).
+	cold *vdbeCold
+
+	// jLive is the cursors native code holds (see jDefer).
+	jLive []int
+
+	// vtKept is the streamed virtual-table scans a correlated source opens
+	// again for every outer row, kept filtered across the machine's runs
+	// (keptVtabStream); vtKeptBy is the program they are of.
+	vtKept   []keptVtab
+	vtKeptBy *Program
+
+	regs    []Value
+	jcur    []jit.VCursor // native code's view of the cursors it names, filled at each entry
+	jsnap   []jitSnap     // the copies of the rows of cursors it can read but not walk
+	cursors []*vdbeCursor
+	recRegs [][]Value
+
+	// colMasks is the per-cursor column mask cursorColumnMasks derived from the
+	// instructions colMasksOf names (colMasksN of them, over colMasksCurs
+	// cursors), memoized on first OpOpenRead. It survives the machine's return
+	// to the pool, so a program run again on it skips the walk; holding the
+	// instructions keeps their address from being reused by another program.
+	colMasks     []columnMask
+	colLists     []uint8 // listScan and listIdx, per cursor, beside colMasks
+	colMasksOf   *Instruction
+	colMasksN    int
+	colMasksCurs int
+
+	// aggSpare is the accumulator set the machine's last execution ended on,
+	// kept through its return to the pool for the next OpAggReset to rebuild
+	// (reuseAggAccs) instead of allocating.
+	aggSpare *aggAccumulators
+
+	// aggValsBuf is aggResult's finalized aggregate values, reused per call.
+	aggValsBuf []Value
+
+	// aggNullRow is the row a rowFree step (aggPlan.rowFree) hands on in place
+	// of a gathered one: all NULL, at least as wide as any plan's, never
+	// written. The anchor copies it and nothing reads that.
+	aggNullRow []Value
+
+	// A POINTER, not the struct: an evalCtx is 304 bytes, a third of this whole
+	// machine, and only the aggregate opcodes ever touch it. Inline it and every
+	// point lookup pays for a field it never reads -- and a machine is allocated
+	// per statement AND per nested subquery.
+	aggCtx *evalCtx
+
+	// aggVM is the register machine an aggregate item's compiled result
+	// expression runs on (aggItemVM, vdbe_agg_item_codegen.go): built lazily,
+	// reused across every item of every group. It carries a register file, this
+	// machine's pager and its bound parameters and nothing else.
+	aggVM *vdbe
+
+	// gatherChunk is where native code gathers an UPDATE's rows
+	// (gatherUpdate), every batch into the same memory: nothing is stored
+	// there (applyGathered).
+	gatherChunk []Value
+
+	// aggRows is the hashed GROUP BY steps native code gathered
+	// (gatherAggStep), and aggSaved the registers stepGathered borrows.
+	aggRows  [][]Value
+	aggSaved []Value
+
+	// subCache holds the run-once cache slots for the subquery opcodes
+	// (OpSubquery/OpExists/OpInSub/OpRowSub, vdbe_op.go): subCache[i] is filled the
+	// first time a subquery opcode with slot i executes and reused thereafter.
+	// len == prog.NSubCache; nil for a program with no compiled subquery.
+	subCache []subCacheEntry
+
+	// billed is, per cursor, whether its rows count as read (billedCursors),
+	// computed from the instructions billedOf starts.
+	billed   []bool
+	billedOf *Instruction
+
+	// bareCount is the cursor of a bare count(*)'s loop (bareCountCursor), or
+	// -1, computed with billed.
+	bareCount int
+}
+
+// vdbeRun is the machine state of one execution, zeroed whole by the scrub.
+type vdbeRun struct {
 	// intr is the run's interrupt flag (interruptFlag), read where a loop
 	// turns back.
 	intr *atomic.Bool
 
-	// cmpText is compareAffinity's last numbers and their text, cmpTextNext
-	// the entry the next replaces.
-	cmpText     [8]cmpTextMemo
-	cmpTextNext uint8
+	// coldUsed says this run took cold (coldState), so the scrub clears it.
+	coldUsed bool
 
 	// jitErr is an error native code's return found taking a cursor back
 	// (syncIdxSeek), which the run returns.
@@ -44,42 +135,25 @@ type vdbe struct {
 	// at jDeferPC of jDeferJX: taking them back waits for that entry, which
 	// keeps them as they are (vmJIT.enter), or for anything else, which takes
 	// them back first (flushJIT).
-	jLive    []int
 	jDefer   bool
 	jDeferPC int
 	jDeferJX *vmJIT
-
-	// vtKept is the streamed virtual-table scans a correlated source opens
-	// again for every outer row, kept filtered across the machine's runs
-	// (keptVtabStream); vtKeptBy is the program they are of.
-	vtKept   []keptVtab
-	vtKeptBy *Program
 
 	// memberSeen is the rows an IN subquery's program has returned
 	// (Program.memberRows), nil on any other.
 	memberSeen *memberSet
 
-	regs []Value
-	jx   *vmJIT        // native code for the program run() is given, when it has some
-	jcur []jit.VCursor // native code's view of the cursors it names, filled at each entry
+	jx *vmJIT // native code for the program run() is given, when it has some
 	// jinsub is native code's view of the program's IN subquery sets
 	// (vmJIT.inSets), filled at each entry.
 	jinsub []jit.VInSubSet
 	// jIntTexts and jIntTextBuf are the numbers and texts an entry hands
 	// native code (vmJIT.intTexts): a bound parameter's text is made in its
 	// slot's buffer, and kept there while the parameter stays the same.
-	jIntTexts   []jit.VIntTextSlot
-	jIntTextBuf []jIntTextBuf
-	// jargs is the argument block of every entry into native code: kept on the
-	// machine and only its live fields set per entry, because zeroing a fresh
-	// one -- most of it the segment JIT's -- was a measurable share of a short
-	// entry.
-	jargs        jit.ProgArgs
-	jsnap        []jitSnap // the copies of the rows of cursors it can read but not walk
-	jitEnters    int       // entries into jx, which the fuel test counts
-	jitRows      int       // result rows native code copied out, which the pointer tests count
-	cursors      []*vdbeCursor
-	recRegs      [][]Value
+	jIntTexts    []jit.VIntTextSlot
+	jIntTextBuf  []jIntTextBuf
+	jitEnters    int // entries into jx, which the fuel test counts
+	jitRows      int // result rows native code copied out, which the pointer tests count
 	sorters      []*vdbeSorter
 	distinctSets []*vdbeDistinctSet
 	pager        *ReadOnlyPager
@@ -135,21 +209,6 @@ type vdbe struct {
 	// OpAggStep, read by OpAggResult. nil for a program with no aggregates.
 	aggAccs *aggAccumulators
 
-	// colMasks is the per-cursor column mask cursorColumnMasks derived from the
-	// instructions colMasksOf names (colMasksN of them, over colMasksCurs
-	// cursors), memoized on first OpOpenRead. It survives the machine's return
-	// to the pool, so a program run again on it skips the walk; holding the
-	// instructions keeps their address from being reused by another program.
-	colMasks     []columnMask
-	colLists     []uint8 // listScan and listIdx, per cursor, beside colMasks
-	colMasksOf   *Instruction
-	colMasksN    int
-	colMasksCurs int
-
-	// aggSpare is the accumulator set the machine's last execution ended on,
-	// kept through its return to the pool for the next OpAggReset to rebuild
-	// (reuseAggAccs) instead of allocating.
-	aggSpare *aggAccumulators
 	// aggSlots is the accumulator set of each aggregate body inlined into
 	// the program (aggPlan.slot), swapped in by aggSlotSwap around each of
 	// its opcodes.
@@ -161,22 +220,6 @@ type vdbe struct {
 	unpackBuf   []Value        // OpSorterData's expanded row (recUnpack)
 	segJoin     *segJoinGroups // OpSegJoinGroups' groups, nil when it declined
 	aggRowidBuf []Value
-	// anchorPad is an anchor row widened to the plan's width (aggPlan.rowWidth).
-	anchorPad []Value
-	// anchorRowBuf is an anchor kept as its read columns, placed back at them
-	// (aggAccumulators.anchorRow).
-	anchorRowBuf anchorRowBuf
-	// aggValsBuf is aggResult's finalized aggregate values, reused per call.
-	aggValsBuf []Value
-	// aggNullRow is the row a rowFree step (aggPlan.rowFree) hands on in place
-	// of a gathered one: all NULL, at least as wide as any plan's, never
-	// written. The anchor copies it and nothing reads that.
-	aggNullRow []Value
-	// A POINTER, not the struct: an evalCtx is 304 bytes, a third of this whole
-	// machine, and only the aggregate opcodes ever touch it. Inline it and every
-	// point lookup pays for a field it never reads -- and a machine is allocated
-	// per statement AND per nested subquery.
-	aggCtx *evalCtx
 
 	// fnArgBuf is OpFunction's reusable argument vector -- sqlite3_context.argv,
 	// which C allocates once per opcode (P4_FUNCCTX, vdbe.c:8866). Allocating per
@@ -189,11 +232,6 @@ type vdbe struct {
 	// Program.
 	fnArgBuf []Value
 
-	// aggVM is the register machine an aggregate item's compiled result
-	// expression runs on (aggItemVM, vdbe_agg_item_codegen.go): built lazily,
-	// reused across every item of every group. It carries a register file, this
-	// machine's pager and its bound parameters and nothing else.
-	aggVM *vdbe
 	// aggSubCaches is each item program's run-once cache (aggItemVM), kept for
 	// the machine's one run of its program (the pool's scrub drops it).
 	aggSubCaches map[*Program][]subCacheEntry
@@ -213,19 +251,12 @@ type vdbe struct {
 	// the size the last chunk was cut to -- see recAlloc.
 	recChunk     []Value
 	recChunkSize int
-	// gatherChunk is where native code gathers an UPDATE's rows
-	// (gatherUpdate), every batch into the same memory: nothing is stored
-	// there (applyGathered). keptChunk is keepRow's arena, for the rows that
-	// are stored as their own copy.
-	gatherChunk []Value
-	keptChunk   []Value
+	// keptChunk is keepRow's arena, for the rows that are stored as their own
+	// copy.
+	keptChunk []Value
 	// chunkUsed is how far into gatherChunk native code has written, all the
 	// pool clears.
 	chunkUsed int
-	// aggRows is the hashed GROUP BY steps native code gathered
-	// (gatherAggStep), and aggSaved the registers stepGathered borrows.
-	aggRows  [][]Value
-	aggSaved []Value
 	// runRids and runRows are the run of rows applyGathered has written in
 	// place and storeInPlace has yet to store.
 	runRids []uint64
@@ -256,11 +287,6 @@ type vdbe struct {
 	// the sort-based GROUP BY path (or with no GROUP BY at all).
 	hashAgg *hashAggState
 
-	// subCache holds the run-once cache slots for the subquery opcodes
-	// (OpSubquery/OpExists/OpInSub/OpRowSub, vdbe_op.go): subCache[i] is filled the
-	// first time a subquery opcode with slot i executes and reused thereafter.
-	// len == prog.NSubCache; nil for a program with no compiled subquery.
-	subCache []subCacheEntry
 	// subKeyBuf is the scratch a kept subquery's key is built in.
 	subKeyBuf []byte
 
@@ -413,13 +439,6 @@ type vdbe struct {
 	// nRead and nWritten are the rows this run read and wrote, which run
 	// adds to the statement's RowCounter when it returns (foldRows).
 	nRead, nWritten int64
-	// billed is, per cursor, whether its rows count as read (billedCursors),
-	// computed from the instructions billedOf starts.
-	billed   []bool
-	billedOf *Instruction
-	// bareCount is the cursor of a bare count(*)'s loop (bareCountCursor), or
-	// -1, computed with billed.
-	bareCount int
 }
 
 // runSub is the subquery opcodes' shared dispatcher: an uncorrelated subquery
@@ -2514,11 +2533,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.regs[op.P2] = v
 
 		case OpWindowAppend:
+			shape := op.P4.(*windowAppendShape)
 			if m.windowBatch == nil {
-				m.windowBatch = &windowRows{}
+				m.windowBatch = newWindowRows(op.P2, shape.keep)
 			}
-			realCols, _ := op.P4.([]bool)
-			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], realCols); aerr != nil {
+			if aerr := m.windowBatch.appendRow(m.regs[op.P1:op.P1+op.P2], shape.realCols); aerr != nil {
 				return nil, aerr
 			}
 
@@ -2530,7 +2549,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				}
 				return nil, werr
 			}
-			rows = append(rows, extra...)
+			if len(rows) == 0 {
+				rows = extra
+			} else {
+				rows = append(rows, extra...)
+			}
 			if m.yield && len(rows) > 0 {
 				m.resumePC = pc + 1
 				return rows, nil
@@ -3750,7 +3773,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				groupKey = m.recRegs[op.P3]
 			}
 			m.aggSlotSwap(info.plan.slot)
-			v, rerr := m.aggResult(info, groupKey, m.regs[op.P1])
+			v, rerr := m.aggResult(info, groupKey)
 			m.aggSlotSwap(info.plan.slot)
 			if rerr != nil {
 				return nil, rerr
@@ -4156,15 +4179,46 @@ func (m *vdbe) compareAffinity(v Value, aff affinity) Value {
 	if v.Typ == Float {
 		bits = math.Float64bits(v.F)
 	}
-	for i := range m.cmpText {
-		if c := &m.cmpText[i]; c.ok && c.typ == v.Typ && c.bits == bits {
+	cs := m.coldState()
+	for i := range cs.cmpText {
+		if c := &cs.cmpText[i]; c.ok && c.typ == v.Typ && c.bits == bits {
 			return c.text
 		}
 	}
 	t := applyAffinityToValue(v, aff)
-	m.cmpText[m.cmpTextNext%uint8(len(m.cmpText))] = cmpTextMemo{typ: v.Typ, bits: bits, text: t, ok: true}
-	m.cmpTextNext++
+	cs.cmpText[cs.cmpTextNext%uint8(len(cs.cmpText))] = cmpTextMemo{typ: v.Typ, bits: bits, text: t, ok: true}
+	cs.cmpTextNext++
 	return t
+}
+
+// vdbeCold is the machine's state that few programs touch. It is kept out of
+// vdbe because putMachine zeroes that struct after every statement, at a cost
+// that grows with its size, and a prepared INSERT run once per row of a load
+// paid for these bytes on every row.
+type vdbeCold struct {
+	// cmpText is compareAffinity's last numbers and their text, cmpTextNext
+	// the entry the next replaces.
+	cmpText     [8]cmpTextMemo
+	cmpTextNext uint8
+	// jargs is the argument block of every entry into native code: only its
+	// live fields are set per entry, because zeroing a fresh one -- most of it
+	// the segment JIT's -- was a measurable share of a short entry.
+	jargs jit.ProgArgs
+	// anchorPad is an anchor row widened to the plan's width (aggPlan.rowWidth).
+	anchorPad []Value
+	// anchorRowBuf is an anchor kept as its read columns, placed back at them
+	// (aggAccumulators.anchorRow).
+	anchorRowBuf anchorRowBuf
+}
+
+// coldState is the machine's vdbeCold, made on first use, and marks it for
+// the scrub.
+func (m *vdbe) coldState() *vdbeCold {
+	if m.cold == nil {
+		m.cold = &vdbeCold{}
+	}
+	m.coldUsed = true
+	return m.cold
 }
 
 type cmpTextMemo struct {
@@ -4604,7 +4658,12 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 	}
 	if cur.streamIfOrdered && !cur.materialized && !cur.hasGeneratedCols() &&
 		!cur.seekConfigured && !cur.idxSeekConfigured && !cur.seekSetConfigured {
-		if cur.pager.segRowsInKeyOrder(cur.tbl.root, op.P4.(*autoIndexKey)) {
+		// Both read only key columns no row holds a NULL in.
+		key := op.P4.(*autoIndexKey)
+		if key.noNulls != nil {
+			key = key.noNulls
+		}
+		if cur.pager.segRowsInKeyOrder(cur.tbl.root, key) {
 			// The rows already run in the key's order: the outermost scan
 			// streams them as it would with no key. (A seek's few rows are
 			// sorted for less than asking.)
@@ -4613,7 +4672,7 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		}
 		// Or they are put in that order without being built: positioned
 		// on the segment rows, sorted, every rewind after walking them.
-		if src := cur.pager.segKeyOrderList(cur, op.P4.(*autoIndexKey), &cur.pointSrc); src != nil {
+		if src := cur.pager.segKeyOrderList(cur, key, &cur.pointSrc); src != nil {
 			cur.seekGen = seekGens.Add(1)
 			cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
 			cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols

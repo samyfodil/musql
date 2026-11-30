@@ -74,7 +74,7 @@ func segSeriesPairPeephole(prog *Program) bool {
 	if nAgg == 0 || in[end-2].P2 != nAgg {
 		return false
 	}
-	results, ok := segServedResults(in[end-2-nAgg : end-2])
+	guard, results, ok := segGuardResults(prog, in[end-2-nAgg:end-2])
 	if !ok {
 		return false
 	}
@@ -112,6 +112,11 @@ func segSeriesPairPeephole(prog *Program) bool {
 	if pplan == nil {
 		return false
 	}
+	if guard < 0 {
+		guard = dstBase
+	} else {
+		prog.NReg += len(pplan.src.aggs)
+	}
 	pplan.src.seriesSrc = []*derivedSource{in[2].P4.(*derivedSource), in[3].P4.(*derivedSource)}
 	// As segProgPeephole: the outer Rewind becomes a Goto to a guard past the
 	// Halt, and nothing moves.
@@ -120,7 +125,7 @@ func segSeriesPairPeephole(prog *Program) bool {
 	copy(out, in)
 	out[rewindA] = Instruction{Op: OpGoto, P2: guardAt}
 	out = append(out,
-		Instruction{Op: OpSegProgram, P1: dstBase, P2: outer, P3: guardAt + 3, P4: pplan},
+		Instruction{Op: OpSegProgram, P1: guard, P2: outer, P3: guardAt + 3, P4: pplan},
 		in[rewindA],
 		Instruction{Op: OpGoto, P2: rewindB},
 		in[closeB],
@@ -170,9 +175,15 @@ func (m *vdbe) segRunSeries(plan *segProgPlan) ([]Value, bool, error) {
 		}
 	}
 	out := make([]Value, len(plan.lows))
+	if plan.one != nil {
+		if ok, err := m.segRunSeriesOne(tbl, rows, plan.one, out); ok && err == nil {
+			segOnePassRuns.Add(1)
+			return out, true, nil
+		}
+	}
 	var latched error
 	for i, low := range plan.lows {
-		v, ok, err := m.segRunSeriesOne(tbl, rows, low)
+		ok, err := m.segRunSeriesOne(tbl, rows, low, out[i:i+1])
 		if err != nil {
 			latched = err
 			continue
@@ -180,7 +191,6 @@ func (m *vdbe) segRunSeries(plan *segProgPlan) ([]Value, bool, error) {
 		if !ok {
 			return nil, false, nil
 		}
-		out[i] = v
 	}
 	return out, latched == nil, latched
 }
@@ -258,20 +268,23 @@ func (cur *vdbeCursor) seriesScan() (*seriesCursor, bool) {
 	return sr, ok
 }
 
-func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowered) (Value, bool, error) {
+// segRunSeriesOne answers low over rows into out: its aggregate, or each of
+// the aggregates a program computing several does.
+func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowered, out []Value) (bool, error) {
 	for _, c := range low.cols {
 		if c < 0 || c >= seriesCols*len(rows.srs) {
-			return Value{}, false, nil
+			return false, nil
 		}
 	}
 	kern := segProgKernel(low)
 	if kern == nil {
-		return Value{}, false, nil
+		return false, nil
 	}
 	regs, ok := m.segProgRegs(low)
 	if !ok {
-		return Value{}, false, nil
+		return false, nil
 	}
+	low.seedExtremes(regs)
 	var facc [2]float64
 	switch low.agg {
 	case aggMin:
@@ -320,12 +333,13 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 	// A sum's blocks run in row order, each from the last's total, which
 	// then stands for all of them (carriesSums).
 	seeded := low.carriesSums()
-	if seeded {
+	if seeded || low.multi != nil {
 		results = append(results, segRunResult{})
 	}
+	var restKern *jit.Code // while a latch waits on the rows after it (sumLatched)
 	for r0 = 0; r0 < rows.n; {
 		if m.interrupted() {
-			return Value{}, false, nil
+			return false, nil
 		}
 		n := min(rows.n-r0, seriesBlockRows)
 		for i, c := range low.cols {
@@ -333,12 +347,20 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 				rows.fill(blocks[i][:n], r0, c)
 			}
 		}
-		local := slices.Clone(regs)
-		var out, ovf int64
-		if seeded {
-			out = results[0].out
+		if restKern != nil {
+			if segRunFlags(restKern, regs, blocks, 0, int(n)) {
+				return false, nil
+			}
+			r0 += n
+			continue
 		}
-		args := &jit.ProgArgs{N: int64(n), Regs: &local[0], Out: &out, Overflow: &ovf, FAcc: facc}
+		local := slices.Clone(regs)
+		var acc, ovf int64
+		if seeded {
+			acc = low.seedRun(&results[0], local)
+		}
+		seed := acc
+		args := &jit.ProgArgs{N: int64(n), Regs: &local[0], Out: &acc, Overflow: &ovf, FAcc: facc}
 		for i, b := range blocks {
 			args.Col[i] = &b[0]
 		}
@@ -346,31 +368,48 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			args.Sel = &vals[0]
 		}
 		if !segCallKernel(kern, args, svc, low.blocks, nil, local) {
-			return Value{}, false, nil
+			return false, nil
 		}
 		facc = args.FAcc
+		if low.multi != nil {
+			// Which aggregate raised the flag is not known: a pass each
+			// answers.
+			if ovf != 0 || !low.takeRun(&results[0], acc, false, local, int64(n), seeded) {
+				return false, nil
+			}
+			r0 += n
+			continue
+		}
 		if seeded {
 			if ovf != 0 {
-				if low.sumLatches() {
-					return Value{}, false, errSumOverflow
+				latched, rest := low.sumLatched(kern, args, regs, seed)
+				if !latched {
+					return false, nil
 				}
-				return Value{}, false, nil
+				if rest == nil {
+					return false, errSumOverflow
+				}
+				restKern = segProgKernel(rest)
+				r0 += n
+				continue
 			}
-			results[0].out = out
+			results[0].out = acc
 			results[0].rows += local[low.rowsReg]
 			r0 += n
 			continue
 		}
-		res := segRunResult{out: out, ovf: ovf != 0, set: set, real: rd}
+		res := segRunResult{out: acc, ovf: ovf != 0, set: set, real: rd}
 		switch {
 		case low.distinct:
-			res.addDistinct(vals[:out])
+			res.addDistinct(vals[:acc])
 		case low.agg != aggCountStar && low.agg != aggCount:
 			res.rows = local[low.rowsReg]
 		}
 		results = append(results, res)
 		r0 += n
 	}
-	v, ok := segProgAnswer(low, results, facc)
-	return v, ok, nil
+	if restKern != nil {
+		return false, errSumOverflow
+	}
+	return segAnswers(low, results, facc, out), nil
 }

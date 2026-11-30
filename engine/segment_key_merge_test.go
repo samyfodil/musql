@@ -76,3 +76,54 @@ func TestKeyOrderListLazy(t *testing.T) {
 		})
 	}
 }
+
+// TestKeyOrderListTwoColumns: runs whose first key column ties nearly
+// everywhere merge on the second, then on rowid, ascending and descending.
+func TestKeyOrderListTwoColumns(t *testing.T) {
+	const n = 150000
+	p := newSegPair(t,
+		`CREATE TABLE u(a, b)`,
+		fmt.Sprintf(`INSERT INTO u SELECT value %% 3, (value * 7919) %% 211 FROM generate_series(1, %d)`, n),
+		`CREATE INDEX uab ON u(a, b)`)
+	type row struct{ rowid, a, b int64 }
+	asc := make([]row, n)
+	for i := range asc {
+		v := int64(i + 1)
+		asc[i] = row{v, v % 3, v * 7919 % 211}
+	}
+	slices.SortFunc(asc, func(x, y row) int {
+		return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(x.b, y.b), cmp.Compare(x.rowid, y.rowid))
+	})
+	desc := slices.Clone(asc)
+	slices.Reverse(desc)
+	render := func(rs []row) string {
+		var sb strings.Builder
+		for i, r := range rs {
+			if i > 0 {
+				sb.WriteByte('|')
+			}
+			fmt.Fprintf(&sb, "%d %d %d", r.rowid, r.a, r.b)
+		}
+		return sb.String()
+	}
+	for _, jitOn := range []bool{true, false} {
+		old := vmJITEnabled
+		vmJITEnabled = jitOn
+		for _, q := range []struct{ q, want string }{
+			{`SELECT rowid, a, b FROM u ORDER BY a, b LIMIT 4`, render(asc[:4])},
+			{`SELECT rowid, a, b FROM u ORDER BY a DESC, b DESC LIMIT 4`, render(desc[:4])},
+			{`SELECT rowid, a, b FROM u ORDER BY a, b LIMIT 3 OFFSET 70000`, render(asc[70000:70003])},
+			{`SELECT rowid, a, b FROM u ORDER BY a, b`, render(asc)},
+			{`SELECT rowid, a, b FROM u ORDER BY a DESC, b DESC`, render(desc)},
+		} {
+			before := segKeyRowsListed.Load()
+			if got := renderPlain(p.mustFast(q.q)); got != q.want {
+				t.Errorf("jit=%v %s:\n%.300s\nwant %.300s", jitOn, q.q, got, q.want)
+			}
+			if segKeyRowsListed.Load() == before {
+				t.Errorf("jit=%v %s: not walked in the index's order", jitOn, q.q)
+			}
+		}
+		vmJITEnabled = old
+	}
+}

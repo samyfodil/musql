@@ -1344,7 +1344,7 @@ func (w *segJoinWalk) exprValues(a segJoinArg) ([]Value, bool) {
 	}
 	vm := *w.m
 	vm.regs = make([]Value, len(w.m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	n := t.n
 	if a.level < 0 {
 		n = 1
@@ -1436,7 +1436,7 @@ func (w *segJoinWalk) filterPassing(a segJoinArg, pass []bool) bool {
 	t := w.tabs[w.lv(a)]
 	vm := *w.m
 	vm.regs = make([]Value, len(w.m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	var row int32
 	// With most rows already failing, a column not read yet is read only on
 	// the rows that pass.
@@ -1560,7 +1560,7 @@ func (w *segJoinWalk) passingValues(a segJoinArg) ([]Value, []bool, bool) {
 	segJoinArgsSparse.Add(1)
 	vm := *w.m
 	vm.regs = make([]Value, len(w.m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	cols, _, ok := t.exprColumnsSparse(a.expr, true)
 	if !ok {
 		return nil, nil, false
@@ -1795,7 +1795,7 @@ func (m *vdbe) segJoinBounds(plan *segJoinPlan, preds []segPlanPred) ([]segPlanP
 	preds = slices.Clone(preds)
 	vm := *m
 	vm.regs = make([]Value, len(m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	none := func(*Instruction) Value { return Value{Typ: Null} }
 	for j, p := range preds {
 		if p.Reg == 0 {
@@ -1909,7 +1909,7 @@ func (w *segJoinWalk) nullRowValue(a segJoinArg) (Value, bool) {
 	}
 	vm := *w.m
 	vm.regs = make([]Value, len(w.m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	none := func(*Instruction) Value { return Value{} }
 	v, ok := segJoinEvalRow(&vm, a.expr, none, none, nil)
 	if !ok {
@@ -2096,7 +2096,7 @@ func (m *vdbe) openSegJoin(plan *segJoinPlan) (*segJoinWalk, bool) {
 	}
 	vm := *m
 	vm.regs = make([]Value, len(m.regs))
-	vm.fnArgBuf, vm.likePlan = nil, nil
+	vm.fnArgBuf, vm.likePlan, vm.cold = nil, nil, nil
 	w.vm = &vm
 	for i, tg := range plan.tags {
 		if tg == nil {

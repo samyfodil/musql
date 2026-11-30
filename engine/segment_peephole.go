@@ -136,7 +136,7 @@ func segPeephole(prog *Program) bool {
 		in[end-3].Op != OpAggResult || in[end-4].Op != OpClose {
 		return false
 	}
-	results, ok := segServedResults(in[end-3 : end-2])
+	results, ok := segServedResults(in[end-3:end-2], -1)
 	if !ok {
 		return false
 	}
@@ -725,13 +725,16 @@ func segPlanIsPlainSum(plan *aggPlan) bool {
 }
 
 // segServedResults returns the AggResults the tail a served guard jumps to
-// runs, given the original ones: one for each output item that is more than
-// its aggregate ("SELECT count(*) + 1"), evaluating the item over the value the
-// guard left in its register, as the loop's AggResult would over the
-// accumulators. A bare item needs none. ok is false when an item reads
-// anything else -- a row, an enclosing frame, a second aggregate -- that the
-// guard does not compute.
-func segServedResults(results []Instruction) (out []Instruction, ok bool) {
+// runs, given the original ones. With base < 0 the guard leaves each item's
+// one aggregate in the item's own register: an item that is more than its
+// aggregate ("SELECT count(*) + 1") gets an AggResult evaluating it over that
+// value, as the loop's AggResult would over the accumulators, and a bare item
+// needs none. With base >= 0 the guard leaves every item's aggregates, item by
+// item, in the registers from base (segPlanAggs), and each item gets an
+// AggResult over its own ("SELECT sum(x) + count(x)"). ok is false when an
+// item reads anything else -- a row, an enclosing frame -- that the guard does
+// not compute, or with base < 0 a second aggregate.
+func segServedResults(results []Instruction, base int) (out []Instruction, ok bool) {
 	for _, in := range results {
 		info, isInfo := in.P4.(*aggResultInfo)
 		if !isInfo || info.set != aggSetOut || in.P3 >= 0 {
@@ -742,18 +745,49 @@ func segServedResults(results []Instruction) (out []Instruction, ok bool) {
 			return nil, false
 		}
 		it := plan.outPlans[info.idx]
-		if it == nil || len(it.aggTemplates) != 1 || it.usesGroupBare || len(it.hoisted) != 0 {
+		if it == nil || it.usesGroupBare || len(it.hoisted) != 0 {
 			return nil, false
 		}
-		if g, bare := it.rewritten.(groupAggExpr); bare && g.accIdx == 0 {
-			continue
+		var preset []int
+		if base < 0 {
+			if len(it.aggTemplates) != 1 {
+				return nil, false
+			}
+			if g, bare := it.rewritten.(groupAggExpr); bare && g.accIdx == 0 {
+				continue
+			}
+			preset = []int{in.P1}
+		} else {
+			at := base
+			for _, o := range plan.outPlans[:info.idx] {
+				if o == nil {
+					return nil, false
+				}
+				at += len(o.aggTemplates)
+			}
+			preset = make([]int, len(it.aggTemplates))
+			for j := range preset {
+				preset[j] = at + j
+			}
 		}
 		pre := *info
-		pre.preset = true
+		pre.preset = preset
 		in.P4 = &pre
 		out = append(out, in)
 	}
 	return out, true
+}
+
+// segGuardResults is segServedResults for a guard that computes every
+// aggregate of the statement: each item's own into its register where every
+// item is one aggregate (guard < 0), else all of them into registers past
+// prog's, from guard, for the caller to allocate.
+func segGuardResults(prog *Program, results []Instruction) (guard int, out []Instruction, ok bool) {
+	if out, ok = segServedResults(results, -1); ok {
+		return -1, out, true
+	}
+	out, ok = segServedResults(results, prog.NReg)
+	return prog.NReg, out, ok
 }
 
 // segAggPlanOf pulls the plan out of an OpAggResult's payload.

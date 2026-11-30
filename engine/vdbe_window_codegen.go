@@ -414,6 +414,8 @@ type windowProjection struct {
 	// read from instead: batch slot d for d >= 0, window result -d-1 below.
 	// The program then never runs (compileWindowRowProgram).
 	direct []int
+	// winOnly: direct reads every window result, in order, and nothing else.
+	winOnly bool
 }
 
 // windowProjScopeLowerable reports whether a window query's row scope can be
@@ -731,6 +733,12 @@ func compileWindowRowProgram(parent *compiler, plan *windowPlan, exprs []Expr, n
 	c.emit(Instruction{Op: OpHalt})
 	p.prog = &Program{Insns: c.insns, NReg: c.nReg, NSubCache: c.nSub}
 	p.direct = p.directReads()
+	p.winOnly = p.nWin > 0 && len(p.direct) == p.nWin
+	for i, d := range p.direct {
+		if d != -i-1 {
+			p.winOnly = false
+		}
+	}
 	return p, nil
 }
 
@@ -791,7 +799,7 @@ func (p *windowProjection) machine(m *vdbe) *vdbe {
 // is ever readable.
 func (p *windowProjection) run(pm *vdbe, batch *windowRows, ri int, winVals, out []Value) ([]Value, error) {
 	cs := batch.cellsOf(ri)
-	w := len(cs)
+	w := batch.width(ri)
 	if p.direct != nil {
 		if out == nil {
 			out = make([]Value, len(p.direct))
@@ -801,7 +809,7 @@ func (p *windowProjection) run(pm *vdbe, batch *windowRows, ri int, winVals, out
 			case d < 0:
 				out[i] = winVals[-d-1]
 			case d < w:
-				out[i] = batch.value(&cs[d])
+				out[i] = batch.get(cs, d)
 			default:
 				out[i] = Value{Typ: Null}
 			}
@@ -814,10 +822,10 @@ func (p *windowProjection) run(pm *vdbe, batch *windowRows, ri int, winVals, out
 	// the entry actually carries, since a shorter entry must leave the tail
 	// registers at the NULL the clear above put there.
 	for i := range min(p.nRowids, w-p.nCols) {
-		pm.regs[p.rowidReg+i] = batch.value(&cs[p.nCols+i])
+		pm.regs[p.rowidReg+i] = batch.get(cs, p.nCols+i)
 	}
 	for i := range min(p.nCols, w) {
-		pm.regs[p.colBase+i] = batch.value(&cs[i])
+		pm.regs[p.colBase+i] = batch.get(cs, i)
 	}
 	// The entry's OPERAND tail, whose leading len(bufRegs) columns are the
 	// references this projection buffered (planWindowOperands puts them
@@ -826,7 +834,7 @@ func (p *windowProjection) run(pm *vdbe, batch *windowRows, ri int, winVals, out
 	// Bounded by the entry like the rowid block above.
 	for i, r := range p.bufRegs {
 		if j := p.nCols + p.nRowids + i; j < w {
-			pm.regs[r] = batch.value(&cs[j])
+			pm.regs[r] = batch.get(cs, j)
 		}
 	}
 	copy(pm.regs[p.winBase:p.winBase+p.nWin], winVals)
