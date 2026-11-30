@@ -79,8 +79,16 @@ func TestScalarFamilyAnswersAsTheCascade(t *testing.T) {
 					args[j] = samples[(i+j)%len(samples)]
 				}
 				for _, enc := range []TextEncoding{UTF8, UTF16LE} {
-					want := call(func() (Value, error) { return callScalarFuncEnc(name, slices.Clone(args), false, enc, 0) })
-					got := call(func() (Value, error) { return callScalarFuncIn(fam, name, slices.Clone(args), false, enc, 0) })
+					var got, want string
+					// A call reading the clock (julianday() is now) can see it
+					// tick between the two; a real difference repeats.
+					for range 3 {
+						want = call(func() (Value, error) { return callScalarFuncEnc(name, slices.Clone(args), false, enc, 0) })
+						got = call(func() (Value, error) { return callScalarFuncIn(fam, name, slices.Clone(args), false, enc, 0) })
+						if got == want {
+							break
+						}
+					}
 					if got != want {
 						t.Errorf("%s%v (family %d, %v): %s, want %s", name, args, fam, enc, got, want)
 					}
