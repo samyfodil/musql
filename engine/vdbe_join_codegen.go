@@ -92,6 +92,9 @@ type joinSource struct {
 	// over a body that is not deterministic: its cursor runs the body again at
 	// every rewind (derivedSource.rerun). Set by markCoroutineReruns.
 	coroutineRerun bool
+	// steady marks a subquery or view whose body is deterministic (cVolatile
+	// false): run ahead of its reader, it gives the same rows.
+	steady bool
 	// cPlanDecided marks every source of a FROM clause whose whole plan
 	// markCoroutineReruns took from the ported planner with its subqueries
 	// admitted (wherePlanMultiTableOrderWith): the loop order and each level's
@@ -1499,6 +1502,7 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		derived:                      prog,
 		derivedSlot:                  slot,
 		derivedNoFrom:                selectHasFromlessArm(it.Subquery),
+		steady:                       !p.cVolatile(it.Subquery),
 		derivedOrderProvable:         orderProvable,
 		derivedOrderNeedsOuterSafety: needsOuterSafety,
 		derivedOneRow:                selectAtMostOneRow(it.Subquery),
@@ -1920,6 +1924,7 @@ func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, 
 		derived:                      prog,
 		derivedSlot:                  slot,
 		derivedNoFrom:                pcv != nil && selectHasFromlessArm(pcv.selectStmt),
+		steady:                       pcv != nil && !p.cVolatile(pcv.selectStmt),
 		derivedOrderProvable:         orderProvable,
 		derivedOrderNeedsOuterSafety: needsOuterSafety,
 		derivedOneRow:                pcv != nil && selectAtMostOneRow(pcv.selectStmt),
@@ -3250,7 +3255,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 				// (fromClauseTermCanBeCoroutine), so C materializes it once.
 				ds.stmtOnce, ds.rerun = true, false
 			} else if i == streamDerived && !s.nthTail {
-				ds.stream = streamIfYielding
+				ds.stream, ds.batch = streamIfYielding, s.steady
 				if s.cteCoroutine {
 					ds.stream = streamCoroutine // see the CTE case below
 				}

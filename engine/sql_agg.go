@@ -1029,6 +1029,24 @@ func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, 
 // any kind-specific processing: sum(DISTINCT x) over INTEGER 2 and TEXT '2'
 // counts both, but a second INTEGER 2 once. group_concat(DISTINCT x) emits a
 // separator only between surviving values.
+// minMaxStep is a min() or max() step over a value that is not NULL, once
+// the running best is set.
+func (it *aggItem) minMaxStep(v Value, coll string, enc TextEncoding) {
+	c := compareValuesCollatedEnc(v, it.best, coll, enc)
+	if (it.kind == aggMin && c < 0) || (it.kind == aggMax && c > 0) ||
+		(it.minMaxLastWins && c == 0) {
+		it.best = v
+		return
+	}
+	// A value that ties the running best but is not IDENTICAL to it makes
+	// which one survives an arrival-order question -- see orderSensitive's
+	// min/max paragraph, and orderRisk for why testing against the RUNNING
+	// best (rather than against the whole tie group) is exact.
+	if it.orderStrict && c == 0 && !valuesIdentical(v, it.best) {
+		it.orderRisk = true
+	}
+}
+
 func (it *aggItem) step(ctx *evalCtx, regs []Value) error {
 	// FILTER (WHERE ...) gates the whole row out of this ONE aggregate --
 	// checked before the kind switch so it applies to count(*) too (which
@@ -1131,19 +1149,7 @@ func (it *aggItem) step(ctx *evalCtx, regs []Value) error {
 			it.best, it.haveBest = v, true
 			return nil
 		}
-		c := compareValuesCollatedEnc(v, it.best, it.argCollation(ctx), ctx.encoding())
-		if (it.kind == aggMin && c < 0) || (it.kind == aggMax && c > 0) ||
-			(it.minMaxLastWins && c == 0) {
-			it.best = v
-			return nil
-		}
-		// A value that ties the running best but is not IDENTICAL to it makes
-		// which one survives an arrival-order question -- see orderSensitive's
-		// min/max paragraph, and orderRisk for why testing against the RUNNING
-		// best (rather than against the whole tie group) is exact.
-		if it.orderStrict && c == 0 && !valuesIdentical(v, it.best) {
-			it.orderRisk = true
-		}
+		it.minMaxStep(v, it.argCollation(ctx), ctx.encoding())
 		return nil
 
 	case aggGroupConcat:
