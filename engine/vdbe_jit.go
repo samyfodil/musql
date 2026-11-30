@@ -1317,7 +1317,7 @@ func scannableCursors(insns []Instruction, nCursors int) (rewind, next, streamed
 			rew, adv = in.P5&1 == 0, in.P5&5 == 0
 		case OpOpenDerived:
 			rew, adv = true, true
-			if ds, ok := in.P4.(*derivedSource); ok && (ds.recSelf != nil || derivedAlwaysStreams(ds)) {
+			if ds, ok := in.P4.(*derivedSource); ok && (ds.recSelf != nil || derivedAlwaysStreams(ds) || seriesStreamed(ds)) {
 				rew, adv = false, false
 			}
 		case OpOpenWrite:
@@ -1346,6 +1346,14 @@ func scannableCursors(insns []Instruction, nCursors int) (rewind, next, streamed
 func derivedAlwaysStreams(ds *derivedSource) bool {
 	return (ds.stream == streamAlways || ds.stream == streamCoroutine) && ds.prog != nil && ds.prog.Compound == nil &&
 		!ds.prog.Correlated && ds.prog.LiveSource == nil && ds.upfrom == nil && ds.viewUpfrom == nil
+}
+
+// seriesStreamed reports whether OpOpenDerived opens ds as a live
+// generate_series scan (rewindVtab): its rows come one Next of the module at a
+// time, which native code cannot make, and its row is copied out for every
+// entry that reads it (jitCursorOK).
+func seriesStreamed(ds *derivedSource) bool {
+	return ds.vtabStream && (len(ds.vtabCorr) > 0 || ds.lazy) && isSeriesSource(ds)
 }
 
 // segCapableCursors is, per cursor number, whether every open of it is an
@@ -1580,6 +1588,8 @@ func nativeRun(vp []jit.VInsn, pc, limit int, gathers []int) (w int, cursor bool
 				return w + 2, cursor, reads // native code returns to Go there
 			}
 			w += 2
+		case jit.VReturn:
+			return w + 2, cursor, reads // to whichever Gosub called, not pc+1
 		case jit.VMath, jit.VSubstr:
 			w += vmJITMathWork
 		default:
