@@ -114,26 +114,9 @@ func windowPeerSlots(plan *windowPlan) []int {
 			return nil
 		}
 	}
-	read := make([]bool, plan.nCols+plan.nRowids)
-	mark := func(r int) {
-		switch {
-		case r >= p.colBase && r < p.colBase+plan.nCols:
-			read[r-p.colBase] = true
-		case r >= p.rowidReg && r < p.rowidReg+plan.nRowids:
-			read[plan.nCols+r-p.rowidReg] = true
-		}
-	}
-	for _, in := range p.prog.Insns {
-		reads, _, ok := recArmOperands(in)
-		if !ok {
-			return nil
-		}
-		for _, r := range reads {
-			mark(r)
-		}
-	}
-	for _, r := range p.resultReg {
-		mark(r)
+	read, ok := windowProjReads(plan)
+	if !ok {
+		return nil
 	}
 	slots := []int{}
 	for i, r := range read {
@@ -148,6 +131,37 @@ func windowPeerSlots(plan *windowPlan) []int {
 		slots = append(slots, len(read)+i)
 	}
 	return slots
+}
+
+// windowProjReads is which of a batch entry's [cols..] and rowid slots the
+// projection reads, or false when an instruction's reads are not known.
+func windowProjReads(plan *windowPlan) ([]bool, bool) {
+	p := plan.proj
+	if p == nil || p.prog == nil {
+		return nil, false
+	}
+	read := make([]bool, plan.nCols+plan.nRowids)
+	mark := func(r int) {
+		switch {
+		case r >= p.colBase && r < p.colBase+plan.nCols:
+			read[r-p.colBase] = true
+		case r >= p.rowidReg && r < p.rowidReg+plan.nRowids:
+			read[plan.nCols+r-p.rowidReg] = true
+		}
+	}
+	for _, in := range p.prog.Insns {
+		reads, _, ok := recArmOperands(in)
+		if !ok {
+			return nil, false
+		}
+		for _, r := range reads {
+			mark(r)
+		}
+	}
+	for _, r := range p.resultReg {
+		mark(r)
+	}
+	return read, true
 }
 
 // windowEntriesIdentical reports whether two batch entries are byte-identical

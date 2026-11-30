@@ -284,16 +284,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	if !ok {
 		return false, nil
 	}
-	// Each extreme starts from the value that never wins, as POpAccMin and
-	// POpAccMax start the accumulator.
-	for _, sl := range low.multi {
-		switch sl.agg {
-		case aggMin:
-			regs[sl.acc] = math.MaxInt64
-		case aggMax:
-			regs[sl.acc] = math.MinInt64
-		}
-	}
+	low.seedExtremes(regs)
 
 	// Each segment runs on its own copy of the register file (on its own
 	// goroutine under WithWorkers); the results are then combined in segment
@@ -352,14 +343,19 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	// A carried sum's runs fold into one result, each starting from its
 	// total; latched is set when one stops at C's overflow.
 	latched := false
+	var restKern *jit.Code // while a latch waits on the rows after it (sumLatched)
 	ok = each(nSlots, func(si int) bool {
 		res := &results[si]
 		if seeded {
 			res = &results[0]
 		}
 		if si == len(segs) {
-			ok, ovf := split.runDelta(kern, low, regs, res, seeded)
-			latched = seeded && ovf && low.sumLatches()
+			if restKern != nil {
+				latched = !segRunFlags(restKern, regs, split.blocks, 0, split.n)
+				return latched
+			}
+			ok, latchedHere := split.runDelta(kern, low, regs, res, seeded)
+			latched = latchedHere
 			return ok && !latched
 		}
 		s := segs[si]
@@ -367,7 +363,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		// the service-only body otherwise.
 		low, kern := low, kern
 		var heaps [jit.MaxProgCols][]byte
-		if tv := low.textVar; tv != nil && (!tv.textLike || tv.textFold == !m.likeCaseSensitive()) {
+		if tv := low.textVar; tv != nil && restKern == nil && (!tv.textLike || tv.textFold == !m.likeCaseSensitive()) {
 			if tk := segProgKernel(tv); tk != nil {
 				clean := true
 				for i, isText := range tv.textCol {
@@ -455,6 +451,14 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 			if k < len(skip) {
 				end = skip[k]
 			}
+			if restKern != nil {
+				if segRunFlags(restKern, regs, blocks, start, end) {
+					latched = false
+					return false
+				}
+				start = end + 1
+				continue
+			}
 			// Whole groups of four rows through the vector loop, where it
 			// takes the program; the rows it cannot vouch for, and the rest,
 			// through the scalar one.
@@ -483,6 +487,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 				if seeded {
 					out = low.seedRun(res, local)
 				}
+				seed := out
 				args := &jit.ProgArgs{N: int64(end - start), Regs: &local[0], Out: &out, Overflow: &ovf}
 				// Only a program with a REAL accumulator carries one, and its
 				// segments run one at a time.
@@ -516,8 +521,11 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 					return false
 				}
 				if seeded && ovf != 0 {
-					latched = low.sumLatches()
-					return false
+					var rest *segLowered
+					if latched, rest = low.sumLatched(kern, args, regs, seed); !latched || rest == nil {
+						return false
+					}
+					restKern = segProgKernel(rest)
 				}
 			}
 			start = end + 1
@@ -533,10 +541,16 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	if !ok {
 		return false, nil
 	}
+	return segAnswers(low, results, facc, out), nil
+}
+
+// segAnswers folds the runs' results into out: low's aggregate, or each of
+// the aggregates a program computing several does.
+func segAnswers(low *segLowered, results []segRunResult, facc [2]float64, out []Value) bool {
 	if low.multi == nil {
 		v, ok := segProgAnswer(low, results, facc)
 		out[0] = v
-		return ok, nil
+		return ok
 	}
 	per := make([]segRunResult, len(results))
 	for j, sl := range low.multi {
@@ -548,11 +562,11 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		}
 		v, ok := segProgAnswer(&segLowered{agg: sl.agg}, per, facc)
 		if !ok {
-			return false, nil
+			return false
 		}
 		out[j] = v
 	}
-	return true, nil
+	return true
 }
 
 // takeRun folds one kernel run's answer, over n rows, into res: its
@@ -582,6 +596,20 @@ func (l *segLowered) takeRun(res *segRunResult, out int64, ovf bool, local []int
 		}
 	}
 	return true
+}
+
+// seedExtremes starts each extreme a program computing several holds from
+// the value that never wins, as POpAccMin and POpAccMax start the
+// accumulator.
+func (l *segLowered) seedExtremes(regs []int64) {
+	for _, sl := range l.multi {
+		switch sl.agg {
+		case aggMin:
+			regs[sl.acc] = math.MaxInt64
+		case aggMax:
+			regs[sl.acc] = math.MinInt64
+		}
+	}
 }
 
 // seedRun starts a run from res's sums, carried in row order: the returned
@@ -622,24 +650,100 @@ func (l *segLowered) carriesSums() bool {
 	return slices.ContainsFunc(l.multi, func(sl segAccSlot) bool { return aggSums(sl.agg) })
 }
 
-// sumLatches reports whether a carried run that raised the overflow flag
-// stopped where C's sum() latches "integer overflow": low is one sum() whose
-// body only loads, compares and branches on integers, so its add is the one
-// step that can raise the flag, and the error is sure whatever rows follow.
-func (l *segLowered) sumLatches() bool {
+// sumLatched reports whether args, a carried run of low from a sum of seed
+// that raised the overflow flag, stopped where C's sum() latches "integer
+// overflow": low is one sum() whose other steps raise no error in C, and the
+// flag is its add's. Only the add reads the running sum, so the flagged row
+// run alone from a sum of zero repeats every other step exactly, and flags
+// again only when one of those did.
+//
+// sumStep drops the latch at a later REAL value, which here is a later step
+// raising the flag. A body of loads, compares and branches raises none, and
+// rest is nil. Otherwise rest is low with its add made a count: the run's
+// later rows raised nothing through it, and the statement's rows after the
+// run must not either.
+func (l *segLowered) sumLatched(kern *jit.Code, args *jit.ProgArgs, regs []int64, seed int64) (latched bool, rest *segLowered) {
 	if l.multi != nil || l.distinct || l.fAcc || l.agg != aggSum || len(l.blocks) > 0 {
-		return false
+		return false, nil
 	}
+	steps := true
 	for _, in := range l.insns {
 		switch in.Op {
 		case jit.POpLoadCol, jit.POpLoadReg, jit.POpCmp, jit.POpAnd, jit.POpOr, jit.POpNot,
 			jit.POpSkipIfZero, jit.POpSetConst, jit.POpJump, jit.POpJumpIfZero, jit.POpJumpIfNotZero,
 			jit.POpCmpSkip, jit.POpCmpJump, jit.POpAccSum:
+		case jit.POpAdd, jit.POpSub, jit.POpMul, jit.POpRem, jit.POpRemK, jit.POpShl, jit.POpShr:
+			steps = false
 		default:
-			return false
+			return false, nil
 		}
 	}
-	return true
+	if steps {
+		return true, nil
+	}
+	rest = l.latchRest()
+	restKern := segProgKernel(rest)
+	if restKern == nil {
+		return false, nil
+	}
+	// run runs kern over rows from..to from sum, from the registers in local.
+	run := func(kern *jit.Code, from, to, sum int64, local []int64) bool {
+		var ovf int64
+		a := *args
+		a.N, a.Regs, a.Out, a.Overflow, a.PC = to-from, &local[0], &sum, &ovf, 0
+		for i, c := range a.Col {
+			if c != nil {
+				a.Col[i] = (*int64)(unsafe.Add(unsafe.Pointer(c), from*8))
+			}
+		}
+		kern.Call2(&a)
+		return ovf != 0 || a.PC != 0
+	}
+	// The flagged row: the first k whose rows 0..k flag.
+	k := int64(sort.Search(int(args.N), func(i int) bool { return run(kern, 0, int64(i)+1, seed, slices.Clone(regs)) }))
+	if k >= args.N {
+		return false, nil
+	}
+	local := slices.Clone(regs)
+	if run(kern, 0, k, seed, local) || run(kern, k, k+1, 0, local) || run(restKern, k+1, args.N, 0, local) {
+		return false, nil
+	}
+	return true, rest
+}
+
+// segLatchRest holds each sum's program with its add made a count
+// (sumLatched).
+var segLatchRest sync.Map // *segLowered -> *segLowered
+
+func (l *segLowered) latchRest() *segLowered {
+	if r, ok := segLatchRest.Load(l); ok {
+		return r.(*segLowered)
+	}
+	r := *l
+	r.insns = slices.Clone(l.insns)
+	for i := range r.insns {
+		if r.insns[i].Op == jit.POpAccSum {
+			r.insns[i] = jit.ProgInsn{Op: jit.POpAccCount}
+		}
+	}
+	actual, _ := segLatchRest.LoadOrStore(l, &r)
+	return actual.(*segLowered)
+}
+
+// segRunFlags reports whether kern raises the flag over rows from..to of
+// cols, from a copy of regs.
+func segRunFlags(kern *jit.Code, regs []int64, cols [][]int64, from, to int) bool {
+	if to <= from {
+		return false
+	}
+	local := slices.Clone(regs)
+	var out, ovf int64
+	args := &jit.ProgArgs{N: int64(to - from), Regs: &local[0], Out: &out, Overflow: &ovf}
+	for i, b := range cols {
+		args.Col[i] = &b[from]
+	}
+	kern.Call2(args)
+	return ovf != 0 || args.PC != 0
 }
 
 // errSumOverflow is sum()'s error once its running sum has left int64
@@ -1065,8 +1169,9 @@ func (sp *segDeltaSplit) skipIn(s *segment) []int {
 }
 
 // runDelta runs the kernel over the delta's live rows, a seeded run from
-// res's sums, and reports whether it raised the overflow flag.
-func (sp *segDeltaSplit) runDelta(kern *jit.Code, low *segLowered, regs []int64, res *segRunResult, seeded bool) (ok, ovfd bool) {
+// res's sums, and reports whether it stopped where C's sum() latches its
+// overflow (sumLatched).
+func (sp *segDeltaSplit) runDelta(kern *jit.Code, low *segLowered, regs []int64, res *segRunResult, seeded bool) (ok, latched bool) {
 	if sp.n == 0 {
 		res.empty = res.empty || !seeded
 		return true, false
@@ -1076,6 +1181,7 @@ func (sp *segDeltaSplit) runDelta(kern *jit.Code, low *segLowered, regs []int64,
 	if seeded {
 		out = low.seedRun(res, local)
 	}
+	seed := out
 	args := &jit.ProgArgs{N: int64(sp.n), Regs: &local[0], Out: &out, Overflow: &ovf}
 	for i, b := range sp.blocks {
 		args.Col[i] = &b[0]
@@ -1091,7 +1197,12 @@ func (sp *segDeltaSplit) runDelta(kern *jit.Code, low *segLowered, regs []int64,
 	if low.distinct {
 		res.addDistinct(vals[:out])
 		res.out, res.ovf = out, ovf != 0
-		return true, ovf != 0
+		return true, false
 	}
-	return low.takeRun(res, out, ovf != 0, local, int64(sp.n), seeded), ovf != 0
+	ok = low.takeRun(res, out, ovf != 0, local, int64(sp.n), seeded)
+	if !seeded || ovf == 0 {
+		return ok, false
+	}
+	latched, _ = low.sumLatched(kern, args, regs, seed)
+	return ok, latched
 }

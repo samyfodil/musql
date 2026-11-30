@@ -54,8 +54,9 @@ const (
 	// (P1, P2: r[P2] = ~r[P1], bitNotValueUnary -- NULL-preserving,
 	// otherwise always an INTEGER result; SQLite unary "~", compileUnary's
 	// "~" case).
-	// OpWindowAppend (P1: first register, P2: count, P4: *windowIntReals,
-	// how the values keep a MEM_IntReal) appends one scanned row's [cols..,
+	// OpWindowAppend (P1: first register, P2: count, P4: *windowAppendShape,
+	// how the values keep a MEM_IntReal and which are stored) appends one
+	// scanned row's [cols..,
 	// rowids.., operands..] payload to the window batch; OpWindowFinal
 	// (P4: *windowPlan) resolves the whole batch into the query's result rows
 	// at once. See vdbe_window.go -- a window function is defined over a
@@ -1302,6 +1303,9 @@ type Program struct {
 	outerRegs int32
 	// subRegs caches len(jitSubs) the same way.
 	subRegs int32
+	// extraRegs caches jitExtra the same way: a machine's register file is
+	// sized by it twice per statement.
+	extraRegs int32
 	// txAppend is txAppendTarget's answer (insert_bulk_direct.go), kept.
 	txAppend *txAppendVerdict
 	NReg       int      // registers to allocate (r[0..NReg-1]).

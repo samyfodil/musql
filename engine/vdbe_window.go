@@ -364,6 +364,11 @@ func (w *windowRowCtxs) at(ri int, acc *aggItem) *evalCtx {
 // running the compiled program. compileWindowProjection is total, so there is
 // always one.
 func (m *vdbe) projectWindowRow(plan *windowPlan, pm *vdbe, batch *windowRows, ri int, winVals []Value) ([]Value, error) {
+	if plan.proj.winOnly {
+		// The row is its window values, which nothing changes once they are
+		// computed, so it is that row's slice of them.
+		return winVals, nil
+	}
 	return plan.proj.run(pm, batch, ri, winVals, m.recAlloc(len(plan.proj.resultReg)))
 }
 
@@ -582,6 +587,22 @@ func (m *vdbe) windowFinal(plan *windowPlan) ([][]Value, error) {
 		return nil, eerr
 	}
 
+	pm := plan.proj.machine(m)
+	if len(plan.orderExprs) == 0 && !plan.distinct && len(m.windowLazyErr) == 0 {
+		start, end := limitOffsetRange(len(emitOrder), plan.limit, plan.offset)
+		out := make([][]Value, 0, end-start)
+		for k, i := range emitOrder {
+			proj, err := m.projectWindowRow(plan, pm, batch, i, vals[i])
+			if err != nil {
+				return nil, err
+			}
+			if k >= start && k < end {
+				out = append(out, proj[:len(plan.outs):len(plan.outs)])
+			}
+		}
+		return out, nil
+	}
+
 	// Project the select list per row, then order/dedup/slice.
 	type outRow struct {
 		out   []Value
@@ -589,7 +610,6 @@ func (m *vdbe) windowFinal(plan *windowPlan) ([][]Value, error) {
 		seq   int
 	}
 	rows := make([]outRow, 0, n)
-	pm := plan.proj.machine(m)
 	for _, i := range emitOrder {
 		proj, err := m.projectWindowRow(plan, pm, batch, i, vals[i])
 		if err != nil {
@@ -2062,6 +2082,22 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	deferredWhere := andConjuncts(jplan.deferred)
 
 	intReals := windowIntRealPlan(plan, srcs)
+	stored := windowStoredSlots(plan, srcs)
+	shape := &windowAppendShape{intReals: intReals}
+	if stored != nil {
+		// appendRow tests a guarded column's register, so it is loaded.
+		for _, i := range intReals.guard {
+			stored[i] = true
+		}
+		for i, ok := range stored {
+			if ok {
+				shape.keep = append(shape.keep, i)
+			}
+		}
+		for i := range plan.nOps {
+			shape.keep = append(shape.keep, len(stored)+i)
+		}
+	}
 	body := func() error {
 		var whereJumps []int
 		if deferredWhere != nil {
@@ -2083,16 +2119,20 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		}
 		for _, s := range srcs {
 			for j := 0; j < len(s.tbl.cols); j++ {
-				c.emit(Instruction{Op: OpColumn, P1: s.scope.cursor, P2: j, P3: colBase + s.scope.offset + j})
+				if stored == nil || stored[s.scope.offset+j] {
+					c.emit(Instruction{Op: OpColumn, P1: s.scope.cursor, P2: j, P3: colBase + s.scope.offset + j})
+				}
 			}
 		}
 		for i, s := range srcs {
-			c.emit(Instruction{Op: OpRowid, P1: s.scope.cursor, P2: rowidBase + i})
+			if stored == nil || stored[plan.nCols+i] {
+				c.emit(Instruction{Op: OpRowid, P1: s.scope.cursor, P2: rowidBase + i})
+			}
 		}
 		if operr := emitWindowOperands(c, opBase, opExprs, plan); operr != nil {
 			return operr
 		}
-		c.emit(Instruction{Op: OpWindowAppend, P1: colBase, P2: plan.nCols + len(srcs) + plan.nOps, P4: intReals})
+		c.emit(Instruction{Op: OpWindowAppend, P1: colBase, P2: plan.nCols + len(srcs) + plan.nOps, P4: shape})
 		for _, j := range whereJumps {
 			c.patch(j, c.here())
 		}
@@ -2161,6 +2201,74 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		ColNames:   outColNames(outCols),
 		Correlated: c.correlated,
 	}, nil
+}
+
+// windowAppendShape is OpWindowAppend's P4: how the row's values keep a
+// MEM_IntReal (windowRows.appendRow), and which of them the batch stores, nil
+// for all of them.
+type windowAppendShape struct {
+	intReals *windowIntReals
+	keep     []int
+}
+
+// windowStoredSlots is which of a batch entry's [cols..] and rowid slots
+// anything reads, or nil for all of them. C's window sub-select carries only
+// the columns its outer query names (sqlite3WindowRewrite), so a join or a
+// wide table should not buffer every column of every row. The projection
+// reads what its instructions name (windowProjReads); every other reader of
+// the batch reads only its operand block, except in the shapes kept whole:
+//
+//   - A coalesce chain resolves a collation against the row's values
+//     (windowRowCtxs).
+//   - A step-arg program reads the row's columns.
+//   - The peer-loop check (windowPeerLoopImmune) tells a source's rows apart
+//     by their columns and rowid, so it keeps each rowid, and the columns of
+//     a source whose rowid may not tell its rows apart.
+func windowStoredSlots(plan *windowPlan, srcs []joinSource) []bool {
+	if plan.nRowids != len(srcs) {
+		return nil
+	}
+	for _, sc := range plan.scopes {
+		if sc.coalesceFallback != nil || sc.coalesced != nil {
+			return nil
+		}
+	}
+	for i := range plan.calls {
+		if windowStepArgsLowerable(&plan.calls[i]) || windowAggFallsBackToStepArgs(&plan.calls[i]) {
+			return nil
+		}
+	}
+	for _, s := range srcs {
+		if s.scope.offset+len(s.tbl.cols) > plan.nCols {
+			return nil
+		}
+	}
+	read, ok := windowProjReads(plan)
+	if !ok {
+		return nil
+	}
+	if plan.loopOnlyStrict {
+		for i, s := range srcs {
+			read[plan.nCols+i] = true
+			if !rowidNamesRow(s) {
+				for j := range s.tbl.cols {
+					read[s.scope.offset+j] = true
+				}
+			}
+		}
+	}
+	if !slices.Contains(read, false) {
+		return nil
+	}
+	return read
+}
+
+// rowidNamesRow reports whether a source's rowid tells its rows apart: a
+// rowid table read in place, not a view, subquery, CTE or virtual table.
+func rowidNamesRow(s joinSource) bool {
+	t := s.tbl
+	return t != nil && t.root != 0 && t.root != schemaRootPage && !t.withoutRowid &&
+		s.derived == nil && s.vtabItem == nil && s.cteItem == nil && len(s.memberScopes) == 0 && s.groupRowids == 0
 }
 
 // specOutwardAggInSubquery reports whether e, one PARTITION BY / ORDER BY key

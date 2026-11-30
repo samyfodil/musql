@@ -31,6 +31,30 @@ type windowRows struct {
 	// bytes, which a cell's two words cannot hold all three of.
 	esc  []Value
 	head []Value // headRow's
+	// keep is which of an appended row's values are stored, when not all of
+	// them are: a slot nothing reads is never stored, and reads back as NULL.
+	// slots maps each value's index to its stored cell, or -1. Both nil
+	// means every value is stored.
+	keep  []int
+	slots []int32
+}
+
+// newWindowRows is a batch that stores only the values at keep, or every
+// value when keep is nil, of rows width values wide.
+func newWindowRows(width int, keep []int) *windowRows {
+	r := &windowRows{}
+	if keep == nil {
+		return r
+	}
+	r.keep = keep
+	r.slots = make([]int32, width)
+	for i := range r.slots {
+		r.slots[i] = -1
+	}
+	for k, i := range keep {
+		r.slots[i] = int32(k)
+	}
+	return r
 }
 
 type winCell struct {
@@ -82,17 +106,25 @@ func (r *windowRows) appendRow(vals []Value, ir *windowIntReals) error {
 			return errWindowIntReal
 		}
 	}
+	n := len(vals)
+	if r.keep != nil {
+		n = len(r.keep)
+	}
 	k := len(r.cells) - 1
-	if k < 0 || cap(r.cells[k])-len(r.cells[k]) < len(vals) {
-		r.cells = append(r.cells, make([]winCell, 0, max(winCellChunk, len(vals))))
+	if k < 0 || cap(r.cells[k])-len(r.cells[k]) < n {
+		r.cells = append(r.cells, make([]winCell, 0, max(winCellChunk, n)))
 		k++
 	}
 	off := len(r.cells[k])
-	r.cells[k] = r.cells[k][:off+len(vals)]
+	r.cells[k] = r.cells[k][:off+n]
 	cs := r.cells[k][off:]
-	for i := range vals {
+	for c := range cs {
+		i := c
+		if r.keep != nil {
+			i = r.keep[c]
+		}
 		if v := &vals[i]; v.S == nil && !v.intReal {
-			cs[i] = winCell{typ: v.Typ, sub: v.Subtype, a: uint64(v.I), b: math.Float64bits(v.F)}
+			cs[c] = winCell{typ: v.Typ, sub: v.Subtype, a: uint64(v.I), b: math.Float64bits(v.F)}
 			continue
 		}
 		v := vals[i]
@@ -102,13 +134,13 @@ func (r *windowRows) appendRow(vals []Value, ir *windowIntReals) error {
 			}
 			v.intReal = ir.reads[i] != winReadReal
 		}
-		cs[i] = r.cell(recordValue(v))
+		cs[c] = r.cell(recordValue(v))
 	}
 	if r.n&(1<<winRowChunkLg-1) == 0 {
 		r.rows = append(r.rows, make([]winRow, 0, 1<<winRowChunkLg))
 	}
 	last := &r.rows[len(r.rows)-1]
-	*last = append(*last, winRow{chunk: uint32(k), off: uint32(off), n: uint32(len(vals))})
+	*last = append(*last, winRow{chunk: uint32(k), off: uint32(off), n: uint32(n)})
 	r.n++
 	return nil
 }
@@ -189,12 +221,30 @@ func (r *windowRows) value(c *winCell) Value {
 
 // width is how many values row ri holds.
 func (r *windowRows) width(ri int) int {
+	if r.slots != nil {
+		return len(r.slots)
+	}
 	return int(r.rows[ri>>winRowChunkLg][ri&(1<<winRowChunkLg-1)].n)
 }
 
 // at is row ri's i-th value; i must be below width(ri).
 func (r *windowRows) at(ri, i int) Value {
-	return r.value(&r.cellsOf(ri)[i])
+	return r.get(r.cellsOf(ri), i)
+}
+
+// get is value i of the row whose cells are cs: NULL when the batch does not
+// store it or the row is not that wide.
+func (r *windowRows) get(cs []winCell, i int) Value {
+	if r.slots != nil {
+		if i >= len(r.slots) || r.slots[i] < 0 {
+			return Value{}
+		}
+		i = int(r.slots[i])
+	}
+	if i >= len(cs) {
+		return Value{}
+	}
+	return r.value(&cs[i])
 }
 
 // rangeInto decodes values [from, to) of row ri into buf, reusing its
@@ -203,9 +253,7 @@ func (r *windowRows) rangeInto(ri, from, to int, buf *[]Value) []Value {
 	out := growValues(buf, max(to-from, 0))
 	cs := r.cellsOf(ri)
 	for i := range out {
-		if j := from + i; j < len(cs) {
-			out[i] = r.value(&cs[j])
-		}
+		out[i] = r.get(cs, from+i)
 	}
 	return out
 }
@@ -224,11 +272,7 @@ func (r *windowRows) pickInto(ri, base, n int, idx []int, buf *[]Value) []Value 
 		if i >= n {
 			continue
 		}
-		if j := base + i; j < len(cs) {
-			out[i] = r.value(&cs[j])
-		} else {
-			out[i] = Value{}
-		}
+		out[i] = r.get(cs, base+i)
 	}
 	return out
 }
@@ -270,6 +314,14 @@ func (r *windowRows) identicalSlots(ri, rj int, slots []int) bool {
 // and rj.
 func (r *windowRows) identicalRange(ri, rj, lo, hi int) bool {
 	a, b := r.cellsOf(ri), r.cellsOf(rj)
+	if r.slots != nil {
+		for i := lo; i < min(hi, len(r.slots)); i++ {
+			if !valuesIdentical(r.get(a, i), r.get(b, i)) {
+				return false
+			}
+		}
+		return true
+	}
 	a, b = a[min(lo, len(a)):min(hi, len(a))], b[min(lo, len(b)):min(hi, len(b))]
 	if len(a) != len(b) {
 		return false
