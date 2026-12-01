@@ -17,7 +17,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		return nil, fmt.Errorf("jit: %d column blocks, max %d", nCols, MaxProgCols)
 	}
 	for _, in := range insns {
-		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
+		if (in.Op == POpLoadCol || textCellOp(in.Op) || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
 		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
@@ -32,7 +32,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	// the caller reads (POffOverflow), written as the run ends at ovf.
 	pool := append([]Reg(nil), colReg[nCols:]...)
 	text := slices.ContainsFunc(insns, func(in ProgInsn) bool {
-		return in.Op == POpTextLen || in.Op == POpTextMatch || isTextAcc(in.Op)
+		return textCellOp(in.Op) || isTextAcc(in.Op)
 	})
 	flagInFile := !progHasService(insns)
 	if !text {
@@ -52,7 +52,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	ps, pred := progPredicated(insns)
 	if !pred && !slices.ContainsFunc(insns, func(in ProgInsn) bool {
 		switch in.Op {
-		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpMath, POpTextAccMin, POpTextAccMax:
+		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpTextUnicode, POpTextInstr, POpMath, POpTextAccMin, POpTextAccMax:
 			return true
 		}
 		return false
@@ -449,6 +449,13 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.Label(svcLabel(in.A))
 		case POpTextLen:
 			emitTextLenAmd64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
+		case POpTextUnicode:
+			emitTextUnicodeAmd64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
+		case POpTextInstr:
+			if len(in.Pat) == 0 || len(in.Pat) > 16 {
+				return nil, fmt.Errorf("jit: instr needle of %d bytes", len(in.Pat))
+			}
+			emitTextInstrAmd64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
 		case POpTextMatch:
 			if len(in.Pat) == 0 || len(in.Pat) > 16 {
 				return nil, fmt.Errorf("jit: text pattern of %d bytes", len(in.Pat))
@@ -849,6 +856,84 @@ func emitTextLenAmd64(a *Asm, in ProgInsn, cells Reg, fallback string, idx int) 
 	a.DecReg(RDX)
 	a.Jmp(tail)
 	a.Label(done)
+	a.MovMemReg32(RSI, in.A, R11)
+	a.Jmp(after)
+	a.Label(fb)
+	a.Jmp(fallback)
+	a.Label(after)
+}
+
+// emitTextCellAmd64 points R10 at the row's TEXT cell in slot B and puts
+// its length in RDX. RAX and R11 are scratch.
+func emitTextCellAmd64(a *Asm, in ProgInsn, cells Reg) {
+	a.MovRegMemIdx(RAX, cells, RCX)
+	a.MovRegMem(R10, RDI, int8(POffHeap+in.B*8))
+	a.MovRegReg32(R11, RAX)
+	a.AddRegReg(R10, R11)
+	a.MovRegReg(RDX, RAX)
+	a.ShrRegImm8(RDX, 32)
+}
+
+// emitTextUnicodeAmd64 is POpTextUnicode: r[A] = the cell's first byte when
+// it is ASCII and not NUL, else to fallback.
+func emitTextUnicodeAmd64(a *Asm, in ProgInsn, cells Reg, fallback string, idx int) {
+	fb, after := "uf"+itoa(idx), "ua"+itoa(idx)
+	emitTextCellAmd64(a, in, cells)
+	a.TestRegReg(RDX, RDX)
+	a.Jcc(CondE, fb)
+	a.MovzxByte(RAX, R10)
+	a.TestRegImm8(RAX, 0x80)
+	a.Jcc(CondNE, fb)
+	a.TestRegReg(RAX, RAX)
+	a.Jcc(CondE, fb)
+	a.MovMemReg32(RSI, in.A, RAX)
+	a.Jmp(after)
+	a.Label(fb)
+	a.Jmp(fallback)
+	a.Label(after)
+}
+
+// emitTextInstrAmd64 is POpTextInstr: R10 walks the cell, RDX counts the
+// bytes left and R11 the offset; at the first match the bytes before it are
+// read again for one >= 0x80, which goes to fallback.
+func emitTextInstrAmd64(a *Asm, in ProgInsn, cells Reg, fallback string, idx int) {
+	sfx := itoa(idx)
+	lp, next, none, found, pre, ok, fb, after := "il"+sfx, "in"+sfx, "iz"+sfx, "if"+sfx, "ip"+sfx, "ik"+sfx, "ib"+sfx, "ia"+sfx
+	m := len(in.Pat)
+	emitTextCellAmd64(a, in, cells)
+	a.XorRegReg(R11, R11)
+	a.Label(lp)
+	a.CmpRegImm32(RDX, int32(m))
+	a.Jcc(CondL, none)
+	for j, p := range in.Pat {
+		a.MovzxByteDisp(RAX, R10, int8(j))
+		a.CmpALImm8(p)
+		a.Jcc(CondNE, next)
+	}
+	a.Jmp(found)
+	a.Label(next)
+	a.IncReg(R10)
+	a.IncReg(R11)
+	a.DecReg(RDX)
+	a.Jmp(lp)
+	a.Label(none)
+	a.XorRegReg(R11, R11)
+	a.MovMemReg32(RSI, in.A, R11)
+	a.Jmp(after)
+	a.Label(found)
+	a.SubRegReg(R10, R11)
+	a.MovRegReg(RDX, R11)
+	a.Label(pre)
+	a.TestRegReg(RDX, RDX)
+	a.Jcc(CondE, ok)
+	a.MovzxByte(RAX, R10)
+	a.TestRegImm8(RAX, 0x80)
+	a.Jcc(CondNE, fb)
+	a.IncReg(R10)
+	a.DecReg(RDX)
+	a.Jmp(pre)
+	a.Label(ok)
+	a.IncReg(R11)
 	a.MovMemReg32(RSI, in.A, R11)
 	a.Jmp(after)
 	a.Label(fb)

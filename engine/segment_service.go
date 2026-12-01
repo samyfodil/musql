@@ -666,48 +666,88 @@ func (l *segLowered) readNatively(r int) {
 	}
 }
 
-// segBlockIsLength reports whether block bi is exactly "length(col)" into one
-// register native code reads: Column, any SCopys of it, and the one-argument
-// built-in length, nothing loaded and nothing else written back -- and that no
-// other block reads what it leaves in the window, since POpTextLen skips it.
-func segBlockIsLength(body []Instruction, svc []bool, blocks []segSvcBlock, bi, cursor int) (col, dst int, ok bool) {
+// segTextCall is a block segBlockTextCall recognises: op of column col into
+// register dst, with instr()'s needle pat.
+type segTextCall struct {
+	op       jit.POp
+	col, dst int
+	pat      []byte
+}
+
+// segBlockTextCall reports whether block bi is exactly length(col),
+// unicode(col) or instr(col, 'needle') into one register native code reads:
+// Column, the needle's String8 (ASCII, no NUL, 1 to 16 bytes), SCopys of
+// either, then the built-in, nothing loaded and nothing else written back --
+// and that no other block reads what it leaves in the window, since the
+// native op skips it.
+func segBlockTextCall(body []Instruction, svc []bool, blocks []segSvcBlock, bi, cursor int) (tc segTextCall, ok bool) {
 	var rb segRegsBuf
 	b := &blocks[bi]
 	if len(b.load) != 0 || b.flag >= 0 || len(b.writeBack) > 1 || len(b.insns) < 2 {
-		return 0, 0, false
+		return tc, false
 	}
-	// Column, SCopys of it, length(), then any SCopys of its result -- an
+	// Column, SCopys of it, the call, then any SCopys of its result -- an
 	// aggregate's argument is copied into the aggregate's own register.
 	colOf := map[int]int{}
+	strOf := map[int]string{}
 	called := false
 	for _, in := range b.insns {
 		switch {
 		case !called && in.Op == OpColumn && in.P1 == cursor:
 			colOf[in.P3] = in.P2
 		case !called && in.Op == OpSCopy:
-			c, have := colOf[in.P1]
-			if !have {
-				return 0, 0, false
+			if c, have := colOf[in.P1]; have {
+				colOf[in.P2] = c
+			} else if v, have := strOf[in.P1]; have {
+				strOf[in.P2] = v
+			} else {
+				return tc, false
 			}
-			colOf[in.P2] = c
+		case !called && in.Op == OpString8:
+			v, _ := in.P4.(string)
+			if _, dup := strOf[in.P2]; dup {
+				return tc, false
+			}
+			strOf[in.P2] = v
 		case !called && in.Op == OpFunction:
 			name, _ := in.P4.(string)
 			c, have := colOf[in.P1]
-			if !have || in.P2 != 1 || r33sFoldIdent(name) != "length" {
-				return 0, 0, false
+			if !have {
+				return tc, false
 			}
-			col, dst, called = c, in.P3, true
-		case called && in.Op == OpSCopy && in.P1 == dst:
-			colOf[dst] = col // the earlier result is a window register now
-			dst = in.P2
+			switch r33sFoldIdent(name) {
+			case "length":
+				tc.op = jit.POpTextLen
+			case "unicode":
+				tc.op = jit.POpTextUnicode
+			case "instr":
+				tc.op = jit.POpTextInstr
+				needle, have := strOf[in.P1+1]
+				if !have || !segInstrNeedle(needle) {
+					return tc, false
+				}
+				tc.pat = []byte(needle)
+			default:
+				return tc, false
+			}
+			if nArgs := 1 + min(len(tc.pat), 1); in.P2 != nArgs {
+				return tc, false
+			}
+			tc.col, tc.dst, called = c, in.P3, true
+		case called && in.Op == OpSCopy && in.P1 == tc.dst:
+			colOf[tc.dst] = tc.col // the earlier result is a window register now
+			tc.dst = in.P2
 		default:
-			return 0, 0, false
+			return tc, false
 		}
 	}
 	// The result is written back, or read by no one at all (a min()/max()
-	// census copy the kernel never consults): POpTextLen writes it either way.
-	if !called || (len(b.writeBack) == 1 && b.writeBack[0] != dst) {
-		return 0, 0, false
+	// census copy the kernel never consults): the native op writes it either way.
+	if !called || (len(b.writeBack) == 1 && b.writeBack[0] != tc.dst) {
+		return tc, false
+	}
+	for r := range strOf {
+		colOf[r] = -1
 	}
 	for obi, ob := range blocks {
 		if obi == bi {
@@ -717,12 +757,25 @@ func segBlockIsLength(body []Instruction, svc []bool, blocks []segSvcBlock, bi, 
 			r, _, _, _ := segInsnRegsInto(in, &rb)
 			for _, x := range r {
 				if _, written := colOf[x]; written {
-					return 0, 0, false
+					return tc, false
 				}
 			}
 		}
 	}
-	return col, dst, true
+	return tc, true
+}
+
+// segInstrNeedle reports whether s is a needle POpTextInstr searches for.
+func segInstrNeedle(s string) bool {
+	if len(s) == 0 || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 || s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // segVecColumn is column c of s when it is clean TEXT: every row a TEXT

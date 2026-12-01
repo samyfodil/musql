@@ -51,7 +51,7 @@ type segLowered struct {
 	// (with its heap in ProgArgs.Heap) rather than an int64 block.
 	textCol []bool
 	// textVar is this body with its text operations native (POpTextLen,
-	// POpTextMatch), for a segment whose text columns are clean TEXT; nil
+	// POpTextUnicode, POpTextInstr, POpTextMatch), for a segment whose text columns are clean TEXT; nil
 	// when it has none.
 	textVar *segLowered
 	// textFold is the LIKE case rule a POpTextMatch was compiled for (true:
@@ -265,9 +265,10 @@ func segLowerBodyLive(body []Instruction, base int, cursor int, aggAt int, kinds
 }
 
 // segLowerBodyWith is segLowerBody, with text operations lowered natively when
-// text is set: a block computing length() of a column becomes POpTextLen over
-// that column's cells, with the block kept right after it as the fallback for
-// a cell that is not pure ASCII. Only valid over a segment whose column is
+// text is set: a block computing length(), unicode() or instr() of a column
+// becomes POpTextLen, POpTextUnicode or POpTextInstr over that column's cells,
+// with the block kept right after it as the fallback for a cell the op does
+// not answer. Only valid over a segment whose column is
 // clean TEXT, so it is a second program beside the first, not a replacement.
 func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text, textFold bool, kinds *segKinds, live []int) (*segLowered, bool) {
 	var rb segRegsBuf
@@ -419,22 +420,23 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 					// over the POpService to the flag's POpJumpIfNotZero
 					irJumps = append(irJumps, [2]int{j, j + 2})
 					_ = at
-				} else if col, dst, isLen := segBlockIsLength(body, svc, blocks, bi, cursor); text && isLen && len(out.cols) < jit.MaxProgCols {
-					// POpTextLen; on success jump past the block; the block
-					// itself is the fallback for a non-ASCII cell. Both targets
+				} else if tc, isText := segBlockTextCall(body, svc, blocks, bi, cursor); text && isText && len(out.cols) < jit.MaxProgCols {
+					// POpTextLen, POpTextUnicode or POpTextInstr; on success
+					// jump past the block; the block itself is the fallback
+					// for a cell the op does not answer. Both targets
 					// are IR indices, patched after the jump resolution below,
 					// which reads every jump as a program address.
 					slot := len(out.cols)
-					out.cols = append(out.cols, col)
+					out.cols = append(out.cols, tc.col)
 					out.nullCol = append(out.nullCol, false)
 					for len(out.textCol) < slot {
 						out.textCol = append(out.textCol, false)
 					}
 					out.textCol = append(out.textCol, true)
-					note(dst)
+					note(tc.dst)
 					at := len(out.insns)
 					out.add(
-						jit.ProgInsn{Op: jit.POpTextLen, A: dst, B: slot, C: at + 2},
+						jit.ProgInsn{Op: tc.op, A: tc.dst, B: slot, C: at + 2, Pat: tc.pat},
 						jit.ProgInsn{Op: jit.POpJump})
 					irJumps = append(irJumps, [2]int{at + 1, at + 3})
 				}

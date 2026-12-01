@@ -95,7 +95,7 @@ func allocProgRegs(insns []ProgInsn, pool int) progAlloc {
 			touch(r, i)
 			defined[r] = true
 		}
-		if in.Op == POpTextLen || in.Op == POpTextMatch {
+		if textCellOp(in.Op) {
 			pinned[in.A] = true
 		}
 		for r := 0; r < nRegs; r++ {
