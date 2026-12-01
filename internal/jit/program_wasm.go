@@ -43,7 +43,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	}
 	n := len(insns)
 	for i, in := range insns {
-		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
+		if (in.Op == POpLoadCol || textCellOp(in.Op) || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
 		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
@@ -314,6 +314,13 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			storeReg(in.A, func() { loadReg(in.B); w.op(opI64Eqz); bool64() })
 		case POpTextLen:
 			emitTextLenWasm(w, in, regs, colEnd[in.B], idx, tp, tl, tc, tb, depthTo(i, in.C))
+		case POpTextUnicode:
+			emitTextUnicodeWasm(w, in, regs, colEnd[in.B], idx, tp, tl, tc, tb, depthTo(i, in.C))
+		case POpTextInstr:
+			if len(in.Pat) == 0 || len(in.Pat) > 16 {
+				return nil, fmt.Errorf("jit: instr needle of %d bytes", len(in.Pat))
+			}
+			emitTextInstrWasm(w, in, regs, colEnd[in.B], idx, tp, tl, tc, tb, ts, depthTo(i, in.C))
 		case POpTextMatch:
 			if len(in.Pat) == 0 || len(in.Pat) > 16 {
 				return nil, fmt.Errorf("jit: text pattern of %d bytes", len(in.Pat))
@@ -1337,6 +1344,162 @@ func emitTextMatchWasm(w *Wasm, in ProgInsn, regs, colEnd, idx, t1, tp, tl, te, 
 	w.I64(0)
 	w.StoreI64(uint32(in.A * 8))
 	b.close() // end
+}
+
+// emitTextCellWasm sets tp to the row's TEXT cell in slot B and tl to its
+// length; tc is scratch.
+func emitTextCellWasm(w *Wasm, in ProgInsn, colEnd, idx, tp, tl, tc uint32) {
+	w.Get(colEnd)
+	w.Get(idx)
+	w.op(opI32WrapI64)
+	w.I32(3)
+	w.op(opI32Shl)
+	w.op(opI32Add)
+	w.LoadI64(0)
+	w.Set(tc)
+	w.LoadPtr(uint32(POffHeap + in.B*8))
+	w.Get(tc)
+	w.op(opI32WrapI64)
+	w.op(opI32Add)
+	w.Set(tp)
+	w.Get(tc)
+	w.I64(32)
+	w.op(0x88) // i64.shr_u
+	w.op(opI32WrapI64)
+	w.Set(tl)
+}
+
+// emitTextUnicodeWasm is POpTextUnicode:
+//
+//	block $fb
+//	  br_if $fb (tl == 0); tb = byte 0; br_if $fb (tb >= 0x80 || tb == 0)
+//	  r[A] = tb; br past $fb's fallback
+//	end
+//	br fallback
+func emitTextUnicodeWasm(w *Wasm, in ProgInsn, regs, colEnd, idx, tp, tl, tc, tb uint32, fallbackDepth uint32) {
+	emitTextCellWasm(w, in, colEnd, idx, tp, tl, tc)
+	w.op(opBlock, opVoid) // $after
+	w.op(opBlock, opVoid) // $fb: $fb 0, $after 1
+	w.Get(tl)
+	w.op(opI32Eqz)
+	w.BrIf(0)
+	w.Get(tp)
+	w.op(0x2D, 0, 0) // i32.load8_u
+	w.Set(tb)
+	w.Get(tb)
+	w.I32(0x80)
+	w.op(opI32GeU)
+	w.BrIf(0)
+	w.Get(tb)
+	w.op(opI32Eqz)
+	w.BrIf(0)
+	w.Get(regs)
+	w.Get(tb)
+	w.op(opI64ExtendI32U)
+	w.StoreI64(uint32(in.A * 8))
+	w.Br(1) // $after
+	w.op(opEnd) // $fb
+	w.Br(fallbackDepth + 1)
+	w.op(opEnd) // $after
+}
+
+// emitTextInstrWasm is POpTextInstr, ts the offset and tb a count:
+//
+//	block $after
+//	  block $fb
+//	    block $found
+//	      block $none
+//	        loop $lp
+//	          br_if $none (tl - ts < m)
+//	          block $next  br_if $next (a byte of Pat differs) ... br $found  end
+//	          ts++; br $lp
+//	        end
+//	      end
+//	      r[A] = 0; br $after
+//	    end
+//	    loop over the ts bytes before the match: br_if $fb (one >= 0x80)
+//	    r[A] = ts + 1; br $after
+//	  end
+//	  br fallback
+//	end
+func emitTextInstrWasm(w *Wasm, in ProgInsn, regs, colEnd, idx, tp, tl, tc, tb, ts uint32, fallbackDepth uint32) {
+	const (
+		i32Load8U = 0x2D
+		i32Sub    = 0x6B
+		i32LtS    = 0x48
+		i32Ne     = 0x47
+		i32And    = 0x71
+	)
+	emitTextCellWasm(w, in, colEnd, idx, tp, tl, tc)
+	w.I32(0)
+	w.Set(ts)
+	w.op(opBlock, opVoid) // $after
+	w.op(opBlock, opVoid) // $fb
+	w.op(opBlock, opVoid) // $found
+	w.op(opBlock, opVoid) // $none
+	w.op(opLoop, opVoid)  // $lp: $lp 0, $none 1, $found 2, $fb 3, $after 4
+	w.Get(tl)
+	w.Get(ts)
+	w.op(i32Sub)
+	w.I32(int32(len(in.Pat)))
+	w.op(i32LtS)
+	w.BrIf(1)
+	w.op(opBlock, opVoid) // $next: $next 0, $lp 1, $none 2, $found 3
+	for j, p := range in.Pat {
+		w.Get(tp)
+		w.Get(ts)
+		w.op(opI32Add)
+		w.op(i32Load8U, 0, byte(j))
+		w.I32(int32(p))
+		w.op(i32Ne)
+		w.BrIf(0)
+	}
+	w.Br(3) // $found
+	w.op(opEnd) // $next
+	w.Get(ts)
+	w.I32(1)
+	w.op(opI32Add)
+	w.Set(ts)
+	w.Br(0) // $lp
+	w.op(opEnd) // $lp
+	w.op(opEnd) // $none: $found 0, $fb 1, $after 2
+	w.Get(regs)
+	w.I64(0)
+	w.StoreI64(uint32(in.A * 8))
+	w.Br(2) // $after
+	w.op(opEnd) // $found: $fb 0, $after 1
+	w.I32(0)
+	w.Set(tb)
+	w.op(opBlock, opVoid) // $ok: $ok 0, $fb 1, $after 2
+	w.op(opLoop, opVoid)  // $pl: $pl 0, $ok 1, $fb 2, $after 3
+	w.Get(tb)
+	w.Get(ts)
+	w.op(opI32GeU)
+	w.BrIf(1)
+	w.Get(tp)
+	w.Get(tb)
+	w.op(opI32Add)
+	w.op(i32Load8U, 0, 0)
+	w.I32(0x80)
+	w.op(i32And)
+	w.BrIf(2)
+	w.Get(tb)
+	w.I32(1)
+	w.op(opI32Add)
+	w.Set(tb)
+	w.Br(0)
+	w.op(opEnd) // $pl
+	w.op(opEnd) // $ok: $fb 0, $after 1
+	w.Get(regs)
+	w.Get(ts)
+	w.I32(1)
+	w.op(opI32Add)
+	w.op(opI64ExtendI32U)
+	w.StoreI64(uint32(in.A * 8))
+	w.Br(1) // $after
+	w.op(opEnd) // $fb
+	w.Br(fallbackDepth + 1)
+	w.op(opEnd) // $after
 }
 
 // emitKBNWasm is kahanBabuskaNeumaierStep of local fx into fs, the sum, and

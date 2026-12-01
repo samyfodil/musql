@@ -15,7 +15,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 		return nil, fmt.Errorf("jit: %d column blocks, max %d", nCols, MaxProgCols)
 	}
 	for _, in := range insns {
-		if (in.Op == POpLoadCol || in.Op == POpTextLen || in.Op == POpTextMatch || in.BCol) && (in.B < 0 || in.B >= nCols) {
+		if (in.Op == POpLoadCol || textCellOp(in.Op) || in.BCol) && (in.B < 0 || in.B >= nCols) {
 			return nil, fmt.Errorf("jit: column %d out of range", in.B)
 		}
 		if (in.CCol || isTextAcc(in.Op)) && (in.C < 0 || in.C >= nCols) {
@@ -304,6 +304,13 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			inc(in.B)
 		case POpTextLen:
 			emitTextLenArm64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
+		case POpTextUnicode:
+			emitTextUnicodeArm64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
+		case POpTextInstr:
+			if len(in.Pat) == 0 || len(in.Pat) > 16 {
+				return nil, fmt.Errorf("jit: instr needle of %d bytes", len(in.Pat))
+			}
+			emitTextInstrArm64(a, in, colReg[in.B], progTarget(in.C, len(insns)), idx)
 		case POpTextMatch:
 			if len(in.Pat) == 0 || len(in.Pat) > 16 {
 				return nil, fmt.Errorf("jit: text pattern of %d bytes", len(in.Pat))
@@ -716,6 +723,70 @@ func emitTextLenArm64(a *Arm, in ProgInsn, cells Reg64, fallback string, idx int
 	a.SubsImm(X11, X11, 1)
 	a.B(tail)
 	a.Label(done)
+	a.StrImm(X12, X1, in.A*8)
+	a.Label(after)
+}
+
+// emitTextCellArm64 points X10 at the row's TEXT cell in slot B and puts
+// its length in X11. X9 and X13 are scratch.
+func emitTextCellArm64(a *Arm, in ProgInsn, cells Reg64) {
+	a.LdrRegIdx(X9, cells, X2)
+	a.LdrImm(X10, X0, POffHeap+in.B*8)
+	a.MovW(X13, X9)
+	a.AddReg(X10, X10, X13)
+	a.LsrImm(X11, X9, 32)
+}
+
+// emitTextUnicodeArm64 is emitTextUnicodeAmd64's.
+func emitTextUnicodeArm64(a *Arm, in ProgInsn, cells Reg64, fallback string, idx int) {
+	emitTextCellArm64(a, in, cells)
+	a.Cbz(X11, fallback)
+	a.LdrbImm(X13, X10, 0)
+	a.CmpImm(X13, 0x80)
+	a.Bcond(CondGE, fallback)
+	a.Cbz(X13, fallback)
+	a.StrImm(X13, X1, in.A*8)
+}
+
+// emitTextInstrArm64 is emitTextInstrAmd64's: X10 walks the cell, X11
+// counts the bytes left, X12 the offset.
+func emitTextInstrArm64(a *Arm, in ProgInsn, cells Reg64, fallback string, idx int) {
+	sfx := itoa(idx)
+	lp, next, none, found, pre, ok, after := "il"+sfx, "in"+sfx, "iz"+sfx, "if"+sfx, "ip"+sfx, "ik"+sfx, "ia"+sfx
+	m := len(in.Pat)
+	emitTextCellArm64(a, in, cells)
+	a.MovImm16(X12, 0)
+	a.Label(lp)
+	a.CmpImm(X11, uint32(m))
+	a.Bcond(CondL, none)
+	for j, p := range in.Pat {
+		a.LdrbImm(X13, X10, j)
+		a.CmpImm(X13, uint32(p))
+		a.Bcond(CondNE, next)
+	}
+	a.B(found)
+	a.Label(next)
+	a.AddImm(X10, X10, 1)
+	a.AddImm(X12, X12, 1)
+	a.SubsImm(X11, X11, 1)
+	a.B(lp)
+	a.Label(none)
+	a.MovImm16(X12, 0)
+	a.StrImm(X12, X1, in.A*8)
+	a.B(after)
+	a.Label(found)
+	a.SubsReg(X10, X10, X12)
+	a.MovReg(X11, X12)
+	a.Label(pre)
+	a.Cbz(X11, ok)
+	a.LdrbImm(X13, X10, 0)
+	a.CmpImm(X13, 0x80)
+	a.Bcond(CondGE, fallback)
+	a.AddImm(X10, X10, 1)
+	a.SubsImm(X11, X11, 1)
+	a.B(pre)
+	a.Label(ok)
+	a.AddImm(X12, X12, 1)
 	a.StrImm(X12, X1, in.A*8)
 	a.Label(after)
 }

@@ -326,6 +326,20 @@ const (
 	// the first row takes its cell.
 	POpTextAccMin
 	POpTextAccMax
+
+	// POpTextUnicode: r[A] = unicode() of the TEXT cell in column slot B, its
+	// first byte, when that is ASCII and not NUL. Any other cell -- empty, a
+	// NUL first, a byte >= 0x80 first -- jumps to IR index C instead, where
+	// the lowering puts the service that reads it as SQLite's UTF-8 reader
+	// does.
+	POpTextUnicode
+	// POpTextInstr: r[A] = instr() of the TEXT cell in slot B and Pat (ASCII,
+	// no NUL, 1 to 16 bytes): one past the offset of its first match, 0 for
+	// none. An ASCII byte is never a UTF-8 continuation byte, so the first
+	// match is the one SQLite's walk over characters finds, and its offset is
+	// its character position when every byte before it is ASCII; a cell with
+	// one that is not jumps to IR index C.
+	POpTextInstr
 	// POpFAccSumInt: add the INTEGER r[A] to the sum in FAcc as POpFAccSum
 	// adds a REAL, by SQLite's kahanBabuskaNeumaierStepInt64 (a value of
 	// 2^52 or more in magnitude in two steps, so none loses bits), and r[B]++.
@@ -334,6 +348,17 @@ const (
 
 // isTextAcc reports whether op is POpTextAccMin or POpTextAccMax.
 func isTextAcc(op POp) bool { return op == POpTextAccMin || op == POpTextAccMax }
+
+// textCellOp reports whether op reads the TEXT cell of column slot B into
+// r[A], with IR index C its fallback: POpTextLen, POpTextMatch,
+// POpTextUnicode and POpTextInstr.
+func textCellOp(op POp) bool {
+	switch op {
+	case POpTextLen, POpTextMatch, POpTextUnicode, POpTextInstr:
+		return true
+	}
+	return false
+}
 
 // ProgNullDeclines is POpFCmp's Imm for a comparison whose NULL the program
 // cannot represent: one NULL operand declines the statement.
@@ -354,7 +379,7 @@ type ProgInsn struct {
 	Cond    Cond
 	// POpTextMatch only: the pattern (ASCII, no NUL, at most 16 bytes, already
 	// lower-cased when Fold), the mode, and whether ASCII letters compare
-	// case-insensitively.
+	// case-insensitively. POpTextInstr's needle is Pat too.
 	Pat  []byte
 	Mode TextMode
 	Fold bool

@@ -238,7 +238,7 @@ func stepOf(in ProgInsn) progStep {
 		s.uses, s.defs = []int{in.B}, []int{in.A}
 	case POpService:
 		s.useAll = true
-	case POpTextLen, POpTextMatch:
+	case POpTextLen, POpTextMatch, POpTextUnicode, POpTextInstr:
 		s.defs, s.targets = []int{in.A}, []int{in.C}
 	case POpCmpSkip:
 		s.uses, s.targets = []int{in.C}, []int{ProgNextRow}
@@ -717,7 +717,7 @@ func progCompact(work []ProgInsn, keep []bool) []ProgInsn {
 		switch in.Op {
 		case POpJump, POpJumpIfZero, POpJumpIfNotZero, POpCmpJump:
 			in.A = remap(in.A)
-		case POpTextLen, POpTextMatch:
+		case POpTextLen, POpTextMatch, POpTextUnicode, POpTextInstr:
 			in.C = remap(in.C)
 		}
 		out = append(out, in)

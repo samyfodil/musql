@@ -491,15 +491,18 @@ func fnUnicode(v Value) Value {
 	if v.Typ == Null {
 		return Value{Typ: Null}
 	}
-	s := textBeforeNUL(valueToText(v))
-	if s == "" {
+	s := textBytes(v)
+	if i := bytes.IndexByte(s, 0); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) == 0 {
 		return Value{Typ: Null}
 	}
 	// SQLite's own reader, not Go's: utf8.DecodeRuneInString reports U+FFFD
 	// after ONE byte for anything it rejects, where READ_UTF8 swallows the
 	// continuation bytes and keeps the bits -- unicode(cast(x'e282' as text))
 	// is 130 there and was 65533 here. See sqliteUTF8Next.
-	cp, _ := sqliteUTF8Next([]byte(s))
+	cp, _ := sqliteUTF8Next(s)
 	return Value{Typ: Int, I: cp}
 }
 
