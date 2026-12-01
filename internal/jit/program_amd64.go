@@ -27,12 +27,12 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	colReg := [MaxProgCols]Reg{RBX, R12, R13, R15}
 	// The column registers this program does not read hold its IR registers
 	// (allocProgRegs); the trampoline saves all four either way. So do R11,
-	// which only the text steps use as scratch, and R9, the overflow flag,
+	// which only the text steps and POpFAccSumInt use as scratch, and R9, the overflow flag,
 	// unless a service may resume the run: the flag then lives in the file
 	// the caller reads (POffOverflow), written as the run ends at ovf.
 	pool := append([]Reg(nil), colReg[nCols:]...)
 	text := slices.ContainsFunc(insns, func(in ProgInsn) bool {
-		return in.Op == POpTextLen || in.Op == POpTextMatch || isTextAcc(in.Op)
+		return in.Op == POpTextLen || in.Op == POpTextMatch || isTextAcc(in.Op) || in.Op == POpFAccSumInt
 	})
 	flagInFile := !progHasService(insns)
 	if !text {
@@ -52,7 +52,7 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 	ps, pred := progPredicated(insns)
 	if !pred && !slices.ContainsFunc(insns, func(in ProgInsn) bool {
 		switch in.Op {
-		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpMath, POpTextAccMin, POpTextAccMax:
+		case POpCmp, POpNot, POpRemK, POpRem, POpFCmp, POpFIsNull, POpTextLen, POpTextMatch, POpMath, POpTextAccMin, POpTextAccMax, POpFAccSumInt:
 			return true
 		}
 		return false
@@ -587,33 +587,43 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.Label(keep)
 			fset(in.A, X0)
 		case POpFAccSum:
-			// kahanBabuskaNeumaierStep: t = s + r; the error of whichever
-			// of s and r is larger in magnitude goes into the compensation.
-			skip, small, step := "ks"+itoa(idx), "kl"+itoa(idx), "kt"+itoa(idx)
+			skip := "ks" + itoa(idx)
 			fval(in.A, X0)
 			a.Ucomisd(X0, X0)
 			a.Jcc(ccP, skip)
-			a.Movapd(X1, X14)
-			a.Addsd(X1, X0) // t
-			a.Movapd(X2, X14)
-			a.AndpdRIP(X2, consts.label(math.MaxInt64, 0))
-			a.Movapd(X3, X0)
-			a.AndpdRIP(X3, consts.label(math.MaxInt64, 0))
-			a.Ucomisd(X2, X3) // |s| > |r|
-			a.Jcc(ccBE, small)
-			a.Movapd(X2, X14)
-			a.Subsd(X2, X1)
-			a.Addsd(X2, X0) // (s - t) + r
-			a.Jmp(step)
-			a.Label(small)
-			a.Movapd(X2, X0)
-			a.Subsd(X2, X1)
-			a.Addsd(X2, X14) // (r - t) + s
-			a.Label(step)
-			a.Addsd(X13, X2)
-			a.Movapd(X14, X1)
+			emitKBNAmd64(a, consts, X0, "k"+itoa(idx))
 			incReg(in.B)
 			a.Label(skip)
+		case POpFAccSumInt:
+			// kahanBabuskaNeumaierStepInt64: from 2^52 in magnitude up, the
+			// value goes in as two steps, v - v%16384 and v%16384 (truncated).
+			big, done := "kb"+itoa(idx), "kd"+itoa(idx)
+			a.MovRegReg(RDX, val(in.A, RAX))
+			a.MovRegImm64(R10, 1<<52-1)
+			a.AddRegReg(R10, RDX)
+			a.MovRegImm64(R11, 1<<53-1)
+			a.CmpRegReg(R10, R11)
+			a.Jcc(ccAE, big) // unsigned: v outside (-2^52, 2^52)
+			a.Xorps(X0, X0)
+			a.Cvtsi2sdq(X0, RDX)
+			emitKBNAmd64(a, consts, X0, "ka"+itoa(idx))
+			a.Jmp(done)
+			a.Label(big)
+			a.MovRegReg(R11, RDX)
+			a.SarRegImm8(R11, 63)
+			a.AndRegImm32(R11, 16383)
+			a.AddRegReg(R11, RDX)
+			a.SarRegImm8(R11, 14)
+			a.ShlRegImm8(R11, 14)
+			a.SubRegReg(RDX, R11)
+			a.Xorps(X0, X0)
+			a.Cvtsi2sdq(X0, R11)
+			emitKBNAmd64(a, consts, X0, "kx"+itoa(idx))
+			a.Xorps(X0, X0)
+			a.Cvtsi2sdq(X0, RDX)
+			emitKBNAmd64(a, consts, X0, "ky"+itoa(idx))
+			a.Label(done)
+			incReg(in.B)
 		case POpFAccMin, POpFAccMax:
 			skip, keep := "ms"+itoa(idx), "mk"+itoa(idx)
 			fval(in.A, X0)
@@ -1131,4 +1141,30 @@ func emitTextEffLenAmd64(a *Asm, slot int, sfx string) {
 	a.MovRegMem32(R11, RDI, (POffHeap+slot*8)/8)
 	a.MovRegMem32(RAX, RDI, (POffHeapLen+slot*8)/8)
 	a.AddRegReg(R11, RAX)
+}
+
+// emitKBNAmd64 is kahanBabuskaNeumaierStep of x into X14, the sum, and X13,
+// its compensation: t = s + x; the error of whichever of s and x is larger in
+// magnitude goes into the compensation. X1, X2 and X3 are scratch.
+func emitKBNAmd64(a *Asm, consts *firPool, x XReg, sfx string) {
+	small, step := sfx+"l", sfx+"t"
+	a.Movapd(X1, X14)
+	a.Addsd(X1, x) // t
+	a.Movapd(X2, X14)
+	a.AndpdRIP(X2, consts.label(math.MaxInt64, 0))
+	a.Movapd(X3, x)
+	a.AndpdRIP(X3, consts.label(math.MaxInt64, 0))
+	a.Ucomisd(X2, X3) // |s| > |x|
+	a.Jcc(ccBE, small)
+	a.Movapd(X2, X14)
+	a.Subsd(X2, X1)
+	a.Addsd(X2, x) // (s - t) + x
+	a.Jmp(step)
+	a.Label(small)
+	a.Movapd(X2, x)
+	a.Subsd(X2, X1)
+	a.Addsd(X2, X14) // (x - t) + s
+	a.Label(step)
+	a.Addsd(X13, X2)
+	a.Movapd(X14, X1)
 }

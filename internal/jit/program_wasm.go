@@ -577,39 +577,49 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 				w.op(opSelect)
 			})
 		case POpFAccSum:
-			// kahanBabuskaNeumaierStep: t = s + r; the error of whichever of
-			// s and r is larger in magnitude goes into the compensation.
 			fval(in.A)
 			w.Set(fx)
 			notNaN(fx)
 			w.op(opIf, opVoid)
-			w.Get(fs)
-			w.Get(fx)
-			w.op(opF64Add)
-			w.Set(fy) // t
-			w.Get(fe)
-			w.Get(fs)
-			w.Get(fy)
-			w.op(opF64Sub)
-			w.Get(fx)
-			w.op(opF64Add) // (s - t) + r
-			w.Get(fx)
-			w.Get(fy)
-			w.op(opF64Sub)
-			w.Get(fs)
-			w.op(opF64Add) // (r - t) + s
-			w.Get(fs)
-			w.op(opF64Abs)
-			w.Get(fx)
-			w.op(opF64Abs)
-			w.op(opF64Gt) // |s| > |r|
-			w.op(opSelect)
-			w.op(opF64Add)
-			w.Set(fe)
-			w.Get(fy)
-			w.Set(fs)
+			emitKBNWasm(w, fx, fy, fs, fe)
 			incReg(in.B)
 			w.op(opEnd)
+		case POpFAccSumInt:
+			// kahanBabuskaNeumaierStepInt64, as on amd64.
+			loadReg(in.A)
+			w.Set(t1)
+			w.Get(t1)
+			w.I64(1<<52 - 1)
+			w.op(opI64Add)
+			w.I64(1<<53 - 1)
+			w.op(opI64GeU) // v outside (-2^52, 2^52)
+			w.op(opIf, opVoid)
+			w.Get(t1)
+			w.I64(63)
+			w.op(opI64ShrS)
+			w.I64(16383)
+			w.op(opI64And)
+			w.Get(t1)
+			w.op(opI64Add)
+			w.I64(14)
+			w.op(opI64ShrS)
+			w.I64(14)
+			w.op(opI64Shl)
+			w.Set(t2)
+			w.Get(t1)
+			w.Get(t2)
+			w.op(opI64Sub)
+			w.Set(t1)
+			w.Get(t2)
+			w.op(opF64ConvertI64S)
+			w.Set(fx)
+			emitKBNWasm(w, fx, fy, fs, fe)
+			w.op(opEnd)
+			w.Get(t1)
+			w.op(opF64ConvertI64S)
+			w.Set(fx)
+			emitKBNWasm(w, fx, fy, fs, fe)
+			incReg(in.B)
 		case POpFAccMin, POpFAccMax:
 			fval(in.A)
 			w.Set(fx)
@@ -1327,4 +1337,35 @@ func emitTextMatchWasm(w *Wasm, in ProgInsn, regs, colEnd, idx, t1, tp, tl, te, 
 	w.I64(0)
 	w.StoreI64(uint32(in.A * 8))
 	b.close() // end
+}
+
+// emitKBNWasm is kahanBabuskaNeumaierStep of local fx into fs, the sum, and
+// fe, its compensation: t = s + x; the error of whichever of s and x is larger
+// in magnitude goes into the compensation. fy is scratch.
+func emitKBNWasm(w *Wasm, fx, fy, fs, fe uint32) {
+	w.Get(fs)
+	w.Get(fx)
+	w.op(opF64Add)
+	w.Set(fy) // t
+	w.Get(fe)
+	w.Get(fs)
+	w.Get(fy)
+	w.op(opF64Sub)
+	w.Get(fx)
+	w.op(opF64Add) // (s - t) + x
+	w.Get(fx)
+	w.Get(fy)
+	w.op(opF64Sub)
+	w.Get(fs)
+	w.op(opF64Add) // (x - t) + s
+	w.Get(fs)
+	w.op(opF64Abs)
+	w.Get(fx)
+	w.op(opF64Abs)
+	w.op(opF64Gt) // |s| > |x|
+	w.op(opSelect)
+	w.op(opF64Add)
+	w.Set(fe)
+	w.Get(fy)
+	w.Set(fs)
 }
