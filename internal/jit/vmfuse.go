@@ -123,8 +123,19 @@ func vmStepInto(buf []int, in VInsn, pc int) (progStep, []int) {
 		// The keys from B on are written by the VDBE only, whose exits read
 		// every register.
 		s.uses, s.defs = put(in.A, int(in.Imm)), put(in.C)
-	case VRewind, VNext:
+	case VRewind, VNext, VSerRewind, VSerNext:
 		s.targets = put(in.T)
+	case VSerOpen:
+		i := len(buf)
+		for _, r := range in.More {
+			if r >= 0 {
+				buf = append(buf, r)
+			}
+		}
+		s.uses = buf[i:len(buf):len(buf)]
+	case VSerCol:
+		s.defs = put(in.C)
+	case VSerClose:
 	case VSeekRowid, VSeekIdx:
 		i := len(buf)
 		buf = append(append(buf, in.B), in.More...)
@@ -561,7 +572,7 @@ func vmStepsOf(prog []VInsn) []progStep {
 func vmTarget(in VInsn) (int, bool) {
 	switch in.Op {
 	case VGoto, VCmpJump, VFCmpJump, VCmpBr, VFCmpBr, VTextCmpJump, VNotBr, VNullJump, VIf,
-		VGosub, VRewind, VNext, VSeekRowid, VSeekIdx, VSortEmpty:
+		VGosub, VRewind, VNext, VSeekRowid, VSeekIdx, VSortEmpty, VSerRewind, VSerNext:
 		return in.T, true
 	}
 	return 0, false
@@ -624,7 +635,7 @@ func vmRowKey(c int) int { return ^(c + vmRowKeyBase) }
 // before it read.
 func vmMovesCursor(op VOp) bool {
 	return op == VNext || op == VRewind || op == VOpen || op == VClose || op == VSeekRowid || op == VSeekIdx || op == VSeekRewind ||
-		op == VNullRow || op == VSortSeek
+		op == VNullRow || op == VSortSeek || op == VSerOpen || op == VSerRewind || op == VSerNext || op == VSerClose
 }
 
 // vmRunPredicted is vmRunColumns for a segment column read with a predicted

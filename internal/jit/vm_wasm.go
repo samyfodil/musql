@@ -119,7 +119,8 @@ func emitVM(prog []VInsn, nReg int, lay ValueLayout, bound, entry []bool, cache 
 	}
 	for _, in := range prog {
 		switch in.Op {
-		case VColumn, VNext, VRewind, VRowid, VOpen, VClose, VSeekRowid, VSeekIdx, VSeekRewind, VNullRow, VSortSeek, VSortEmpty:
+		case VColumn, VNext, VRewind, VRowid, VOpen, VClose, VSeekRowid, VSeekIdx, VSeekRewind, VNullRow, VSortSeek, VSortEmpty,
+			VSerOpen, VSerRewind, VSerNext, VSerCol, VSerClose:
 			e.curs, e.rowp, e.valp = w.Local(wI32), w.Local(wI32), w.Local(wI32)
 			w.LoadPtr(POffCur)
 			w.Set(e.curs)
@@ -874,6 +875,20 @@ func (e *vmEmitWasm) insn(pc int, in VInsn) error {
 			w.I32(1)
 			w.op(opI32Add)
 		}, -1)
+	case VSerOpen:
+		e.serOpen(pc, in)
+	case VSerRewind:
+		e.serRewind(pc, in)
+	case VSerNext:
+		e.serNext(pc, in)
+	case VSerCol:
+		if in.Dead {
+			e.forgetReg(in.C)
+			break
+		}
+		e.serCol(pc, in)
+	case VSerClose:
+		e.serClose(pc, in)
 	case VColumn:
 		// See vm_amd64.go's VColumn: the same steps.
 		if in.Imm == 1 {

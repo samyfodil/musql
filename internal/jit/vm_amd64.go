@@ -1081,6 +1081,24 @@ func (e *vmEmit) insn(pc int, in VInsn) error {
 		e.column(pc, in)
 	case VSeekRowid:
 		e.seekRowid(pc, in)
+	case VSerOpen:
+		e.unmapCursor(in.A)
+		e.serOpen(pc, in)
+	case VSerRewind:
+		e.unmapCursor(in.A)
+		e.serRewind(pc, in)
+	case VSerNext:
+		e.unmapCursor(in.A)
+		e.serNext(pc, in)
+	case VSerCol:
+		if in.Dead {
+			e.clobber(in.C)
+			break
+		}
+		e.serCol(pc, in)
+	case VSerClose:
+		e.unmapCursor(in.A)
+		e.serClose(pc, in)
 	case VSeekIdx:
 		e.seekIdx(pc, in)
 	case VInText:

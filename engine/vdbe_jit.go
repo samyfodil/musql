@@ -95,6 +95,9 @@ type vmJIT struct {
 	// reopen is, per cursor number, the derived source whose opens native
 	// code may make (reopenSources); nil when there is none.
 	reopen []reopenSrc
+	// series is, per cursor number, the generate_series scan native code
+	// walks itself (seriesJITs); nil when there is none.
+	series []*seriesJIT
 
 	// segCap is, per cursor number, whether its VColumns read a segment in
 	// place (segCapableCursors), and segNeed the columns they read, whose
@@ -376,6 +379,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	realVP, realOK := vmRealLowering(prog, p.segStoresReal, p.segStoresText)
 	textVP, textOK, intTexts := vmTextLowering(prog, p.segStoresText)
 	reopen := reopenSources(prog)
+	series := seriesJITs(prog)
 	var inSlots []int
 	for pc := range prog.Insns {
 		vp[pc] = lowerVM(&prog.Insns[pc], prog.NReg)
@@ -400,6 +404,11 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 					vp[pc].Imm = 1
 				}
 				inSlots = append(inSlots, in.P3)
+			}
+		}
+		if in := &prog.Insns[pc]; series != nil && in.P1 >= 0 && in.P1 < len(series) && series[in.P1] != nil {
+			if v, ok := lowerSeries(in, series[in.P1], prog.NReg); ok {
+				vp[pc] = v
 			}
 		}
 		switch in := &prog.Insns[pc]; {
@@ -636,6 +645,9 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	if slices.ContainsFunc(vp, func(in jit.VInsn) bool { return in.Op == jit.VOpen || in.Op == jit.VClose }) {
 		jx.reopen = reopen
 	}
+	if slices.ContainsFunc(vp, func(in jit.VInsn) bool { return seriesOp(in.Op) }) {
+		jx.series = series
+	}
 	jx.like = slices.ContainsFunc(vp, func(in jit.VInsn) bool { return in.Op == jit.VLike })
 	jx.text = slices.ContainsFunc(vp, func(in jit.VInsn) bool {
 		return in.Op == jit.VTextCmpJump || in.Op == jit.VTextCmpSet || in.Op == jit.VSubstr || in.Op == jit.VInText
@@ -764,6 +776,16 @@ func vmCursorOp(op jit.VOp) bool {
 	switch op {
 	case jit.VColumn, jit.VRowid, jit.VNext, jit.VRewind, jit.VOpen, jit.VClose, jit.VSeekRowid, jit.VSeekIdx, jit.VSeekRewind, jit.VNullRow,
 		jit.VSortSeek, jit.VSortEmpty:
+		return true
+	}
+	return seriesOp(op)
+}
+
+// seriesOp reports whether op is one of a generate_series cursor's (jit.VSerOpen
+// and the rest).
+func seriesOp(op jit.VOp) bool {
+	switch op {
+	case jit.VSerOpen, jit.VSerRewind, jit.VSerNext, jit.VSerCol, jit.VSerClose:
 		return true
 	}
 	return false
@@ -1047,11 +1069,11 @@ func gatherSteps(prog *Program, vp []jit.VInsn, plan *aggPlan, ats []int, sort i
 	// sort ends a run (VExit), and the VDBE steps what was gathered before it
 	// runs anything, so a whole-table aggregate's plain jump across its
 	// AggResult -- the segment layout's to its rewind and back -- is no
-	// reason to refuse. A subroutine past it that the loop calls (a
-	// correlated subquery's) still is, as is any jump across a GROUP BY's
-	// sort.
+	// reason to refuse, nor is its loop's call of a subroutine past it (a
+	// correlated subquery's): the reach below follows the call and its
+	// return. Any jump across a GROUP BY's sort is.
 	for pc, in := range vp {
-		if in.Op == jit.VExit || in.T == 0 || key < 0 && in.Op == jit.VGoto {
+		if in.Op == jit.VExit || in.T == 0 || key < 0 && (in.Op == jit.VGoto || in.Op == jit.VGosub) {
 			continue
 		}
 		if pc < sort && in.T > sort || pc > sort && in.T < sort {
@@ -1506,7 +1528,8 @@ func firstCursor(vp []jit.VInsn, pc int) int {
 		case jit.VGoto:
 			pc = vp[pc].T
 			continue
-		case jit.VColumn, jit.VRowid, jit.VNext, jit.VRewind, jit.VOpen, jit.VClose:
+		case jit.VColumn, jit.VRowid, jit.VNext, jit.VRewind, jit.VOpen, jit.VClose,
+			jit.VSerOpen, jit.VSerRewind, jit.VSerNext, jit.VSerCol, jit.VSerClose:
 			return vp[pc].A
 		case jit.VResultRow:
 			return -1
@@ -1663,11 +1686,11 @@ func nativeRun(vp []jit.VInsn, pc, limit int, gathers []int) (w int, cursor bool
 			continue
 		case jit.VCopy, jit.VInt:
 			w++
-		case jit.VColumn, jit.VRowid:
+		case jit.VColumn, jit.VRowid, jit.VSerCol:
 			w += 2
 			reads += 2
 			cursor = true
-		case jit.VNext, jit.VRewind, jit.VOpen, jit.VClose:
+		case jit.VNext, jit.VRewind, jit.VOpen, jit.VClose, jit.VSerOpen, jit.VSerRewind, jit.VSerNext, jit.VSerClose:
 			w += 2
 			cursor = true
 		case jit.VResultRow:
@@ -1901,6 +1924,9 @@ var (
 	vmJITStreamWalks atomic.Int64
 	// vmJITCallsServiced counts the scalar calls an entry ran itself (serviceCall).
 	vmJITCallsServiced atomic.Int64
+	// vmJITSeriesSyncs counts the entries after which the engine took back a
+	// generate_series cursor native code had moved (syncSeries).
+	vmJITSeriesSyncs atomic.Int64
 	// vmJITIdxSeeks counts the index seeks native code made (VSeekIdx) and
 	// vmJITIdxSyncs the times the VDBE took such a cursor back (syncIdxSeek).
 	vmJITIdxSeeks, vmJITIdxSyncs atomic.Int64
@@ -3051,6 +3077,10 @@ func (jx *vmJIT) handCursor(m *vdbe, pc, c int) {
 	if c < len(m.cursors) {
 		cur = m.cursors[c]
 	}
+	if jx.series != nil && c < len(jx.series) && jx.series[c] != nil {
+		jx.handSeries(m, c, cur, jc)
+		return
+	}
 	if jx.idxSpecs != nil && jx.idxSpecs[c] != nil && jx.idxSpecs[c].open >= 0 && (cur == nil || cur.closed || cur.tbl == nil) {
 		// A seek cursor native code opens itself (VOpen), not open now: it
 		// seeks the table its open names, as last worked out for an open
@@ -3163,6 +3193,12 @@ func (jx *vmJIT) syncCursor(m *vdbe, c, exit int) {
 	jc := &m.jcur[c]
 	if jc.Steps != 0 {
 		jx.foldSteps(m, c, jc)
+	}
+	if jx.series != nil && c < len(jx.series) && jx.series[c] != nil {
+		if err := jx.syncSeries(m, c, jc); err != nil && m.jitErr == nil {
+			m.jitErr = err
+		}
+		return
 	}
 	if jc.Reopen >= jit.VReopenSeek {
 		if jx.syncSeekOpen(m, c, jc) {
@@ -3326,12 +3362,14 @@ func cursorFreeOp(in *Instruction) bool {
 		info, ok := in.P4.(*aggResultInfo)
 		return ok && info.plan.rowFree && info.plan.itemsReadNoFrame()
 	case OpFunction:
-		switch name, _ := in.P4.(string); name {
+		name, _ := in.P4.(string)
+		switch name {
 		case "date", "time", "datetime", "julianday", "unixepoch", "strftime", "printf", "format",
 			"upper", "lower", "length", "abs", "round", "substr", "substring", "replace", "trim", "ltrim", "rtrim",
 			"instr", "hex", "typeof", "coalesce", "ifnull", "nullif", "concat", "concat_ws":
 			return true
 		}
+		return isSeriesBoundFn(name)
 	}
 	return false
 }
