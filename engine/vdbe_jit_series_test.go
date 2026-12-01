@@ -122,6 +122,12 @@ func TestVMJITSeriesCursorsRunNatively(t *testing.T) {
 		`SELECT count(*) FROM generate_series(1,400) a WHERE EXISTS (SELECT 1 FROM generate_series(1, 900, 3) b WHERE b.value = CASE WHEN a.value % 5 = 0 THEN NULL ELSE a.value END)`,
 		`SELECT sum(i) FROM (SELECT value i FROM generate_series(1,3000) a WHERE value IN (SELECT value FROM generate_series(1,6000,2) b))`,
 		`SELECT sum((SELECT count(*) FROM generate_series(1, a.value) b WHERE b.value IN (2, 5, a.value))) FROM generate_series(1,60) a`,
+		`SELECT count(*) FROM generate_series(1,300) a WHERE EXISTS (SELECT 1 FROM generate_series(1,600,4) b WHERE b.value > a.value * 2)`,
+		`SELECT count(*) FROM generate_series(1,300) a WHERE EXISTS (SELECT 1 FROM generate_series(1,600,4) b WHERE b.value < a.value - 250)`,
+		`SELECT count(*) FROM generate_series(9223372036854775800, 9223372036854775807) a WHERE EXISTS (SELECT 1 FROM generate_series(9223372036854775790, 9223372036854775807) b WHERE b.value > a.value)`,
+		`SELECT count(*) FROM generate_series(-9223372036854775808, -9223372036854775800) a WHERE EXISTS (SELECT 1 FROM generate_series(-9223372036854775808, -9223372036854775790) b WHERE b.value < a.value)`,
+		`SELECT count(*) FROM generate_series(1,300) a WHERE EXISTS (SELECT 1 FROM generate_series(1,600) b WHERE b.value = a.value * 0.5)`,
+		`SELECT count(*) FROM generate_series(1,300) a WHERE EXISTS (SELECT 1 FROM generate_series(1,600) b WHERE b.value >= a.value * 1.5 AND b.value <= a.value * 1.5 + 1)`,
 	}
 	run := func(on bool) (out []string) {
 		old := vmJITEnabled

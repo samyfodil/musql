@@ -170,3 +170,49 @@ func TestVMSeriesCursorExits(t *testing.T) {
 		t.Fatalf("2^63 values: pc %d pos %d", pc, cur.Pos)
 	}
 }
+
+// TestVMSeriesBound: VSerBound is seriesValueBound of an INTEGER under each
+// operator, and exits for any other value or operator and where the bound
+// would be past either end.
+func TestVMSeriesBound(t *testing.T) {
+	if !Available {
+		t.Skip("no JIT on this platform")
+	}
+	noGC(t)
+	prog := []VInsn{{Op: VSerBound, A: 0, B: 1, C: 2}, {Op: VExit}}
+	vals := []int64{0, 1, -1, 7, math.MaxInt64, math.MinInt64, math.MaxInt64 - 1, math.MinInt64 + 1}
+	for _, v := range vals {
+		for op := int64(-1); op <= 5; op++ {
+			regs := []tvalue{{Typ: tvInt, I: v}, {Typ: tvInt, I: op}, {Typ: tvInt, I: 42}}
+			pc := runVMCursor(t, prog, regs, nil, &VCursor{}, 0)
+			want, exit := v, false
+			switch op {
+			case 1:
+				want, exit = v+1, v == math.MaxInt64
+			case 3:
+				want, exit = v-1, v == math.MinInt64
+			case 0, 2, 4:
+			default:
+				exit = true
+			}
+			if exit {
+				if pc != 0 || regs[2].I != 42 {
+					t.Fatalf("%d op %d: pc %d r2 %+v, want an exit with r2 kept", v, op, pc, regs[2])
+				}
+				continue
+			}
+			if pc != 1 || regs[2].Typ != tvInt || regs[2].I != want {
+				t.Fatalf("%d op %d: pc %d r2 %+v, want %d", v, op, pc, regs[2], want)
+			}
+		}
+	}
+	for _, regs := range [][]tvalue{
+		{{Typ: tvReal, F: 1}, {Typ: tvInt}, {Typ: tvInt, I: 42}},
+		{{Typ: tvNull}, {Typ: tvInt}, {Typ: tvInt, I: 42}},
+		{{Typ: tvInt, I: 3}, {Typ: tvNull}, {Typ: tvInt, I: 42}},
+	} {
+		if pc := runVMCursor(t, prog, regs, nil, &VCursor{}, 0); pc != 0 || regs[2].I != 42 {
+			t.Fatalf("%+v: pc %d r2 %+v, want an exit", regs[:2], pc, regs[2])
+		}
+	}
+}
