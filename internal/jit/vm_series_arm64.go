@@ -2,6 +2,8 @@
 
 package jit
 
+import "math"
+
 // The generate_series cursor ops on arm64: vm_series_amd64.go's. X9 holds
 // the cursor array; cb is the cursor's offset in it.
 
@@ -182,4 +184,35 @@ func (e *vmEmitArm) serClose(pc int, in VInsn) {
 	e.strAt(X10, X9, cb+VCursorOffDirty)
 	a.MovImm16(X10, 2)
 	e.strAt(X10, X9, cb+VCursorOffState)
+}
+
+func (e *vmEmitArm) serBound(pc int, in VInsn) {
+	a, L := e.a, e.lay
+	e.destNoS(pc, in.C)
+	e.ldrb(X10, in.A, L.OffTyp)
+	a.CmpImm(X10, uint32(L.TypInt))
+	a.Bcond(CondNE, e.stub(pc))
+	e.ldrb(X10, in.B, L.OffTyp)
+	a.CmpImm(X10, uint32(L.TypInt))
+	a.Bcond(CondNE, e.stub(pc))
+	e.ldr(X6, in.B, L.OffI)
+	a.CmpImm(X6, 4)
+	a.BcondRaw(armHI, e.stub(pc)) // unsigned: no operator past GE
+	m := e.dest(pc, in.C, X5)
+	e.ldr(m, in.A, L.OffI)
+	lt, done := e.vmLabel("bl"), e.vmLabel("bd")
+	a.CmpImm(X6, 3)
+	a.Bcond(CondE, lt)
+	a.CmpImm(X6, 1)
+	a.Bcond(CondNE, done)
+	a.MovImm64(X10, math.MaxInt64)
+	a.Cmp(m, X10)
+	a.Bcond(CondE, e.stub(pc))
+	a.AddImm(m, m, 1)
+	a.B(done)
+	a.Label(lt)
+	a.SubsImm(m, m, 1)
+	a.BcondRaw(armVS, e.stub(pc))
+	a.Label(done)
+	e.storeInt(in, in.C, m)
 }

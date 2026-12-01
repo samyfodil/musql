@@ -135,6 +135,8 @@ func vmStepInto(buf []int, in VInsn, pc int) (progStep, []int) {
 		s.uses = buf[i:len(buf):len(buf)]
 	case VSerCol:
 		s.defs = put(in.C)
+	case VSerBound:
+		s.uses, s.defs = put(in.A, in.B), put(in.C)
 	case VSerClose:
 	case VSeekRowid, VSeekIdx:
 		i := len(buf)

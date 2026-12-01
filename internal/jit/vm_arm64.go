@@ -1022,6 +1022,12 @@ func (e *vmEmitArm) insn(pc int, in VInsn) error {
 	case VSerNext:
 		e.unmap(^in.A)
 		e.serNext(pc, in)
+	case VSerBound:
+		if in.Dead {
+			e.clobber(in.C)
+			break
+		}
+		e.serBound(pc, in)
 	case VSerCol:
 		if in.Dead {
 			e.clobber(in.C)

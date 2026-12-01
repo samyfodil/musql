@@ -881,6 +881,12 @@ func (e *vmEmitWasm) insn(pc int, in VInsn) error {
 		e.serRewind(pc, in)
 	case VSerNext:
 		e.serNext(pc, in)
+	case VSerBound:
+		if in.Dead {
+			e.forgetReg(in.C)
+			break
+		}
+		e.serBound(pc, in)
 	case VSerCol:
 		if in.Dead {
 			e.forgetReg(in.C)

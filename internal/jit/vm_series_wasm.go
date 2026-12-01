@@ -2,6 +2,8 @@
 
 package jit
 
+import "math"
+
 const (
 	opI64DivU byte = 0x80
 	opI64RemU byte = 0x82
@@ -202,4 +204,35 @@ func (e *vmEmitWasm) serClose(pc int, in VInsn) {
 	e.setCursorImm(in.A, VCursorOffOk, 0)
 	e.setCursorImm(in.A, VCursorOffDirty, 1)
 	e.setCursorImm(in.A, VCursorOffState, 2)
+}
+
+func (e *vmEmitWasm) serBound(pc int, in VInsn) {
+	w, L := e.w, e.lay
+	is := func(r int, v int64) {
+		e.loadI64(r, L.OffI)
+		w.I64(v)
+		w.op(opI64Eq)
+	}
+	e.guards(pc, e.dstNoS(in, in.C), notInt(in.A), notInt(in.B), func(e *vmEmitWasm) {
+		e.loadI64(in.B, L.OffI)
+		w.I64(4)
+		w.op(opI64GtU) // unsigned: no operator past GE
+	}, func(e *vmEmitWasm) {
+		is(in.B, 1)
+		is(in.A, math.MaxInt64)
+		w.op(opI32And)
+		is(in.B, 3)
+		is(in.A, math.MinInt64)
+		w.op(opI32And)
+		w.op(opI32Or)
+	})
+	e.loadI64(in.A, L.OffI)
+	is(in.B, 1)
+	w.op(opI64ExtendI32U)
+	w.op(opI64Add)
+	is(in.B, 3)
+	w.op(opI64ExtendI32U)
+	w.op(opI64Sub)
+	w.Set(e.t1)
+	e.storeInt(in, in.C, e.t1)
 }

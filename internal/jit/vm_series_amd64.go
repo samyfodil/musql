@@ -168,3 +168,30 @@ func (e *vmEmit) serClose(pc int, in VInsn) {
 	a.MovMemDImm(R10, cb+VCursorOffDirty, 1)
 	a.MovMemDImm(R10, cb+VCursorOffState, 2)
 }
+
+func (e *vmEmit) serBound(pc int, in VInsn) {
+	a, L := e.a, e.lay
+	e.destNoS(pc, in.C)
+	a.CmpMemDByte(RSI, e.d(in.A, L.OffTyp), L.TypInt)
+	e.jccStub(CondNE, pc)
+	a.CmpMemDByte(RSI, e.d(in.B, L.OffTyp), L.TypInt)
+	e.jccStub(CondNE, pc)
+	a.MovRegMemD(RDX, RSI, e.d(in.B, L.OffI))
+	a.CmpRegImm32(RDX, 4)
+	e.jccStub(condAbove, pc) // unsigned: no operator past GE
+	m := e.dest(pc, in.C, RAX)
+	a.MovRegMemD(m, RSI, e.d(in.A, L.OffI))
+	lt, done := e.vmLabel(), e.vmLabel()
+	a.CmpRegImm32(RDX, 3)
+	a.JccL(CondE, lt)
+	a.CmpRegImm32(RDX, 1)
+	a.JccL(CondNE, done)
+	a.AddRegImm8(m, 1)
+	e.jccStub(condOverflow, pc)
+	a.JmpL(done)
+	a.Bind(lt)
+	a.AddRegImm8(m, -1)
+	e.jccStub(condOverflow, pc)
+	a.Bind(done)
+	e.storeInt(pc, in, in.C, m)
+}

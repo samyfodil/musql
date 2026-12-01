@@ -286,6 +286,11 @@ const (
 	VSerCol
 	// VSerClose: close cursor A (Ok 0, State 2).
 	VSerClose
+	// VSerBound: r[C] = the bound a generate_series filter reads from
+	// "value op r[A]", r[B] the operator (EQ 0, GT 1, LE 2, LT 3, GE 4): r[A]
+	// itself, plus one for GT, minus one for LT. Both are INTEGERs; any other
+	// value, operator, or a GT of the largest or LT of the smallest exits.
+	VSerBound
 )
 
 // VFText, on a VFAdd, VFSub, VFMul or VFDiv, reads a TEXT operand spelled

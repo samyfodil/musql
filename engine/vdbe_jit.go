@@ -1818,6 +1818,11 @@ func lowerVM(in *Instruction, nReg int) jit.VInsn {
 		if name, _ := in.P4.(string); (name == "substr" || name == "substring") && in.P2 == 3 && ok(in.P1, in.P1+2, in.P3) {
 			return jit.VInsn{Op: jit.VSubstr, A: in.P1, C: in.P3}
 		}
+		// The value bound a generate_series filter reads, of an INTEGER
+		// (seriesValueBound).
+		if name, _ := in.P4.(string); name == seriesValueBoundFn && in.P2 == 2 && ok(in.P1, in.P1+1, in.P3) {
+			return jit.VInsn{Op: jit.VSerBound, A: in.P1, B: in.P1 + 1, C: in.P3}
+		}
 	case OpIf, OpIfNot:
 		if ok(in.P1) {
 			want := int64(0)
