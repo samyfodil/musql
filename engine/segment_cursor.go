@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"slices"
 	"sync/atomic"
@@ -700,6 +701,46 @@ func (src *segRowSource) lookahead(k int) []segAheadRow {
 		src.ahead = append(src.ahead, segAheadRow{s, row, rowid})
 	}
 	return src.ahead
+}
+
+// skip passes over the next n rows as n calls of next would, without
+// reading them (OpSegSkip), and reports how many there were: fewer only at
+// the end. A source it cannot step without reading -- a filter, a point
+// lookup, rows pulled ahead -- passes over none.
+func (src *segRowSource) skip(n int64) int64 {
+	if n <= 0 || src.filter != nil || src.point || src.aheadPos < len(src.ahead) {
+		return 0
+	}
+	var done int64
+	if src.list {
+		done = min(n, int64(len(src.listRows)-src.listPos))
+		src.listPos += int(done)
+		if done < n && src.listMore != nil {
+			done += int64(src.listMore.skip(int(min(n-done, math.MaxInt32))))
+			if src.listMore.left == 0 {
+				src.listMore = nil
+			}
+		}
+		return done
+	}
+	for done < n && src.si < len(src.segs) {
+		s := src.segs[src.si]
+		if !src.segOn {
+			src.segOn = true
+			src.ri, src.end = 0, s.nRows
+			if src.ranged {
+				src.ri, src.end = s.rowidSpan(src.rowidLo, src.rowidHi)
+			}
+		}
+		t := min(n-done, int64(src.end-src.ri))
+		src.ri += int(t)
+		done += t
+		if src.ri >= src.end {
+			src.si++
+			src.segOn = false
+		}
+	}
+	return done
 }
 
 // pull is next past the rows pulled ahead.

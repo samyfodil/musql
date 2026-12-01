@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"sort"
 	"strconv"
 	"sync/atomic"
 )
@@ -386,6 +387,12 @@ type segKeyMerge struct {
 	chunk int
 	// left is the rows not yet listed.
 	left int
+	// tree is a loser tree over the runs of a one-column key, which fill
+	// walks in place of heap: tree[0] the run whose row comes next, each
+	// other node the run that lost there. Built on first use, and again after
+	// a cut; dead marks the runs with no rows left.
+	tree []int
+	dead []bool
 }
 
 // A chunk grows to segKeyMergeMax rows and no further: the walk reads each
@@ -469,6 +476,168 @@ func (m *segKeyMerge) down(i int) {
 	}
 }
 
+// skip passes over the list's next k rows without listing them, as k pulls
+// would, and reports how many there were. Runs whose keys interleave are
+// cut where the merge would be after k rows: every row before the k-th
+// row's key, then that key's rows in the merge's order of runs. A key of
+// more than one column is stepped through instead.
+func (m *segKeyMerge) skip(k int) int {
+	k = min(k, m.left)
+	if k <= 0 {
+		return 0
+	}
+	switch {
+	case !m.merge:
+		for left := k; left > 0; {
+			i := m.heap[0]
+			n := len(m.runs[i].perm) - m.pos[i]
+			if m.desc {
+				n = m.pos[i] + 1
+			}
+			if n > left {
+				if m.desc {
+					m.pos[i] -= left
+				} else {
+					m.pos[i] += left
+				}
+				break
+			}
+			left -= n
+			m.heap = m.heap[1:]
+		}
+	case len(m.runs[0].blocks) > 1:
+		for range k {
+			i := m.heap[0]
+			r := &m.runs[i]
+			done := false
+			if m.desc {
+				m.pos[i]--
+				done = m.pos[i] < 0
+			} else {
+				m.pos[i]++
+				done = m.pos[i] == len(r.perm)
+			}
+			if done {
+				m.heap[0] = m.heap[len(m.heap)-1]
+				m.heap = m.heap[:len(m.heap)-1]
+			} else {
+				m.head[i] = r.key0(m.pos[i])
+			}
+			m.down(0)
+		}
+	default:
+		m.cut(k)
+	}
+	m.left -= k
+	return k
+}
+
+// cut is skip over runs of a one-column key, k short of every row left. It
+// finds the k-th row's key v by bisection on the rows each run holds before
+// it, moves every run past those, then takes the rest of the k from v's rows
+// in the order the merge breaks ties: the lower run first ascending, the
+// higher descending.
+func (m *segKeyMerge) cut(k int) {
+	// in is the first row of run i in [lo, hi) whose key is at least v
+	// (past false) or past v (past true).
+	in := func(i, lo, hi int, v int64, past bool) int {
+		r := &m.runs[i]
+		return lo + sort.Search(hi-lo, func(j int) bool {
+			if x := r.key0(lo + j); past {
+				return x > v
+			} else {
+				return x >= v
+			}
+		})
+	}
+	// ahead is how many rows left of run i come before key v in the walk.
+	ahead := func(i int, v int64) int {
+		if m.desc {
+			return m.pos[i] + 1 - in(i, 0, m.pos[i]+1, v, true)
+		}
+		return in(i, m.pos[i], len(m.runs[i].perm), v, false) - m.pos[i]
+	}
+	var order []int
+	for i := range m.runs {
+		if m.live(i) {
+			order = append(order, i)
+		}
+	}
+	if m.desc {
+		slices.Reverse(order)
+	}
+	before := func(v int64) int {
+		n := 0
+		for _, i := range order {
+			n += ahead(i, v)
+		}
+		return n
+	}
+	// lo and hi bound the keys left: the first and last a walk reaches.
+	var lo, hi int64
+	for n, i := range order {
+		r := &m.runs[i]
+		first, last := r.key0(m.pos[i]), r.key0(len(r.perm)-1)
+		if m.desc {
+			first, last = r.key0(m.pos[i]), r.key0(0)
+		}
+		if n == 0 || !m.desc && first < lo || m.desc && first > lo {
+			lo = first
+		}
+		if n == 0 || !m.desc && last > hi || m.desc && last < hi {
+			hi = last
+		}
+	}
+	// v is the walk's last key with at most k rows before it.
+	v := hi
+	if before(hi) > k {
+		for {
+			d := uint64(hi) - uint64(lo)
+			if m.desc {
+				d = uint64(lo) - uint64(hi)
+			}
+			if d <= 1 {
+				break
+			}
+			mid := int64(uint64(lo) + d/2)
+			if m.desc {
+				mid = int64(uint64(lo) - d/2)
+			}
+			if before(mid) <= k {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		v = lo
+	}
+	rest := k - before(v)
+	for _, i := range order {
+		past := ahead(i, v)
+		if m.desc {
+			eq := m.pos[i] + 1 - past - in(i, 0, m.pos[i]+1-past, v, false)
+			m.pos[i] -= past + min(rest, eq)
+			rest -= min(rest, eq)
+		} else {
+			eq := in(i, m.pos[i]+past, len(m.runs[i].perm), v, true) - m.pos[i] - past
+			m.pos[i] += past + min(rest, eq)
+			rest -= min(rest, eq)
+		}
+	}
+	h := m.heap[:0]
+	for _, i := range order {
+		if m.pos[i] >= 0 && m.pos[i] < len(m.runs[i].perm) {
+			m.head[i] = m.runs[i].key0(m.pos[i])
+			h = append(h, i)
+		}
+	}
+	m.heap = h
+	for i := len(m.heap)/2 - 1; i >= 0; i-- {
+		m.down(i)
+	}
+	m.tree = nil
+}
+
 // fill appends the list's next rows to src's, more each time, and lets go of
 // m once none are left.
 func (m *segKeyMerge) fill(src *segRowSource) {
@@ -480,7 +649,10 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 		// row left, rather than doubling the list's copy a few times more.
 		rows, segs = slices.Grow(rows, m.left), slices.Grow(segs, m.left)
 	}
-	for len(rows) < want && len(m.heap) > 0 {
+	if m.oneKey() {
+		segs, rows = m.fillTree(segs, rows, want)
+	}
+	for len(rows) < want && len(m.heap) > 0 && !m.oneKey() {
 		k := m.heap[0]
 		r := &m.runs[k]
 		segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
@@ -511,7 +683,90 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 	}
 	segKeyRowsListed.Add(int64(len(rows) - len(src.listRows)))
 	src.listSegs, src.listRows = segs, rows
-	if len(m.heap) == 0 {
+	if m.left == 0 {
 		src.listMore = nil
 	}
+}
+
+// oneKey reports a merge on a key of one column, which tree walks.
+func (m *segKeyMerge) oneKey() bool {
+	return m.merge && len(m.runs) > 1 && len(m.runs[0].blocks) <= 1
+}
+
+// live reports whether run i has rows left.
+func (m *segKeyMerge) live(i int) bool {
+	return m.pos[i] >= 0 && m.pos[i] < len(m.runs[i].perm)
+}
+
+// beats reports whether run a's next row comes before run b's: the lower
+// key ascending, the higher descending, ties to the lower run ascending and
+// the higher descending, as less orders them; a run with none left never
+// does.
+func (m *segKeyMerge) beats(a, b int) bool {
+	if m.dead[a] || m.dead[b] {
+		return !m.dead[a]
+	}
+	x, y := m.head[a], m.head[b]
+	if m.desc {
+		return x > y || x == y && a > b
+	}
+	return x < y || x == y && a < b
+}
+
+// build makes tree over the runs as they stand.
+func (m *segKeyMerge) build() {
+	n := len(m.runs)
+	m.tree, m.dead = slices.Grow(m.tree[:0], n)[:n], slices.Grow(m.dead[:0], n)[:n]
+	for i := range n {
+		m.tree[i], m.dead[i] = -1, !m.live(i)
+		if !m.dead[i] {
+			m.head[i] = m.runs[i].key0(m.pos[i])
+		}
+	}
+	for i := range n {
+		w := i
+		for node := (i + n) / 2; node > 0; node /= 2 {
+			if m.tree[node] < 0 {
+				m.tree[node], w = w, -1
+				break
+			}
+			if m.beats(m.tree[node], w) {
+				m.tree[node], w = w, m.tree[node]
+			}
+		}
+		if w >= 0 {
+			m.tree[0] = w
+		}
+	}
+}
+
+// fillTree is fill's loop for a one-column key: rows appended up to want.
+func (m *segKeyMerge) fillTree(segs []*segment, rows []int, want int) ([]*segment, []int) {
+	if m.tree == nil {
+		m.build()
+	}
+	n := len(m.runs)
+	for len(rows) < want && m.left > 0 {
+		k := m.tree[0]
+		r := &m.runs[k]
+		segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
+		m.left--
+		if m.desc {
+			m.pos[k]--
+		} else {
+			m.pos[k]++
+		}
+		if m.live(k) {
+			m.head[k] = r.key0(m.pos[k])
+		} else {
+			m.dead[k] = true
+		}
+		for node := (k + n) / 2; node > 0; node /= 2 {
+			if m.beats(m.tree[node], k) {
+				m.tree[node], k = k, m.tree[node]
+			}
+		}
+		m.tree[0] = k
+	}
+	return segs, rows
 }

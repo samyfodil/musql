@@ -17,6 +17,7 @@ var opNames = [numOpCodes]string{
 	OpReturn:               "Return",
 	OpIfEmpty:              "IfEmpty",
 	OpVtabOmitOffset:       "VtabOmitOffset",
+	OpSegSkip:              "SegSkip",
 	OpJIT:                  "JIT",
 	OpInit:                 "Init",
 	OpSegOrderLimit:        "SegOrderLimit",
