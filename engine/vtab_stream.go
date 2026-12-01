@@ -44,7 +44,7 @@ type vtabScan struct {
 // openVtabStreamCursor opens a cursor that streams s, or materializes through
 // s.fallback when its module turns out not to stream.
 func openVtabStreamCursor(tbl *resolvedTable, s *vtabStream) *vdbeCursor {
-	cur := openFillCursor(tbl, s.fallback, false, nil)
+	cur := openFillCursor(tbl, s.fallback, false, nil, derivedRaw)
 	cur.vt = s
 	return cur
 }

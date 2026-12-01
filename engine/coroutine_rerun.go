@@ -1644,3 +1644,54 @@ func autoIndexKeysEqual(a, b *autoIndexKey) bool {
 	return slices.Equal(a.cols, b.cols) && slices.Equal(a.colls, b.colls) && slices.Equal(a.desc, b.desc) &&
 		a.multiOr == nil && b.multiOr == nil
 }
+
+// markRecordRows sets each subquery, view or CTE source's record: from a
+// record where C fills a table of its own with the body's rows, neither
+// flattening it (cPostFlatten) nor running it as a co-routine
+// (cCoroutineVerdict); unknown where either is not followed.
+func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
+	sub := func(s joinSource) bool {
+		return s.derived != nil || s.cteItem != nil && s.cteItem.queue == nil && s.cteItem.recSelf == nil
+	}
+	for i := range srcs {
+		if sub(srcs[i]) {
+			srcs[i].record = derivedRecordUnknown
+		}
+	}
+	if len(stmt.From) != len(srcs) {
+		return
+	}
+	entries, ok := p.cEntries(stmt.From)
+	if !ok || len(entries) != len(srcs) {
+		return
+	}
+	post, ok := p.cPostFlatten(stmt, entries)
+	if !ok {
+		// A lone item that would be a co-routine reaches the query as the
+		// body made it whether it is flattened or not.
+		if len(entries) == 1 && entries[0].sub != nil && sub(srcs[0]) {
+			if co, certain := p.cCoroutineVerdict(stmt, stmt.From, 0, nil); co && certain {
+				srcs[0].record = derivedRaw
+			}
+		}
+		return
+	}
+	for i := range srcs {
+		if srcs[i].record == derivedRecordUnknown {
+			srcs[i].record = derivedRaw
+		}
+	}
+	parent := *stmt
+	parent.From = cEntryItems(post)
+	for k, e := range post {
+		if e.orig < 0 || e.sub == nil || !sub(srcs[e.orig]) {
+			continue
+		}
+		switch co, certain := p.cCoroutineVerdict(&parent, parent.From, k, nil); {
+		case !certain:
+			srcs[e.orig].record = derivedRecordUnknown
+		case !co:
+			srcs[e.orig].record = derivedFromRecord
+		}
+	}
+}

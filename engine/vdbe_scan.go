@@ -296,6 +296,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	if err := markCoroutineReruns(p, c, srcs, stmt); err != nil {
 		return nil, err
 	}
+	markRecordRows(p, srcs, stmt)
 	if len(stmt.GroupBy) == 0 && !stmt.Distinct && len(stmt.OrderBy) == 0 && stmt.Having == nil &&
 		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && wherePlanIndexOrderDecided(p, c, srcs, stmt) {
 		defer func() {

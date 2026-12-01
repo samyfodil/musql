@@ -56,7 +56,8 @@ type subStream struct {
 	fresh   bool
 	done    bool
 	started bool
-	keep    []bool // derivedSource.keepSubtype
+	keep    []bool        // derivedSource.keepSubtype
+	record  derivedRecord // derivedSource.record
 
 	// A UNION ALL chain streams as one co-routine per arm, run back to back:
 	// rest holds the arms not yet started, and parent/pager what newMachine
@@ -140,7 +141,7 @@ func (m *vdbe) newSubStream(ds *derivedSource, pager *ReadOnlyPager, insns []Ins
 			child.sink.bounded = true
 		}
 	}
-	return &subStream{m: child, prog: prog, keep: ds.keepSubtype, rest: rest, parent: m, pager: pager}
+	return &subStream{m: child, prog: prog, keep: ds.keepSubtype, record: ds.record, rest: rest, parent: m, pager: pager}
 }
 
 // streamHolder is the machine whose result rows keep what a co-routine opened
@@ -265,7 +266,10 @@ func (cur *vdbeCursor) advanceStream() bool {
 		s.width = len(row)
 		for _, r := range s.batch {
 			clearDerivedSubtypes(r, s.keep)
-			derivedRealAffinity(r, cur.tbl)
+			if err := derivedRealAffinity(r, cur.tbl, s.record); err != nil {
+				cur.streamErrPending = err
+				return false
+			}
 			s.width = min(s.width, len(r))
 		}
 	}
