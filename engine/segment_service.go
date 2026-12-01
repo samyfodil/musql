@@ -42,6 +42,96 @@ type segSvcBlock struct {
 	// math marks the block of a POpMath: the call its kernel leaves an input
 	// to.
 	math bool
+	// call, when set, is the block's one scalar call over columns and
+	// constants (segFuseCall), which run makes without stepping the
+	// instructions that gather its arguments.
+	call *segSvcCall
+}
+
+// segSvcCall is a block that opens by gathering a scalar call's arguments
+// from columns and constants, through any SCopys, and making the call: each
+// source's value goes to the registers and argument slots the block puts it
+// in, so the window is as stepping those instructions would leave it, and
+// the instructions after the call (rest on) are stepped as usual.
+type segSvcCall struct {
+	fn   *Instruction
+	srcs []segSvcSrc
+	rest int
+}
+
+// segSvcSrc is a column (col >= 0) or a constant v, with the registers and
+// argument slots that receive it.
+type segSvcSrc struct {
+	col  int
+	v    Value
+	regs []int
+	args []int
+}
+
+// segFuseCall sets the call of each block that opens with a scalar call
+// whose every argument comes from a column or a constant the block reads
+// first, no register written twice on the way.
+func segFuseCall(blocks []segSvcBlock) {
+	for bi := range blocks {
+		blocks[bi].call = segCallOf(&blocks[bi])
+	}
+}
+
+func segCallOf(b *segSvcBlock) *segSvcCall {
+	if b.math {
+		return nil
+	}
+	fi := slices.IndexFunc(b.insns, func(in Instruction) bool { return in.Op == OpFunction })
+	if fi < 1 {
+		return nil
+	}
+	fn := &b.insns[fi]
+	if name, ok := fn.P4.(string); !ok || name == "rtreecheck" || name == "vec1_config" || fn.P2 < 1 {
+		return nil
+	}
+	c := &segSvcCall{fn: fn, rest: fi}
+	of := map[int]int{} // register -> its source
+	for _, in := range b.insns[:fi] {
+		var dst int
+		src := segSvcSrc{col: -1}
+		switch in.Op {
+		case OpColumn:
+			dst, src.col = in.P3, in.P2
+		case OpInteger:
+			dst, src.v = in.P2, Value{Typ: Int, I: int64(in.P1)}
+		case OpString8:
+			dst, src.v = in.P2, string8Value(in.P4.(string))
+		case OpNull:
+			dst, src.v = in.P2, Value{Typ: Null}
+		case OpSCopy:
+			dst = in.P2
+		default:
+			return nil
+		}
+		if _, twice := of[dst]; twice {
+			return nil
+		}
+		if in.Op == OpSCopy {
+			k, ok := of[in.P1]
+			if !ok {
+				return nil
+			}
+			of[dst] = k
+			c.srcs[k].regs = append(c.srcs[k].regs, dst)
+			continue
+		}
+		of[dst] = len(c.srcs)
+		src.regs = []int{dst}
+		c.srcs = append(c.srcs, src)
+	}
+	for i := range fn.P2 {
+		k, ok := of[fn.P1+i]
+		if !ok {
+			return nil
+		}
+		c.srcs[k].args = append(c.srcs[k].args, i)
+	}
+	return c
 }
 
 // segInsnRegs is the registers in reads and writes, and whether it may end in
@@ -373,6 +463,31 @@ func (r *segSvcRunner) run(b *segSvcBlock, s *segment, row int, regs []int64) bo
 		w[x] = Value{Typ: Int, I: regs[x]}
 	}
 	m := &r.vm
+	if c := b.call; c != nil {
+		args := growValues(&m.fnArgBuf, c.fn.P2)
+		for i := range c.srcs {
+			src := &c.srcs[i]
+			v := src.v
+			if src.col >= 0 {
+				if r.column != nil {
+					v = r.column(row, src.col)
+				} else {
+					v = segColumnValue(r.plans, s, row, min(s.Width(row), len(r.plans)), s.Rowid(row), src.col)
+				}
+			}
+			for _, x := range src.regs {
+				w[x] = v
+			}
+			for _, a := range src.args {
+				args[a] = v
+			}
+		}
+		v, err := callScalarFuncIn(c.fn.family, c.fn.P4.(string), args, m.likeCaseSensitive(), m.encoding(), c.fn.P5)
+		if err != nil {
+			return false
+		}
+		w[c.fn.P3] = v
+	}
 	column := func(op *Instruction) Value {
 		if r.column != nil {
 			return r.column(row, op.P2)
@@ -380,7 +495,11 @@ func (r *segSvcRunner) run(b *segSvcBlock, s *segment, row int, regs []int64) bo
 		width := min(s.Width(row), len(r.plans))
 		return segColumnValue(r.plans, s, row, width, s.Rowid(row), op.P2)
 	}
-	for k := range b.insns {
+	from := 0
+	if b.call != nil {
+		from = b.call.rest + 1
+	}
+	for k := from; k < len(b.insns); k++ {
 		taken, ok := m.segEvalInsn(&b.insns[k], column)
 		if !ok {
 			return false
@@ -392,6 +511,12 @@ func (r *segSvcRunner) run(b *segSvcBlock, s *segment, row int, regs []int64) bo
 			}
 		}
 	}
+	return r.writeBack(b, regs)
+}
+
+// writeBack copies b's written registers from the window to the kernel's.
+func (r *segSvcRunner) writeBack(b *segSvcBlock, regs []int64) bool {
+	w := r.vm.regs
 	for _, x := range b.writeBack {
 		v := w[x]
 		if b.real[x] {

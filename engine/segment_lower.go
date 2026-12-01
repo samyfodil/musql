@@ -356,6 +356,7 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 	}
 	blocks, blockAt := segBuildBlocks(body, svc, base, scratchReg+1)
 	segBlockHomes(body, svc, blocks, live)
+	segFuseCall(blocks)
 	for _, b := range blocks {
 		for _, x := range append(append([]int(nil), b.load...), b.writeBack...) {
 			note(x)
