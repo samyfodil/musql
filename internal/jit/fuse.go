@@ -263,7 +263,7 @@ func stepOf(in ProgInsn) progStep {
 	case POpMath:
 		// It can stop for its service, which reads any register.
 		s.useAll = true
-	case POpFAccSum, POpFAccMin, POpFAccMax:
+	case POpFAccSum, POpFAccSumInt, POpFAccMin, POpFAccMax:
 		s.uses, s.defs = []int{in.A, in.B}, []int{in.B}
 	case POpFAccCount:
 		s.uses = []int{in.A}
@@ -310,7 +310,7 @@ func SkipsRows(insns []ProgInsn) bool {
 func usesAcc(in ProgInsn) bool {
 	switch in.Op {
 	case POpAccCount, POpAccSum, POpAccMin, POpAccMax, POpEmitRow, POpEmitVal,
-		POpFAccSum, POpFAccMin, POpFAccMax, POpFAccCount, POpTextAccMin, POpTextAccMax:
+		POpFAccSum, POpFAccSumInt, POpFAccMin, POpFAccMax, POpFAccCount, POpTextAccMin, POpTextAccMax:
 		return true
 	}
 	return false

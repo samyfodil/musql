@@ -176,7 +176,13 @@ func (m *vdbe) segRunSeries(plan *segProgPlan) ([]Value, bool, error) {
 	}
 	out := make([]Value, len(plan.lows))
 	if plan.one != nil {
-		if ok, err := m.segRunSeriesOne(tbl, rows, plan.one, out); ok && err == nil {
+		// As segRunProgramAll's one pass, its overflow is the statement's.
+		ok, err := m.segRunSeriesOne(tbl, rows, plan.one, out)
+		if err != nil {
+			segOnePassLatched.Add(1)
+			return nil, false, err
+		}
+		if ok {
 			segOnePassRuns.Add(1)
 			return out, true, nil
 		}
@@ -337,6 +343,9 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 		results = append(results, segRunResult{})
 	}
 	var restKern *jit.Code // while a latch waits on the rows after it (sumLatched)
+	// approx is set once an avg()'s or total()'s sum has gone on in floating
+	// point (sumApprox): facc holds it, arows the rows it counted.
+	approx, arows := false, int64(0)
 	for r0 = 0; r0 < rows.n; {
 		if m.interrupted() {
 			return false, nil
@@ -354,12 +363,21 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			r0 += n
 			continue
 		}
+		if approx {
+			k, okA := low.approxRun(regs, blocks, nil, 0, int(n), &facc)
+			if !okA {
+				return false, nil
+			}
+			arows += k
+			r0 += n
+			continue
+		}
 		local := slices.Clone(regs)
 		var acc, ovf int64
 		if seeded {
 			acc = low.seedRun(&results[0], local)
 		}
-		seed := acc
+		seed := low.runSeed(acc, local)
 		args := &jit.ProgArgs{N: int64(n), Regs: &local[0], Out: &acc, Overflow: &ovf, FAcc: facc}
 		for i, b := range blocks {
 			args.Col[i] = &b[0]
@@ -371,6 +389,27 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			return false, nil
 		}
 		facc = args.FAcc
+		if seeded && ovf != 0 && low.approxes() {
+			fa, k, okA := low.sumApprox(kern, args, regs, seed)
+			if !okA {
+				return false, nil
+			}
+			approx, facc, arows = true, fa, results[0].rows+k
+			r0 += n
+			continue
+		}
+		if seeded && ovf != 0 {
+			latched, rest := low.sumLatched(kern, args, regs, seed)
+			if !latched {
+				return false, nil
+			}
+			if rest == nil {
+				return false, errSumOverflow
+			}
+			restKern = segProgKernel(rest)
+			r0 += n
+			continue
+		}
 		if low.multi != nil {
 			// Which aggregate raised the flag is not known: a pass each
 			// answers.
@@ -381,18 +420,6 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			continue
 		}
 		if seeded {
-			if ovf != 0 {
-				latched, rest := low.sumLatched(kern, args, regs, seed)
-				if !latched {
-					return false, nil
-				}
-				if rest == nil {
-					return false, errSumOverflow
-				}
-				restKern = segProgKernel(rest)
-				r0 += n
-				continue
-			}
 			results[0].out = acc
 			results[0].rows += local[low.rowsReg]
 			r0 += n
@@ -410,6 +437,10 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 	}
 	if restKern != nil {
 		return false, errSumOverflow
+	}
+	if approx {
+		out[0] = segFloatAnswer(low.agg, arows, facc)
+		return true, nil
 	}
 	return segAnswers(low, results, facc, out), nil
 }

@@ -1013,6 +1013,30 @@ func (e *vmEmitArm) insn(pc int, in VInsn) error {
 		e.exitpc = true
 		a.Bcond(CondE, e.exitpcLabel())
 		a.B("dispatch")
+	case VSerOpen:
+		e.unmap(^in.A)
+		e.serOpen(pc, in)
+	case VSerRewind:
+		e.unmap(^in.A)
+		e.serRewind(pc, in)
+	case VSerNext:
+		e.unmap(^in.A)
+		e.serNext(pc, in)
+	case VSerBound:
+		if in.Dead {
+			e.clobber(in.C)
+			break
+		}
+		e.serBound(pc, in)
+	case VSerCol:
+		if in.Dead {
+			e.clobber(in.C)
+			break
+		}
+		e.serCol(pc, in)
+	case VSerClose:
+		e.unmap(^in.A)
+		e.serClose(pc, in)
 	case VColumn:
 		if in.Imm == 1 {
 			e.segColumn(pc, in)

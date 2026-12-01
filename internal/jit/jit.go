@@ -340,6 +340,10 @@ const (
 	// its character position when every byte before it is ASCII; a cell with
 	// one that is not jumps to IR index C.
 	POpTextInstr
+	// POpFAccSumInt: add the INTEGER r[A] to the sum in FAcc as POpFAccSum
+	// adds a REAL, by SQLite's kahanBabuskaNeumaierStepInt64 (a value of
+	// 2^52 or more in magnitude in two steps, so none loses bits), and r[B]++.
+	POpFAccSumInt
 )
 
 // isTextAcc reports whether op is POpTextAccMin or POpTextAccMax.
@@ -560,7 +564,7 @@ func progEmitAt(insns []ProgInsn) int {
 func progHasFloat(insns []ProgInsn) bool {
 	for _, in := range insns {
 		switch in.Op {
-		case POpFAccSum, POpFAccMin, POpFAccMax:
+		case POpFAccSum, POpFAccSumInt, POpFAccMin, POpFAccMax:
 			return true
 		}
 	}

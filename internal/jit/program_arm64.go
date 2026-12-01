@@ -517,28 +517,38 @@ func emitProgram(insns []ProgInsn, nCols int) ([]byte, error) {
 			a.Label(keep)
 			fset(in.A, 0)
 		case POpFAccSum:
-			// kahanBabuskaNeumaierStep, as on amd64: D31 the sum, D30 its
-			// compensation.
-			skip, small, step := "ks"+itoa(idx), "kl"+itoa(idx), "kt"+itoa(idx)
+			skip := "ks" + itoa(idx)
 			fval(in.A, 0)
 			a.Fcmp(0, 0)
 			a.BcondRaw(armVS, skip)
-			a.Fadd(1, 31, 0) // t
-			a.Fabs(2, 31)
-			a.Fabs(3, 0)
-			a.Fcmp(2, 3)
-			a.BcondRaw(0xD, small) // LE: not |s| > |r|, NaN included
-			a.Fsub(2, 31, 1)
-			a.Fadd(2, 2, 0)
-			a.B(step)
-			a.Label(small)
-			a.Fsub(2, 0, 1)
-			a.Fadd(2, 2, 31)
-			a.Label(step)
-			a.Fadd(30, 30, 2)
-			a.FmovD(31, 1)
+			emitKBNArm64(a, 0, "k"+itoa(idx))
 			inc(in.B)
 			a.Label(skip)
+		case POpFAccSumInt:
+			// kahanBabuskaNeumaierStepInt64, as on amd64.
+			big, done := "kb"+itoa(idx), "kd"+itoa(idx)
+			a.MovReg(X12, val(in.A, X12))
+			a.MovImm64(X10, 1<<52-1)
+			a.AddReg(X10, X10, X12)
+			a.MovImm64(X11, 1<<53-1)
+			a.Cmp(X10, X11)
+			a.BcondRaw(armHS, big) // unsigned: v outside (-2^52, 2^52)
+			a.Scvtf(0, X12)
+			emitKBNArm64(a, 0, "ka"+itoa(idx))
+			a.B(done)
+			a.Label(big)
+			a.AsrImm(X11, X12, 63)
+			a.AndImmLow(X11, X11, 14)
+			a.AddReg(X11, X11, X12)
+			a.AsrImm(X11, X11, 14)
+			a.LslImm(X11, X11, 14)
+			a.SubReg(X12, X12, X11)
+			a.Scvtf(0, X11)
+			emitKBNArm64(a, 0, "kx"+itoa(idx))
+			a.Scvtf(0, X12)
+			emitKBNArm64(a, 0, "ky"+itoa(idx))
+			a.Label(done)
+			inc(in.B)
 		case POpFAccMin, POpFAccMax:
 			skip, keep := "ms"+itoa(idx), "mk"+itoa(idx)
 			fval(in.A, 0)
@@ -1022,4 +1032,24 @@ func emitTextMatchArm64(a *Arm, in ProgInsn, cells Reg64, idx int) {
 	a.Label(no)
 	a.StrImm(xzr, X1, in.A*8)
 	a.Label(end)
+}
+
+// emitKBNArm64 is kahanBabuskaNeumaierStep of Dx into D31, the sum, and D30,
+// its compensation, as emitKBNAmd64. D1, D2 and D3 are scratch.
+func emitKBNArm64(a *Arm, x VReg, sfx string) {
+	small, step := sfx+"l", sfx+"t"
+	a.Fadd(1, 31, x) // t
+	a.Fabs(2, 31)
+	a.Fabs(3, x)
+	a.Fcmp(2, 3)
+	a.BcondRaw(0xD, small) // LE: not |s| > |x|, NaN included
+	a.Fsub(2, 31, 1)
+	a.Fadd(2, 2, x)
+	a.B(step)
+	a.Label(small)
+	a.Fsub(2, x, 1)
+	a.Fadd(2, 2, 31)
+	a.Label(step)
+	a.Fadd(30, 30, 2)
+	a.FmovD(31, 1)
 }

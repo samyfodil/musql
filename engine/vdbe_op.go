@@ -789,6 +789,17 @@ const (
 	// in the loop, and a cursor it cannot sort keeps all its rows.
 	OpSortedSeek
 
+	// OpSegSkip P1, P2: passes cursor P1, just rewound, over the rows its
+	// statement's OFFSET would step past, r[P2] being that OFFSET's counter:
+	// of the r[P2] rows from the current one, all but the current are passed
+	// over without being read, counted as read, and taken off r[P2], so the
+	// loop's own OFFSET test steps past the current row onto the first it
+	// keeps. Only a segment walk that need read no row to pass it does so
+	// (segRowSource.skip); P2 < 0 does nothing. Coded where every row the
+	// cursor yields reaches the OFFSET test, which follows it directly. No C
+	// counterpart: C steps its index onto each of those rows.
+	OpSegSkip
+
 	numOpCodes // sentinel: count of opcodes, for the disassembler's name table.
 )
 
@@ -1309,6 +1320,8 @@ type Program struct {
 	// extraRegs caches jitExtra the same way: a machine's register file is
 	// sized by it twice per statement.
 	extraRegs int32
+	// lean caches leanRun the same way.
+	lean int32
 	// txAppend is txAppendTarget's answer (insert_bulk_direct.go), kept.
 	txAppend *txAppendVerdict
 	NReg       int      // registers to allocate (r[0..NReg-1]).

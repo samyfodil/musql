@@ -37,6 +37,11 @@ import (
 // expression trees need a real evalCtx with correctly offset-adjusted
 // tables/vals -- see vdbe_agg.go), and how it's joined onto the sources
 // before it.
+// offsetSkip is a statement's OFFSET counter, reg, for its one source to
+// pass over (joinSource.skipOffset), and at the OpSegSkip coded for it, -1
+// before it is.
+type offsetSkip struct{ reg, at int }
+
 // vtabOffsetPush is a statement's literal OFFSET n, counted in register reg.
 type vtabOffsetPush struct {
 	n   int64
@@ -213,6 +218,10 @@ type joinSource struct {
 	// virtual table with the LIMIT, and the counter to zero should the module
 	// take it (derivedSource.vtabOffset, OpVtabOmitOffset).
 	vtabOffset *vtabOffsetPush
+	// skipOffset, set on a statement's one source when nothing tests its rows
+	// before the OFFSET does, has the cursor pass over the rows that OFFSET
+	// steps past (OpSegSkip).
+	skipOffset *offsetSkip
 
 	// vtabDrivesBestIndex reports whether the rows really come from the module's
 	// BestIndex/Filter cursor rather than a row source materializeVtab serves first
@@ -3726,6 +3735,9 @@ func (c *compiler) emitJoinLevel(srcs []joinSource, plan joinPlan, level int, bo
 		rewindJump := c.emit(Instruction{Op: OpRewind, P1: cur})
 		if s.vtabOffset != nil {
 			c.emit(Instruction{Op: OpVtabOmitOffset, P1: cur, P2: s.vtabOffset.reg})
+		}
+		if s.skipOffset != nil {
+			s.skipOffset.at = c.emit(Instruction{Op: OpSegSkip, P1: cur, P2: s.skipOffset.reg})
 		}
 		loopAddr := c.here()
 		onJump := -1

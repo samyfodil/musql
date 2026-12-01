@@ -555,6 +555,11 @@ func (a *Arm) Sdiv(rd, rn, rm Reg64) {
 	a.emit(0x9AC00C00 | uint32(rm)<<16 | uint32(rn)<<5 | uint32(rd))
 }
 
+// Udiv emits UDIV Xd, Xn, Xm, unsigned; a zero divisor gives 0.
+func (a *Arm) Udiv(rd, rn, rm Reg64) {
+	a.emit(0x9AC00800 | uint32(rm)<<16 | uint32(rn)<<5 | uint32(rd))
+}
+
 // Msub emits MSUB Xd, Xn, Xm, Xa: Xd = Xa - Xn*Xm.
 func (a *Arm) Msub(rd, rn, rm, ra Reg64) {
 	a.emit(0x9B008000 | uint32(rm)<<16 | uint32(ra)<<10 | uint32(rn)<<5 | uint32(rd))

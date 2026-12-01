@@ -628,6 +628,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	// (see the loop body below).
 	var offsetReg, limitReg, oneReg int
 	haveOffset, haveLimit := false, false
+	var skip *offsetSkip
 	// An unresolved LIMIT/OFFSET (SelectStmt.LimitParam/OffsetParam, e.g. a
 	// trigger body's "LIMIT new.a") is coded into the counter register a
 	// constant would use, as computeLimitRegisters does (select.c:2547-2557),
@@ -656,6 +657,9 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 			c.emit(literalIntInstr(off, offsetReg))
 			if stmt.LimitParam == nil && oneVtabSource(srcs) {
 				srcs[0].vtabOffset = &vtabOffsetPush{n: off, reg: offsetReg}
+			} else if len(srcs) == 1 && stmt.Where == nil && !stmt.Distinct {
+				skip = &offsetSkip{reg: offsetReg, at: -1}
+				srcs[0].skipOffset = skip
 			}
 		}
 	}
@@ -805,6 +809,13 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 
 	if err := emitJoinLoops(c, srcs, plan, body); err != nil {
 		return nil, err
+	}
+	// The cursor passes over rows only where the OFFSET test is the very next
+	// thing its loop does with each of them.
+	if skip != nil && skip.at >= 0 {
+		if next := c.insns[skip.at+1]; next.Op != OpIf || next.P1 != offsetReg {
+			c.insns[skip.at].P2 = -1
+		}
 	}
 
 	progEnd := c.here()
