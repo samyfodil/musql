@@ -1,6 +1,9 @@
 package engine
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // A pool of reusable VDBE machines, resized to fit each program (vdbe.c's
 // sqlite3VdbeReset). Package-level to allow sharing across connections.
@@ -153,8 +156,12 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	//
 	// Zeroed in place and the list buffers put back, as the machine is below:
 	// a composite literal is built whole and copied over.
+	lean := prog.leanRun()
 	for _, c := range cursors {
-		if c != nil {
+		if c != nil && lean {
+			// All a lean program's OpenWrite sets (openRowStoreCursorInto).
+			c.rowStore, c.pos, c.colMask, c.scrubbed = nil, 0, 0, true
+		} else if c != nil {
 			ps := &c.pointSrc
 			segs, rows, keys, perm, hits := ps.listSegs, ps.listRows, ps.listKeys, ps.listPerm, ps.listHits
 			*c = vdbeCursor{}
@@ -223,7 +230,11 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	// it over, and the kept slices emptied. The column masks (a pure function
 	// of the instructions they are tagged with, cursorMask), the cursor shells,
 	// the JIT's views and the aggregate shells stay as they are.
-	m.vdbeRun = vdbeRun{}
+	if lean {
+		m.clearLeanRun()
+	} else {
+		m.vdbeRun = vdbeRun{}
+	}
 	m.recRegs, m.subCache, m.jLive = recRegs, sub[:0], jlive
 	m.aggNullRow, m.gatherChunk, m.aggRows, m.aggSaved, m.aggValsBuf = nullRow, chunk, aggRows[:0], saved[:0], aggVals[:0]
 	m.aggSpare = aggSpare
@@ -237,6 +248,47 @@ func (prog *Program) putMachineTo(m *vdbe, spare **vdbe) {
 	m.vtKeptBy = prog
 	vdbeMachines.Put(m)
 }
+
+// leanRun reports whether prog's run writes no more of vdbeRun than
+// clearLeanRun clears: a prepared INSERT ... VALUES into a table with no index,
+// trigger or check, run once per row of a load, whose scrub zeroed 1.2 KB to
+// clear five fields.
+func (prog *Program) leanRun() bool {
+	if n := atomic.LoadInt32(&prog.lean); n != 0 {
+		return n == 1
+	}
+	lean := prog.NSorters == 0 && prog.NDistinct == 0 && prog.NSubCache == 0
+	for i := range prog.Insns {
+		switch prog.Insns[i].Op {
+		case OpInit, OpHalt, OpGoto, OpOpenWrite, OpVariable, OpInteger, OpNull, OpSCopy, OpCopy, OpAffinity,
+			OpIsNull, OpNotNull, OpMustBeInt, OpNewRowid, OpMakeRecord, OpInsert:
+		default:
+			lean = false
+		}
+	}
+	n := int32(2)
+	if lean {
+		n = 1
+	}
+	atomic.StoreInt32(&prog.lean, n)
+	return lean
+}
+
+// clearLeanRun zeroes the vdbeRun fields a lean program's run writes
+// (leanRun). The engine's tests check that the rest, and the rest of each
+// cursor shell, is still zero.
+func (m *vdbe) clearLeanRun() {
+	m.intr, m.coldUsed, m.jx, m.pager, m.wctx, m.done = nil, false, nil, nil, nil, false
+	m.params, m.recChunk, m.recChunkSize = nil, nil, 0
+	m.sorters, m.distinctSets = nil, nil
+	if leanRunCheck != nil {
+		leanRunCheck(m)
+	}
+}
+
+// leanRunCheck, when set, is called on every lean scrub with the rest of
+// vdbeRun and of the cursor shells expected zero.
+var leanRunCheck func(*vdbe)
 
 // maxKeptList is the most rows a cursor's list buffers may hold and still be
 // pooled with its shell.
