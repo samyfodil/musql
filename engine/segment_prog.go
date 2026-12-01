@@ -114,7 +114,14 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 	}
 	out := make([]Value, len(lows))
 	if one != nil {
-		if served, _ := m.segRun(p, tbl, rootPage, one, ipkCol, out); served {
+		// The one pass latches only a sum() whose every other aggregate
+		// raises no error (sumSlot): the overflow is the statement's.
+		served, err := m.segRun(p, tbl, rootPage, one, ipkCol, out)
+		if err != nil {
+			segOnePassLatched.Add(1)
+			return nil, false, err
+		}
+		if served {
 			segOnePassRuns.Add(1)
 			return out, true, nil
 		}
@@ -521,7 +528,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 				if seeded {
 					out = low.seedRun(res, local)
 				}
-				seed := out
+				seed := low.runSeed(out, local)
 				args := &jit.ProgArgs{N: int64(end - start), Regs: &local[0], Out: &out, Overflow: &ovf}
 				// Only a program with a REAL accumulator carries one, and its
 				// segments run one at a time.
@@ -691,10 +698,39 @@ func (l *segLowered) carriesSums() bool {
 	return slices.ContainsFunc(l.multi, func(sl segAccSlot) bool { return aggSums(sl.agg) })
 }
 
+// sumSlot is the slot of the one sum() a program computing several carries,
+// when every other slot is a count, a min() or a max(): steps that raise no
+// error in C and leave the sum as it is. -1 for any other program.
+func (l *segLowered) sumSlot() int {
+	at := -1
+	for j, sl := range l.multi {
+		switch sl.agg {
+		case aggSum:
+			if at >= 0 || sl.acc < 0 {
+				return -1
+			}
+			at = j
+		case aggCountStar, aggCount, aggMin, aggMax:
+		default:
+			return -1
+		}
+	}
+	return at
+}
+
+// runSeed is the sum a carried run starts from: out, or the sum() slot's
+// register a program computing several seeds (seedRun).
+func (l *segLowered) runSeed(out int64, local []int64) int64 {
+	if j := l.sumSlot(); l.multi != nil && j >= 0 {
+		return local[l.multi[j].acc]
+	}
+	return out
+}
+
 // sumLatched reports whether args, a carried run of low from a sum of seed
 // that raised the overflow flag, stopped where C's sum() latches "integer
-// overflow": low is one sum() whose other steps raise no error in C, and the
-// flag is its add's. Only the add reads the running sum, so the flagged row
+// overflow": low is one sum() whose other steps raise no error in C, alone or
+// beside counts, min()s and max()s (sumSlot), and the flag is its add's. Only the add reads the running sum, so the flagged row
 // run alone from a sum of zero repeats every other step exactly, and flags
 // again only when one of those did.
 //
@@ -704,15 +740,19 @@ func (l *segLowered) carriesSums() bool {
 // later rows raised nothing through it, and the statement's rows after the
 // run must not either.
 func (l *segLowered) sumLatched(kern *jit.Code, args *jit.ProgArgs, regs []int64, seed int64) (latched bool, rest *segLowered) {
-	if l.multi != nil || l.distinct || l.fAcc || l.agg != aggSum || len(l.blocks) > 0 {
+	if l.distinct || l.fAcc || len(l.blocks) > 0 || l.multi == nil && l.agg != aggSum || l.multi != nil && l.sumSlot() < 0 {
 		return false, nil
+	}
+	acc := -1 // the register the sum is carried in, -1 for Out
+	if l.multi != nil {
+		acc = l.multi[l.sumSlot()].acc
 	}
 	steps := true
 	for _, in := range l.insns {
 		switch in.Op {
 		case jit.POpLoadCol, jit.POpLoadReg, jit.POpCmp, jit.POpAnd, jit.POpOr, jit.POpNot,
 			jit.POpSkipIfZero, jit.POpSetConst, jit.POpJump, jit.POpJumpIfZero, jit.POpJumpIfNotZero,
-			jit.POpCmpSkip, jit.POpCmpJump, jit.POpAccSum:
+			jit.POpCmpSkip, jit.POpCmpJump, jit.POpAccSum, jit.POpAccCount, jit.POpRAccSum, jit.POpRAccCount, jit.POpRAccMin, jit.POpRAccMax:
 		case jit.POpAdd, jit.POpSub, jit.POpMul, jit.POpRem, jit.POpRemK, jit.POpShl, jit.POpShr:
 			steps = false
 		default:
@@ -730,6 +770,9 @@ func (l *segLowered) sumLatched(kern *jit.Code, args *jit.ProgArgs, regs []int64
 	// run runs kern over rows from..to from sum, from the registers in local.
 	run := func(kern *jit.Code, from, to, sum int64, local []int64) bool {
 		var ovf int64
+		if acc >= 0 {
+			local[acc] = sum
+		}
 		a := *args
 		a.N, a.Regs, a.Out, a.Overflow, a.PC = to-from, &local[0], &sum, &ovf, 0
 		for i, c := range a.Col {
@@ -763,8 +806,11 @@ func (l *segLowered) latchRest() *segLowered {
 	r := *l
 	r.insns = slices.Clone(l.insns)
 	for i := range r.insns {
-		if r.insns[i].Op == jit.POpAccSum {
+		switch r.insns[i].Op {
+		case jit.POpAccSum:
 			r.insns[i] = jit.ProgInsn{Op: jit.POpAccCount}
+		case jit.POpRAccSum:
+			r.insns[i] = jit.ProgInsn{Op: jit.POpRAccCount, A: r.insns[i].A}
 		}
 	}
 	actual, _ := segLatchRest.LoadOrStore(l, &r)
@@ -909,6 +955,10 @@ var segTextExtremeRuns atomic.Int64
 // segOnePassRuns counts statements whose aggregates one program answered, for
 // tests.
 var segOnePassRuns atomic.Int64
+
+// segOnePassLatched counts statements whose one program raised a sum()'s
+// overflow, for tests.
+var segOnePassLatched atomic.Int64
 
 // segZoneExtreme answers a predicate-free min(col) or max(col) over one segment
 // from its zone map. The body must hold nothing but loads of its one column and
@@ -1285,7 +1335,7 @@ func (sp *segDeltaSplit) runDelta(kern *jit.Code, low *segLowered, regs []int64,
 	if seeded {
 		out = low.seedRun(res, local)
 	}
-	seed := out
+	seed := low.runSeed(out, local)
 	args := &jit.ProgArgs{N: int64(sp.n), Regs: &local[0], Out: &out, Overflow: &ovf}
 	for i, b := range sp.blocks {
 		args.Col[i] = &b[0]

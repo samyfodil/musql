@@ -176,7 +176,13 @@ func (m *vdbe) segRunSeries(plan *segProgPlan) ([]Value, bool, error) {
 	}
 	out := make([]Value, len(plan.lows))
 	if plan.one != nil {
-		if ok, err := m.segRunSeriesOne(tbl, rows, plan.one, out); ok && err == nil {
+		// As segRunProgramAll's one pass, its overflow is the statement's.
+		ok, err := m.segRunSeriesOne(tbl, rows, plan.one, out)
+		if err != nil {
+			segOnePassLatched.Add(1)
+			return nil, false, err
+		}
+		if ok {
 			segOnePassRuns.Add(1)
 			return out, true, nil
 		}
@@ -359,7 +365,7 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 		if seeded {
 			acc = low.seedRun(&results[0], local)
 		}
-		seed := acc
+		seed := low.runSeed(acc, local)
 		args := &jit.ProgArgs{N: int64(n), Regs: &local[0], Out: &acc, Overflow: &ovf, FAcc: facc}
 		for i, b := range blocks {
 			args.Col[i] = &b[0]
@@ -371,6 +377,18 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			return false, nil
 		}
 		facc = args.FAcc
+		if seeded && ovf != 0 {
+			latched, rest := low.sumLatched(kern, args, regs, seed)
+			if !latched {
+				return false, nil
+			}
+			if rest == nil {
+				return false, errSumOverflow
+			}
+			restKern = segProgKernel(rest)
+			r0 += n
+			continue
+		}
 		if low.multi != nil {
 			// Which aggregate raised the flag is not known: a pass each
 			// answers.
@@ -381,18 +399,6 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			continue
 		}
 		if seeded {
-			if ovf != 0 {
-				latched, rest := low.sumLatched(kern, args, regs, seed)
-				if !latched {
-					return false, nil
-				}
-				if rest == nil {
-					return false, errSumOverflow
-				}
-				restKern = segProgKernel(rest)
-				r0 += n
-				continue
-			}
 			results[0].out = acc
 			results[0].rows += local[low.rowsReg]
 			r0 += n
