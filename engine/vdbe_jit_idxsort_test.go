@@ -74,8 +74,8 @@ func TestVMJITTableIndexHandBack(t *testing.T) {
 		`CREATE TABLE w(a INT, m INT, s TEXT)`,
 		fmt.Sprintf(`INSERT INTO w SELECT value %% 20011, (value * 13) %% 7, 'r' || value FROM generate_series(1, %d)`, segmentRows+5000))
 	queries := []string{
-		`select g.a, w.m, printf('%s.', w.s) from g left join w on w.a = g.a`,
-		`select g.a, w.m, printf('%s.', w.s) from g left join w on w.a = g.a + 21 order by 1`,
+		`select g.a, w.m, w.s || '.' from g left join w on w.a = g.a`,
+		`select g.a, w.m, w.s || '.' from g left join w on w.a = g.a + 21 order by 1`,
 	}
 	run := func(on bool) []string {
 		old := vmJITEnabled

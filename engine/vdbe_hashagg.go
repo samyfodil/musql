@@ -558,6 +558,12 @@ func (m *vdbe) stepGathered(g *stepGather, step *Instruction, rows [][]Value) er
 		vmJITAggGathered.Add(int64(len(rows)))
 	}
 	plan := step.P4.(*aggPlan)
+	// The lean accumulators read the rows alone, so they need no registers
+	// saved and no context.
+	lean := step.Op == OpAggStep && step.P2 == 0 && step.P3 == 0 && plan.rowFree
+	if lean && plan.slot == 0 && m.aggAccs.leanReady(len(m.regs)) && m.aggAccs.aggStepLeanRows(rows, g.lo, g.hi-g.lo, m.encoding()) {
+		return nil
+	}
 	if plan.slot != 0 {
 		m.aggSlotSwap(plan.slot)
 		defer m.aggSlotSwap(plan.slot)
@@ -573,7 +579,6 @@ func (m *vdbe) stepGathered(g *stepGather, step *Instruction, rows [][]Value) er
 		// batch.
 		row, rowids := m.aggStepNullRow(plan)
 		ctx := m.aggRowCtx(plan, row, rowids)
-		lean := step.P2 == 0 && step.P3 == 0 && plan.rowFree
 		for i, r := range rows {
 			if lean && m.aggAccs.leanReady(len(m.regs)) && m.aggAccs.aggStepLeanRows(rows[i:], g.lo, len(regs), m.encoding()) {
 				return nil

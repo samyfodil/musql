@@ -944,7 +944,8 @@ func gatherUpdate(prog *Program, vp []jit.VInsn) int {
 // stepGather is gatherAggStep's verdict: at is -1 when it lowered nothing.
 type stepGather struct {
 	at, sort, lo, hi, key, keyLo, keyN int
-	ats                                []int // every step, at the first
+	ats                                []int  // every step, at the first
+	enters                             []bool // the entries whose native run reaches a step
 }
 
 // gatherAggStep lowers a hashed GROUP BY's one OpHashAggStep, when it reads
@@ -958,8 +959,8 @@ type stepGather struct {
 // up to its first OpAggResult; it has no key.
 //
 // Only where no entry can run both it and an OpResultRow: every OpResultRow
-// follows the OpHashAggSort, which native code never runs, and no native jump
-// crosses it, so the entries before it are the ones that gather.
+// follows the OpHashAggSort, which native code never runs, and no native run
+// reaches both (gatherSteps). The entries whose runs reach a step gather.
 func gatherAggStep(prog *Program, vp []jit.VInsn) stepGather {
 	none := stepGather{at: -1}
 	var ats []int
@@ -1042,21 +1043,51 @@ func gatherSteps(prog *Program, vp []jit.VInsn, plan *aggPlan, ats []int, sort i
 	if !ok {
 		return none
 	}
+	// No native run may reach both a step and a row the program answers. The
+	// sort ends a run (VExit), and the VDBE steps what was gathered before it
+	// runs anything, so a whole-table aggregate's plain jump across its
+	// AggResult -- the segment layout's to its rewind and back -- is no
+	// reason to refuse. A subroutine past it that the loop calls (a
+	// correlated subquery's) still is, as is any jump across a GROUP BY's
+	// sort.
 	for pc, in := range vp {
-		if in.Op == jit.VExit || in.T == 0 {
+		if in.Op == jit.VExit || in.T == 0 || key < 0 && in.Op == jit.VGoto {
 			continue
 		}
 		if pc < sort && in.T > sort || pc > sort && in.T < sort {
 			return none
 		}
 	}
+	w := slices.Clone(vp)
 	for _, pc := range mrAts {
-		vp[pc] = jit.VInsn{Op: jit.VGoto, T: pc + 1}
+		w[pc] = jit.VInsn{Op: jit.VGoto, T: pc + 1}
+	}
+	mark := make([]int, len(w))
+	for pc, in := range w {
+		mark[pc] = -1
+		if in.Op == jit.VResultRow {
+			mark[pc] = 1
+		}
 	}
 	for _, pc := range ats {
-		vp[pc] = jit.VInsn{Op: jit.VResultRow, A: lo, B: hi - lo}
+		w[pc] = jit.VInsn{Op: jit.VResultRow, A: lo, B: hi - lo}
+		mark[pc] = 0
 	}
-	return stepGather{at: ats[0], ats: ats, sort: sort, lo: lo, hi: hi, key: key, keyLo: keyLo, keyN: keyN}
+	reach := jit.VReachMarks(w, mark, 2)
+	enters := make([]bool, len(w))
+	for pc := range reach {
+		switch reach[pc][0] & 3 {
+		case 3:
+			return none
+		case 1:
+			enters[pc] = true
+		}
+		if key >= 0 {
+			enters[pc] = pc < sort
+		}
+	}
+	copy(vp, w)
+	return stepGather{at: ats[0], ats: ats, sort: sort, lo: lo, hi: hi, key: key, keyLo: keyLo, keyN: keyN, enters: enters}
 }
 
 // gatherRegs is the registers a gathered row of plan's steps holds: the
@@ -1096,8 +1127,10 @@ func gatherAggSteps(prog *Program, vp []jit.VInsn) ([]stepGather, []uint8) {
 		return nil, nil
 	}
 	at := make([]uint8, len(vp))
-	for pc := range min(g.sort, len(at)) {
-		at[pc] = 1
+	for pc, e := range g.enters {
+		if e {
+			at[pc] = 1
+		}
 	}
 	return []stepGather{g}, at
 }
@@ -1866,6 +1899,8 @@ var (
 	vmJITSegWalks, vmJITTabSeeks atomic.Int64
 	// vmJITStreamWalks counts the entries that walked a co-routine's batch.
 	vmJITStreamWalks atomic.Int64
+	// vmJITCallsServiced counts the scalar calls an entry ran itself (serviceCall).
+	vmJITCallsServiced atomic.Int64
 	// vmJITIdxSeeks counts the index seeks native code made (VSeekIdx) and
 	// vmJITIdxSyncs the times the VDBE took such a cursor back (syncIdxSeek).
 	vmJITIdxSeeks, vmJITIdxSyncs atomic.Int64
@@ -2812,6 +2847,9 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 	}
 	m.jDefer = false
 	jx.code.Call2(args)
+	for jx.serviceCall(m, pc, args) {
+		jx.code.Call2(args)
+	}
 	if jx.nCurs > 0 {
 		// Stopped at an instruction that touches no cursor, which the VDBE
 		// runs before it enters again at the next: native code keeps them.
@@ -2874,6 +2912,46 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 		return int(args.PC), int(args.Yield) - 1
 	}
 	return int(args.PC), -1
+}
+
+// serviceCall runs the scalar function native code entered at pc stopped at
+// when native code goes on at the next instruction, keeping its cursors, and
+// points args there: what the VDBE would run between the two entries,
+// without leaving this one. The next entry must need no cursor this one has
+// not handed over and gather what this one gathers, as args were set for
+// this one. The run's gathered rows go on gathering. It reports false, with
+// args as native code left them, for any other stop.
+func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
+	exit := int(args.PC)
+	if exit < 0 || exit+1 >= len(jx.safeExit) || jx.safeExit[exit] != int32(exit+1) || args.Yield > 0 && args.RowsBuf == nil {
+		return false
+	}
+	if jx.gatherFor(exit+1) != jx.gatherFor(pc) || jx.rows != nil && jx.rows[exit+1] != jx.rows[pc] {
+		return false
+	}
+	if jx.entryCurs != nil {
+		for _, c := range jx.entryCurs[exit+1] {
+			if !slices.Contains(m.jLive, c) {
+				return false
+			}
+		}
+	}
+	op := &unsafe.Slice(jx.insns, jx.n)[exit]
+	if f, ok := op.P4.(string); op.Op != OpFunction || !ok || f == "rtreecheck" || f == "vec1_config" {
+		return false
+	}
+	if m.intr != nil && m.intr.Load() {
+		return false
+	}
+	if err := m.opFunction(op); err != nil {
+		m.jitErr = err
+		return false
+	}
+	if vmJITCountSyncs {
+		vmJITCallsServiced.Add(1)
+	}
+	args.PC, args.TextPtr = int64(exit+1), 0
+	return true
 }
 
 // fillIntTexts is the numbers and texts the TEXT compares read at this entry
@@ -3102,7 +3180,7 @@ func (jx *vmJIT) syncCursor(m *vdbe, c, exit int) {
 	if jc.State == 6 {
 		// Native code put the cursor on its NULL row (jit.VNullRow).
 		m.jsnap[c].segLive, m.jsnap[c].live = false, false
-		if jx.idxSpecs[c].sorted != nil {
+		if jx.idxSpecs[c].sorted != nil && jc.Idx != nil {
 			segSortedSeeksServed.Add(1)
 		}
 		if cur := m.cursors[c]; cur != nil {
