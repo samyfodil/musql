@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -23,6 +24,15 @@ func TestKeyOrderListLazy(t *testing.T) {
 		{"interleaved", func(v int64) int64 { return v * 7919 % 1009 }, `(value * 7919) % 1009`},
 		{"one after another", func(v int64) int64 { return (v-1)/segmentRows*1000000 + v*7919%segmentRows },
 			fmt.Sprintf(`((value - 1) / %d) * 1000000 + (value * 7919) %% %d`, segmentRows, segmentRows)},
+		{"int64's ends", func(v int64) int64 {
+			switch v % 3 {
+			case 0:
+				return math.MaxInt64
+			case 1:
+				return math.MinInt64
+			}
+			return v*7919%1009 - 500
+		}, `CASE value % 3 WHEN 0 THEN 9223372036854775807 WHEN 1 THEN -9223372036854775808 ELSE (value * 7919) % 1009 - 500 END`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := newSegPair(t,
