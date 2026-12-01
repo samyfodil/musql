@@ -395,6 +395,12 @@ type segKeyMerge struct {
 	// a cut; ord is each run's next row as the tree compares it.
 	tree []int
 	ord  []segKeyOrd
+	// packed is set where every key less the lowest, lo, leaves room for a
+	// run's place below it: then h holds both and t is 0, one compare a
+	// level. shift is the place's bits, hi the highest key.
+	packed bool
+	shift  uint
+	lo, hi int64
 }
 
 // segKeyOrd is a run's next row as the loser tree compares it: (h, t) is
@@ -419,6 +425,12 @@ func (m *segKeyMerge) ordAt(i, p int) segKeyOrd {
 		return segKeyOrd{math.MaxUint64, uint64(len(m.runs) + i)}
 	}
 	x := r.key0(p)
+	if m.packed {
+		if m.desc {
+			return segKeyOrd{(uint64(m.hi)-uint64(x))<<m.shift | uint64(len(m.runs)-1-i), 0}
+		}
+		return segKeyOrd{(uint64(x)-uint64(m.lo))<<m.shift | uint64(i), 0}
+	}
 	if m.desc {
 		return segKeyOrd{uint64(^x) ^ 1<<63, uint64(len(m.runs) - 1 - i)}
 	}
@@ -740,6 +752,14 @@ func (m *segKeyMerge) beats(a, b int) bool {
 func (m *segKeyMerge) build() {
 	n := len(m.runs)
 	m.tree, m.ord = slices.Grow(m.tree[:0], n)[:n], slices.Grow(m.ord[:0], n)[:n]
+	m.lo, m.hi = math.MaxInt64, math.MinInt64
+	for i := range m.runs {
+		if r := &m.runs[i]; len(r.perm) > 0 {
+			m.lo, m.hi = min(m.lo, r.key0(0)), max(m.hi, r.key0(len(r.perm)-1))
+		}
+	}
+	m.shift = uint(bits.Len(uint(n - 1)))
+	m.packed = m.lo <= m.hi && uint64(m.hi)-uint64(m.lo) < 1<<(63-m.shift)
 	for i := range n {
 		m.tree[i], m.ord[i] = -1, m.ordAt(i, m.pos[i])
 	}
@@ -780,6 +800,20 @@ func (m *segKeyMerge) fillTree(segs []*segment, rows []int, want int) ([]*segmen
 		m.pos[k] = p
 		o := m.ordAt(k, p)
 		ord[k] = o
+		if m.packed {
+			h := o.h
+			for node := (k + n) / 2; node > 0; node /= 2 {
+				l := tree[node]
+				hl := ord[l].h
+				_, c := bits.Sub64(hl, h, 0)
+				b := -int(c)
+				tree[node] = l ^ (l^k)&b
+				k ^= (k ^ l) & b
+				h ^= (h ^ hl) & uint64(b)
+			}
+			tree[0] = k
+			continue
+		}
 		for node := (k + n) / 2; node > 0; node /= 2 {
 			l := tree[node]
 			ol := ord[l]
