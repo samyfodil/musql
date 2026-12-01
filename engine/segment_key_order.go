@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"sort"
 	"strconv"
 	"sync/atomic"
 )
@@ -466,6 +467,163 @@ func (m *segKeyMerge) down(i int) {
 		}
 		h[i], h[j] = h[j], h[i]
 		i = j
+	}
+}
+
+// skip passes over the list's next k rows without listing them, as k pulls
+// would, and reports how many there were. Runs whose keys interleave are
+// cut where the merge would be after k rows: every row before the k-th
+// row's key, then that key's rows in the merge's order of runs. A key of
+// more than one column is stepped through instead.
+func (m *segKeyMerge) skip(k int) int {
+	k = min(k, m.left)
+	if k <= 0 {
+		return 0
+	}
+	switch {
+	case !m.merge:
+		for left := k; left > 0; {
+			i := m.heap[0]
+			n := len(m.runs[i].perm) - m.pos[i]
+			if m.desc {
+				n = m.pos[i] + 1
+			}
+			if n > left {
+				if m.desc {
+					m.pos[i] -= left
+				} else {
+					m.pos[i] += left
+				}
+				break
+			}
+			left -= n
+			m.heap = m.heap[1:]
+		}
+	case len(m.runs[0].blocks) > 1:
+		for range k {
+			i := m.heap[0]
+			r := &m.runs[i]
+			done := false
+			if m.desc {
+				m.pos[i]--
+				done = m.pos[i] < 0
+			} else {
+				m.pos[i]++
+				done = m.pos[i] == len(r.perm)
+			}
+			if done {
+				m.heap[0] = m.heap[len(m.heap)-1]
+				m.heap = m.heap[:len(m.heap)-1]
+			} else {
+				m.head[i] = r.key0(m.pos[i])
+			}
+			m.down(0)
+		}
+	default:
+		m.cut(k)
+	}
+	m.left -= k
+	return k
+}
+
+// cut is skip over runs of a one-column key, k short of every row left. It
+// finds the k-th row's key v by bisection on the rows each run holds before
+// it, moves every run past those, then takes the rest of the k from v's rows
+// in the order the merge breaks ties: the lower run first ascending, the
+// higher descending.
+func (m *segKeyMerge) cut(k int) {
+	// in is the first row of run i in [lo, hi) whose key is at least v
+	// (past false) or past v (past true).
+	in := func(i, lo, hi int, v int64, past bool) int {
+		r := &m.runs[i]
+		return lo + sort.Search(hi-lo, func(j int) bool {
+			if x := r.key0(lo + j); past {
+				return x > v
+			} else {
+				return x >= v
+			}
+		})
+	}
+	// ahead is how many rows left of run i come before key v in the walk.
+	ahead := func(i int, v int64) int {
+		if m.desc {
+			return m.pos[i] + 1 - in(i, 0, m.pos[i]+1, v, true)
+		}
+		return in(i, m.pos[i], len(m.runs[i].perm), v, false) - m.pos[i]
+	}
+	before := func(v int64) int {
+		n := 0
+		for _, i := range m.heap {
+			n += ahead(i, v)
+		}
+		return n
+	}
+	// lo and hi bound the keys left: the first and last a walk reaches.
+	var lo, hi int64
+	for n, i := range m.heap {
+		r := &m.runs[i]
+		first, last := r.key0(m.pos[i]), r.key0(len(r.perm)-1)
+		if m.desc {
+			first, last = r.key0(m.pos[i]), r.key0(0)
+		}
+		if n == 0 || !m.desc && first < lo || m.desc && first > lo {
+			lo = first
+		}
+		if n == 0 || !m.desc && last > hi || m.desc && last < hi {
+			hi = last
+		}
+	}
+	// v is the walk's last key with at most k rows before it.
+	v := hi
+	if before(hi) > k {
+		for {
+			d := uint64(hi) - uint64(lo)
+			if m.desc {
+				d = uint64(lo) - uint64(hi)
+			}
+			if d <= 1 {
+				break
+			}
+			mid := int64(uint64(lo) + d/2)
+			if m.desc {
+				mid = int64(uint64(lo) - d/2)
+			}
+			if before(mid) <= k {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		v = lo
+	}
+	rest := k - before(v)
+	order := slices.Clone(m.heap)
+	slices.Sort(order)
+	if m.desc {
+		slices.Reverse(order)
+	}
+	for _, i := range order {
+		past := ahead(i, v)
+		if m.desc {
+			eq := m.pos[i] + 1 - past - in(i, 0, m.pos[i]+1-past, v, false)
+			m.pos[i] -= past + min(rest, eq)
+			rest -= min(rest, eq)
+		} else {
+			eq := in(i, m.pos[i]+past, len(m.runs[i].perm), v, true) - m.pos[i] - past
+			m.pos[i] += past + min(rest, eq)
+			rest -= min(rest, eq)
+		}
+	}
+	h := m.heap[:0]
+	for _, i := range order {
+		if m.pos[i] >= 0 && m.pos[i] < len(m.runs[i].perm) {
+			m.head[i] = m.runs[i].key0(m.pos[i])
+			h = append(h, i)
+		}
+	}
+	m.heap = h
+	for i := len(m.heap)/2 - 1; i >= 0; i-- {
+		m.down(i)
 	}
 }
 

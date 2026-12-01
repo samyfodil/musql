@@ -3081,6 +3081,18 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.regs[op.P2] = Value{Typ: Int, I: 0}
 			}
 
+		case OpSegSkip:
+			cur := m.cursors[op.P1]
+			if r := &m.regs[max(op.P2, 0)]; op.P2 >= 0 && cur != nil && cur.segSrc != nil && r.Typ == Int && r.I > 1 {
+				n := cur.segSrc.skip(r.I - 1)
+				r.I -= n
+				cur.pos += int(n)
+				if b := min(n, cur.billLeft); b > 0 {
+					cur.billLeft -= b
+					m.nRead += b
+				}
+			}
+
 		case OpIfEmpty:
 			if op.P1 < 0 || op.P1 >= len(m.cursors) {
 				break // not a cursor of this program: no answer, so no jump
