@@ -128,6 +128,16 @@ func (cur *vdbeCursor) advanceVtab() bool {
 	if vc.Eof() {
 		return false
 	}
+	if !cur.readVtabRow(vc) {
+		return false
+	}
+	cur.pos++
+	return true
+}
+
+// readVtabRow makes the module's current row cur's, as advanceVtab reads it.
+func (cur *vdbeCursor) readVtabRow(vc VtabCursor) bool {
+	s := cur.vt
 	if len(s.row) != len(cur.tbl.cols) {
 		s.row = make([]Value, len(cur.tbl.cols))
 	}
@@ -150,7 +160,6 @@ func (cur *vdbeCursor) advanceVtab() bool {
 		cur.streamErrPending = err
 		return false
 	}
-	cur.pos++
 	cur.rowid = uint64(rid)
 	cur.rowVals = s.row
 	cur.rowRaw = nil

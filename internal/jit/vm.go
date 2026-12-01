@@ -260,6 +260,37 @@ const (
 	// put there, which the engine cast to K. With C 2 the cast is to TEXT and
 	// r[A] stays as it is. Any other value exits.
 	VCastConst
+
+	// ---- generate_series cursors, whose rows native code computes: the
+	// series' state is the cursor's (VCursor.SVal on), N its values and Pos
+	// the one it is on. Each exits when the engine did not ready the cursor
+	// for them (Rewind 0).
+
+	// VSerOpen: open series cursor A, on no value (Pos -1, N 0), its inputs
+	// read now: the start, stop, step and the value an equality selects are
+	// r[More[k]] for each k whose More is a register, each an INTEGER or a
+	// NULL (bit k of SNull), and SArg[k] as the engine set it for the others.
+	// Any other value exits, before anything is changed. State 1.
+	VSerOpen
+	// VSerRewind: filter cursor A on its inputs as seriesFilter does and put
+	// it on its first value, or jump to T when it has none (State 3). Only a positive
+	// step (0 reads as 1) and at most one value constraint, an equality
+	// (SEq): a negative step, or a series of 2^63 values or more, exits.
+	VSerRewind
+	// VSerNext: advance cursor A to its next value and jump to T, or fall
+	// through past its last.
+	VSerNext
+	// VSerCol: r[C] = cursor A's value (B 0, or -1 for the rowid), or its
+	// start, stop or step input (B 1 to 3), an INTEGER, when the cursor is on
+	// a value.
+	VSerCol
+	// VSerClose: close cursor A (Ok 0, State 2).
+	VSerClose
+	// VSerBound: r[C] = the bound a generate_series filter reads from
+	// "value op r[A]", r[B] the operator (EQ 0, GT 1, LE 2, LT 3, GE 4): r[A]
+	// itself, plus one for GT, minus one for LT. Both are INTEGERs; any other
+	// value, operator, or a GT of the largest or LT of the smallest exits.
+	VSerBound
 )
 
 // VFText, on a VFAdd, VFSub, VFMul or VFDiv, reads a TEXT operand spelled
@@ -541,6 +572,18 @@ type VCursor struct {
 	// onto its first row, a VNext onto the next, a seek's find. The engine
 	// adds them to the statement's rows read when it takes the cursor back.
 	Steps int64
+	// A generate_series cursor's state (VSerOpen and the rest): the value it
+	// is on, the step to the next, its inputs -- start, stop, step and the
+	// value an equality selects -- and its start, stop and step as its hidden
+	// columns report them. SEq is 1 when it has the equality; SNullC is 1
+	// when an input the engine set is NULL, and SNull has bit k set when
+	// VSerOpen read input k as one: either makes it empty. State is what
+	// native code did last: 1 opened it, 3 filtered it, 2 closed it.
+	SVal, SBy   int64
+	SArg        [4]int64
+	SIn         [3]int64
+	SEq, SNullC int64
+	SNull       int64
 }
 
 // VSort is a row list sorted on a key, as VSortSeek searches it: Ints the N
@@ -666,7 +709,7 @@ const (
 )
 
 const (
-	VCursorSize     = 176
+	VCursorSize     = 272
 	VCursorOffRows  = 0
 	VCursorOffN     = 8
 	VCursorOffPos   = 16
@@ -689,6 +732,13 @@ const (
 	VCursorOffSort  = 152
 	VCursorOffSLo   = 160
 	VCursorOffSteps = 168
+	VCursorOffSVal  = 176
+	VCursorOffSBy   = 184
+	VCursorOffSArg  = 192
+	VCursorOffSIn   = 224
+	VCursorOffSEq   = 248
+	VCursorOffSNulC = 256
+	VCursorOffSNull = 264
 	VSortOffInts    = 0
 	VSortOffRows    = 8
 	VSortOffIds     = 16

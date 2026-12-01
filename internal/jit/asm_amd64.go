@@ -599,6 +599,12 @@ func (a *Asm) IdivReg(src Reg) {
 	a.emit(0xF7, modrm(0b11, 7, src))
 }
 
+// DivReg divides RDX:RAX by src, unsigned: quotient in RAX, remainder in RDX.
+func (a *Asm) DivReg(src Reg) {
+	a.rex(6, src)
+	a.emit(0xF7, modrm(0b11, 6, src))
+}
+
 // ImulRDXRAX is  RDX:RAX = RAX * src, signed: the product's high half in RDX.
 func (a *Asm) ImulRDXRAX(src Reg) {
 	a.rex(5, src)

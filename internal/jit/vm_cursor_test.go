@@ -65,6 +65,14 @@ func TestVCursorLayout(t *testing.T) {
 		{"Segs", unsafe.Offsetof(c.Segs), VCursorOffSegs},
 		{"Sort", unsafe.Offsetof(c.Sort), VCursorOffSort},
 		{"SortLo", unsafe.Offsetof(c.SortLo), VCursorOffSLo},
+		{"Steps", unsafe.Offsetof(c.Steps), VCursorOffSteps},
+		{"SVal", unsafe.Offsetof(c.SVal), VCursorOffSVal},
+		{"SBy", unsafe.Offsetof(c.SBy), VCursorOffSBy},
+		{"SArg", unsafe.Offsetof(c.SArg), VCursorOffSArg},
+		{"SIn", unsafe.Offsetof(c.SIn), VCursorOffSIn},
+		{"SEq", unsafe.Offsetof(c.SEq), VCursorOffSEq},
+		{"SNullC", unsafe.Offsetof(c.SNullC), VCursorOffSNulC},
+		{"SNull", unsafe.Offsetof(c.SNull), VCursorOffSNull},
 	} {
 		if f.got != f.want {
 			t.Errorf("VCursor %s is %d, generated code uses %d", f.name, f.got, f.want)
