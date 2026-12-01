@@ -717,7 +717,7 @@ func (src *segRowSource) skip(n int64) int64 {
 		src.listPos += int(done)
 		if done < n && src.listMore != nil {
 			done += int64(src.listMore.skip(int(min(n-done, math.MaxInt32))))
-			if len(src.listMore.heap) == 0 {
+			if src.listMore.left == 0 {
 				src.listMore = nil
 			}
 		}
