@@ -343,6 +343,9 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 		results = append(results, segRunResult{})
 	}
 	var restKern *jit.Code // while a latch waits on the rows after it (sumLatched)
+	// approx is set once an avg()'s or total()'s sum has gone on in floating
+	// point (sumApprox): facc holds it, arows the rows it counted.
+	approx, arows := false, int64(0)
 	for r0 = 0; r0 < rows.n; {
 		if m.interrupted() {
 			return false, nil
@@ -357,6 +360,15 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			if segRunFlags(restKern, regs, blocks, 0, int(n)) {
 				return false, nil
 			}
+			r0 += n
+			continue
+		}
+		if approx {
+			k, okA := low.approxRun(regs, blocks, nil, 0, int(n), &facc)
+			if !okA {
+				return false, nil
+			}
+			arows += k
 			r0 += n
 			continue
 		}
@@ -377,6 +389,15 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 			return false, nil
 		}
 		facc = args.FAcc
+		if seeded && ovf != 0 && low.approxes() {
+			fa, k, okA := low.sumApprox(kern, args, regs, seed)
+			if !okA {
+				return false, nil
+			}
+			approx, facc, arows = true, fa, results[0].rows+k
+			r0 += n
+			continue
+		}
 		if seeded && ovf != 0 {
 			latched, rest := low.sumLatched(kern, args, regs, seed)
 			if !latched {
@@ -416,6 +437,10 @@ func (m *vdbe) segRunSeriesOne(tbl *resolvedTable, rows seriesRows, low *segLowe
 	}
 	if restKern != nil {
 		return false, errSumOverflow
+	}
+	if approx {
+		out[0] = segFloatAnswer(low.agg, arows, facc)
+		return true, nil
 	}
 	return segAnswers(low, results, facc, out), nil
 }

@@ -370,12 +370,20 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	// total; latched is set when one stops at C's overflow.
 	latched := false
 	var restKern *jit.Code // while a latch waits on the rows after it (sumLatched)
+	// approx is set once an avg()'s or total()'s sum has gone on in floating
+	// point (sumApprox): facc holds it, arows the rows it counted.
+	approx, arows := false, int64(0)
 	ok = each(nSlots, func(si int) bool {
 		res := &results[si]
 		if seeded {
 			res = &results[0]
 		}
 		if si == len(segs) {
+			if approx {
+				n, okA := low.approxRun(regs, split.blocks, nil, 0, split.n, &facc)
+				arows += n
+				return okA
+			}
 			if restKern != nil {
 				latched = !segRunFlags(restKern, regs, split.blocks, 0, split.n)
 				return latched
@@ -500,6 +508,15 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 				start = end + 1
 				continue
 			}
+			if approx {
+				n, okA := low.approxRun(regs, blocks, &heaps, start, end, &facc)
+				if !okA {
+					return false
+				}
+				arows += n
+				start = end + 1
+				continue
+			}
 			// Whole groups of four rows through the vector loop, where it
 			// takes the program; the rows it cannot vouch for, and the rest,
 			// through the scalar one.
@@ -565,6 +582,15 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 					start = end + 1
 					continue
 				}
+				if seeded && ovf != 0 && low.approxes() {
+					fa, n, okA := low.sumApprox(kern, args, regs, seed)
+					if !okA {
+						return false
+					}
+					approx, facc, arows = true, fa, res.rows+n
+					start = end + 1
+					continue
+				}
 				if !low.takeRun(res, out, ovf != 0, local, int64(end-start), seeded) {
 					return false
 				}
@@ -588,6 +614,10 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	}
 	if !ok {
 		return false, nil
+	}
+	if approx {
+		out[0] = segFloatAnswer(low.agg, arows, facc)
+		return true, nil
 	}
 	return segAnswers(low, results, facc, out), nil
 }
@@ -795,6 +825,125 @@ func (l *segLowered) sumLatched(kern *jit.Code, args *jit.ProgArgs, regs []int64
 	return true, rest
 }
 
+// approxes reports whether low is one avg() or total() a run can carry into
+// floating point where its integer sum leaves int64 (sumApprox).
+func (l *segLowered) approxes() bool {
+	return !l.distinct && !l.fAcc && len(l.blocks) == 0 && l.multi == nil && (l.agg == aggAvg || l.agg == aggTotal)
+}
+
+// segRunRows runs kern over rows from..to of args's columns from sum, the
+// registers in local and, when facc is set, its float sum, which it leaves
+// there; it answers the sum and whether the run flagged.
+func segRunRows(kern *jit.Code, args *jit.ProgArgs, from, to, sum int64, local []int64, facc *[2]float64) (int64, bool) {
+	var ovf int64
+	a := *args
+	a.N, a.Regs, a.Out, a.Overflow, a.PC = to-from, &local[0], &sum, &ovf, 0
+	if facc != nil {
+		a.FAcc = *facc
+	}
+	for i, c := range a.Col {
+		if c != nil {
+			a.Col[i] = (*int64)(unsafe.Add(unsafe.Pointer(c), from*8))
+		}
+	}
+	kern.Call2(&a)
+	if facc != nil {
+		*facc = a.FAcc
+	}
+	return sum, ovf != 0 || a.PC != 0
+}
+
+// sumApprox carries args, a run of low (approxes) from a sum of seed that
+// raised the overflow flag, on as C's sumStep does at the add that leaves
+// int64: the sum so far into floating point (kahanBabuskaNeumaierInit), that
+// row's value added by kahanBabuskaNeumaierStepInt64, and every row after it
+// by approxRest. It answers the float sum and the rows the run counted; false
+// when the flag was not the add's, or the rest of the run flags.
+func (l *segLowered) sumApprox(kern *jit.Code, args *jit.ProgArgs, regs []int64, seed int64) (facc [2]float64, rows int64, ok bool) {
+	restKern := segProgKernel(l.approxRest())
+	if restKern == nil {
+		return facc, 0, false
+	}
+	// The flagged row: the first k whose rows 0..k flag.
+	k := int64(sort.Search(int(args.N), func(i int) bool {
+		_, f := segRunRows(kern, args, 0, int64(i)+1, seed, slices.Clone(regs), nil)
+		return f
+	}))
+	if k >= args.N {
+		return facc, 0, false
+	}
+	local := slices.Clone(regs)
+	sum, f := segRunRows(kern, args, 0, k, seed, local, nil)
+	if f {
+		return facc, 0, false
+	}
+	// Alone, from zero, the row flags only through a step other than the add:
+	// its sum is then the value the add took.
+	v, f := segRunRows(kern, args, k, k+1, 0, local, nil)
+	if f {
+		return facc, 0, false
+	}
+	if x := sum + v; (v > 0) == (x > sum) {
+		return facc, 0, false
+	}
+	var it aggItem
+	it.kbnInit(sum)
+	it.kbnStepInt64(v)
+	facc = [2]float64{it.rSum, it.rErr}
+	if _, f := segRunRows(restKern, args, k+1, args.N, 0, local, &facc); f {
+		return facc, 0, false
+	}
+	segSumApprox.Add(1)
+	return facc, local[l.rowsReg], true
+}
+
+// segApproxRest holds each avg()'s and total()'s program with its add made a
+// float one (sumApprox).
+var segApproxRest sync.Map // *segLowered -> *segLowered
+
+// approxRest is low with each POpAccSum made a POpFAccSumInt: the program the
+// rows after an avg()'s or total()'s integer sum left int64 run as.
+func (l *segLowered) approxRest() *segLowered {
+	if r, ok := segApproxRest.Load(l); ok {
+		return r.(*segLowered)
+	}
+	r := *l
+	r.insns = slices.Clone(l.insns)
+	for i, in := range r.insns {
+		if in.Op == jit.POpAccSum {
+			r.insns[i] = jit.ProgInsn{Op: jit.POpFAccSumInt, A: in.A, B: in.B}
+		}
+	}
+	actual, _ := segApproxRest.LoadOrStore(l, &r)
+	return actual.(*segLowered)
+}
+
+// approxRun runs low's approxRest over rows from..to of blocks, adding to
+// facc; it answers the rows counted, and false when the run flags.
+func (l *segLowered) approxRun(regs []int64, blocks [][]int64, heaps *[jit.MaxProgCols][]byte, from, to int, facc *[2]float64) (int64, bool) {
+	if to <= from {
+		return 0, true
+	}
+	kern := segProgKernel(l.approxRest())
+	if kern == nil || !l.approxes() {
+		return 0, false
+	}
+	local := slices.Clone(regs)
+	args := &jit.ProgArgs{}
+	for i, b := range blocks {
+		args.Col[i] = &b[0]
+		if heaps != nil {
+			if h := heaps[i]; len(h) > 0 {
+				args.Heap[i], args.HeapLen[i] = &h[0], int64(len(h))
+			}
+		}
+	}
+	if _, f := segRunRows(kern, args, int64(from), int64(to), 0, local, facc); f {
+		return 0, false
+	}
+	return local[l.rowsReg], true
+}
+
 // segLatchRest holds each sum's program with its add made a count
 // (sumLatched).
 var segLatchRest sync.Map // *segLowered -> *segLowered
@@ -955,6 +1104,10 @@ var segTextExtremeRuns atomic.Int64
 // segOnePassRuns counts statements whose aggregates one program answered, for
 // tests.
 var segOnePassRuns atomic.Int64
+
+// segSumApprox counts avg()s and total()s whose run carried the sum into
+// floating point (sumApprox), for tests.
+var segSumApprox atomic.Int64
 
 // segOnePassLatched counts statements whose one program raised a sum()'s
 // overflow, for tests.
