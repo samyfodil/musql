@@ -108,10 +108,10 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 	subLimit := sub.Limit != nil || sub.LimitParam != nil
 	// tag-select-0230: an ORDER BY that accomplishes nothing is dropped.
 	if subOrderBy && (len(parent.OrderBy) != 0 || len(items) > 1) && !subLimit &&
-		!r41OrderAgg(parent) && !parent.hasUpdateTarget() {
+		!r41OrderAgg(parent) && !parent.hasUpdateTarget() && !parent.winSubSelect {
 		subOrderBy = false
 	}
-	if subOrderBy && i == 0 && r41ComplexResult(parent) &&
+	if subOrderBy && i == 0 && !parent.winSubSelect && r41ComplexResult(parent) &&
 		(len(items) == 1 || items[1].CrossKeyword || items[1].Join == JoinLeft || items[1].Join == JoinRight || items[1].Join == JoinFull) {
 		return false, true
 	}
@@ -130,7 +130,7 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 	// matters with a LIMIT, which (8) refuses in a join anyway. Every
 	// restriction refuses alike, so it is asked only once none of the others
 	// has.
-	unknown15 := subLimit && len(items) == 1 && !isAgg
+	unknown15 := subLimit && len(items) == 1 && !isAgg && !parent.winSubSelect
 	if len(last.From) == 0 { // (7)
 		return false, true
 	}
@@ -182,7 +182,7 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 				return false, true
 			}
 		}
-		if len(parent.OrderBy) != 0 { // (18)
+		if len(parent.OrderBy) != 0 && !parent.winSubSelect { // (18)
 			switch cOrderByAllResultCols(parent) {
 			case triNo:
 				return false, true

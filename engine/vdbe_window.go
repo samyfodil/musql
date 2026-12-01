@@ -101,6 +101,7 @@ type windowPlan struct {
 	// window code returns is the reader's error on reaching that row
 	// (windowTailErr), not the select's.
 	tail    bool
+	rowsOut bool // SelectStmt.rowsOut
 	scopes  []tableScope
 	nCols   int // width of the [cols..] block in each batch entry
 	nRowids int // number of trailing rowid slots (one per joined table)
@@ -168,6 +169,9 @@ type windowPlan struct {
 	// (emitWindowOperands): the compiled projection reads these columns by
 	// number and there is nothing else that can compute them.
 	projLifts []Expr
+	// projLiftReads[i] is how the batch stores projLifts[i]'s MEM_IntReal
+	// (windowBufCols.reads).
+	projLiftReads []uint8
 	// projNQL/projNQLKnown are the nQueryLoop the projection compiles under:
 	// the window query's own pre-loop value (compileScanWindow).
 	projNQL      logEst
@@ -1818,6 +1822,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 
 	plan := &windowPlan{
 		tail:     stmt.nthTail,
+		rowsOut:  stmt.rowsOut,
 		scopes:   scopes,
 		nCols:    totalCols(srcs),
 		nRowids:  len(srcs),
@@ -2062,6 +2067,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// which is sqlite3WindowRewrite's own shape (window.c:1029-1047). The
 	// register block is reserved HERE, once, because emitJoinLoops emits the
 	// body below more than once for a LEFT/FULL JOIN.
+	windowOuterGuards(c, plan)
 	opExprs, operr := planWindowOperands(c.pager, plan)
 	if operr != nil {
 		return nil, operr
@@ -2081,7 +2087,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	annotateJoinSeeks(c, srcs, jplan)
 	deferredWhere := andConjuncts(jplan.deferred)
 
-	intReals := windowIntRealPlan(plan, srcs)
+	intReals := windowIntRealPlan(c.pager, stmt, plan, srcs)
 	stored := windowStoredSlots(plan, srcs)
 	shape := &windowAppendShape{intReals: intReals}
 	if stored != nil {
@@ -2129,7 +2135,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 				c.emit(Instruction{Op: OpRowid, P1: s.scope.cursor, P2: rowidBase + i})
 			}
 		}
-		if operr := emitWindowOperands(c, opBase, opExprs, plan); operr != nil {
+		if operr := emitWindowOperands(c, opBase, opExprs, plan, intReals); operr != nil {
 			return operr
 		}
 		c.emit(Instruction{Op: OpWindowAppend, P1: colBase, P2: plan.nCols + len(srcs) + plan.nOps, P4: shape})

@@ -4,112 +4,207 @@ import "math"
 
 // windowIntReals is how a window batch entry keeps a MEM_IntReal, the
 // integral value of a REAL VIRTUAL generated column (windowRows.appendRow):
-// reads[i] for value i, and guard, the scanned columns whose MEM_IntReal
-// declines the row.
+// reads[i] for value i, guard, the scanned columns whose MEM_IntReal declines
+// the row, and how each operand's compile reads the columns it names.
 //
-// sqlite3WindowRewrite codes one sub-select per distinct window, nested in
-// first-appearance order: the outermost select runs the first window, its
-// sub-select the next one, and the innermost scans the table. A window's
-// operands are evaluated in the sub-select below it (window.c:1029-1047). In
-// the innermost one a column reads as the MEM_IntReal itself, which the
-// buffer's record stores as an integer, and nothing applies affinity on the
-// way back out. In any other, the column is a REAL column of the next
-// sub-select's buffer, read with OP_RealAffinity (sqlite3ColumnDefault), so
-// the operand sees a plain REAL. Over g(k, a, b REAL AS (a)) holding a=1,2,3:
+// sqlite3WindowRewrite codes one sub-select per distinct window, nested
+// (windowLayout): the outermost select runs the first window, its sub-select
+// the next one, and the innermost scans the FROM clause. A window's
+// operands are evaluated in the sub-select below it (window.c:1029-1047), and
+// the record of that sub-select's buffer stores a MEM_IntReal as an integer.
+//
+// In the innermost sub-select an operand reads the FROM clause itself. In any
+// other, selectWindowRewriteExprCb has replaced each column it names with a
+// column of the buffer below, read with that column's affinity
+// (sqlite3ColumnDefault): a REAL column is a REAL, any other the integer the
+// record holds. That reaches the columns of this query a subquery of the
+// operand names, and an enclosing query's columns the operand names outside
+// one. Over g(k, a, b REAL AS (a)) holding a=1,2,3:
 //
 //	SELECT max(b) OVER (ORDER BY k), min(b) OVER () FROM g   -- 1.0 1 | 2.0 1 | 3.0 1
 //	SELECT min(b) OVER (), max(b) OVER (ORDER BY k) FROM g   -- 1.0 1 | 1.0 2 | 1.0 3
 //
-// The outer select list reads every column through the buffer the same way,
-// so a REAL column is stored as the REAL it reads as. Keys and FILTERs are
-// only compared or tested, where an integer and the REAL it equals agree.
+// and over a view's y = coalesce(b, 0), max(y/2) is 0.5 in the innermost
+// sub-select and 0 in any other.
 //
-// Only a table's own column is known to hold a MEM_IntReal exactly where C
-// holds one. A derived table's column may hold one C does not (an aggregate
-// over a GROUP BY's sorter reads REAL there), so a MEM_IntReal reaching an
-// operand from one declines, as does one from a subquery or an enclosing
-// query. Outside the innermost select such a column that is not REAL reads
-// as an integer, which an operand then computes over (y/2 is 0, not 0.5), so
-// there a MEM_IntReal in a derived column an operand reads declines the row.
-// When the windows cannot be told apart as C tells them, every operand is
-// taken to be outside the innermost select and every argument declines.
+// The outer select list reads every column through the buffer the same way,
+// so a REAL column is stored as the REAL it reads as.
+//
+// What the innermost sub-select reads from a subquery in its FROM clause
+// depends on how C codes that subquery (windowInnerReads). Where that is not
+// known, or the windows cannot be told apart as C tells them, an operand
+// whose value would differ declines the row instead.
 type windowIntReals struct {
 	reads []uint8
 	guard []int
+	// leaves[i] is operand i's compiler.bufferedLeaves, and outer[i] its
+	// compiler.bufferedOuter.
+	leaves []func(cursor, colIdx int) bool
+	outer  []bool
 }
 
-func windowIntRealPlan(plan *windowPlan, srcs []joinSource) *windowIntReals {
+// How the innermost window sub-select reads a scanned column.
+const (
+	winInnerRaw      uint8 = iota // as the scan holds it
+	winInnerBuffered              // as a buffer gives it back
+	winInnerUnknown
+)
+
+func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, srcs []joinSource) *windowIntReals {
 	payload := plan.nCols + len(srcs)
-	ir := &windowIntReals{reads: make([]uint8, payload+plan.nOps)}
+	ir := &windowIntReals{
+		reads:  make([]uint8, payload+plan.nOps),
+		leaves: make([]func(int, int) bool, plan.nOps),
+		outer:  make([]bool, plan.nOps),
+	}
+	lay := windowLayoutOf(plan)
+	var innerSpec *WindowSpec
+	if lay.ok {
+		innerSpec = lay.heads[lay.n-1].spec
+	}
+	srcReads := windowInnerReads(p, stmt, srcs, innerSpec, lay.ok)
+	// real: the column reads as a REAL through a buffer. derived: it is a
+	// subquery's, which alone can hold a MEM_IntReal without being REAL.
+	real := make([]bool, plan.nCols)
 	derived := make([]bool, plan.nCols)
-	for _, s := range srcs {
+	inner := make([]uint8, plan.nCols)
+	at := map[[2]int]int{}
+	for si, s := range srcs {
+		isDerived := s.tbl.name == ""
 		for j, col := range s.tbl.cols {
-			if k := s.scope.offset + j; k < plan.nCols {
-				if col.Aff == affReal && !col.noRealRead {
-					ir.reads[k] = winReadReal
-				}
-				derived[k] = s.tbl.name == ""
+			k := s.scope.offset + j
+			if k >= plan.nCols {
+				continue
 			}
+			at[[2]int{s.scope.cursor, s.scope.colBase + j}] = k
+			real[k] = col.readsIntRealAsReal(isDerived)
+			derived[k] = isDerived
+			if real[k] {
+				ir.reads[k] = winReadReal
+			}
+			if isDerived {
+				inner[k] = srcReads[si].of(real[k])
+			}
+		}
+	}
+	leavesOf := func(want func(k int) bool) func(int, int) bool {
+		return func(cursor, colIdx int) bool {
+			k, found := at[[2]int{cursor, colIdx}]
+			return found && (real[k] || derived[k]) && want(k)
+		}
+	}
+	innerLeaves := leavesOf(func(k int) bool { return inner[k] == winInnerBuffered })
+	outerLeaves := leavesOf(func(int) bool { return true })
+
+	var rawSorted []bool
+	if lay.ok {
+		rawSorted = windowRawSorted(plan, lay.heads)
+	}
+	levels := make([]uint8, plan.nOps)
+	isArg := make([]bool, plan.nOps)
+	rawKey := make([]bool, plan.nOps)
+	exprs := make([]Expr, plan.nOps)
+	use := func(col int, e Expr, ci int, arg, key bool) {
+		if col < 0 || col >= plan.nOps {
+			return
+		}
+		lv := lay.level(ci)
+		if lv == lvOuter {
+			rawKey[col] = rawKey[col] || key && rawSorted[lay.class[ci]]
+		}
+		levels[col] |= lv
+		isArg[col] = isArg[col] || arg
+		exprs[col] = e
+	}
+	for ci := range plan.calls {
+		call := &plan.calls[ci]
+		if call.spec != nil {
+			for i, e := range call.spec.PartitionBy {
+				if i < len(call.partCols) {
+					use(call.partCols[i], e, ci, false, true)
+				}
+			}
+			for i, ot := range call.spec.OrderBy {
+				if i < len(call.orderCols) {
+					use(call.orderCols[i], ot.Expr, ci, false, true)
+				}
+			}
+		}
+		use(call.filterCol, call.filter, ci, false, false)
+		for j, col := range call.argCols {
+			use(col, call.args[j], ci, true, false)
+		}
+	}
+
+	guarded := make([]bool, plan.nCols)
+	if windowGroupOrderOpen(stmt) {
+		for k := range guarded {
+			guarded[k] = true
 		}
 	}
 	for i := range plan.projLifts {
 		ir.reads[payload+i] = winReadDecline
-	}
-	guarded := make([]bool, plan.nCols)
-	// operand guards the derived columns e reads when it is evaluated outside
-	// the innermost select, and reports whether a MEM_IntReal in its value
-	// can only have come from a table's own column.
-	operand := func(e Expr, inner bool) bool {
-		cols, known := windowOperandCols(e, plan)
-		if !known {
-			if !inner {
-				copy(guarded, derived)
-			}
-			return false
+		if i < len(plan.projLiftReads) {
+			ir.reads[payload+i] = plan.projLiftReads[i]
 		}
-		own := true
-		for _, c := range cols {
-			if derived[c] {
-				own = false
-				guarded[c] = guarded[c] || !inner
+	}
+	for col, e := range exprs {
+		if e == nil {
+			continue
+		}
+		sh := windowOperandShapeOf(e, plan)
+		cols := sh.cols
+		if sh.any {
+			cols = cols[:0]
+			for k := range plan.nCols {
+				cols = append(cols, k)
 			}
 		}
-		return own
-	}
-	order, ok := windowCallOrder(plan)
-	classes, n, known := windowCClasses(plan.calls, order, plan.scopes)
-	ok = ok && known
-	for ci := range plan.calls {
-		call := &plan.calls[ci]
-		inner := ok && classes[ci] == n-1
-		if call.spec != nil {
-			for i, e := range call.spec.PartitionBy {
-				if i < len(call.partCols) && call.partCols[i] >= 0 {
-					operand(e, inner)
+		decline := false
+		switch levels[col] {
+		case lvOuter:
+			ir.leaves[col], ir.outer[col] = outerLeaves, true
+			// An aggregate query's result is not a column read here.
+			decline = sh.held
+			if rawKey[col] {
+				// The rows come sorted by this key as the innermost
+				// sub-select computes it, and are told apart by it as
+				// computed here.
+				for _, k := range cols {
+					if derived[k] && !real[k] && inner[k] != winInnerBuffered && sh.bare != k {
+						guarded[k] = true
+					}
 				}
 			}
-			for i, ot := range call.spec.OrderBy {
-				if i < len(call.orderCols) && call.orderCols[i] >= 0 {
-					operand(ot.Expr, inner)
+		case lvInner:
+			ir.leaves[col] = innerLeaves
+			for _, k := range cols {
+				if inner[k] != winInnerUnknown {
+					continue
+				}
+				if real[k] {
+					decline = true
+				} else if sh.bare != k {
+					guarded[k] = true
+				}
+			}
+		default:
+			// Either level: only what both read alike is known.
+			ir.leaves[col] = innerLeaves
+			decline = sh.any || sh.outer || sh.held
+			for _, k := range cols {
+				if inner[k] == winInnerBuffered {
+					continue
+				}
+				if real[k] {
+					decline = true
+				} else if derived[k] && sh.bare != k {
+					guarded[k] = true
 				}
 			}
 		}
-		if call.filterCol >= 0 {
-			operand(call.filter, inner)
-		}
-		for j, col := range call.argCols {
-			if col < 0 {
-				continue
-			}
-			read := winReadDecline
-			switch own := operand(call.args[j], inner); {
-			case !own || !ok:
-			case inner:
-				read = winReadRecord
-			default:
-				read = winReadReal
-			}
-			ir.reads[payload+col] = read
+		if decline && isArg[col] {
+			ir.reads[payload+col] = winReadDecline
 		}
 	}
 	for i, g := range guarded {
@@ -120,87 +215,487 @@ func windowIntRealPlan(plan *windowPlan, srcs []joinSource) *windowIntReals {
 	return ir
 }
 
-// windowOperandCols is the scanned columns e reads, or known false when e
-// reads anything else: a subquery, an enclosing query, a shape exprRefsOnly
-// does not walk.
-func windowOperandCols(e Expr, plan *windowPlan) (cols []int, known bool) {
+// windowGroupOrderOpen is whether stmt's windows run over the groups of a
+// GROUP BY of several terms. C takes such terms in whatever order a scan
+// delivers them (WHERE_GROUPBY), and the order this engine's groups come out
+// in is not known to be C's there, which a window sees. Such a query declines
+// a row holding a MEM_IntReal, as it did before an operand over one was
+// answered.
+func windowGroupOrderOpen(stmt *SelectStmt) bool {
+	if stmt == nil || !stmt.winOverGroups || len(stmt.From) != 1 || stmt.From[0].Subquery == nil {
+		return false
+	}
+	return len(stmt.From[0].Subquery.GroupBy) > 1
+}
+
+// windowOuterGuards buffers each column of an enclosing query's subquery that
+// is not REAL and that an operand outside the innermost sub-select names
+// outside a subquery, as a column whose MEM_IntReal declines the row
+// (plan.projLifts). C lifts such a reference into the buffer below, but what
+// it lifts depends on how it coded the enclosing subquery: flattened, the
+// reference is by then an expression over that subquery's own columns.
+func windowOuterGuards(c *compiler, plan *windowPlan) {
+	lay := windowLayoutOf(plan)
+	own := &evalCtx{tables: plan.scopes}
+	aff := c.affCtx()
+	first := len(plan.projLifts)
+	var walk func(Expr)
+	walk = func(e Expr) {
+		ce, isCol := e.(ColumnExpr)
+		if !isCol {
+			wherePlanWalkChildren(e, walk)
+			return
+		}
+		if found, _, _, _, err := resolveColumnEx(own, ce); err == nil && found == own {
+			return
+		}
+		found, idx, col, rowidTab, err := resolveColumnEx(aff, ce)
+		if err != nil || found == nil || rowidTab >= 0 || col == nil {
+			return
+		}
+		if _, other, derived := scopeColumnReads(found.tables, idx, ce.Name); !other || !derived {
+			return
+		}
+		for _, prev := range plan.projLifts[first:] {
+			if prev == Expr(ce) {
+				return
+			}
+		}
+		plan.projLifts = append(plan.projLifts, ce)
+	}
+	for ci := range plan.calls {
+		call := &plan.calls[ci]
+		if lay.level(ci) == lvInner {
+			continue
+		}
+		if call.spec != nil {
+			for _, e := range call.spec.PartitionBy {
+				walk(e)
+			}
+			for _, ot := range call.spec.OrderBy {
+				walk(ot.Expr)
+			}
+		}
+		walk(call.filter)
+		for _, a := range call.args {
+			walk(a)
+		}
+	}
+	for len(plan.projLiftReads) < len(plan.projLifts) {
+		plan.projLiftReads = append(plan.projLiftReads, winReadDecline)
+	}
+}
+
+// windowRawSorted is, for each window class but the innermost, whether its
+// rows reach it in the order the innermost sub-select sorted them:
+// sqlite3WindowRewrite drops a sub-select's ORDER BY, the window above's
+// PARTITION BY and ORDER BY, when its own window's begins with the same terms
+// (window.c:1004-1014), and so on down. A comparison that is not known counts
+// as the same.
+func windowRawSorted(plan *windowPlan, heads []*windowCall) []bool {
+	n := len(heads)
+	keys := func(s *WindowSpec) []OrderTerm {
+		if s == nil {
+			return nil
+		}
+		var out []OrderTerm
+		for _, e := range s.PartitionBy {
+			out = append(out, OrderTerm{Expr: e})
+		}
+		return append(out, s.OrderBy...)
+	}
+	out := make([]bool, n)
+	for c := n - 2; c >= 0; c-- {
+		a, b := keys(heads[c].spec), keys(heads[c+1].spec)
+		elided := len(a) != 0 && len(a) <= len(b)
+		for i := 0; elided && i < len(a); i++ {
+			same, known := windowExprSameC(a[i].Expr, b[i].Expr, plan.scopes)
+			elided = a[i].Desc == b[i].Desc && a[i].NullsFirst() == b[i].NullsFirst() && (same || !known)
+		}
+		out[c] = elided && (c+1 == n-1 || out[c+1])
+	}
+	return out
+}
+
+// windowOperandShape is what an operand reads: cols, the scanned columns it
+// names outside a subquery, and bare, the one it is and nothing more (-1
+// otherwise). any: it may read any scanned column (a subquery names its own,
+// or the shape is not walked). outer: it may name an enclosing query's column
+// outside a subquery. held: it holds an aggregate query's result.
+type windowOperandShape struct {
+	cols             []int
+	bare             int
+	any, outer, held bool
+}
+
+func windowOperandShapeOf(e Expr, plan *windowPlan) windowOperandShape {
+	sh := windowOperandShape{bare: -1}
 	ctx := &evalCtx{tables: plan.scopes}
-	known = exprRefsOnly(e, func(ce ColumnExpr) bool {
+	for _, s := range plan.scopes {
+		// A RIGHT/FULL JOIN's merged column reads its owners too.
+		sh.any = sh.any || s.coalesceFallback != nil
+	}
+	column := func(ce ColumnExpr) int {
+		if ce.UsingRepr || ce.UsingPinned || ce.Schema != "" {
+			sh.any = true
+			return -1
+		}
 		found, idx, col, rowidTab, err := resolveColumnEx(ctx, ce)
 		switch {
 		case err != nil || found != ctx:
-			return false
+			if ce.FallbackLiteral == nil {
+				sh.outer = true
+			}
 		case rowidTab >= 0:
-			return true
 		case col == nil || idx < 0 || idx >= plan.nCols:
-			return false
+			sh.any = true
+		default:
+			sh.cols = append(sh.cols, idx)
+			return idx
 		}
-		cols = append(cols, idx)
-		return true
-	})
-	return cols, known
-}
-
-// windowCallOrder is plan.calls' indices in the order C resolves them: the
-// select list, then the ORDER BY, walked as sqlite3WalkExpr walks them, which
-// reaches a LIKE or GLOB's pattern before its left operand (both are calls,
-// like(pattern, x)). ok is false when some call was not reached.
-func windowCallOrder(plan *windowPlan) (order []int, ok bool) {
-	seen := make([]bool, len(plan.calls))
+		return -1
+	}
+	if ce, isCol := e.(ColumnExpr); isCol {
+		sh.bare = column(ce)
+		return sh
+	}
 	var walk func(Expr)
 	walk = func(e Expr) {
 		switch x := e.(type) {
-		case windowResultExpr:
-			if x.idx < len(seen) && !seen[x.idx] {
-				seen[x.idx] = true
-				order = append(order, x.idx)
-			}
-		case LikeExpr:
-			walk(x.Pattern)
-			walk(x.X)
-			walk(x.Escape)
-		case GlobExpr:
-			walk(x.Pattern)
-			walk(x.X)
-		default:
+		case nil, LiteralExpr, ParamExpr:
+		case ColumnExpr:
+			column(x)
+		case groupKeyExpr, groupAggExpr, groupBareColExpr:
+			sh.held = true
+		case UnaryExpr, BinaryExpr, IsNullExpr, CollateExpr, CastExpr, BetweenExpr, LikeExpr, GlobExpr, CaseExpr, FuncExpr, RowExpr:
 			wherePlanWalkChildren(e, walk)
+		case InExpr:
+			sh.any = sh.any || x.Sub != nil
+			wherePlanWalkChildren(e, walk)
+		default:
+			sh.any = true
 		}
 	}
-	for _, e := range plan.outs {
-		walk(e)
-	}
-	for _, e := range plan.orderExprs {
-		walk(e)
-	}
-	return order, len(order) == len(plan.calls)
+	walk(e)
+	return sh
 }
 
-// windowCClasses numbers each call's window in the given order, two calls
-// sharing a number when sqlite3WindowLink would link them into one select:
-// sqlite3WindowCompare without the FILTER, after sqlite3WindowUpdate has
-// overridden the frame of the built-in window functions. ok is false when
-// some pair is neither provably identical nor provably different.
-func windowCClasses(calls []windowCall, order []int, scopes []tableScope) (classes []int, n int, ok bool) {
-	classes = make([]int, len(calls))
-	var heads []int
-	for _, ci := range order {
-		classes[ci] = -1
-		for k, h := range heads {
-			same, known := windowSameC(&calls[h], &calls[ci], scopes)
-			if !known {
-				return nil, 0, false
-			}
-			if same {
-				classes[ci] = k
-				break
+// windowSourceReads is how C's innermost window sub-select reads one FROM
+// item's columns: a REAL column (real), and any other.
+type windowSourceReads struct{ real, other uint8 }
+
+func (r windowSourceReads) of(real bool) uint8 {
+	if real {
+		return r.real
+	}
+	return r.other
+}
+
+// windowInnerReads is windowSourceReads for each of srcs that is a subquery,
+// spec being the innermost window's (known false when it is not known).
+//
+// The sub-select sqlite3WindowRewrite builds keeps the statement's FROM,
+// WHERE, GROUP BY and HAVING, takes the window's PARTITION BY and ORDER BY as
+// its ORDER BY, and carries SF_OrderByReqd (window.c:1004-1005, :1068-1084).
+// sqlite3Select then codes each subquery of its FROM one of three ways:
+//
+//   - flattened into the sub-select: its result expressions are evaluated in
+//     place, so a column is whatever its expression yields;
+//   - as a co-routine: its registers are copied (translateColumnToCopy,
+//     where.c), and the OP_RealAffinity sqlite3ColumnDefault coded after a
+//     REAL column's read stays, so that one is a REAL and any other is as the
+//     subquery yields it. Beside another FROM item an automatic index may
+//     stand between, whose record this does not place;
+//   - materialized: every column comes back out of a record.
+func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spec *WindowSpec, known bool) []windowSourceReads {
+	out := make([]windowSourceReads, len(srcs))
+	for i := range out {
+		out[i] = windowSourceReads{real: winInnerUnknown, other: winInnerUnknown}
+	}
+	if stmt != nil && stmt.winOverGroups {
+		// The aggregate query is that sub-select: nothing stands between.
+		for i := range out {
+			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw}
+		}
+		return out
+	}
+	if p == nil || stmt == nil || !known || len(stmt.From) != len(srcs) {
+		return out
+	}
+	entries, ok := p.cEntries(stmt.From)
+	if !ok || len(entries) != len(srcs) {
+		return out
+	}
+	parent := *stmt
+	parent.Columns, parent.Windows = nil, nil
+	parent.Distinct = false
+	parent.Limit, parent.LimitParam, parent.Offset, parent.OffsetParam = nil, nil, nil, nil
+	parent.OrderBy = nil
+	parent.winSubSelect = true
+	if spec != nil {
+		for _, e := range spec.PartitionBy {
+			parent.OrderBy = append(parent.OrderBy, OrderTerm{Expr: e})
+		}
+		parent.OrderBy = append(parent.OrderBy, spec.OrderBy...)
+	}
+	post, ok := p.cPostFlatten(&parent, entries)
+	if !ok {
+		return out
+	}
+	parent.From = cEntryItems(post)
+	for i := range out {
+		if entries[i].orig != i || entries[i].sub == nil {
+			continue
+		}
+		at := -1
+		for k, e := range post {
+			if e.orig == i && e.sub != nil {
+				at = k
 			}
 		}
-		if classes[ci] < 0 {
-			classes[ci] = len(heads)
-			heads = append(heads, ci)
+		if at < 0 {
+			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw}
+			continue
+		}
+		out[i].real = winInnerBuffered
+		switch coroutine, certain := p.cCoroutineVerdict(&parent, parent.From, at, nil); {
+		case !certain:
+		case !coroutine:
+			out[i].other = winInnerBuffered
+		case len(post) == 1:
+			out[i].other = winInnerRaw
 		}
 	}
-	return classes, len(heads), true
+	return out
+}
+
+// The levels a call's operands may be evaluated at.
+const (
+	lvInner uint8 = 1 << iota // the innermost sub-select
+	lvOuter                   // any other
+)
+
+// windowLayout is the nest of sub-selects sqlite3WindowRewrite makes of a
+// window query: n window classes, class 0 run by the statement itself and
+// class n-1 by the sub-select that scans the FROM clause.
+//
+// sqlite3WindowLink links into the statement the windows that compare equal
+// to its first one (sqlite3WindowCompare without the FILTER, after
+// sqlite3WindowUpdate has overridden the frame of the built-in window
+// functions). selectWindowRewriteExprCb moves every other window function
+// into the sub-select, select list first and ORDER BY after, where the same
+// happens again.
+//
+// An ORDER BY term that names a result column -- by ordinal, by alias, or by
+// being the same expression -- is replaced by a copy of it (resolveAlias),
+// whose windows are new ones that nothing links. So a copy of a class 0
+// function is moved into the sub-select like any other, and computed there a
+// second time. The sorter then takes the result column from its ORDER BY
+// copy (SQLITE_ECEL_OMITREF, selectInnerLoop), unless the statement is
+// DISTINCT or its rows go to a table: over g(k, a, b REAL AS (a)),
+//
+//	SELECT max(b) OVER (ORDER BY k) m, min(b) OVER () FROM g              -- 1.0 | 1
+//	SELECT max(b) OVER (ORDER BY k) m, min(b) OVER () FROM g ORDER BY m   -- 1   | 1.0
+//
+// class[ci] is the class whose value call ci stands for. mixed[ci]: it
+// stands for two, one of them the innermost. ok is false when some pair of
+// windows is neither provably the same nor provably different.
+type windowLayout struct {
+	ok    bool
+	n     int
+	class []int
+	mixed []bool
+	heads []*windowCall
+}
+
+func (l *windowLayout) level(ci int) uint8 {
+	switch {
+	case !l.ok || l.mixed[ci]:
+		return lvInner | lvOuter
+	case l.class[ci] == l.n-1:
+		return lvInner
+	}
+	return lvOuter
+}
+
+func windowLayoutOf(plan *windowPlan) *windowLayout {
+	calls := plan.calls
+	l := &windowLayout{class: make([]int, len(calls)), mixed: make([]bool, len(calls))}
+	// sqlite3WalkExpr reaches a LIKE or GLOB's pattern before its left
+	// operand: both are calls, like(pattern, x).
+	callsIn := func(e Expr) (out []int) {
+		var walk func(Expr)
+		walk = func(e Expr) {
+			switch x := e.(type) {
+			case windowResultExpr:
+				if x.idx < len(calls) {
+					out = append(out, x.idx)
+				}
+			case LikeExpr:
+				walk(x.Pattern)
+				walk(x.X)
+				walk(x.Escape)
+			case GlobExpr:
+				walk(x.Pattern)
+				walk(x.X)
+			default:
+				wherePlanWalkChildren(e, walk)
+			}
+		}
+		walk(e)
+		return out
+	}
+	reached := 0
+	outCalls := make([][]int, len(plan.outs))
+	for i, e := range plan.outs {
+		outCalls[i] = callsIn(e)
+		reached += len(outCalls[i])
+	}
+	// alias[j] is the result column ORDER BY term j stands for, or -1.
+	alias := make([]int, len(plan.orderExprs))
+	ordCalls := make([][]int, len(plan.orderExprs))
+	for j, e := range plan.orderExprs {
+		alias[j] = -1
+		if j < len(plan.orderOrdinal) {
+			alias[j] = plan.orderOrdinal[j]
+		}
+		if alias[j] >= len(plan.outs) {
+			return l
+		}
+		ordCalls[j] = callsIn(e)
+		reached += len(ordCalls[j])
+		if len(ordCalls[j]) == 0 {
+			continue
+		}
+		for i := range plan.outs {
+			if len(outCalls[i]) == 0 {
+				continue
+			}
+			same, known := windowExprSameCalls(e, plan.outs[i], plan.scopes, calls)
+			if !known || same && len(outCalls[i]) != len(ordCalls[j]) {
+				return l
+			}
+			if same {
+				alias[j] = i
+			}
+		}
+	}
+	if reached != len(calls) || reached == 0 {
+		return l
+	}
+	var linked []int
+	for i := range outCalls {
+		linked = append(linked, outCalls[i]...)
+	}
+	for j := range ordCalls {
+		if alias[j] < 0 {
+			linked = append(linked, ordCalls[j]...)
+		}
+	}
+	if len(linked) == 0 {
+		return l
+	}
+	heads := []int{linked[0]}
+	first := make([]bool, len(calls))
+	for _, ci := range linked {
+		same, known := true, true
+		if ci != heads[0] {
+			same, known = windowSameC(&calls[heads[0]], &calls[ci], plan.scopes)
+		}
+		if !known {
+			return l
+		}
+		first[ci] = same
+	}
+	// below is what the sub-select is handed, in its result-list order.
+	type moved struct {
+		ci   int
+		copy bool
+	}
+	var below []moved
+	for i := range outCalls {
+		for _, ci := range outCalls[i] {
+			if !first[ci] {
+				below = append(below, moved{ci, false})
+			}
+		}
+	}
+	copied := make([]bool, len(calls))
+	for j := range ordCalls {
+		if a := alias[j]; a >= 0 {
+			for _, ci := range outCalls[a] {
+				if first[ci] && !copied[ci] {
+					copied[ci] = true
+					below = append(below, moved{ci, true})
+				}
+			}
+			continue
+		}
+		for _, ci := range ordCalls[j] {
+			if !first[ci] {
+				below = append(below, moved{ci, false})
+			}
+		}
+	}
+	copyClass := make([]int, len(calls))
+	for _, m := range below {
+		c := 0
+		for k := 1; k < len(heads) && c == 0; k++ {
+			if m.copy && first[heads[k]] {
+				// Two copies of class 0 functions.
+				c = k
+				break
+			}
+			same, known := windowSameC(&calls[heads[k]], &calls[m.ci], plan.scopes)
+			if !known {
+				return l
+			}
+			if same {
+				c = k
+			}
+		}
+		if c == 0 {
+			c = len(heads)
+			heads = append(heads, m.ci)
+		}
+		if m.copy {
+			copyClass[m.ci] = c
+		} else {
+			l.class[m.ci] = c
+		}
+	}
+	n := len(heads)
+	for ci := range calls {
+		if !copied[ci] {
+			continue
+		}
+		// The result column is the copy's where the sorter omits it, and the
+		// statement's own otherwise, which the copy still sorts.
+		switch {
+		case plan.rowsOut && !plan.distinct:
+			l.class[ci] = copyClass[ci]
+		case copyClass[ci] == n-1:
+			l.mixed[ci] = true
+		}
+	}
+	for j := range ordCalls {
+		a := alias[j]
+		if a < 0 {
+			continue
+		}
+		for t, ci := range ordCalls[j] {
+			o := outCalls[a][t]
+			l.class[ci], l.mixed[ci] = l.class[o], false
+			if copied[o] {
+				l.class[ci] = copyClass[o]
+			}
+		}
+	}
+	for _, h := range heads {
+		l.heads = append(l.heads, &calls[h])
+	}
+	l.ok, l.n = true, n
+	return l
 }
 
 // windowFrameC is a call's frame as sqlite3WindowCompare sees it. exclude is
@@ -310,7 +805,16 @@ func (t *windowSameTally) result() (same, known bool) {
 // one too: a NULL, a string, or an integer it holds in iValue; a REAL or a
 // larger integer compares by its spelling, which is gone.
 func windowExprSameC(a, b Expr, scopes []tableScope) (same, known bool) {
+	return windowExprSameCalls(a, b, scopes, nil)
+}
+
+// windowExprSameCalls is windowExprSameC over trees rewriteWindowCalls has
+// been through, a window function standing as its index in calls.
+func windowExprSameCalls(a, b Expr, scopes []tableScope, calls []windowCall) (same, known bool) {
 	var t windowSameTally
+	if ra, rb := windowRootC(a), windowRootC(b); ra != "" && rb != "" && ra != rb {
+		return false, true
+	}
 	switch x := a.(type) {
 	case nil:
 		return b == nil, b == nil
@@ -345,27 +849,217 @@ func windowExprSameC(a, b Expr, scopes []tableScope) (same, known bool) {
 		if !ok || x.Op != y.Op {
 			return false, false
 		}
-		return windowExprSameC(x.X, y.X, scopes)
+		return windowExprSameCalls(x.X, y.X, scopes, calls)
 	case BinaryExpr:
+		// Roots that differ were told apart above; "=" and "==" are one.
 		y, ok := b.(BinaryExpr)
-		if !ok || x.Op != y.Op {
+		if !ok || x.Op != y.Op && windowRootC(x) == "" {
 			return false, false
 		}
-		t.add(windowExprSameC(x.L, y.L, scopes))
-		t.add(windowExprSameC(x.R, y.R, scopes))
+		t.add(windowExprSameCalls(x.L, y.L, scopes, calls))
+		t.add(windowExprSameCalls(x.R, y.R, scopes, calls))
 		return t.result()
 	case CollateExpr:
 		y, ok := b.(CollateExpr)
 		if !ok || !equalFoldName(x.Name, y.Name) {
 			return false, false
 		}
-		return windowExprSameC(x.X, y.X, scopes)
+		return windowExprSameCalls(x.X, y.X, scopes, calls)
 	case IsNullExpr:
 		y, ok := b.(IsNullExpr)
 		if !ok || x.Not != y.Not {
 			return false, false
 		}
-		return windowExprSameC(x.X, y.X, scopes)
+		return windowExprSameCalls(x.X, y.X, scopes, calls)
+	case CastExpr:
+		// The type name is a token C compares byte for byte, and its
+		// spelling is gone: two casts are only ever known to differ.
+		y, ok := b.(CastExpr)
+		if !ok {
+			return false, false
+		}
+		if same, known := windowExprSameCalls(x.X, y.X, scopes, calls); x.Type != y.Type || known && !same {
+			return false, true
+		}
+		return false, false
+	case BetweenExpr:
+		y, ok := b.(BetweenExpr)
+		if !ok || x.Not != y.Not {
+			return false, false
+		}
+		t.add(windowExprSameCalls(x.X, y.X, scopes, calls))
+		t.add(windowExprSameCalls(x.Lo, y.Lo, scopes, calls))
+		t.add(windowExprSameCalls(x.Hi, y.Hi, scopes, calls))
+		return t.result()
+	case InExpr:
+		y, ok := b.(InExpr)
+		if !ok || x.Not != y.Not || x.Sub != nil || y.Sub != nil || len(x.List) != len(y.List) {
+			return false, false
+		}
+		t.add(windowExprSameCalls(x.X, y.X, scopes, calls))
+		for i := range x.List {
+			t.add(windowExprSameCalls(x.List[i], y.List[i], scopes, calls))
+		}
+		return t.result()
+	case LikeExpr:
+		y, ok := b.(LikeExpr)
+		if !ok || x.Not != y.Not || (x.Escape == nil) != (y.Escape == nil) {
+			return false, false
+		}
+		t.add(windowExprSameCalls(x.X, y.X, scopes, calls))
+		t.add(windowExprSameCalls(x.Pattern, y.Pattern, scopes, calls))
+		if x.Escape != nil {
+			t.add(windowExprSameCalls(x.Escape, y.Escape, scopes, calls))
+		}
+		return t.result()
+	case GlobExpr:
+		y, ok := b.(GlobExpr)
+		if !ok || x.Not != y.Not {
+			return false, false
+		}
+		t.add(windowExprSameCalls(x.X, y.X, scopes, calls))
+		t.add(windowExprSameCalls(x.Pattern, y.Pattern, scopes, calls))
+		return t.result()
+	case windowResultExpr:
+		// A window function equals no plain call (EP_WinFunc).
+		if _, plain := b.(FuncExpr); plain {
+			return false, true
+		}
+		y, ok := b.(windowResultExpr)
+		if !ok || x.idx >= len(calls) || y.idx >= len(calls) {
+			return false, false
+		}
+		cx, cy := &calls[x.idx], &calls[y.idx]
+		if !equalFoldName(cx.name, cy.name) || cx.distinct != cy.distinct || len(cx.args) != len(cy.args) ||
+			(cx.filter == nil) != (cy.filter == nil) {
+			return false, true
+		}
+		for i := range cx.args {
+			t.add(windowExprSameCalls(cx.args[i], cy.args[i], scopes, calls))
+		}
+		if cx.filter != nil {
+			t.add(windowExprSameCalls(cx.filter, cy.filter, scopes, calls))
+		}
+		t.add(windowSameC(cx, cy, scopes))
+		return t.result()
+	case FuncExpr:
+		if _, win := b.(windowResultExpr); win {
+			return false, true
+		}
+		y, ok := b.(FuncExpr)
+		if !ok || !equalFoldName(x.Name, y.Name) || x.Star != y.Star || x.Distinct != y.Distinct ||
+			len(x.Args) != len(y.Args) || x.Over != nil || y.Over != nil || x.Filter != nil || y.Filter != nil ||
+			len(x.orderByExprs()) != 0 || len(y.orderByExprs()) != 0 {
+			return false, false
+		}
+		for i := range x.Args {
+			t.add(windowExprSameCalls(x.Args[i], y.Args[i], scopes, calls))
+		}
+		return t.result()
+	case CaseExpr:
+		y, ok := b.(CaseExpr)
+		if !ok || x.isBool != y.isBool || x.isBoolFalse != y.isBoolFalse {
+			return false, false
+		}
+		// iif() and if() are calls to C, compared by name.
+		if !equalFoldName(x.iif, y.iif) {
+			return false, true
+		}
+		if len(x.Whens) != len(y.Whens) || (x.Base == nil) != (y.Base == nil) || (x.Else == nil) != (y.Else == nil) {
+			return false, false
+		}
+		if x.Base != nil {
+			t.add(windowExprSameCalls(x.Base, y.Base, scopes, calls))
+		}
+		for i := range x.Whens {
+			t.add(windowExprSameCalls(x.Whens[i].When, y.Whens[i].When, scopes, calls))
+			t.add(windowExprSameCalls(x.Whens[i].Then, y.Whens[i].Then, scopes, calls))
+		}
+		if x.Else != nil {
+			t.add(windowExprSameCalls(x.Else, y.Else, scopes, calls))
+		}
+		return t.result()
 	}
 	return false, false
+}
+
+// windowRootC names the token at the root of e's tree as C's parser builds
+// it, "" where that is not known. Two trees whose roots differ are never
+// equal to sqlite3ExprCompare. A negated BETWEEN, IN, LIKE or GLOB is a
+// TK_NOT over it; LIKE and GLOB are function calls, and so are iif() and
+// if(); the parser makes a comparison of a one-element IN and a constant of
+// an empty one.
+func windowRootC(e Expr) string {
+	not := func(n bool, s string) string {
+		if n {
+			return "NOT"
+		}
+		return s
+	}
+	switch x := e.(type) {
+	case ColumnExpr:
+		if x.FallbackLiteral == nil {
+			return "COLUMN"
+		}
+	case UnaryExpr:
+		switch x.Op {
+		case "+":
+			return "UPLUS"
+		case "NOT":
+			return "NOT"
+		}
+	case BinaryExpr:
+		switch x.Op {
+		case "+", "-", "*", "/", "%", "||", "<", "<=", ">", ">=", "&", "|", "<<", ">>", "AND", "OR":
+			return x.Op
+		case "=", "==":
+			return "EQ"
+		case "!=", "<>":
+			return "NE"
+		}
+	case LiteralExpr:
+		// A negative number is a TK_UMINUS over one.
+		if v := x.Val; !(v.Typ == Int && v.I < 0) && !(v.Typ == Float && !(v.F >= 0)) {
+			return "LITERAL"
+		}
+	case ParamExpr:
+		return "VARIABLE"
+	case IsNullExpr:
+		if x.Not {
+			return "NOTNULL"
+		}
+		return "ISNULL"
+	case SubqueryExpr:
+		return "SELECT"
+	case ExistsExpr:
+		return not(x.Not, "EXISTS")
+	case CollateExpr:
+		return "COLLATE"
+	case CastExpr:
+		return "CAST"
+	case BetweenExpr:
+		return not(x.Not, "BETWEEN")
+	case InExpr:
+		if len(x.List) > 1 || x.Sub != nil {
+			return not(x.Not, "IN")
+		}
+	case LikeExpr:
+		return not(x.Not, "FUNCTION")
+	case GlobExpr:
+		return not(x.Not, "FUNCTION")
+	case FuncExpr:
+		if x.Over == nil {
+			return "FUNCTION"
+		}
+	case windowResultExpr:
+		return "FUNCTION"
+	case CaseExpr:
+		if x.iif != "" {
+			return "FUNCTION"
+		}
+		if !x.isBool {
+			return "CASE"
+		}
+	}
+	return ""
 }

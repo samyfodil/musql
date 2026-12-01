@@ -154,12 +154,12 @@ func (c *compiler) aggResultRegOrBuffer(which, idx int, ph Expr, owner *aggPlan)
 	// placeholder written inside a SUBQUERY of the projection has no buffer of
 	// its own, and the register it gets lives in the projection's block, read
 	// across exactly the frames a correlated column read is read across.
-	if r, ok := c.bufOut.slotPlaceholder(c, ph); ok {
+	if r, ok := c.bufOut.slotPlaceholder(c, ph, false); ok {
 		return r, nil
 	}
 	level := 1
 	for oc := c.outer; oc != nil; oc = oc.outer {
-		if r, ok := oc.bufOut.slotPlaceholder(oc, ph); ok {
+		if r, ok := oc.bufOut.slotPlaceholder(oc, ph, true); ok {
 			// Without the marking the enclosing sub-Program is run through
 			// runSubOnce, whose exec has NO parent frame, and the
 			// OpOuterAggReg below walks off a nil one. Same rule, same reason,

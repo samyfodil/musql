@@ -165,6 +165,18 @@ type compiler struct {
 	// does. Set with stripRowSubtype for a hash-grouped aggregate's argument
 	// registers where C sorts (aggPlan.realCols).
 	realRowLeaves bool
+	// bufferedLeaves makes a read of a column it names the value a window
+	// sub-select's buffer gives back: a REAL column a REAL (OP_RealAffinity),
+	// any other the integer its record holds. A subquery compiled beneath
+	// reads this compile's columns the same way (selectWindowRewriteExprCb
+	// lifts those too). bufferedOuter does it for an enclosing query's column
+	// this compile itself names, which C lifts as well; bufferedOuterMiss
+	// reports one read some other way. Set only around a window operand's
+	// compile (emitWindowOperands).
+	bufferedLeaves    func(cursor, colIdx int) bool
+	bufferedOuter     bool
+	bufferedOuterMiss bool
+	bufferedSeen      bool
 
 	// regScopeStrict makes resolveRowReg reject a name offered by more than one
 	// register scope ("ambiguous column name", resolve.c:784) instead of taking
@@ -2375,6 +2387,10 @@ func resolveRowCtxValue(row *evalCtx, x ColumnExpr) (Value, bool, error) {
 // outward. A correlated match marks every compiler up to the owner correlated
 // and requires the owner's cursors to be live (rowLive), else it declines.
 func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
+	if c.bufferedOuter {
+		c.bufferedSeen = false
+		defer func() { c.bufferedOuterMiss = c.bufferedOuterMiss || !c.bufferedSeen }()
+	}
 	// The fts5 "rank" hidden column resolves to the row's bm25() score (or
 	// NULL, with no MATCH -- see compileFts5Rank) rather than a real column,
 	// exactly mirroring columnRowValue's identical ColumnExpr
@@ -2453,7 +2469,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 	// window.c:788-817). Asked AFTER the register block, so this query's own
 	// row still wins, and it refuses any name that block could have offered
 	// (windowBufCols.slot). nil in every other compile.
-	if reg, ok := c.bufOut.slot(c, x); ok {
+	if reg, ok := c.bufOut.slot(c, x, false); ok {
 		return reg, nil
 	}
 	cursor, colIdx, isRowid, found, fb, hard := resolveInScopes(c.scopes, x, c.pager)
@@ -2582,7 +2598,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 		// window.c:1080 may mark the sub-select correlated). The register lands
 		// in the owning compile's block and is read across the same frames, with
 		// the same OpOuterAggReg and correlated marking.
-		if reg, ok := oc.bufOut.slot(oc, x); ok {
+		if reg, ok := oc.bufOut.slot(oc, x, true); ok {
 			for p := c; p != oc; p = p.outer {
 				p.correlated = true
 			}
@@ -2714,7 +2730,35 @@ func (c *compiler) emitColumnRead(cursor, colIdx int, isRowid bool, level int) i
 	if !isRowid && level == 0 && c.realRowLeaves && c.cursorColumnIsReal(cursor, colIdx) {
 		c.emit(Instruction{Op: OpRealAffinity, P1: r})
 	}
+	if !isRowid {
+		c.emitBufferedLeaf(cursor, colIdx, r, level)
+	}
 	return r
+}
+
+// emitBufferedLeaf makes r, just read from a column of the compile level
+// frames out, the value compiler.bufferedLeaves asks for there.
+func (c *compiler) emitBufferedLeaf(cursor, colIdx, r, level int) {
+	c.bufferedSeen = true
+	oc := c
+	for l := level; l > 0 && oc != nil; l-- {
+		oc = oc.outer
+	}
+	if oc == nil {
+		return
+	}
+	own := oc.bufferedLeaves != nil && oc.bufferedLeaves(cursor, colIdx)
+	if !own && (level == 0 || !c.bufferedOuter) {
+		return
+	}
+	if oc.cursorColumnIsReal(cursor, colIdx) {
+		c.emit(Instruction{Op: OpRealAffinity, P1: r})
+	} else if own {
+		// An enclosing query's subquery column that is not REAL is left to
+		// windowOuterGuards: what C reads there depends on how it coded
+		// that subquery.
+		c.emit(Instruction{Op: OpIntRealInt, P1: r})
+	}
 }
 
 // cursorColumnIsReal is whether column colIdx of the scope cursor reads is a
@@ -2753,10 +2797,12 @@ func (c *compiler) stripsRowSubtypeAt(level int) bool {
 func (c *compiler) emitColumnReadCoalesce(cursor, colIdx int, owners []coalesceOwner) int {
 	r := c.alloc()
 	c.emit(Instruction{Op: OpColumn, P1: cursor, P2: colIdx, P3: r})
+	c.emitBufferedLeaf(cursor, colIdx, r, 0)
 	skips := make([]int, 0, len(owners))
 	for _, o := range owners {
 		skips = append(skips, c.emit(Instruction{Op: OpNotNull, P1: r}))
 		c.emit(Instruction{Op: OpColumn, P1: o.cursor, P2: o.colIdx, P3: r})
+		c.emitBufferedLeaf(o.cursor, o.colIdx, r, 0)
 	}
 	end := c.here()
 	for _, j := range skips {
