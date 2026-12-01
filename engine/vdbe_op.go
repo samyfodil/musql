@@ -1309,6 +1309,8 @@ type Program struct {
 	// extraRegs caches jitExtra the same way: a machine's register file is
 	// sized by it twice per statement.
 	extraRegs int32
+	// lean caches leanRun the same way.
+	lean int32
 	// txAppend is txAppendTarget's answer (insert_bulk_direct.go), kept.
 	txAppend *txAppendVerdict
 	NReg       int      // registers to allocate (r[0..NReg-1]).
