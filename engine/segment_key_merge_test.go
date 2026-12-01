@@ -35,6 +35,7 @@ func TestKeyOrderListLazy(t *testing.T) {
 		}, `CASE value % 3 WHEN 0 THEN 9223372036854775807 WHEN 1 THEN -9223372036854775808 ELSE (value * 7919) % 1009 - 500 END`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			defer withoutKeyOrders()()
 			p := newSegPair(t,
 				`CREATE TABLE u(a, b)`,
 				fmt.Sprintf(`INSERT INTO u SELECT %s, value * 3 FROM generate_series(1, %d)`, c.expr, n),
@@ -91,6 +92,7 @@ func TestKeyOrderListLazy(t *testing.T) {
 // everywhere merge on the second, then on rowid, ascending and descending.
 func TestKeyOrderListTwoColumns(t *testing.T) {
 	const n = 150000
+	defer withoutKeyOrders()()
 	p := newSegPair(t,
 		`CREATE TABLE u(a, b)`,
 		fmt.Sprintf(`INSERT INTO u SELECT value %% 3, (value * 7919) %% 211 FROM generate_series(1, %d)`, n),
@@ -136,4 +138,12 @@ func TestKeyOrderListTwoColumns(t *testing.T) {
 		}
 		vmJITEnabled = old
 	}
+}
+
+// withoutKeyOrders has the files written until the returned func is called
+// hold no order, so a walk in an index's order merges the segments' runs.
+func withoutKeyOrders() func() {
+	old := segOrderMaxRows
+	segOrderMaxRows = 0
+	return func() { segOrderMaxRows = old }
 }

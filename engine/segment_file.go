@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/samyfodil/musql/internal/fsio"
 	"github.com/samyfodil/musql/internal/mmapfile"
@@ -52,6 +53,12 @@ import (
 // Version 7 adds the PhysNumeric column (segFlagNumeric): INTEGERs and REALs in
 // one double block. A version 7 file may hold segments of every earlier one.
 //
+// Version 8 adds each table's ORDERS, last in the directory: for an index on
+// plain int64 columns, the table's rows in the index's order, as segments of
+// the rowid and those columns alone (segFileOrder). A walk in that order
+// scans them; with none -- an older file, another kind of key, a table past
+// segOrderMaxRows -- it merges the table's segments, as every walk did.
+//
 // segFileVersion is the format this build writes, and segFileMinVersion the
 // oldest it reads: a file is readable from every build after the one that
 // wrote it. A change to what a reader sees takes a new version, and the reader
@@ -63,7 +70,7 @@ import (
 // segFileMinVersion drops files people may have; it needs a converter first.
 const (
 	segFileMagic      = "MQSF"
-	segFileVersion    = 7
+	segFileVersion    = 8
 	segFileMinVersion = 4
 	segFileHdrSize    = 24 // version 4's header, and the fields every version starts with
 	segFileHdrSizeV5  = 32 // version 5's: those, and the directory's offset
@@ -116,7 +123,16 @@ type SegmentFileTable struct {
 	// Rowid is ConvertedTable.Rowid, as the file recorded it.
 	Rowid int64
 	// Root is ConvertedTable.Root, as the file recorded it.
-	Root uint32
+	Root   uint32
+	segs   [][]byte
+	orders []segFileOrder
+}
+
+// segFileOrder is a table's rows in the ascending order of cols, rows equal
+// on them in rowid order: segments whose only blocks are the rowids and
+// those columns', each an int64 in every row.
+type segFileOrder struct {
+	cols []int
 	segs [][]byte
 }
 
@@ -234,11 +250,19 @@ type segFileWriter struct {
 	mem     []segMemPart // the segments so far, each where the scratch would hold it
 	at      int64
 	segs    [][][2]int64 // per table: each segment's (offset, length) in mem or the scratch
+	orders  [][]segWriterOrder
 
 	// spill is the spill file adopted as the scratch (adoptSpill): the file
 	// this writer completes is that one, so it is neither closed nor removed
 	// here, and its segments that the new file keeps are not written again.
 	spill *spillFile
+}
+
+// segWriterOrder is a segFileOrder being written: its segments' (offset,
+// length), as segs holds a table's.
+type segWriterOrder struct {
+	cols []int
+	segs [][2]int64
 }
 
 // segMemPart is one segment a writer holds in memory, at its offset from the
@@ -301,6 +325,16 @@ func (w *segFileWriter) addSegmentBytes(ti int, raw []byte, owned bool) error {
 	for len(w.segs) <= ti {
 		w.segs = append(w.segs, nil)
 	}
+	sg, err := w.place(raw, owned)
+	if err != nil {
+		return err
+	}
+	w.segs[ti] = append(w.segs[ti], sg)
+	return nil
+}
+
+// place puts raw after what the writer holds and returns its (offset, length).
+func (w *segFileWriter) place(raw []byte, owned bool) ([2]int64, error) {
 	at := segAlign8Int64(w.at)
 	if w.scratch == nil && at+int64(len(raw)) > segWriterMemBytes {
 		// The scratch is the file itself, segments at their final offsets
@@ -308,20 +342,20 @@ func (w *segFileWriter) addSegmentBytes(ti int, raw []byte, owned bool) error {
 		// renames it into place.
 		f, err := os.CreateTemp(w.dir, ".segments-*")
 		if err != nil {
-			return err
+			return [2]int64{}, err
 		}
 		for _, p := range w.mem {
 			if _, err := f.WriteAt(p.raw, segFileHdrSizeV5+p.at); err != nil {
 				f.Close()
 				os.Remove(f.Name())
-				return err
+				return [2]int64{}, err
 			}
 		}
 		w.scratch, w.mem = f, nil
 	}
 	if w.scratch != nil {
 		if _, err := w.scratch.WriteAt(raw, segFileHdrSizeV5+at); err != nil {
-			return err
+			return [2]int64{}, err
 		}
 	} else {
 		if !owned {
@@ -329,14 +363,95 @@ func (w *segFileWriter) addSegmentBytes(ti int, raw []byte, owned bool) error {
 		}
 		w.mem = append(w.mem, segMemPart{at: at, raw: raw})
 	}
-	w.segs[ti] = append(w.segs[ti], [2]int64{at, int64(len(raw))})
 	w.at = at + int64(len(raw))
+	return [2]int64{at, int64(len(raw))}, nil
+}
+
+// addOrders writes the orders of every table that has an index one may be
+// kept for (segOrderKeys, segBuildKeyOrder), after the tables' segments.
+func (w *segFileWriter) addOrders(tables []ConvertedTable, cat ConvertedCatalog) error {
+	w.orders = make([][]segWriterOrder, len(tables))
+	for ti, t := range tables {
+		if ti >= len(w.segs) || len(w.segs[ti]) == 0 {
+			continue
+		}
+		keys := segOrderKeys(t.Name, t.Cols, cat)
+		if len(keys) == 0 {
+			continue
+		}
+		src, err := w.orderSource(w.segs[ti], keys)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if src == nil {
+				break
+			}
+			var o segWriterOrder
+			for _, raw := range segBuildKeyOrder(src, key) {
+				sg, err := w.place(raw, true)
+				if err != nil {
+					return err
+				}
+				o.cols, o.segs = key, append(o.segs, sg)
+			}
+			if o.cols != nil {
+				w.orders[ti] = append(w.orders[ti], o)
+			}
+		}
+	}
 	return nil
+}
+
+// orderSource is a table's segments with rows, for segBuildKeyOrder to order
+// by keys; nil where one does not open or they pass segOrderMaxRows. A
+// segment in the scratch file is read one at a time and only its rowids and
+// the keys' int64 blocks are held.
+func (w *segFileWriter) orderSource(segs [][2]int64, keys [][]int) ([]*segment, error) {
+	var src []*segment
+	rows := 0
+	var buf []byte
+	for _, sg := range segs {
+		var raw []byte
+		if w.scratch != nil {
+			buf = slices.Grow(buf[:0], int(sg[1]))[:sg[1]]
+			if _, err := w.scratch.ReadAt(buf, segFileHdrSizeV5+sg[0]); err != nil {
+				return nil, err
+			}
+			raw = buf
+		} else {
+			for _, p := range w.mem {
+				if p.at == sg[0] {
+					raw = p.raw
+				}
+			}
+		}
+		s, err := openSegment(raw)
+		if err != nil {
+			return nil, nil
+		}
+		if s.nRows == 0 {
+			continue
+		}
+		if rows += s.nRows; rows > segOrderMaxRows {
+			return nil, nil
+		}
+		if w.scratch != nil {
+			if s = segKeyColumns(s, keys); s == nil {
+				return nil, nil
+			}
+		}
+		src = append(src, s)
+	}
+	return src, nil
 }
 
 // finish writes the file at path: tables' metadata (their Segments are not
 // read -- addSegment supplied them), the catalog, and the scratch's segments.
 func (w *segFileWriter) finish(path string, tables []ConvertedTable, cat ConvertedCatalog, srcChangeCounter, srcPageCount uint32) error {
+	if err := w.addOrders(tables, cat); err != nil {
+		return err
+	}
 	var dir []byte
 	dir = binary.LittleEndian.AppendUint32(dir, uint32(len(tables)))
 	// The directory records each segment's offset, which is not known until the
@@ -431,8 +546,25 @@ func (w *segFileWriter) finish(path string, tables []ConvertedTable, cat Convert
 	for _, t := range tables {
 		dir = binary.LittleEndian.AppendUint32(dir, t.Root)
 	}
-	// ...and the capture guard (ConvertedCatalog.CaptureGuard), last.
+	// ...and the capture guard (ConvertedCatalog.CaptureGuard).
 	dir = appendLenString(dir, cat.CaptureGuard)
+	// ...and every table's orders (segFileOrder), last.
+	dir = binary.LittleEndian.AppendUint32(dir, uint32(len(tables)))
+	for ti := range tables {
+		dir = binary.LittleEndian.AppendUint32(dir, uint32(len(w.orders[ti])))
+		for _, o := range w.orders[ti] {
+			dir = binary.LittleEndian.AppendUint32(dir, uint32(len(o.cols)))
+			for _, c := range o.cols {
+				dir = binary.LittleEndian.AppendUint32(dir, uint32(c))
+			}
+			dir = binary.LittleEndian.AppendUint32(dir, uint32(len(o.segs)))
+			for _, sg := range o.segs {
+				patches = append(patches, patch{at: len(dir), scratch: sg[0]})
+				dir = binary.LittleEndian.AppendUint64(dir, 0)
+				dir = binary.LittleEndian.AppendUint64(dir, uint64(sg[1]))
+			}
+		}
+	}
 
 	// Segments from byte 32, the directory after the last of them.
 	const base = segFileHdrSizeV5
@@ -698,6 +830,36 @@ func parseSegmentFile(m *mmapfile.File) (*SegmentFile, error) {
 	if d.remaining() >= 4 {
 		f.catalog.CaptureGuard = d.str()
 	}
+	if f.version >= 8 && d.remaining() >= 4 {
+		if n := int(d.u32()); n == len(f.tables) {
+			for i := range f.tables {
+				t := &f.tables[i]
+				for range int(d.u32()) {
+					var o segFileOrder
+					for range int(d.u32()) {
+						c := int(d.u32())
+						if d.err == nil && c >= len(t.Cols) {
+							m.Close()
+							return nil, fmt.Errorf("segment file: table %q is ordered by column %d of %d", t.Name, c, len(t.Cols))
+						}
+						o.cols = append(o.cols, c)
+					}
+					for range int(d.u32()) {
+						off, ln := d.u64(), d.u64()
+						if d.err != nil || off+ln > uint64(len(buf)) {
+							m.Close()
+							return nil, fmt.Errorf("segment file: table %q order overruns the file", t.Name)
+						}
+						o.segs = append(o.segs, buf[off:off+ln])
+					}
+					if d.err != nil {
+						break
+					}
+					t.orders = append(t.orders, o)
+				}
+			}
+		}
+	}
 	if d.err != nil {
 		m.Close()
 		return nil, fmt.Errorf("segment file: directory is malformed: %w", d.err)
@@ -715,6 +877,7 @@ func (t SegmentFileTable) openSegments() ([]*segment, error) {
 		}
 		out = append(out, s)
 	}
+	attachKeyOrders(out, t.orders)
 	return out, nil
 }
 

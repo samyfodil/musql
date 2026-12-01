@@ -97,8 +97,9 @@ func (s *segment) buildVMSeg(plans []segColPlan) *vmSeg {
 			}
 		case col.phys == PhysNull:
 			// A column NULL in every row: every bit of its bitmap set, which
-			// native code reads as NULL.
-			if !hasExc && s.nRows <= 8*len(segAllNull) {
+			// native code reads as NULL. A cover's segment holds no such
+			// column: it is the VDBE's to read (coverValue).
+			if !hasExc && s.nRows <= 8*len(segAllNull) && s.cover == nil {
 				vc.Kind, vc.Block, vc.Nulls = jit.VSegInt, unsafe.Pointer(&segAllNull[0]), unsafe.Pointer(&segAllNull[0])
 				v.mask |= 1 << uint(c)
 			}

@@ -1264,6 +1264,13 @@ func (cur *vdbeCursor) rewind() error {
 			cur.pos = -1
 			return nil
 		}
+		if src := &cur.pointSrc; cur.keyListReady && src.cover {
+			cur.segSrc, cur.segCur = src, nil
+			src.si, src.ri, src.segOn = 0, 0, false
+			src.ahead, src.aheadPos, src.drained = src.ahead[:0], 0, false
+			cur.pos = -1
+			return nil
+		}
 		if cur.rowStore != nil {
 			// Whichever exit below built the rows, they are walked in the
 			// planned one-pass order when one was installed.

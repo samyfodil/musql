@@ -135,6 +135,7 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		}
 	}
 	cols := key.cols[:n]
+	cover := len(cols) > 0 && cur.keyCovers(cols)
 	var runs []segKeyRun
 	overlap := false
 	var prevRid uint64
@@ -142,6 +143,7 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		if s == nil || len(s.cols) != len(cur.tbl.cols) {
 			return nil
 		}
+		cover = cover && s.fullWidth
 		blocks, perm, ok := s.sortedOn(cols)
 		if !ok {
 			return nil
@@ -162,6 +164,25 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 	}
 	if len(runs) == 0 {
 		return nil
+	}
+	// A walk that reads the key's columns alone reads them from the table's
+	// rows as the file holds them in the key's order, as C reads a covering
+	// index: scanned as a table's segments are, or from the last row back.
+	if cover {
+		src := make([]*segment, len(runs))
+		for i := range runs {
+			src[i] = runs[i].s
+		}
+		if c := src[0].keyCover(cols, src); c != nil {
+			segKeyCovers.Add(1)
+			segs := c.segs
+			if desc {
+				segs = c.rev
+			}
+			*into = segRowSource{segs: segs, cover: true, rev: desc, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
+				listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
+			return into
+		}
 	}
 	if overlap && len(cols) > 0 {
 		for i := range runs {
@@ -401,6 +422,9 @@ type segKeyMerge struct {
 	packed bool
 	shift  uint
 	lo, hi int64
+	// cover, when set, takes each row listed, and the list names none
+	// (segBuildKeyOrder).
+	cover *segCoverBuild
 }
 
 // segKeyOrd is a run's next row as the loser tree compares it: (h, t) is
@@ -697,7 +721,12 @@ func (m *segKeyMerge) fill(src *segRowSource) {
 	for len(rows) < want && len(m.heap) > 0 && !m.oneKey() {
 		k := m.heap[0]
 		r := &m.runs[k]
-		segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
+		if m.cover != nil {
+			m.cover.put(r, m.pos[k], m.left)
+			segs, rows = append(segs, nil), append(rows, 0)
+		} else {
+			segs, rows = append(segs, r.s), append(rows, int(r.perm[m.pos[k]]))
+		}
 		m.left--
 		done := false
 		if m.desc {
@@ -790,11 +819,21 @@ func (m *segKeyMerge) fillTree(segs []*segment, rows []int, want int) ([]*segmen
 		step = -1
 	}
 	tree, ord := m.tree, m.ord
+	cb := m.cover
 	for len(rows) < want && m.left > 0 {
 		k := tree[0]
 		r := &m.runs[k]
 		p := m.pos[k]
-		segs, rows = append(segs, r.s), append(rows, int(r.perm[p]))
+		if cb != nil {
+			if cb.n == cb.room {
+				cb.next(m.left)
+			}
+			cb.rowids[cb.n], cb.blocks[0][cb.n] = r.s.Rowid(int(r.perm[p])), r.first[p]
+			segs, rows = append(segs, nil), append(rows, 0)
+			cb.n++
+		} else {
+			segs, rows = append(segs, r.s), append(rows, int(r.perm[p]))
+		}
 		m.left--
 		p += step
 		m.pos[k] = p
