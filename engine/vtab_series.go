@@ -244,25 +244,29 @@ func (c *seriesCursor) Filter(idxNum int, _ string, argv []Value) error {
 		}
 	}
 	i := 0
-	next := func() Value { v := argv[i]; i++; return v }
 	c.start, c.stop, c.step = 0, 0xffffffff, 1
 	if idxNum&seriesHasStart != 0 {
-		c.start = seriesInt(next())
+		c.start = seriesInt(argv[i])
+		i++
 	}
 	if idxNum&seriesHasStop != 0 {
-		c.stop = seriesInt(next())
+		c.stop = seriesInt(argv[i])
+		i++
 	}
 	if idxNum&seriesHasStep != 0 {
-		if c.step = seriesInt(next()); c.step == 0 {
+		if c.step = seriesInt(argv[i]); c.step == 0 {
 			c.step = 1
 		}
+		i++
 	}
 	limit, offset := int64(-1), int64(0)
 	if idxNum&seriesHasLimit != 0 {
-		limit = seriesInt(next())
+		limit = seriesInt(argv[i])
+		i++
 	}
 	if idxNum&seriesHasOffset != 0 {
-		offset = seriesInt(next())
+		offset = seriesInt(argv[i])
+		i++
 	}
 	// A value constraint with no bound on that side starts from the whole
 	// int64 range, which it then narrows.
@@ -282,7 +286,7 @@ func (c *seriesCursor) Filter(idxNum int, _ string, argv []Value) error {
 		return nil
 	}
 	if idxNum&(seriesValueLow|seriesValueHigh) != 0 {
-		lo, hi, ok := seriesValueRange(idxNum, next)
+		lo, hi, ok := seriesValueRange(idxNum, argv[i:])
 		if !ok {
 			return nil
 		}
@@ -362,10 +366,10 @@ func (c *seriesCursor) Filter(idxNum int, _ string, argv []Value) error {
 // seriesValueRange is the smallest and largest value the value constraints in
 // idxNum allow, reading their bounds with next, or false when none is. A bound
 // that reads as a REAL (sqlite3_value_numeric_type) is rounded inward.
-func seriesValueRange(idxNum int, next func() Value) (lo, hi int64, ok bool) {
+func seriesValueRange(idxNum int, argv []Value) (lo, hi int64, ok bool) {
 	lo, hi = math.MinInt64, math.MaxInt64
 	if idxNum&seriesValueEq != 0 {
-		v := applyAffinityToValue(next(), affNumeric)
+		v := applyAffinityToValue(argv[0], affNumeric)
 		if v.Typ != Float {
 			n := seriesInt(v)
 			return n, n, true
@@ -377,7 +381,8 @@ func seriesValueRange(idxNum int, next func() Value) (lo, hi int64, ok bool) {
 		return n, n, true
 	}
 	if idxNum&(seriesValueGE|seriesValueGT) != 0 {
-		v := applyAffinityToValue(next(), affNumeric)
+		v := applyAffinityToValue(argv[0], affNumeric)
+		argv = argv[1:]
 		gt := idxNum&seriesValueGT != 0
 		switch r := v.F; {
 		case v.Typ != Float:
@@ -398,7 +403,7 @@ func seriesValueRange(idxNum int, next func() Value) (lo, hi int64, ok bool) {
 		}
 	}
 	if idxNum&seriesValueHigh != 0 {
-		v := applyAffinityToValue(next(), affNumeric)
+		v := applyAffinityToValue(argv[0], affNumeric)
 		lt := idxNum&seriesValueLT != 0
 		switch r := v.F; {
 		case v.Typ != Float:
