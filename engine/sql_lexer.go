@@ -169,6 +169,10 @@ var lexLong = &lexSlots{slots: make([]atomic.Pointer[lexEntry], 2)}
 
 const lexLongMax = 1 << 20
 
+// lexShort is lexLast for a text too short for lexKept, whose lock and map
+// cost more than its lex: each classifier a statement passes lexes it again.
+var lexShort = &lexSlots{slots: make([]atomic.Pointer[lexEntry], 2)}
+
 type lexSlots struct {
 	slots []atomic.Pointer[lexEntry]
 	next  atomic.Uint32
@@ -218,6 +222,9 @@ const (
 )
 
 func lex(s string) ([]token, error) {
+	if len(s) < lexKeepMin {
+		return lexShort.lex(s)
+	}
 	if len(s) >= lexKeepMin && len(s) <= lexKeepMax {
 		return lexKeep(s)
 	}

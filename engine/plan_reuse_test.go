@@ -40,6 +40,9 @@ func cachedPlanOf(s *Session, q string) *Program {
 		return nil
 	}
 	if p := s.DB.plans.m[q]; p != nil {
+		if p.spelled != nil {
+			return p.spelled.prog
+		}
 		return p
 	}
 	// A statement with literals its shape reads is kept under the shape.

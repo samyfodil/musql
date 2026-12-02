@@ -400,9 +400,14 @@ func (p *ReadOnlyPager) QueryArgs(sqlText string, args []Value) (cols []string, 
 	// (see the planCache field). Checked BEFORE the pragma lex below because a
 	// cached entry is by construction a compilable SELECT, never a PRAGMA, so the
 	// lex would be pure overhead on the hottest (already-seen) statements.
-	if prog := p.cachedPlan(sqlText); prog != nil {
+	if prog := p.cachedPlan(sqlText); prog != nil && prog.spelled == nil {
 		rows, err = prog.execOuter(p, nil, args)
 		return prog.ColNames, rows, err
+	} else if prog != nil && prog.spelled.prog != nil {
+		s := prog.spelled
+		run, names := s.prog, s.names
+		rows, err = run.execOuter(p, nil, s.params(args))
+		return names, rows, err
 	}
 	if prog, params, names := p.shapedPlan(sqlText, args); prog != nil {
 		rows, err = prog.execOuter(p, nil, params)
@@ -604,7 +609,7 @@ func (p *ReadOnlyPager) cachePlan(sqlText string, prog *Program) {
 // keep finding room. A dropped program is compiled again when its statement
 // comes back.
 func planCacheRoom(m map[string]*Program, key string, keep ...string) {
-	if _, ok := m[key]; ok || len(m) < planCacheMax {
+	if _, ok := m[key]; ok || len(m) < planCacheMax || dropSpelled(m) != nil {
 		return
 	}
 	for k := range m {
@@ -649,7 +654,7 @@ func (p *ReadOnlyPager) execNoFromKeyed(stmt *SelectStmt, outer *evalCtx, params
 		}
 	}
 	if hasAgg && !hasWindow {
-		cols, rows, handled, verr := p.tryVDBENoFromAggregate(stmt, outer, params)
+		cols, rows, handled, verr := p.tryVDBENoFromAggregate(stmt, outer, params, cacheKey)
 		if handled {
 			return cols, rows, verr
 		}

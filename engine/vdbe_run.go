@@ -116,7 +116,7 @@ func rowOuterCompile(p *ReadOnlyPager, row *evalCtx) *compiler {
 // run by planNoGroupAggregate before any of this) consults the LOCAL scopes only,
 // so "SELECT (SELECT avg(b)) FROM t2 GROUP BY a" -- which C SQLite computes
 // over the whole GROUP -- still declines rather than averaging the one anchor row.
-func (p *ReadOnlyPager) tryVDBENoFromAggregate(stmt *SelectStmt, outer *evalCtx, params []Value) (cols []string, rows [][]Value, handled bool, err error) {
+func (p *ReadOnlyPager) tryVDBENoFromAggregate(stmt *SelectStmt, outer *evalCtx, params []Value, cacheKey string) (cols []string, rows [][]Value, handled bool, err error) {
 	prog, cerr := compileNoFromAggregate(p, stmt, rowOuterCompile(p, outer))
 	if cerr != nil {
 		if errors.Is(cerr, errVDBESemantic) {
@@ -124,6 +124,7 @@ func (p *ReadOnlyPager) tryVDBENoFromAggregate(stmt *SelectStmt, outer *evalCtx,
 		}
 		return nil, nil, false, cerr // see tryVDBENoFrom: the reason is the deliverable
 	}
+	p.cachePlan(cacheKey, prog)
 	rows, err = prog.execOuter(p, outer, params)
 	return prog.ColNames, rows, true, err
 }
