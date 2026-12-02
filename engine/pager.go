@@ -159,8 +159,11 @@ type ReadOnlyPager struct {
 	r41Written bool
 	// r41Counted are the views the flattener expanded and counted
 	// (countViewReference) while flattening, so an attempt it abandons gives
-	// its counts back.
-	r41Counted []string
+	// its counts back. It counts only while flattening a merged compound arm
+	// (r41Counting): elsewhere the statement's references are counted where
+	// it is resolved.
+	r41Counted  []string
+	r41Counting bool
 	// r41LimitHeld is non-zero while compileCompound compiles any compound's
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).

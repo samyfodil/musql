@@ -23,6 +23,8 @@ func r41SequentialCompound(stmt *SelectStmt) bool {
 // parent FROM and substitutes references, letting the parent's WHERE/ORDER BY drive
 // the plan (select.c:3797). Declines on naming conflicts or subqueries.
 func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
+	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
+	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
 	out := p.r41Flatten(spliceMatchGroups(stmt), true)
 	p.r41Counted = p.r41Counted[:mark]
@@ -34,6 +36,9 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 // the compile no longer meets the name. Past maxViewReferences it reports
 // false, and the reference is left for the compile to reject.
 func (p *ReadOnlyPager) r41CountView(name string) bool {
+	if !p.r41Counting {
+		return true
+	}
 	if p.countViewReference(name) != nil {
 		p.viewRefCount[r33sFoldIdent(name)]--
 		return false

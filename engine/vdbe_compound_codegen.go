@@ -206,8 +206,10 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 				// one order under any plan: it flattens as C's arm does,
 				// which decides whether its rows pass through a sorter.
 				held := 0
+				var restore func()
 				if pager != nil && len(keys) == len(arms[0].outCols) {
 					held, pager.r41ArmsHeld = pager.r41ArmsHeld, 0
+					restore = pager.nfSnapshotCounts()
 				}
 				prog, err := compileSubProgram(pager, a, outer)
 				if pager != nil {
@@ -216,6 +218,9 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 				if !errors.Is(err, errVDBEUnsupported) {
 					asMerged[i] = true
 					return prog, err
+				}
+				if restore != nil {
+					restore()
 				}
 			}
 		}
