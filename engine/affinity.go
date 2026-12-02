@@ -205,11 +205,14 @@ func applyAffinitySlow(v Value, aff affinity) Value {
 // See compareOp (vdbe.go), which runs this twice for every row of a filtered
 // scan.
 //
-// NULL and BLOB are identities under every affinity (no arm above touches
-// them), and TEXT under TEXT affinity -- which with the Int case covers an
+// No affinity leaves every value as it is. NULL and BLOB are identities under
+// every affinity (no arm above touches them), and TEXT under TEXT affinity -- which with the Int case covers an
 // INTEGER or TEXT value bound to a column of its own type, the common INSERT:
 // OpAffinity runs this once per column per row.
 func affinityIsIdentity(typ ValueType, aff affinity) bool {
+	if aff == affNone {
+		return true
+	}
 	switch typ {
 	case Int:
 		return aff == affNumeric || aff == affInteger

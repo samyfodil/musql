@@ -102,7 +102,11 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 	// the index as they are.
 	ascending := true
 	for i := 1; i < len(out) && ascending; i++ {
-		ascending = cmp(out[i-1], out[i]) < 0
+		if a, b := &out[i-1], &out[i]; a.Typ == Int && b.Typ == Int {
+			ascending = a.I < b.I
+		} else {
+			ascending = cmp(*a, *b) < 0
+		}
 	}
 	if ascending {
 		return col, out, nil

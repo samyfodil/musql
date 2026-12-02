@@ -55,7 +55,7 @@ func seriesValueBound(v Value, op VtabOp) Value {
 	if v.Typ == Null {
 		return v
 	}
-	lo, hi, ok := seriesValueRange(seriesOpBit[op], func() Value { return v })
+	lo, hi, ok := seriesValueRange(seriesOpBit[op], []Value{v})
 	switch {
 	case !ok:
 		return Value{}
