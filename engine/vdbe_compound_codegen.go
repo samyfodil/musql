@@ -582,6 +582,7 @@ func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMe
 	}
 	star := slices.ContainsFunc(arm.Columns, func(c SelectColumn) bool { return c.Star })
 	a := *arm
+	a.mergedArm = true
 	a.OrderBy = make([]OrderTerm, len(keys))
 	for k, key := range keys {
 		var e Expr = LiteralExpr{Val: Value{Typ: Int, I: int64(key.idx + 1)}}

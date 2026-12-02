@@ -98,7 +98,7 @@ func r35cFlattenLimit(p *ReadOnlyPager, stmt *SelectStmt) *SelectStmt {
 // also carries a LIMIT, where the transfer is a no-op on its own but the base
 // substitution beside it changes the plan.
 func r38cOuterAllowsLimitTransfer(stmt *SelectStmt) bool {
-	if len(stmt.From) != 1 || len(stmt.Compound) != 0 { // (8), (15)
+	if len(stmt.From) != 1 || len(stmt.Compound) != 0 || stmt.mergedArm { // (8), (15)
 		return false
 	}
 	// A lone FROM item carries no join connector, so these are all already

@@ -32,7 +32,9 @@ func TestIntRealReachesWindow(t *testing.T) {
 		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
 		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
 		`CREATE TABLE gc(k INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, b REAL GENERATED ALWAYS AS (k) VIRTUAL)`,
-		`INSERT INTO gc(k,t) VALUES (1,'a'),(2,'B')`)
+		`INSERT INTO gc(k,t) VALUES (1,'a'),(2,'B')`,
+		`CREATE TABLE t(a)`, `INSERT INTO t VALUES (1),(2),(3),(4),(5)`,
+		`CREATE TABLE u(b)`, `INSERT INTO u VALUES (10),(20)`)
 	p, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +56,17 @@ func TestIntRealReachesWindow(t *testing.T) {
 		},
 	}
 	answers := []struct{ q, want string }{
+		// A merged arm is still part of a compound: its subquery's LIMIT does
+		// not move onto it (restriction (15)).
+		{`SELECT * FROM (SELECT a FROM t LIMIT 2) UNION ALL SELECT b FROM u ORDER BY 1 DESC`, `20 10 2 1`},
+		{`SELECT b FROM u UNION ALL SELECT * FROM (SELECT a FROM t LIMIT 2) ORDER BY 1 DESC`, `20 10 2 1`},
+		{`SELECT * FROM (SELECT a FROM t LIMIT 2) UNION SELECT b FROM u`, `1 2 10 20`},
+		{`SELECT * FROM (SELECT a FROM t LIMIT 2) UNION SELECT b FROM u ORDER BY 1 DESC`, `20 10 2 1`},
+		{`SELECT * FROM (SELECT a FROM t LIMIT 3) EXCEPT SELECT b FROM u ORDER BY 1 DESC`, `3 2 1`},
+		{`SELECT * FROM (SELECT a FROM t LIMIT 3) INTERSECT SELECT a FROM t ORDER BY 1 DESC`, `3 2 1`},
+		{`SELECT a FROM (SELECT a FROM t LIMIT 2) UNION ALL SELECT a FROM (SELECT a FROM t LIMIT 1) ORDER BY 1 DESC`, `2 1 1`},
+		{`SELECT * FROM (SELECT * FROM (SELECT a FROM t LIMIT 2) UNION ALL SELECT b FROM u ORDER BY 1 DESC)`, `20 10 2 1`},
+		{`SELECT x FROM (SELECT a x FROM t LIMIT 2) UNION ALL SELECT b FROM u ORDER BY 1 DESC LIMIT 3`, `20 10 2`},
 		{`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION SELECT k+10, coalesce(b,0) FROM g)`, `NULL 0.5 1.0 1.5 0 1.25 2.0 0 1 1 0 1.25`},
 		{`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g ORDER BY 1)`, `NULL 0.5 1.0 1.5 0 1.25 2.0 0 1 1 0 1.25`},
 		{`SELECT quote(lag(y) OVER ()), quote(lag(z) OVER ()), quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10)`, `NULL|NULL|NULL 1|1|0.5 2|2|1.0 3|3|1.5 0|NULL|0 2.5|2.5|1.25`},
