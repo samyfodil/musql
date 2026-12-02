@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -144,32 +145,39 @@ func (p *parser) litTok(start int, e Expr) int {
 // bits, or one a hex literal makes negative, is a class of its own: those
 // comparisons answer for it differently.
 func shapeClass(t token) byte {
+	c, _ := shapeClassValue(t)
+	return c
+}
+
+// shapeClassValue is shapeClass(t) and, for a number, the value the parser
+// reads it as.
+func shapeClassValue(t token) (byte, Value) {
 	if t.kind == tkString {
 		if strings.IndexByte(t.str, 0) >= 0 {
-			return 0
+			return 0, Value{}
 		}
-		return 's'
+		return 's', Value{}
 	}
 	if t.kind != tkNumber {
-		return 0
+		return 0, Value{}
 	}
 	v, err := literalNumber(t.text)
 	switch {
 	case err != nil:
-		return 0
+		return 0, v
 	case v.Typ == Float:
 		if v.F == 0 || v.F == 1<<63 {
-			return 0
+			return 0, v
 		}
-		return 'r'
+		return 'r', v
 	case v.I >= -1 && v.I <= 1, v.I == math.MinInt64:
-		return 0
+		return 0, v
 	case v.I < 0:
-		return 'n'
+		return 'n', v
 	case v.I > 0x7fffffff:
-		return 'I'
+		return 'I', v
 	}
-	return 'i'
+	return 'i', v
 }
 
 // shapeArith is the arithmetic l op r with each literal operand made a hidden
@@ -418,12 +426,29 @@ func shapeResultsFree(stmt *SelectStmt, toks []token) bool {
 	return true
 }
 
+// shapeLit is a literal a shape key cuts out, with its class (shapeClass)
+// and, for a number, its value.
+type shapeLit struct {
+	token
+	class byte
+	v     Value
+}
+
 // literalTokens are toks' literals a shape key cuts out (shapeClass).
-func literalTokens(toks []token) []token {
-	var lits []token
+func literalTokens(toks []token) []shapeLit {
+	n := 0
 	for _, t := range toks {
-		if shapeClass(t) != 0 {
-			lits = append(lits, t)
+		if t.kind == tkNumber || t.kind == tkString {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	lits := make([]shapeLit, 0, n)
+	for _, t := range toks {
+		if c, v := shapeClassValue(t); c != 0 {
+			lits = append(lits, shapeLit{token: t, class: c, v: v})
 		}
 	}
 	return lits
@@ -437,31 +462,35 @@ func literalTokens(toks []token) []token {
 // equal to it ignoring case: an OR's analysis is decided by which operands are
 // equal (wherePlanOrToIn, wherePlanCombineDisjuncts), and the planner compares
 // a hidden parameter as the literal it stands for (shapeOperand).
-func shapeKey(sql string, lits []token, pattern string, or bool) string {
-	var b strings.Builder
-	b.Grow(len(sql) + 8)
-	b.WriteString("\x00shape\x00")
+func shapeKey(sql string, lits []shapeLit, pattern string, or bool) string {
+	return string(appendShapeKey(make([]byte, 0, len(sql)+16), sql, lits, pattern, or))
+}
+
+// appendShapeKey appends shapeKey(sql, lits, pattern, or) to b.
+func appendShapeKey(b []byte, sql string, lits []shapeLit, pattern string, or bool) []byte {
+	b = append(b, "\x00shape\x00"...)
 	var same, fold []int
 	if or && pattern != "" {
 		same, fold = shapeEqualLiterals(lits)
 	}
 	at := 0
 	for i, t := range lits {
-		b.WriteString(sql[at:t.Start])
+		b = append(b, sql[at:t.Start]...)
 		if pattern == "" || pattern[i] == '1' {
-			b.WriteByte('\x01')
-			b.WriteByte(shapeClass(t))
+			b = append(b, '\x01', t.class)
 			if same != nil {
-				fmt.Fprintf(&b, "%d,%d,", same[i], fold[i])
+				b = strconv.AppendInt(b, int64(same[i]), 10)
+				b = append(b, ',')
+				b = strconv.AppendInt(b, int64(fold[i]), 10)
+				b = append(b, ',')
 			}
 		} else {
-			b.WriteByte('\x02')
-			b.WriteString(sql[t.Start:t.End])
+			b = append(b, '\x02')
+			b = append(b, sql[t.Start:t.End]...)
 		}
 		at = t.End
 	}
-	b.WriteString(sql[at:])
-	return b.String()
+	return append(b, sql[at:]...)
 }
 
 // hasOr reports whether toks hold the keyword OR.
@@ -478,19 +507,15 @@ func hasOr(toks []token) bool {
 // same type and value (same) and the first equal to it with ASCII case folded
 // (fold), as whereLiteralsMayCompareEqual compares them; -1 for none. Both nil
 // when no two are equal.
-func shapeEqualLiterals(lits []token) (same, fold []int) {
+func shapeEqualLiterals(lits []shapeLit) (same, fold []int) {
 	if len(lits) < 2 {
 		return nil, nil
 	}
 	keys := make([]string, len(lits))
 	for i, t := range lits {
-		keys[i] = string(shapeClass(t)) + t.str
+		keys[i] = string(t.class) + t.str
 		if t.kind == tkNumber {
-			v, err := literalNumber(t.text)
-			if err != nil {
-				return nil, nil
-			}
-			keys[i] = fmt.Sprintf("%c%d %x", shapeClass(t), v.I, math.Float64bits(v.F))
+			keys[i] = fmt.Sprintf("%c%d %x", t.class, t.v.I, math.Float64bits(t.v.F))
 		}
 	}
 	first := func(key func(string) string) ([]int, bool) {
@@ -530,7 +555,7 @@ func shapeEqualLiterals(lits []token) (same, fold []int) {
 
 // shapePattern is the pattern of the literals rec made parameters, among
 // lits, and the literal each of its parameters is (planShape.order).
-func shapePattern(toks []token, lits []token, rec *shapeRecorder) (string, []int) {
+func shapePattern(toks []token, lits []shapeLit, rec *shapeRecorder) (string, []int) {
 	pat := []byte(strings.Repeat("0", len(lits)))
 	order := make([]int, len(rec.toks))
 	for k, ti := range rec.toks {
@@ -547,7 +572,7 @@ func shapePattern(toks []token, lits []token, rec *shapeRecorder) (string, []int
 // shapeArgs is args followed by the values of the literals sh's parameters
 // are, in their order, as the parser reads them; false when one does not
 // read as it did.
-func shapeArgs(args []Value, sh *planShape, lits []token) ([]Value, bool) {
+func shapeArgs(args []Value, sh *planShape, lits []shapeLit) ([]Value, bool) {
 	out := make([]Value, sh.base, sh.base+len(sh.order))
 	copy(out, args)
 	for _, i := range sh.order {
@@ -556,11 +581,7 @@ func shapeArgs(args []Value, sh *planShape, lits []token) ([]Value, bool) {
 		}
 		switch t := lits[i]; t.kind {
 		case tkNumber:
-			v, err := literalNumber(t.text)
-			if err != nil {
-				return nil, false
-			}
-			out = append(out, v)
+			out = append(out, t.v)
 		case tkString:
 			out = append(out, Value{Typ: Text, S: []byte(t.str)})
 		default:
@@ -667,6 +688,11 @@ var planShapesOffForTest bool
 // fixes; keeping it in the cache's own map drops it whenever the cache is.
 func shapeIndexKey(skeleton string) string { return "\x00shape-of" + skeleton }
 
+// appendShapeIndexKey appends shapeIndexKey(shapeKey(sql, lits, "", false)) to b.
+func appendShapeIndexKey(b []byte, sql string, lits []shapeLit) []byte {
+	return appendShapeKey(append(b, "\x00shape-of"...), sql, lits, "", false)
+}
+
 // shapedPlan is the program compiled for sqlText's shape, the parameters
 // that run it for sqlText, and its columns' names as sqlText spells them; or
 // nil.
@@ -687,7 +713,7 @@ func (p *ReadOnlyPager) shapedPlan(sqlText string, args []Value) (*Program, []Va
 
 // shapedProgram is the program compiled for sqlText's shape, and sqlText's
 // tokens and literals, or nil.
-func (p *ReadOnlyPager) shapedProgram(sqlText string) (*Program, []token, []token) {
+func (p *ReadOnlyPager) shapedProgram(sqlText string) (*Program, []token, []shapeLit) {
 	if planShapesOffForTest || p.sharedPlans == nil && p.planCache == nil || len(p.attachedReaders) > 0 {
 		return nil, nil, nil
 	}
@@ -700,11 +726,13 @@ func (p *ReadOnlyPager) shapedProgram(sqlText string) (*Program, []token, []toke
 		return nil, nil, nil
 	}
 	m := p.planCacheFor()
-	idx := m[shapeIndexKey(shapeKey(sqlText, lits, "", false))]
+	var buf [128]byte
+	key := appendShapeIndexKey(buf[:0], sqlText, lits)
+	idx := m[string(key)]
 	if idx == nil || idx.shape == nil || len(idx.shape.pattern) != len(lits) {
 		return nil, nil, nil
 	}
-	prog := m[shapeKey(sqlText, lits, idx.shape.pattern, idx.shape.or)]
+	prog := m[string(appendShapeKey(key[:0], sqlText, lits, idx.shape.pattern, idx.shape.or))]
 	if prog == nil || prog.shape == nil {
 		return nil, nil, nil
 	}
@@ -744,7 +772,7 @@ func (p *ReadOnlyPager) execShaped(stmt *SelectStmt, sqlText string, args []Valu
 	m := p.planCacheFor()
 	if prog := m[key]; prog != nil && shapeNamesSpelled(prog.ColNames, sh, sqlText, toks) {
 		prog.shape = sh
-		if ik := shapeIndexKey(shapeKey(sqlText, lits, "", false)); m[ik] == nil {
+		if ik := string(appendShapeIndexKey(nil, sqlText, lits)); m[ik] == nil {
 			// The shape's program, just stored, stays: the index names it.
 			planCacheRoom(m, ik, key)
 			m[ik] = &Program{shape: sh}
@@ -853,7 +881,7 @@ func (db *DB) shapedWrite(sqlText string, args []Value) (*Program, []Value) {
 	if len(lits) == 0 || len(lits) > maxShapeLiterals {
 		return nil, nil
 	}
-	ik := shapeIndexKey(shapeKey(sqlText, lits, "", false))
+	ik := string(appendShapeIndexKey(nil, sqlText, lits))
 	idx := db.writePlans[ik]
 	if idx != nil {
 		if idx.shape == nil || len(idx.shape.pattern) != len(lits) {
@@ -905,7 +933,7 @@ func (db *DB) shapedWrite(sqlText string, args []Value) (*Program, []Value) {
 // makes none, as a select's table makes none (fromPlainTables), and one with
 // a collated column none from a string its WHERE compares
 // (fromHasCollatedColumn).
-func (db *DB) parseWriteShape(sqlText string, toks, lits []token) (any, *planShape) {
+func (db *DB) parseWriteShape(sqlText string, toks []token, lits []shapeLit) (any, *planShape) {
 	kw, _ := writeDispatchKeywordAt(sqlText, toks)
 	parse := func(p *parser) (stmt any, schema, table string, ok bool, err error) {
 		switch kw {

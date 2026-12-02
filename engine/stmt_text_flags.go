@@ -67,7 +67,7 @@ func stmtTextFlagsFor(sql string) stmtTextFlags {
 		callsFts3Optimze: statementCallsFts3OptimizeUncached(sql),
 	}
 	f.verb, f.verbOK = leadingStatementVerbUncached(sql)
-	f.isCreateVirtualTable = isCreateVirtualTableSQLUncached(sql)
+	f.isCreateVirtualTable = f.verb == "CREATE" && isCreateVirtualTableSQLUncached(sql)
 	f.opensTempDatabase = r35aStatementOpensTempDatabaseUncached(sql)
 	_, mode := splitExplain(strings.TrimSpace(sql))
 	f.isExplain = mode != explainNone
