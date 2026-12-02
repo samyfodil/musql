@@ -345,6 +345,9 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 	case OpRealAffinity:
 		return fmt.Sprintf("realaffinity(r[%d])", in.P1)
 	case OpIntRealInt:
+		if in.P2 != 0 {
+			return fmt.Sprintf("decline if intreal(r[%d])", in.P1)
+		}
 		return fmt.Sprintf("intrealint(r[%d])", in.P1)
 	case OpIntRealReal:
 		return fmt.Sprintf("intrealreal(r[%d])", in.P1)

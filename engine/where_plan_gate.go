@@ -159,6 +159,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		srcs[iTab].idxOrderKey = k
 		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
 		srcs[iTab].groupOrderSat, srcs[iTab].pathOrderSat = k.groupOrderSat, k.pathOrderSat
+		srcs[iTab].groupSorter = k.groupSorter
 	}
 	for level, iTab := range order {
 		if keys[level] != nil && keys[level].rjSweep != nil {
@@ -621,6 +622,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 			c.planWinner = &w
 			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
+				srcs[0].groupSorter = w.groupSorter
 			}
 			c.planWinner = saved
 		}
@@ -630,6 +632,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	srcs[0].orderSat, srcs[0].revSat = c.planWinner.orderSat, c.planWinner.revSat
 	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
 	srcs[0].groupOrderSat = srcs[0].groupOrderSat || c.planWinner.groupOrderSat
+	srcs[0].groupSorter = c.planWinner.groupSorter
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if won.explain.verb != "" {
@@ -724,6 +727,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		srcs[i].idxOrderKey = k
 		srcs[i].groupsKnown, srcs[i].groupsSorted = true, k.groupsSorted
 		srcs[i].groupOrderSat, srcs[i].pathOrderSat = k.groupOrderSat, k.pathOrderSat
+		srcs[i].groupSorter = k.groupSorter
 		srcs[i].wherePlanOK = true
 		srcs[i].noAutoIndex = noAutoIdx
 		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
@@ -1314,7 +1318,9 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 				// trees, identifiers case-insensitive, literals exactly equal.
 				g, gok := wherePlanResolveSortExpr(jts, scopes, stmt.GroupBy[i], outExprs, outAlias)
 				o, ook := wherePlanResolveSortExpr(jts, scopes, stmt.OrderBy[i].Expr, outExprs, outAlias)
-				if !gok || !ook || wherePlanSortBigNull(stmt.OrderBy[i]) || !exprEqual(g, o) {
+				// A term holding a subquery compares unequal to any other
+				// (sqlite3ExprCompare's EP_xIsSelect).
+				if !gok || !ook || wherePlanSortBigNull(stmt.OrderBy[i]) || !exprEqual(g, o) || exprContainsSubquery(g) {
 					ctl.sortByGroup = false
 					break
 				}
@@ -1345,7 +1351,10 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 		}
 
 	default:
-		if stmt.Distinct && len(stmt.OrderBy) == len(outExprs) && len(stmt.OrderBy) > 0 {
+		// A term placing NULLs against its direction keeps C from the rewrite:
+		// sqlite3CopySortOrder copies the DESC bit alone, so the lists differ.
+		bigNull := slices.ContainsFunc(stmt.OrderBy, wherePlanSortBigNull)
+		if stmt.Distinct && len(stmt.OrderBy) == len(outExprs) && len(stmt.OrderBy) > 0 && (!bigNull || stmt.distinctAsGroup) {
 			// The DISTINCT-to-GROUP-BY rewrite (select.c ~8180) needs the lists to match in
 			// length and term by term; this declines on length alone, so "SELECT DISTINCT a
 			// FROM t ORDER BY b" (not rewritten by C) is also declined. Narrowing it widens
@@ -1358,7 +1367,7 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 			// (sqlite3CopySortOrder), and the two lists compare equal.
 			for i, ot := range stmt.OrderBy {
 				o, ook := wherePlanResolveSortExpr(jts, scopes, ot.Expr, outExprs, outAlias)
-				if !ook || wherePlanSortBigNull(ot) || !exprEqual(outExprs[i], o) {
+				if !ook || wherePlanSortBigNull(ot) || !exprEqual(outExprs[i], o) || exprContainsSubquery(o) {
 					return nil, false
 				}
 				t, ok := wherePlanSortTermFromResolved(jts, scopes, outExprs[i], ot.Desc, false)

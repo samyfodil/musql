@@ -932,6 +932,7 @@ type aggDrainRow struct {
 	scopes []regScope   // one per source, over base -- pushed while the drain's expressions compile
 	need   []bool       // nCols+len(srcs) wide: which slots a lowered expression reads
 	real   []int        // aggPlan.realCols
+	ints   []int        // aggPlan.intCols
 	prev   *aggDrainRow // the drain this one displaced on compiler.drain, restored by pop
 }
 
@@ -1288,8 +1289,11 @@ func (d *aggDrainRow) emitLoads(c *compiler, lowered []*aggItem) {
 	for i, want := range d.need {
 		if want {
 			c.emit(Instruction{Op: OpRecordColumn, P1: d.rec, P2: i, P3: d.base + i})
-			if slices.Contains(d.real, i) {
+			switch {
+			case slices.Contains(d.real, i):
 				c.emit(Instruction{Op: OpRealAffinity, P1: d.base + i})
+			case slices.Contains(d.ints, i):
+				c.emit(Instruction{Op: OpIntRealInt, P1: d.base + i})
 			}
 		}
 	}
@@ -2150,6 +2154,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	if cGroupBySorts(srcs) {
 		plan.realCols = groupRealCols(srcs, scopes, nCols)
 		plan.intCols = groupIntCols(srcs, nCols)
+		groupKeyReads(c.pager, stmt, srcs, scopes, gp, plan)
 	}
 	rowFree := !gp.usesGroupBare && !gp.selectHasSubquery && !gp.anchorObservable && anchorChk == nil &&
 		!anyAggOrderBy(aggs) && !orderBySubqueryReadsRow(c.pager, stmt.OrderBy) && !subqueryReadsRow(c.pager, stmt.Having)
@@ -2205,7 +2210,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// this path's drain would feed: the hash drain emits them in sorter1's
 	// key order, descending in the keys the ORDER BY pushed DESC onto
 	// (groupDesc), so the emission ordinals that break its ties are the same.
-	ordered := hasOrder && !orderIsGroupKeyOrder(stmt, gp)
+	ordered := hasOrder && (!orderIsGroupKeyOrder(stmt, gp) || cGroupOrderSorts(srcs) && c.pager.mayHoldIntReal())
 	if !useDistinctBatch && !gp.selectHasSubquery &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
@@ -2381,7 +2386,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		// evaluation, one value -- so the order the rows are grouped in and the
 		// key they are grouped BY can never come from two different evaluators.
 		for i, ge := range gp.groupExprs {
-			r, gerr := c.compileExpr(ge)
+			r, gerr := compileGroupKey(c, plan, srcs, ge)
 			if gerr != nil {
 				return gerr
 			}
@@ -2418,7 +2423,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 			// Where C's loop delivers the groups it sorts nothing, and reads
 			// each row off the cursor.
 			var keep uint16
-			if srcs[0].groupsKnown && srcs[0].groupsSorted {
+			if srcs[0].groupsKnown && srcs[0].groupsSorted || plan.keySrcs != nil {
 				keep = p5KeepReal
 			}
 			c.emit(Instruction{Op: OpMakeRecord, P1: recBase, P2: recWidth, P3: recReg, P5: keep})
@@ -2614,7 +2619,11 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	for i := 0; i < nGroup; i++ {
 		c.emit(Instruction{Op: OpRecordColumn, P1: rowRec, P2: groupValPayloadOff + i, P3: drainKeyBase + i})
 	}
-	c.emit(Instruction{Op: OpMakeRecord, P1: drainKeyBase, P2: nGroup, P3: rowKeyRec})
+	var keyKeep uint16
+	if plan.keySrcs != nil {
+		keyKeep = p5KeepReal
+	}
+	c.emit(Instruction{Op: OpMakeRecord, P1: drainKeyBase, P2: nGroup, P3: rowKeyRec, P5: keyKeep})
 	c.emit(Instruction{Op: OpRecordColumn, P1: rowRec, P2: nCols + len(srcs), P3: seqDrainReg})
 	jFirst := c.emit(Instruction{Op: OpIfNot, P1: haveGroupReg}) // first row -> start group, no emit
 	jSame := c.emit(Instruction{Op: OpGroupSame, P1: rowKeyRec, P3: curKeyRec, P4: collationNames(gp.groupColls)})
@@ -2640,7 +2649,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		c.emit(Instruction{Op: OpAggStep, P1: rowRec, P2: seg, P3: 1, P4: plan})
 	}
 	if drain := newAggDrainRow(c, rowRec, srcs, scopes, nCols); drain != nil {
-		drain.real = plan.realCols
+		drain.real, drain.ints = plan.realCols, plan.intCols
 		mark := len(c.insns)
 		drain.push(c)
 		ap, apErr := planAggArgRegs(c, plan, true, srcs, drain)
@@ -2882,7 +2891,7 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 			}
 		}
 		for i, ge := range gp.groupExprs {
-			r, gerr := c.compileExpr(ge)
+			r, gerr := compileGroupKey(c, plan, srcs, ge)
 			if gerr != nil {
 				return gerr
 			}
@@ -4944,11 +4953,274 @@ func cGroupBySorts(srcs []joinSource) bool {
 	return len(srcs) > 0 && srcs[0].groupsKnown && !srcs[0].groupsSorted
 }
 
+// Where a GROUP BY key can take a MEM_IntReal from, on a GROUP BY C reads back
+// from its sorter: a table's REAL VIRTUAL generated column, a subquery's
+// column that is not REAL, a scalar subquery. A subquery's REAL column is read
+// as a REAL to begin with (compiler.realKeyCursors).
+const (
+	keySrcTable uint8 = 1 << iota
+	keySrcInt
+	keySrcSub
+)
+
+// What an item's read makes of such a key. The record of C's sorter holds the
+// integer, which the select-list entry C points at the key's register reads
+// (sqlite3ExprToRegister). Every other reference C codes again from the
+// columns it read out of the record: a table's REAL column is then a REAL,
+// a subquery's other column the integer, a scalar subquery its own value.
+const (
+	keyOpNone uint8 = iota
+	keyOpInt
+	keyOpReal
+	keyOpDecline
+)
+
+var errGroupKeyIntReal = fmt.Errorf("%w: a GROUP BY key holding a REAL generated column's integer value from more than one kind of source", errVDBEUnsupported)
+
+// keySrcsOf is plan.keySrcs' entry for the GROUP BY term ge; derived marks the
+// row block's columns of a subquery.
+func keySrcsOf(plan *aggPlan, derived []bool, ge Expr) uint8 {
+	var srcs uint8
+	var walk func(Expr)
+	walk = func(x Expr) {
+		if ce, ok := x.(ColumnExpr); ok {
+			idx, ok := resolveColumnIndex(plan.scopes, ce)
+			switch {
+			case !ok || idx < 0 || idx >= len(derived):
+			case slices.Contains(plan.intCols, idx):
+				srcs |= keySrcInt
+			case !derived[idx] && slices.Contains(plan.realCols, idx):
+				srcs |= keySrcTable
+			}
+			return
+		}
+		walkExprOperands(x, walk)
+	}
+	walk(ge)
+	if exprContainsSubquery(ge) {
+		srcs |= keySrcSub
+	}
+	return srcs
+}
+
+// keyOpOf is what a reference C codes again makes of a key from srcs.
+func keyOpOf(srcs uint8) uint8 {
+	switch {
+	case srcs == 0 || srcs == keySrcSub:
+		return keyOpNone
+	case srcs == keySrcTable:
+		return keyOpReal
+	case srcs == keySrcInt:
+		return keyOpInt
+	}
+	return keyOpDecline
+}
+
+// groupKeyReads sets plan.keySrcs and every item's keyOps.
+//
+// The select-list entry C points at a key's register is the one a GROUP BY
+// term's iOrderByCol names (an ordinal's, else the last one equal to the
+// term), when it is not a column, and no ORDER BY sorter reads it from its
+// own key (selectInnerLoop's SQLITE_ECEL_OMITREF).
+//
+// A HAVING term made of GROUP BY terms alone C moves into the WHERE
+// (havingToWhere), where it reads the key as the row has it.
+func groupKeyReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, scopes []tableScope, gp *groupByPlan, plan *aggPlan) {
+	n := 0
+	for i := range srcs {
+		n += len(sourceScopes(srcs[i]))
+	}
+	if n != len(scopes) || len(stmt.GroupBy) != len(gp.groupExprs) {
+		return
+	}
+	derived := make([]bool, plan.nCols)
+	for i := range srcs {
+		if srcs[i].derived == nil && srcs[i].cteItem == nil {
+			continue
+		}
+		for j := range srcs[i].tbl.cols {
+			if k := srcs[i].scope.offset + j; k < len(derived) {
+				derived[k] = true
+			}
+		}
+	}
+	keySrcs := make([]uint8, len(gp.groupExprs))
+	any := false
+	for j, ge := range gp.groupExprs {
+		keySrcs[j] = keySrcsOf(plan, derived, ge)
+		any = any || keySrcs[j] != 0
+	}
+	if !any || !p.mayHoldIntReal() {
+		return
+	}
+	plan.keySrcs = keySrcs
+
+	sorted := len(gp.orderPlans) > 0 && !srcs[0].groupSorter
+	again := make([]uint8, len(keySrcs))
+	for j := range keySrcs {
+		again[j] = keyOpOf(keySrcs[j])
+	}
+	for _, out := range plan.outPlans {
+		out.keyOps = again
+	}
+	for _, op := range gp.orderPlans {
+		if op.item != nil {
+			op.item.keyOps = again
+		}
+	}
+
+	keyOf := func(e Expr) (int, bool) {
+		k, ok := e.(groupKeyExpr)
+		return k.idx, ok && k.owner == nil && k.idx >= 0 && k.idx < len(keySrcs)
+	}
+	reg := make([]bool, len(plan.outPlans))
+	for j, ge := range stmt.GroupBy {
+		at := -1
+		if n, ok := orderByOrdinal(stripOrderCollate(ge)); ok {
+			at = int(n) - 1
+		} else if !exprContainsSubquery(ge) {
+			// One holding a subquery equals no entry (sqlite3ExprCompare).
+			for i, out := range plan.outPlans {
+				if k, ok := keyOf(out.rewritten); ok && exprEqual(gp.groupExprs[k], gp.groupExprs[j]) {
+					at = i
+				}
+			}
+		}
+		if at >= 0 && at < len(reg) {
+			_, reg[at] = keyOf(skipCollateAndLikely(plan.outPlans[at].rewritten))
+		}
+	}
+	if sorted && !stmt.Distinct {
+		for _, op := range gp.orderPlans {
+			switch {
+			case op.ordinal > 0 && op.ordinal <= len(reg):
+				reg[op.ordinal-1] = false
+			case op.item != nil:
+				at := -1
+				for i, out := range plan.outPlans {
+					if exprEqual(op.item.rewritten, out.rewritten) {
+						at = i
+					}
+				}
+				if at >= 0 {
+					reg[at] = false
+				}
+			}
+		}
+	}
+	for i, out := range plan.outPlans {
+		if k, ok := keyOf(skipCollateAndLikely(out.rewritten)); ok && reg[i] {
+			ops := slices.Clone(again)
+			if keySrcs[k] != 0 {
+				ops[k] = keyOpInt
+			}
+			out.keyOps = ops
+		}
+	}
+
+	if plan.havingPlan == nil {
+		return
+	}
+	// Only the integer differs from the key as the row has it, inside one
+	// expression: a REAL and a MEM_IntReal compute alike.
+	// moved and kept are the keys a term C moves, and one it keeps, reads;
+	// through its column (a subquery's that is not REAL) where col is set.
+	moved, kept := make([]bool, len(keySrcs)), make([]bool, len(keySrcs))
+	col := make([]bool, len(keySrcs))
+	keyCol := func(idx int) int {
+		for k := range keySrcs {
+			if plan.keyColumn(k) == idx {
+				return k
+			}
+		}
+		return -1
+	}
+	for _, cj := range splitTopLevelAnd(plan.havingPlan.rewritten) {
+		isKept := exprContainsSubquery(cj) || exprCallsNondeterministicFunc(cj)
+		var refs []int
+		var walk func(Expr)
+		walk = func(x Expr) {
+			switch t := x.(type) {
+			case groupKeyExpr:
+				if k, ok := keyOf(t); ok {
+					refs = append(refs, k)
+				}
+			case groupAggExpr:
+				isKept = true
+			case groupBareColExpr:
+				k := keyCol(t.idx)
+				if t.isRowid || t.owner != nil || k < 0 {
+					isKept = true
+				} else if slices.Contains(plan.intCols, t.idx) {
+					refs = append(refs, k)
+					col[k] = true
+				}
+			}
+			walkExprOperands(x, walk)
+		}
+		walk(cj)
+		if exprContainsSubquery(cj) {
+			for k := range kept {
+				kept[k] = true
+			}
+		}
+		for _, k := range refs {
+			if isKept {
+				kept[k] = true
+			} else {
+				moved[k] = true
+			}
+		}
+	}
+	ops := make([]uint8, len(keySrcs))
+	colKeys := map[int]int{}
+	for k := range ops {
+		switch op := again[k]; {
+		case keySrcs[k]&keySrcInt == 0:
+		case moved[k] && kept[k]:
+			ops[k] = keyOpDecline
+		case col[k] && moved[k]:
+			colKeys[plan.keyColumn(k)] = k
+		case !col[k] && kept[k]:
+			ops[k] = op
+		}
+	}
+	plan.havingPlan.keyOps = ops
+	if len(colKeys) > 0 {
+		plan.havingPlan.colKeys = colKeys
+	}
+}
+
+// compileGroupKey compiles the GROUP BY term ge in the scan body, under
+// compiler.realKeyCursors where plan follows its keys' MEM_IntReals.
+func compileGroupKey(c *compiler, plan *aggPlan, srcs []joinSource, ge Expr) (int, error) {
+	if plan.keySrcs == nil {
+		return c.compileExpr(ge)
+	}
+	defer func(prev []int) { c.realKeyCursors = prev }(c.realKeyCursors)
+	c.realKeyCursors = nil
+	for i := range srcs {
+		if srcs[i].derived != nil || srcs[i].cteItem != nil {
+			c.realKeyCursors = append(c.realKeyCursors, srcs[i].scope.cursor)
+		}
+	}
+	return c.compileExpr(ge)
+}
+
+// cGroupOrderSorts is whether C keeps the ORDER BY sorter of a GROUP BY whose
+// groups its loop delivers: the ORDER BY is not the GROUP BY's list, or the
+// loop is not known to deliver its order (sqlite3WhereIsSorted, which a
+// one-row loop never sets). The finished groups then pass through a record.
+func cGroupOrderSorts(srcs []joinSource) bool {
+	return len(srcs) > 0 && srcs[0].groupsKnown && srcs[0].groupsSorted && !srcs[0].groupOrderSat
+}
+
 // groupOrderKeep is the ORDER BY record's p5KeepReal where C drops the ORDER
-// BY of a GROUP BY that its loop delivers sorted (joinSource.groupOrderSat):
-// no record stores the rows there.
+// BY of a GROUP BY that its loop delivers sorted (joinSource.groupOrderSat)
+// or that it reads back from its GROUP BY sorter (groupSorter): no record
+// stores the finished groups there.
 func groupOrderKeep(srcs []joinSource) uint16 {
-	if len(srcs) > 0 && srcs[0].groupOrderSat {
+	if len(srcs) > 0 && (srcs[0].groupOrderSat || srcs[0].groupSorter) {
 		return p5KeepReal
 	}
 	return 0

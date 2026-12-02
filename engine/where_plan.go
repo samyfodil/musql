@@ -359,6 +359,14 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 			keys[level].groupOrderSat = path.sorted
 		}
 	}
+	if in.sort != nil && in.sort.groupBy && in.sort.sortByGroup && (rightJoin || path.groupSorter(in.sort)) {
+		for level := range keys {
+			if keys[level] == nil {
+				keys[level] = &autoIndexKey{}
+			}
+			keys[level].groupSorter = true
+		}
+	}
 	if in.sort != nil && !in.sort.groupBy && in.sort.sortByGroup {
 		for level := range keys {
 			if keys[level] == nil {
