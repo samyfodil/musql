@@ -93,6 +93,10 @@ type joinSource struct {
 	// statement, not MATERIALIZED. Set by markCTECoroutine.
 	cteCoroutine bool
 
+	// record is how a subquery's, view's or CTE's rows reach this query
+	// (derivedRecord). Set by markRecordRows.
+	record derivedRecord
+
 	// coroutineRerun marks a subquery C codes as a co-routine in an inner loop
 	// over a body that is not deterministic: its cursor runs the body again at
 	// every rewind (derivedSource.rerun). Set by markCoroutineReruns.
@@ -3264,7 +3268,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	for i, s := range srcs {
 		if s.derived != nil {
-			ds := &derivedSource{prog: s.derived, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, lazy: true, rerun: s.coroutineRerun}
+			ds := &derivedSource{prog: s.derived, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.record, lazy: true, rerun: s.coroutineRerun}
 			if groupBodyMaterializesOnce(c, srcs, s) {
 				// A RIGHT/FULL group member is never a co-routine
 				// (fromClauseTermCanBeCoroutine), so C materializes it once.
@@ -3306,7 +3310,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			continue
 		}
 		if s.cteItem != nil {
-			ds := &derivedSource{cte: s.cteItem, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype}
+			ds := &derivedSource{cte: s.cteItem, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.record}
 			switch {
 			case s.cteItem.recSelf != nil:
 				ds = &derivedSource{recSelf: s.cteItem.recSelf, tbl: s.tbl}

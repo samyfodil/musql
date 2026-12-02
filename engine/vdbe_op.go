@@ -1081,6 +1081,9 @@ type derivedSource struct {
 	// cursor leaves in place (openDerivedCursor).
 	keepSubtype []bool
 
+	// record is joinSource.record: how the rows reach the reader.
+	record derivedRecord
+
 	// pager, when non-nil, is the database this source must run against,
 	// overriding the enclosing program's own (dbIdx). A WRITE program has no
 	// pager of its own -- the write path compiles its source SELECT against a

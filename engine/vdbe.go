@@ -2917,7 +2917,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				}
 				m.cursors[op.P1] = openFillCursor(ds.tbl, func() ([][]Value, []int64, error) {
 					return m.runVtabOnce(slot, ds, dsPager)
-				}, false, nil)
+				}, false, nil, derivedRaw)
 				if !ds.lazy {
 					if ferr := m.cursors[op.P1].rewind(); ferr != nil {
 						return nil, ferr
@@ -2944,7 +2944,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					cur := openFillCursor(ds.tbl, func() ([][]Value, []int64, error) {
 						_, rows, err := dsPager.resolveCTERows(ds.cte.name, ds.cte.binding, m.params)
 						return rows, nil, err
-					}, true, ds.keepSubtype)
+					}, true, ds.keepSubtype, ds.record)
 					cur.refillEach = true
 					m.cursors[op.P1] = cur
 					break
@@ -2988,7 +2988,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					}
 					rows, err := prog.execWithParent(m)
 					return rows, nil, err
-				}, true, ds.keepSubtype)
+				}, true, ds.keepSubtype, ds.record)
 				cur.refillEach = true
 				m.cursors[op.P1] = cur
 				break
@@ -3079,7 +3079,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.cursors[op.P1] = openMaterializedCursor(ds.tbl, vals, keys)
 				break
 			}
-			m.cursors[op.P1] = openDerivedCursor(ds.tbl, rows, ds.keepSubtype)
+			dcur, oerr := openDerivedCursor(ds.tbl, rows, ds.keepSubtype, ds.record)
+			if oerr != nil {
+				return nil, oerr
+			}
+			m.cursors[op.P1] = dcur
 
 		case OpVtabOmitOffset:
 			if cur := m.cursors[op.P1]; cur != nil && cur.vt != nil && cur.vt.scan != nil && cur.vt.scan.omitOffset {

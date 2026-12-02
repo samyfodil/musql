@@ -296,6 +296,7 @@ type vdbeCursor struct {
 	// false for a virtual table, whose cursor keeps them.
 	fill          func() ([][]Value, []int64, error)
 	fillKeep      []bool
+	fillRecord    derivedRecord
 	clearSubtypes bool
 	// refillEach keeps fill after it runs, so every rewind produces the rows
 	// afresh: a co-routine C codes as an INNER loop, whose OP_InitCoroutine
@@ -843,7 +844,7 @@ func (cur *vdbeCursor) decodeFullRow() error {
 //
 // keep is flattening's exception (flattenedSubtypeKeep): a column C reads
 // through a flattened subquery as a bare column reference keeps its subtype.
-func openDerivedCursor(tbl *resolvedTable, rows [][]Value, keep []bool) *vdbeCursor {
+func openDerivedCursor(tbl *resolvedTable, rows [][]Value, keep []bool, rec derivedRecord) (*vdbeCursor, error) {
 	// A value read back as a column of a derived row source carries no subtype,
 	// even if the sub-Program tagged it. subtype1.test states the rule for CTEs
 	// (MATERIALIZED or not) and it holds for views too. A scalar subquery keeps
@@ -852,26 +853,56 @@ func openDerivedCursor(tbl *resolvedTable, rows [][]Value, keep []bool) *vdbeCur
 	// this clearing lives here and not in openMaterializedCursor.
 	for _, row := range rows {
 		clearDerivedSubtypes(row, keep)
-		derivedRealAffinity(row, tbl)
+		if err := derivedRealAffinity(row, tbl, rec); err != nil {
+			return nil, err
+		}
 	}
-	return openMaterializedCursor(tbl, rows, nil)
+	return openMaterializedCursor(tbl, rows, nil), nil
 }
 
 // derivedRealAffinity applies a derived row source's REAL column affinity to
 // row: a subquery's table is read like any other, and sqlite3ColumnDefault
 // follows OP_Column on a REAL column with OP_RealAffinity, so an integer that
 // came back out of a sorter or a record as one -- a MEM_IntReal value written
-// as an integer (recordValue) -- reads as the REAL it was.
-func derivedRealAffinity(row []Value, tbl *resolvedTable) {
+// as an integer (recordValue) -- reads as the REAL it was. rec is how the
+// rows reach the reader (derivedRecord).
+func derivedRealAffinity(row []Value, tbl *resolvedTable, rec derivedRecord) error {
 	if tbl == nil {
-		return
+		return nil
 	}
 	for i := range row {
-		if i < len(tbl.cols) && tbl.cols[i].Aff == affReal && !tbl.cols[i].noRealRead && row[i].Typ == Int {
+		real := i < len(tbl.cols) && tbl.cols[i].Aff == affReal && !tbl.cols[i].noRealRead
+		switch {
+		case rec == derivedFromRecord:
+			row[i] = recordValue(row[i])
+		case rec == derivedRecordUnknown && !real && row[i].intReal && row[i].Typ == Float:
+			if _, ok := intRealOf(row[i].F); ok {
+				return errDerivedIntReal
+			}
+		}
+		if real && row[i].Typ == Int {
 			row[i] = Value{Typ: Float, F: float64(row[i].I), Subtype: row[i].Subtype}
 		}
 	}
+	return nil
 }
+
+// derivedRecord is how a subquery's, view's or CTE's rows reach the query
+// reading them. C flattens the body into the query, or runs it as a
+// co-routine, and either way a value arrives as the body made it; or C fills
+// a table of its own with it, through OP_MakeRecord, which stores a
+// MEM_IntReal as an integer (recordValue). derivedRecordUnknown is a source
+// whose coding is not followed (markRecordRows), and the two differ only for
+// a MEM_IntReal in a column read without REAL affinity, which declines.
+type derivedRecord uint8
+
+const (
+	derivedRaw derivedRecord = iota
+	derivedFromRecord
+	derivedRecordUnknown
+)
+
+var errDerivedIntReal = fmt.Errorf("%w: a REAL generated column's integer value read out of a subquery whose coding is not followed", errVDBEUnsupported)
 
 // clearDerivedSubtypes clears the subtype of every column of row that keep
 // does not name.
@@ -941,7 +972,7 @@ func (m *vdbe) openSlotFillCursor(p, slot int, ds *derivedSource, pager *ReadOnl
 	}
 	sf := &slotFill{ds: ds, slot: slot, pager: pager, norms: &m.stmtRoot().rowNorms}
 	sf.fill, sf.peek = newFill()
-	cur := openFillCursor(ds.tbl, sf.fill, true, ds.keepSubtype)
+	cur := openFillCursor(ds.tbl, sf.fill, true, ds.keepSubtype, ds.record)
 	cur.slotFill, cur.slot = true, sf
 	return cur
 }
@@ -992,14 +1023,14 @@ func (m *vdbe) onceRows(slot int) ([][]Value, bool) {
 // slotOpened is a slot-fill cursor as openSlotFillCursor opens it again.
 func (cur *vdbeCursor) slotOpened() {
 	sf := cur.slot
-	*cur = vdbeCursor{tbl: sf.ds.tbl, fill: sf.fill, clearSubtypes: true, fillKeep: sf.ds.keepSubtype, colMask: allColumns, pos: -1, slotFill: true, slot: sf}
+	*cur = vdbeCursor{tbl: sf.ds.tbl, fill: sf.fill, clearSubtypes: true, fillKeep: sf.ds.keepSubtype, fillRecord: sf.ds.record, colMask: allColumns, pos: -1, slotFill: true, slot: sf}
 }
 
 // slotRewound is a slot-fill cursor as an open and a rewind leave it when the
 // fill gives its slot's rows again (rewind).
 func (cur *vdbeCursor) slotRewound() {
 	sf := cur.slot
-	*cur = vdbeCursor{tbl: sf.ds.tbl, clearSubtypes: true, fillKeep: sf.ds.keepSubtype, colMask: allColumns, pos: -1, slotFill: true, slot: sf,
+	*cur = vdbeCursor{tbl: sf.ds.tbl, clearSubtypes: true, fillKeep: sf.ds.keepSubtype, fillRecord: sf.ds.record, colMask: allColumns, pos: -1, slotFill: true, slot: sf,
 		rows: sf.rows, rowids: sf.ids, materialized: true}
 }
 
@@ -1177,8 +1208,8 @@ func (cur *vdbeCursor) startSegSource(src *segRowSource) {
 // openFillCursor is a cursor whose rows fill produces on its first rewind; see
 // vdbeCursor.fill. Until then it is unmaterialized, which is what makes a
 // RIGHT JOIN sweep over a level the main pass never reached rewind it first.
-func openFillCursor(tbl *resolvedTable, fill func() ([][]Value, []int64, error), clearSubtypes bool, keep []bool) *vdbeCursor {
-	return &vdbeCursor{tbl: tbl, fill: fill, clearSubtypes: clearSubtypes, fillKeep: keep, colMask: allColumns, pos: -1}
+func openFillCursor(tbl *resolvedTable, fill func() ([][]Value, []int64, error), clearSubtypes bool, keep []bool, rec derivedRecord) *vdbeCursor {
+	return &vdbeCursor{tbl: tbl, fill: fill, clearSubtypes: clearSubtypes, fillKeep: keep, fillRecord: rec, colMask: allColumns, pos: -1}
 }
 
 func (cur *vdbeCursor) rewind() error {
@@ -1219,7 +1250,9 @@ func (cur *vdbeCursor) rewind() error {
 			if cur.clearSubtypes && (sf == nil || cur.refillEach || !sf.normalized(rows)) {
 				for _, row := range rows {
 					clearDerivedSubtypes(row, cur.fillKeep)
-					derivedRealAffinity(row, cur.tbl)
+					if err := derivedRealAffinity(row, cur.tbl, cur.fillRecord); err != nil {
+						return err
+					}
 				}
 			}
 			cur.rows, cur.rowids, cur.materialized = rows, materializedRowids(len(rows), rowids), true
