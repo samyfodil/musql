@@ -909,6 +909,11 @@ func enclosingTriggerCtx(outer *compiler) *trigCompileCtx {
 // compileSelectScan. Program.Correlated tells the caller whether to run it once
 // or per evaluation. An unservable body or correlation is errVDBEUnsupported.
 func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*Program, error) {
+	// Taken before anything below compiles a statement of its own.
+	sortDefers := pager != nil && pager.sortDeferArmed
+	if sortDefers {
+		pager.sortDeferArmed = false
+	}
 	bound, berr := pager.nfBindSelect(stmt, false)
 	if berr != nil {
 		return nil, berr
@@ -1025,7 +1030,13 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	case pager == nil:
 		return nil, fmt.Errorf("%w: subquery over a table needs an open database", errVDBEUnsupported)
 	default:
+		saved := pager.sortDefers
+		pager.sortDefers = nil
+		if sortDefers {
+			pager.sortDefers = stmt
+		}
 		prog, err = compileSelectScan(pager, stmt, outer)
+		pager.sortDefers = saved
 	}
 	if err != nil {
 		return nil, err
@@ -2748,11 +2759,34 @@ func (c *compiler) emitBufferedLeaf(cursor, colIdx, r, level int) {
 		return
 	}
 	own := oc.bufferedLeaves != nil && oc.bufferedLeaves(cursor, colIdx)
+	if !own && level > 0 && !c.bufferedOuter && c.bufferedLeaves != nil && oc.cursorColumnIsReal(cursor, colIdx) {
+		// An operand of the innermost sub-select reads an enclosing query's
+		// column where it is: a REAL one of a subquery C did not flatten
+		// through OP_RealAffinity, a flattened one's expression as it is.
+		switch kept, known := oc.cursorColumnKept(cursor, colIdx); {
+		case !known:
+			c.bufferedOuterMiss = true
+		case kept:
+			c.emit(Instruction{Op: OpRealAffinity, P1: r})
+		}
+		return
+	}
 	if !own && (level == 0 || !c.bufferedOuter) {
 		return
 	}
 	if oc.cursorColumnIsReal(cursor, colIdx) {
-		c.emit(Instruction{Op: OpRealAffinity, P1: r})
+		raw, known := true, true
+		if !own {
+			raw, known = oc.cursorColumnInPlace(cursor, colIdx)
+		}
+		switch {
+		case !known:
+			// Lifted as a REAL or evaluated where it stands: an operand
+			// that hands the value on declines it.
+			c.bufferedOuterMiss = true
+		case own || !raw:
+			c.emit(Instruction{Op: OpRealAffinity, P1: r})
+		}
 	} else if own {
 		// An enclosing query's subquery column that is not REAL is left to
 		// windowOuterGuards: what C reads there depends on how it coded
@@ -2772,6 +2806,37 @@ func (c *compiler) cursorColumnFlatLifted(cursor, colIdx int) bool {
 		}
 	}
 	return false
+}
+
+// cursorColumnInPlace is cFlatLift.inPlace for column colIdx of the scope
+// cursor reads.
+func (c *compiler) cursorColumnInPlace(cursor, colIdx int) (raw, known bool) {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			if sc.coalesceFallback != nil {
+				return false, sc.lift == nil
+			}
+			return sc.lift.inPlace(colIdx - sc.colBase)
+		}
+	}
+	return false, true
+}
+
+// cursorColumnKept is whether the scope cursor reads is a subquery C did not
+// flatten; known is false where that cannot be told. A table is neither.
+func (c *compiler) cursorColumnKept(cursor, colIdx int) (kept, known bool) {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			l := sc.lift
+			if l == nil {
+				return false, !sc.noRowid
+			}
+			l.real(colIdx - sc.colBase)
+			// An outer join's side reads as its cursor holds it either way.
+			return l.kept, l.kept || l.flat || l.outerSide
+		}
+	}
+	return false, true
 }
 
 // cursorColumnIsReal is whether column colIdx of the scope cursor reads is a

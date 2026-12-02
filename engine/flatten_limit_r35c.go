@@ -996,8 +996,24 @@ func r37cExprMayReferenceRowid(e Expr) bool {
 	case CastExpr:
 		return r37cExprMayReferenceRowid(x.X)
 	case FuncExpr:
-		if x.Over != nil {
-			return true // a window spec's own expressions; see above
+		if w := x.Over; w != nil {
+			// A named window's terms are in a WINDOW clause, not read here.
+			if w.Ref != "" || r37cExprMayReferenceRowid(x.Filter) {
+				return true
+			}
+			for _, pe := range w.PartitionBy {
+				if r37cExprMayReferenceRowid(pe) {
+					return true
+				}
+			}
+			for _, ot := range w.OrderBy {
+				if r37cExprMayReferenceRowid(ot.Expr) {
+					return true
+				}
+			}
+			if fr := w.Frame; fr != nil && (r37cExprMayReferenceRowid(fr.Start.Offset) || r37cExprMayReferenceRowid(fr.End.Offset)) {
+				return true
+			}
 		}
 		for _, a := range x.walkArgs() {
 			if r37cExprMayReferenceRowid(a) {

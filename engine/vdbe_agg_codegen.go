@@ -2402,7 +2402,13 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		if viewRec {
 			c.emit(Instruction{Op: OpMakeRecord, P1: recBase, P2: recWidth, P3: recReg, P4: recView{}})
 		} else {
-			c.emit(Instruction{Op: OpMakeRecord, P1: recBase, P2: recWidth, P3: recReg})
+			// Where C's loop delivers the groups it sorts nothing, and reads
+			// each row off the cursor.
+			var keep uint16
+			if srcs[0].groupsKnown && srcs[0].groupsSorted {
+				keep = p5KeepReal
+			}
+			c.emit(Instruction{Op: OpMakeRecord, P1: recBase, P2: recWidth, P3: recReg, P5: keep})
 		}
 		if stream {
 			gosubs = append(gosubs, c.emit(Instruction{Op: OpGosub, P1: subRet}))

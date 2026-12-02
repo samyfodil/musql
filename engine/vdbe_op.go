@@ -1286,6 +1286,13 @@ type Instruction struct {
 // register-file size it needs and the number of result columns each
 // OpResultRow emits.
 type Program struct {
+	// sortDeferred: the ORDER BY sorter kept each MEM_IntReal that C's would
+	// store as an integer (ReadOnlyPager.sortDefers), which the reader of
+	// the rows does in its place.
+	sortDeferred bool
+	// sortRecorded: the ORDER BY sorter stored them as integers itself.
+	sortRecorded bool
+
 	// memberRows: the program is an IN subquery's, whose rows only answer
 	// whether a value is among them, so a row identical to one it already
 	// returned is left out (vdbe.memberSeen).

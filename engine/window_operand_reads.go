@@ -1,6 +1,9 @@
 package engine
 
-import "math"
+import (
+	"math"
+	"strings"
+)
 
 // windowIntReals is how a window batch entry keeps a MEM_IntReal, the
 // integral value of a REAL VIRTUAL generated column (windowRows.appendRow):
@@ -41,6 +44,37 @@ type windowIntReals struct {
 	// compiler.bufferedOuter.
 	leaves []func(cursor, colIdx int) bool
 	outer  []bool
+	// sorted: a subquery C flattens into the innermost sub-select reached
+	// this query through its own sorter's record (windowSourceReads.sorted),
+	// so what its MEM_IntReals were is lost.
+	sorted bool
+}
+
+// mayHoldIntReal is whether some table a statement on p can see may have a
+// generated column, the one source of a MEM_IntReal: its CREATE TABLE text
+// holds an AS followed by a parenthesis.
+func (p *ReadOnlyPager) mayHoldIntReal() bool {
+	for _, cat := range p.schemaLoadCatalogs() {
+		rows, err := cat.Schema()
+		if err != nil {
+			return true
+		}
+		for i := range rows {
+			if rows[i].Type != "table" {
+				continue
+			}
+			sql := rows[i].SQL
+			for j := 0; j+2 < len(sql); j++ {
+				if (sql[j] != 'a' && sql[j] != 'A') || (sql[j+1] != 's' && sql[j+1] != 'S') {
+					continue
+				}
+				if strings.HasPrefix(strings.TrimLeft(sql[j+2:], " \t\r\n"), "(") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // How the innermost window sub-select reads a scanned column.
@@ -63,6 +97,26 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 		innerSpec = lay.heads[lay.n-1].spec
 	}
 	srcReads := windowInnerReads(p, stmt, srcs, innerSpec, lay.ok)
+	// A subquery C flattens brings its ORDER BY along, and the sub-select
+	// evaluates the operands ahead of that sorter: its rows are read as they
+	// were before this engine's sorter for it (joinSource.flatRead). Where
+	// the flattening is not known they are read so too, and the guards below
+	// decline what an operand would read differently. A body whose sorter
+	// was not deferred has lost them.
+	for si := range srcs {
+		s, r := &srcs[si], srcReads[si]
+		if !r.flat && r.real != winInnerUnknown || stmt != nil && stmt.winOverGroups {
+			continue
+		}
+		switch {
+		case s.derived != nil && s.derived.sortDeferred:
+			s.flatRead = true
+		case s.derived != nil:
+			ir.sorted = ir.sorted || s.derived.sortRecorded
+		case s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.core != nil:
+			ir.sorted = ir.sorted || len(s.cteItem.binding.core.OrderBy) != 0
+		}
+	}
 	// real: the column reads as a REAL through a buffer. derived: it is a
 	// subquery's, which alone can hold a MEM_IntReal without being REAL.
 	real := make([]bool, plan.nCols)
@@ -306,6 +360,12 @@ type cFlatLift struct {
 	item  FromItem
 	done  bool
 	cols  []bool
+	// flat, kept: C certainly flattened the subquery, or certainly did not.
+	flat, kept bool
+	// outerSide: it is an outer join's side. Flattened, a column is a
+	// TK_IF_NULL_ROW node, lifted whole as the column of a subquery C fills
+	// a table with is.
+	outerSide bool
 }
 
 func newFlatLift(p *ReadOnlyPager, outer *SelectStmt, items []FromItem, i int) *cFlatLift {
@@ -340,6 +400,7 @@ func (l *cFlatLift) flattened() []bool {
 		return nil
 	}
 	if it.Join == JoinLeft || it.Join == JoinRight || it.Join == JoinFull || cItemIsLTORJ(o.From, i) {
+		l.outerSide = true
 		return nil
 	}
 	entries, ok := l.pager.cEntries(o.From)
@@ -352,6 +413,7 @@ func (l *cFlatLift) flattened() []bool {
 	}
 	for _, e := range post {
 		if e.orig == i && e.sub != nil {
+			l.kept = true
 			return nil
 		}
 	}
@@ -366,7 +428,42 @@ func (l *cFlatLift) flattened() []bool {
 		}
 		cols[j] = !exprContainsSubquery(sc.Expr)
 	}
+	l.flat = true
 	return cols
+}
+
+// inPlace is whether a window query nested in outer evaluates column j where
+// it stands: one holding a subquery, in a subquery C flattened, is that
+// expression by then, and no column to lift. C lifts an unflattened
+// subquery's like any other column. known is false where which it is cannot
+// be told.
+func (l *cFlatLift) inPlace(j int) (raw, known bool) {
+	if l == nil {
+		return false, true
+	}
+	l.real(j)
+	switch {
+	case l.kept || l.outerSide:
+		return false, true
+	case l.flat:
+		return j >= 0 && j < len(l.cols) && !l.cols[j], true
+	}
+	body, _, _, ok := l.pager.cSubqueryBody(l.item)
+	if !ok || body == nil {
+		return false, false
+	}
+	arms := []*SelectStmt{body}
+	for _, a := range body.Compound {
+		arms = append(arms, a.Stmt)
+	}
+	for _, a := range arms {
+		for _, sc := range a.Columns {
+			if !sc.Star && exprContainsSubquery(sc.Expr) {
+				return false, false
+			}
+		}
+	}
+	return false, true
 }
 
 // scopeColumnFlatLifted is cFlatLift.real for flat column idx of tables.
@@ -475,8 +572,12 @@ func windowOperandShapeOf(e Expr, plan *windowPlan) windowOperandShape {
 }
 
 // windowSourceReads is how C's innermost window sub-select reads one FROM
-// item's columns: a REAL column (real), and any other.
-type windowSourceReads struct{ real, other uint8 }
+// item's columns: a REAL column (real), and any other. flat: C flattened the
+// item into the sub-select.
+type windowSourceReads struct {
+	real, other uint8
+	flat        bool
+}
 
 func (r windowSourceReads) of(real bool) uint8 {
 	if real {
@@ -548,7 +649,7 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 			}
 		}
 		if at < 0 {
-			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw}
+			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw, flat: true}
 			continue
 		}
 		out[i].real = winInnerBuffered

@@ -97,6 +97,11 @@ type joinSource struct {
 	// (derivedRecord). Set by markRecordRows.
 	record derivedRecord
 
+	// flatRead is set on a window query's subquery that C flattens into the
+	// innermost window sub-select (windowInnerReads): the operands read its
+	// expressions ahead of the ORDER BY sorter it brings along.
+	flatRead bool
+
 	// coroutineRerun marks a subquery C codes as a co-routine in an inner loop
 	// over a body that is not deterministic: its cursor runs the body again at
 	// every rewind (derivedSource.rerun). Set by markCoroutineReruns.
@@ -1475,6 +1480,7 @@ func appendUniqueFold(names []string, name string) []string {
 // leftmost arm's collation (derivedColumnCollations).
 func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarState, i int, it FromItem, offset int) (joinSource, error) {
 	leave := p.enterFromBody()
+	p.sortDeferArmed = true
 	prog, perr := compileSubProgram(p, it.Subquery, derivedOuterBarrier(c))
 	leave()
 	if perr != nil {
@@ -1837,6 +1843,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 		popBodyCTEs = p.pushCTEScope(sub.CTEs)
 	}
 	leave := p.enterFromBody()
+	p.sortDeferArmed = true
 	prog, perr := compileSubProgram(p, sub, nil)
 	leave()
 	// The view's column names and types are derived from the body's FROM too, so
@@ -3271,7 +3278,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	for i, s := range srcs {
 		if s.derived != nil {
-			ds := &derivedSource{prog: s.derived, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.record, lazy: true, rerun: s.coroutineRerun}
+			ds := &derivedSource{prog: s.derived, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun}
 			if groupBodyMaterializesOnce(c, srcs, s) {
 				// A RIGHT/FULL group member is never a co-routine
 				// (fromClauseTermCanBeCoroutine), so C materializes it once.

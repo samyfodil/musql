@@ -2088,6 +2088,9 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	deferredWhere := andConjuncts(jplan.deferred)
 
 	intReals := windowIntRealPlan(c.pager, stmt, plan, srcs)
+	if intReals.sorted && c.pager.mayHoldIntReal() {
+		return nil, errWindowIntReal
+	}
 	stored := windowStoredSlots(plan, srcs)
 	shape := &windowAppendShape{intReals: intReals}
 	if stored != nil {
