@@ -627,6 +627,7 @@ func (p *ReadOnlyPager) execShaped(stmt *SelectStmt, sqlText string, args []Valu
 		return nil, nil, false, nil
 	}
 	key := shapeKey(sqlText, lits, sh.pattern, sh.or)
+	shaped.rowsOut = stmt.rowsOut
 	cols, rows, err = p.execSelect(shaped, nil, params, key)
 	m := p.planCacheFor()
 	if prog := m[key]; prog != nil && shapeNamesSpelled(prog.ColNames, sh, sqlText, toks) {

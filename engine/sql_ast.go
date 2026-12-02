@@ -1247,6 +1247,18 @@ type SelectStmt struct {
 	// nthTail marks a window select read as a co-routine by a reader that may
 	// stop before its end (nthValueTail): see windowPlan.tail.
 	nthTail bool
+	// winSubSelect marks a stand-in for the sub-select sqlite3WindowRewrite
+	// builds (windowInnerReads): it carries SF_OrderByReqd and, being born
+	// SF_Expanded, never SF_ComplexResult; it is no arm of a compound, and
+	// its ORDER BY terms are all in its result set.
+	winSubSelect bool
+	// rowsOut marks the statement whose rows are the caller's result
+	// (QueryArgs), which C codes with SRT_Output. windowLayoutOf.
+	rowsOut bool
+	// winOverGroups marks the window statement compileScanGroupedWindow
+	// builds, whose FROM is the aggregate query C runs as the innermost
+	// window sub-select itself.
+	winOverGroups bool
 
 	// r35dCompoundOf is set only on the copy compileCompound makes to compile a
 	// compound's first arm, pointing at the compound. The aggregate hoist

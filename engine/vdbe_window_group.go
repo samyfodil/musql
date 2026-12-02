@@ -231,6 +231,7 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 		OffsetParam: stmt.OffsetParam,
 		Windows:     windows,
 	}
+	winStmt.winOverGroups, winStmt.rowsOut = true, stmt.rowsOut
 	for i, oc := range winCols {
 		winStmt.Columns[i] = SelectColumn{Expr: oc.expr, Alias: oc.name, HasAlias: true, Text: oc.name}
 	}

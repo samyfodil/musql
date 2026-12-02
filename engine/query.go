@@ -424,6 +424,7 @@ func (p *ReadOnlyPager) QueryArgs(sqlText string, args []Value) (cols []string, 
 	if err != nil {
 		return nil, nil, err
 	}
+	stmt.rowsOut = true
 	// PRAGMA optimize's own session-tracking hook (pragma_optimize_track.go):
 	// a nil p.writeSession (no live write session behind this snapshot, e.g.
 	// an ATTACHed reader queried on its own) is a no-op inside it, exactly

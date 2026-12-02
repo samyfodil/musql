@@ -189,10 +189,15 @@ func planWindowOperands(pager *ReadOnlyPager, plan *windowPlan) ([]Expr, error) 
 // body more than once (LEFT/FULL JOIN NULL-extension, RIGHT JOIN sweep). A
 // failed compile truncates exactly its own instructions, which is safe because
 // nothing jumps into the block.
-func emitWindowOperands(c *compiler, opBase int, opExprs []Expr, plan *windowPlan) error {
+func emitWindowOperands(c *compiler, opBase int, opExprs []Expr, plan *windowPlan, ir *windowIntReals) error {
 	for i, e := range opExprs {
 		mark := len(c.insns)
+		c.bufferedLeaves, c.bufferedOuter, c.bufferedOuterMiss = ir.leaves[i], ir.outer[i], false
 		r, err := c.compileExpr(e)
+		if c.bufferedOuterMiss {
+			ir.reads[len(ir.reads)-len(opExprs)+i] = winReadDecline
+		}
+		c.bufferedLeaves, c.bufferedOuter = nil, false
 		if err != nil {
 			c.insns = c.insns[:mark]
 			if i < len(plan.projLifts) {
@@ -482,12 +487,13 @@ func windowProjScopeLowerable(plan *windowPlan) bool {
 // query's ORDER BY (disallowAggregatesInOrderByCb, window.c:942-949, :987-991),
 // and a select-list aggregate routes to compileScanGroupedWindow.
 func compileWindowProjection(parent *compiler, plan *windowPlan) (*windowProjection, error) {
-	plan.projLifts = nil
+	plan.projLifts, plan.projLiftReads = nil, nil
 	p, err := compileWindowRowProgram(parent, plan, plan.projExprs, len(plan.calls), true, false)
 	if err != nil {
 		return nil, err
 	}
 	plan.projLifts = p.buf.exprs
+	plan.projLiftReads = p.buf.reads(plan.scopes)
 	// buf holds the compile's scope chain, pager included (windowBufCols.aff), and
 	// run reads only bufRegs: dropped, so a cached plan keeps no pager alive.
 	p.buf = nil
@@ -918,6 +924,9 @@ type windowBufCols struct {
 	// contiguous -- windowProjection.run copies them one at a time.
 	exprs []Expr
 	regs  []int
+	// nested[i]: a subquery of the projection names reference i, not the
+	// projection itself; each gets a column of its own. See reads.
+	nested []bool
 }
 
 // slot returns the register holding x's buffered value, claiming a new batch
@@ -926,7 +935,7 @@ type windowBufCols struct {
 //
 // A nil receiver -- every compile but the one projection -- answers false, so
 // the call site in compileColumn needs no guard of its own.
-func (b *windowBufCols) slot(c *compiler, x ColumnExpr) (int, bool) {
+func (b *windowBufCols) slot(c *compiler, x ColumnExpr, nested bool) (int, bool) {
 	if b == nil || x.FallbackLiteral != nil || windowProjScopeOffers(b.scopes, x) {
 		return 0, false
 	}
@@ -936,14 +945,111 @@ func (b *windowBufCols) slot(c *compiler, x ColumnExpr) (int, bool) {
 		// break; } }", window.c:794-801), narrowed to what a ColumnExpr can be.
 		// Two spellings this equality separates get a column each, which costs
 		// one extra buffered read and can never be wrong.
-		if prev, ok := e.(ColumnExpr); ok && prev == x {
+		if prev, ok := e.(ColumnExpr); ok && prev == x && b.nested[i] == nested {
 			return b.regs[i], true
 		}
 	}
 	r := c.alloc()
 	b.exprs = append(b.exprs, x)
 	b.regs = append(b.regs, r)
+	b.nested = append(b.nested, nested)
 	return r, true
+}
+
+// reads is how the batch stores each buffered reference's MEM_IntReal
+// (windowRows.appendRow). selectWindowRewriteExprCb lifts a column the
+// projection names, and a column of this query's FROM a subquery of it names,
+// into the sub-select, whose buffer gives a REAL column back a REAL and any
+// other as its record holds it; an aggregate it lifts has no affinity. A
+// subquery's reference to an enclosing query, or to its aggregate, is left in
+// place and read as it is (window.c:754-770).
+//
+// An enclosing query's subquery column that is not REAL declines: flattened
+// there, it is an expression over other columns by the time C lifts it.
+func (b *windowBufCols) reads(own []tableScope) []uint8 {
+	out := make([]uint8, len(b.exprs))
+	ownCtx := &evalCtx{tables: own}
+	for i, e := range b.exprs {
+		out[i] = winReadDecline
+		switch x := e.(type) {
+		case ColumnExpr:
+			found, idx, col, rowidTab, err := resolveColumnEx(ownCtx, x)
+			isOwn := err == nil && found == ownCtx
+			if !isOwn {
+				if b.aff == nil {
+					continue
+				}
+				if found, idx, col, rowidTab, err = resolveColumnEx(b.aff, x); err != nil || found == nil {
+					continue
+				}
+				if b.nested[i] {
+					out[i] = winReadRaw
+					continue
+				}
+			}
+			if rowidTab >= 0 || col == nil {
+				out[i] = winReadRecord
+				continue
+			}
+			real, other, derived := scopeColumnReads(found.tables, idx, x.Name)
+			switch {
+			case real && !other:
+				out[i] = winReadReal
+			case other && !real && (isOwn || !derived):
+				out[i] = winReadRecord
+			}
+		case groupBareColExpr:
+			switch {
+			case b.nested[i]:
+				out[i] = winReadRaw
+			case x.aff == affReal:
+				out[i] = winReadReal
+			default:
+				out[i] = winReadRecord
+			}
+		case groupAggExpr:
+			out[i] = winReadRecord
+			if b.nested[i] {
+				out[i] = winReadRaw
+			}
+		}
+	}
+	return out
+}
+
+// scopeColumnReads classifies the columns a reference to flat column idx of
+// tables reads -- one, or each side's copy of a RIGHT/FULL JOIN's merged
+// column, which C reads one by one -- by how a window buffer gives them back:
+// real, a REAL; other, the integer a record holds. derived: one that is not
+// REAL is a subquery's, which alone can then hold a MEM_IntReal.
+func scopeColumnReads(tables []tableScope, idx int, name string) (real, other, derived bool) {
+	lname := r33sFoldIdent(name)
+	add := func(ts *tableScope, col *columnInfo) {
+		if col.readsIntRealAsReal(ts.noRowid) {
+			real = true
+		} else {
+			other = true
+			derived = derived || ts.noRowid
+		}
+	}
+	for k := range tables {
+		ts := &tables[k]
+		if idx < ts.offset || idx >= ts.offset+len(ts.cols) {
+			continue
+		}
+		add(ts, &ts.cols[idx-ts.offset])
+		for _, fi := range ts.coalesceFallback[lname] {
+			if fi < 0 || fi >= len(tables) {
+				return true, true, true
+			}
+			j, ok := tables[fi].colIndex[lname]
+			if !ok || j >= len(tables[fi].cols) {
+				return true, true, true
+			}
+			add(&tables[fi], &tables[fi].cols[j])
+		}
+	}
+	return real, other, derived
 }
 
 // slotPlaceholder is slot for an aggregate-result placeholder (groupAggExpr /
@@ -953,18 +1059,19 @@ func (b *windowBufCols) slot(c *compiler, x ColumnExpr) (int, bool) {
 // per row and read back as a batch column -- the same lift C does
 // (window.c:756-771, :802-819). The value is constant per group and the body
 // re-runs per group. There is no "already offered" case for a placeholder.
-func (b *windowBufCols) slotPlaceholder(c *compiler, e Expr) (int, bool) {
+func (b *windowBufCols) slotPlaceholder(c *compiler, e Expr, nested bool) (int, bool) {
 	if b == nil {
 		return 0, false
 	}
 	for i, prev := range b.exprs {
-		if aggPlaceholderSame(prev, e) {
+		if aggPlaceholderSame(prev, e) && b.nested[i] == nested {
 			return b.regs[i], true
 		}
 	}
 	r := c.alloc()
 	b.exprs = append(b.exprs, e)
 	b.regs = append(b.regs, r)
+	b.nested = append(b.nested, nested)
 	return r, true
 }
 

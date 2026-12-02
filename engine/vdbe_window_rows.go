@@ -88,11 +88,12 @@ func (r *windowRows) len() int { return r.n }
 
 // How appendRow stores a MEM_IntReal (record.go's intReal), per column: as the
 // integer a record holds, as the REAL a read under REAL affinity gives
-// (sqlite3ColumnDefault's OP_RealAffinity), or not at all, which declines. See
-// windowIntRealPlan.
+// (sqlite3ColumnDefault's OP_RealAffinity), as it is (a value C reads past the
+// buffer), or not at all, which declines. See windowIntRealPlan.
 const (
 	winReadRecord uint8 = iota
 	winReadReal
+	winReadRaw
 	winReadDecline
 )
 
@@ -132,9 +133,14 @@ func (r *windowRows) appendRow(vals []Value, ir *windowIntReals) error {
 			if i >= len(ir.reads) || ir.reads[i] == winReadDecline {
 				return errWindowIntReal
 			}
-			v.intReal = ir.reads[i] != winReadReal
+			switch ir.reads[i] {
+			case winReadReal:
+				v.intReal = false
+			case winReadRecord:
+				v = recordValue(v)
+			}
 		}
-		cs[c] = r.cell(recordValue(v))
+		cs[c] = r.cell(v)
 	}
 	if r.n&(1<<winRowChunkLg-1) == 0 {
 		r.rows = append(r.rows, make([]winRow, 0, 1<<winRowChunkLg))
