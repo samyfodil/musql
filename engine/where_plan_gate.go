@@ -34,6 +34,11 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 	if p == nil || c == nil || stmt == nil {
 		return
 	}
+	defer func() {
+		if len(srcs) > 1 && stmt.Distinct {
+			srcs[0].groupOrderSat, srcs[0].distinctGroupSorter = wherePlanDistinctGroup(p, c, srcs, stmt)
+		}
+	}()
 	// sqlite3ProcessJoin folds every ON clause into the WHERE during name resolution
 	// (select.c:655-658), and name lookup walks the whole FROM list (resolve.c:346),
 	// so an INNER join's ON may name a later item (distinct2.test: "... JOIN t102 AS
@@ -153,6 +158,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		k.level = level
 		srcs[iTab].idxOrderKey = k
 		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
+		srcs[iTab].groupOrderSat, srcs[iTab].pathOrderSat = k.groupOrderSat, k.pathOrderSat
 	}
 	for level, iTab := range order {
 		if keys[level] != nil && keys[level].rjSweep != nil {
@@ -590,6 +596,9 @@ func whereReversedScanKey(k *autoIndexKey) *autoIndexKey {
 //   - a WHERE conjunct wherePlanTermsFrom cannot use;
 //   - an index not rebuildable exactly (wherePlanIndexList).
 func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) {
+	if srcs[0].vtabItem == nil {
+		srcs[0].groupOrderSat, srcs[0].distinctGroupSorter = wherePlanDistinctGroup(p, c, srcs, stmt)
+	}
 	// The winning loop's EXPLAIN line rides on the source's seek; a write
 	// compile brings its own winner (compiler.planWinner).
 	if srcs[0].vtabItem != nil {
@@ -603,11 +612,24 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	if !ok {
+		if s := &srcs[0]; c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 &&
+			(s.derived != nil || s.cteItem != nil) {
+			// Whether C's GROUP BY over a lone subquery reads its rows back
+			// from a sorter. Only the verdict is taken.
+			w := wherePlanWinner{flagsOnly: true}
+			saved := c.planWinner
+			c.planWinner = &w
+			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
+				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
+			}
+			c.planWinner = saved
+		}
 		return
 	}
 	srcs[0].singlePlanOK = true
 	srcs[0].orderSat, srcs[0].revSat = c.planWinner.orderSat, c.planWinner.revSat
 	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
+	srcs[0].groupOrderSat = srcs[0].groupOrderSat || c.planWinner.groupOrderSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if won.explain.verb != "" {
@@ -701,6 +723,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		k.level = levels[i]
 		srcs[i].idxOrderKey = k
 		srcs[i].groupsKnown, srcs[i].groupsSorted = true, k.groupsSorted
+		srcs[i].groupOrderSat, srcs[i].pathOrderSat = k.groupOrderSat, k.pathOrderSat
 		srcs[i].wherePlanOK = true
 		srcs[i].noAutoIndex = noAutoIdx
 		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
@@ -929,7 +952,8 @@ func wherePlanSeedInvariant(in wherePlanInput, solve func(wherePlanInput) (*auto
 	// statement only, which never comes here.
 	agrees := func(seed logEst) bool {
 		k, ok := solveAt(seed)
-		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && w.orderSat == firstWin.orderSat && sameAutoIndexKey(k, first)
+		return ok && w.auto == firstWin.auto && w.oneRow == firstWin.oneRow && w.orderSat == firstWin.orderSat &&
+			w.revSat == firstWin.revSat && w.groupOrderSat == firstWin.groupOrderSat && w.groupSorter == firstWin.groupSorter && sameAutoIndexKey(k, first)
 	}
 	verified, done := false, false
 	if c := in.loops; c.populated && len(c.loops) == 1 && !c.loops[0].autoIdx && !c.loops[0].multiOr {
@@ -1099,7 +1123,8 @@ func sameAutoIndexKey(a, b *autoIndexKey) bool {
 	}
 	return slices.Equal(a.cols, b.cols) && slices.Equal(a.colls, b.colls) && slices.Equal(a.desc, b.desc) &&
 		a.multiOr == nil && b.multiOr == nil && a.level == b.level && a.root == b.root &&
-		a.nEq == b.nEq && a.groupsSorted == b.groupsSorted
+		a.nEq == b.nEq && a.groupsSorted == b.groupsSorted &&
+		a.groupOrderSat == b.groupOrderSat && a.pathOrderSat == b.pathOrderSat && a.groupSorter == b.groupSorter
 }
 
 // wherePlanSingleTableSolve is wherePlanSingleTableIndexOrder's solver half, for
@@ -1135,6 +1160,7 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			in.winner.orderSat = !w.autoIdx && !res.rev[0] && res.orderBySatisfied(in.sort)
 			in.winner.revSat = !w.autoIdx && res.rev[0] && res.orderBySatisfied(in.sort)
 			in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
+			in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)
 				in.winner.access = fb.accessOf(w)
@@ -1324,7 +1350,25 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 			// length and term by term; this declines on length alone, so "SELECT DISTINCT a
 			// FROM t ORDER BY b" (not rewritten by C) is also declined. Narrowing it widens
 			// what the planner decides and needs its own tests.
-			return nil, false
+			if !stmt.distinctAsGroup {
+				return nil, false
+			}
+			// The rewrite as C plans it: the result set is the GROUP BY under
+			// WHERE_DISTINCTBY, carrying the ORDER BY's DESC bits
+			// (sqlite3CopySortOrder), and the two lists compare equal.
+			for i, ot := range stmt.OrderBy {
+				o, ook := wherePlanResolveSortExpr(jts, scopes, ot.Expr, outExprs, outAlias)
+				if !ook || wherePlanSortBigNull(ot) || !exprEqual(outExprs[i], o) {
+					return nil, false
+				}
+				t, ok := wherePlanSortTermFromResolved(jts, scopes, outExprs[i], ot.Desc, false)
+				if !ok {
+					return nil, false
+				}
+				ctl.ob = append(ctl.ob, t)
+			}
+			ctl.distinctBy, ctl.sortByGroup = true, true
+			return ctl, true
 		}
 		ctl.wantDistinct = stmt.Distinct
 		if stmt.Limit != nil && *stmt.Limit > 0 {
@@ -3042,4 +3086,34 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 		return false, true
 	}
 	return true, true
+}
+
+// wherePlanDistinctGroup is the planner's verdict on a DISTINCT whose ORDER BY
+// is its result set, which select.c rewrites into a GROUP BY
+// (tag-select-0500): sat where the loop delivers the groups in that order, so
+// C codes no sorter at all, and sorter where it reads the rows back from the
+// GROUP BY sorter and drops the ORDER BY. Neither where the ORDER BY keeps
+// its own sorter, or the planner does not decide. Only the verdict is taken;
+// the statement is planned as before.
+func wherePlanDistinctGroup(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) (sat, sorter bool) {
+	if stmt == nil || c == nil || !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup {
+		return false, false
+	}
+	cp := *stmt
+	cp.distinctAsGroup = true
+	if len(srcs) == 1 {
+		w := wherePlanWinner{flagsOnly: true}
+		saved := c.planWinner
+		c.planWinner = &w
+		defer func() { c.planWinner = saved }()
+		if _, _, ok := wherePlanSingleTableIndexOrder(p, c, srcs, &cp); !ok {
+			return false, false
+		}
+		return w.groupOrderSat, w.groupSorter
+	}
+	_, keys, _, ok := wherePlanMultiTableOrder(p, c, srcs, &cp)
+	if !ok || len(keys) == 0 || keys[0] == nil {
+		return false, false
+	}
+	return keys[0].groupOrderSat, keys[0].groupSorter
 }

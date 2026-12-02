@@ -493,7 +493,7 @@ func planAggArgRegs(c *compiler, plan *aggPlan, grouped bool, srcs []joinSource,
 	stripLeaves := grouped && drain == nil && aggRowCanCarrySubtype(srcs)
 	// Likewise the REAL a sorter read gives a REAL column (aggPlan.realCols):
 	// the drain applies it as it loads the record, the hash path at the leaves.
-	realLeaves := grouped && drain == nil && plan.realCols != nil
+	realLeaves := grouped && drain == nil && (plan.realCols != nil || plan.intCols != nil)
 	// The drain is the only row source that refuses anything, and after a
 	// refusal there is nowhere else to go: RULE #1 makes an expression the
 	// compiler cannot lower the STATEMENT's error, not a route to something
@@ -586,7 +586,15 @@ func planAggArgRegs(c *compiler, plan *aggPlan, grouped bool, srcs []joinSource,
 			raised = true
 		}
 	}
-	return aggArgPlan{lowered: lowered, nSeg: seg + 1, stripLeaves: stripLeaves, realLeaves: realLeaves}, nil
+	var intCursors []int
+	if realLeaves && plan.intCols != nil {
+		for _, s := range srcs {
+			if s.derived != nil || s.cteItem != nil {
+				intCursors = append(intCursors, s.scope.cursor)
+			}
+		}
+	}
+	return aggArgPlan{lowered: lowered, nSeg: seg + 1, stripLeaves: stripLeaves, realLeaves: realLeaves, intCursors: intCursors}, nil
 }
 
 // aggSameRowInputs returns the earlier template whose per-row expressions are
@@ -760,6 +768,8 @@ type aggArgPlan struct {
 	// realLeaves is the hash-grouped plan's sorter read of a REAL column
 	// (compiler.realRowLeaves).
 	realLeaves bool
+	// intCursors is compiler.intRowCursors under realLeaves.
+	intCursors []int
 }
 
 // emitDrainStepsWithoutRow is the sorted drain's path when no row block could
@@ -833,8 +843,10 @@ func emitAggArgRegs(c *compiler, ap aggArgPlan, seg int) error {
 	// (select.c:8601-8607 / expr.c:4995-4997). Restored on the way out so the
 	// step opcode, the GROUP BY key and everything else the scan body codes
 	// still see a live subtype -- C codes those BEFORE the sorter.
-	defer func(prev, real bool) { c.stripRowSubtype, c.realRowLeaves = prev, real }(c.stripRowSubtype, c.realRowLeaves)
-	c.stripRowSubtype, c.realRowLeaves = ap.stripLeaves, ap.realLeaves
+	defer func(prev, real bool, ints []int) {
+		c.stripRowSubtype, c.realRowLeaves, c.intRowCursors = prev, real, ints
+	}(c.stripRowSubtype, c.realRowLeaves, c.intRowCursors)
+	c.stripRowSubtype, c.realRowLeaves, c.intRowCursors = ap.stripLeaves, ap.realLeaves, ap.intCursors
 	for _, it := range ap.lowered {
 		if it.stepSeg != seg {
 			continue // another of this row's step opcodes owns it
@@ -2137,6 +2149,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	}
 	if cGroupBySorts(srcs) {
 		plan.realCols = groupRealCols(srcs, scopes, nCols)
+		plan.intCols = groupIntCols(srcs, nCols)
 	}
 	rowFree := !gp.usesGroupBare && !gp.selectHasSubquery && !gp.anchorObservable && anchorChk == nil &&
 		!anyAggOrderBy(aggs) && !orderBySubqueryReadsRow(c.pager, stmt.OrderBy) && !subqueryReadsRow(c.pager, stmt.Having)
@@ -2560,7 +2573,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 			c.emit(Instruction{Op: OpMakeRecord, P1: batchBase, P2: batchWidth, P3: batchRecReg})
 			c.emit(Instruction{Op: OpGroupBatchAppend, P1: batchRecReg})
 		case hasOrder:
-			c.emitGroupOrderInsert(plan, gp, sorter2, sort2Base, nOut, curEmitSeqReg, curKeyRec, rec2Reg, omit, byMade, conv)
+			c.emitGroupOrderInsert(plan, gp, sorter2, sort2Base, nOut, curEmitSeqReg, curKeyRec, rec2Reg, omit, byMade, conv, groupOrderKeep(srcs))
 		default:
 			skipJumps = append(skipJumps, c.emitLimitOffsetGate(offsetReg, limitReg, oneReg, haveOffset, haveLimit, outBase, nOut)...)
 		}
@@ -2945,7 +2958,7 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	omit, byMade, conv := aggConvOrder(plan, gp, ordered)
 	skipJumps := c.emitGroupOutputs(stmt, plan, gp, nOut, outBase, havingReg, curKeyRec, omit, conv)
 	if ordered {
-		c.emitGroupOrderInsert(plan, gp, sorter2, sort2Base, nOut, seqReg, curKeyRec, rec2Reg, omit, byMade, conv)
+		c.emitGroupOrderInsert(plan, gp, sorter2, sort2Base, nOut, seqReg, curKeyRec, rec2Reg, omit, byMade, conv, groupOrderKeep(srcs))
 	} else {
 		skipJumps = append(skipJumps, c.emitLimitOffsetGate(offsetReg, limitReg, oneReg, haveOffset, haveLimit, outBase, nOut)...)
 	}
@@ -3047,7 +3060,7 @@ func (c *compiler) openGroupOrderSorter(gp *groupByPlan) int {
 // emitGroupOrderInsert puts a group into its ORDER BY sorter: the record
 // [orderKeys.., ordinal, out..] at sort2Base, the outputs already in place at
 // its tail, each key a copy of the output it names or computed for the group.
-func (c *compiler) emitGroupOrderInsert(plan *aggPlan, gp *groupByPlan, sorter2, sort2Base, nOut, seqReg, curKeyRec, rec2Reg int, omit []bool, byMade, conv bool) {
+func (c *compiler) emitGroupOrderInsert(plan *aggPlan, gp *groupByPlan, sorter2, sort2Base, nOut, seqReg, curKeyRec, rec2Reg int, omit []bool, byMade, conv bool, keep uint16) {
 	nOrder := len(gp.orderPlans)
 	outBase := sort2Base + nOrder + 1
 	for i, op := range gp.orderPlans {
@@ -3067,7 +3080,7 @@ func (c *compiler) emitGroupOrderInsert(plan *aggPlan, gp *groupByPlan, sorter2,
 		}
 	}
 	c.emit(Instruction{Op: OpSCopy, P1: seqReg, P2: sort2Base + nOrder})
-	c.emit(Instruction{Op: OpMakeRecord, P1: sort2Base, P2: nOrder + 1 + nOut, P3: rec2Reg})
+	c.emit(Instruction{Op: OpMakeRecord, P1: sort2Base, P2: nOrder + 1 + nOut, P3: rec2Reg, P5: keep})
 	c.emit(Instruction{Op: OpSorterInsert, P1: sorter2, P2: rec2Reg})
 }
 
@@ -4929,6 +4942,33 @@ func (plan *aggPlan) converts() bool {
 // sorter. Where the planner did not decide, it is false.
 func cGroupBySorts(srcs []joinSource) bool {
 	return len(srcs) > 0 && srcs[0].groupsKnown && !srcs[0].groupsSorted
+}
+
+// groupOrderKeep is the ORDER BY record's p5KeepReal where C drops the ORDER
+// BY of a GROUP BY that its loop delivers sorted (joinSource.groupOrderSat):
+// no record stores the rows there.
+func groupOrderKeep(srcs []joinSource) uint16 {
+	if len(srcs) > 0 && srcs[0].groupOrderSat {
+		return p5KeepReal
+	}
+	return 0
+}
+
+// groupIntCols is the [cols..] block's columns of a subquery that are not
+// REAL: one can hold a MEM_IntReal, which only a record makes an integer.
+func groupIntCols(srcs []joinSource, nCols int) []int {
+	var ints []int
+	for i := range srcs {
+		if srcs[i].derived == nil && srcs[i].cteItem == nil {
+			continue
+		}
+		for j, col := range srcs[i].tbl.cols {
+			if k := srcs[i].scope.offset + j; k < nCols && !col.readsIntRealAsReal(true) {
+				ints = append(ints, k)
+			}
+		}
+	}
+	return ints
 }
 
 // groupRealCols is the [cols..] block's columns of REAL affinity that can hold

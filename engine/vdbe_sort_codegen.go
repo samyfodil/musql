@@ -161,7 +161,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// may read these cursors as its live outer source -- see compiler.rowLive.
 	c.rowLive = true
 	sorterNum := c.allocSorter()
-	revSat := len(srcs) == 1 && srcs[0].revSat
+	// C codes no sorter: a rowid scan walked backward, a join whose path
+	// delivers the ORDER BY, or a DISTINCT it rewrote into a GROUP BY whose
+	// groups arrive in it.
+	revSat := len(srcs) == 1 && srcs[0].revSat || len(srcs) > 1 && srcs[0].pathOrderSat ||
+		stmt.Distinct && srcs[0].groupOrderSat
 	defers := c.pager != nil && c.pager.sortDefers == stmt
 
 	// The seeks a constant key allows, as compileScanPlain plans them: they
@@ -446,8 +450,12 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
+	groupRead := stmt.Distinct && srcs[0].distinctGroupSorter
 	for i := range outCols {
 		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
+		if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
+			c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
+		}
 	}
 	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols)})
 	if haveLimit {
@@ -485,4 +493,25 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		sortDeferred: defers && !revSat,
 		sortRecorded: !defers && !revSat,
 	}, nil
+}
+
+// readsRealFromGroupSorter reports a result column that is a REAL column
+// able to hold a MEM_IntReal: read back from C's GROUP BY sorter it is a
+// REAL (OP_RealAffinity on a TK_AGG_COLUMN), where any other expression is
+// what the record holds.
+func readsRealFromGroupSorter(srcs []joinSource, e Expr) bool {
+	scopes := tableScopesOf(srcs)
+	if len(scopes) != len(srcs) {
+		return false
+	}
+	jts := make([]joinedTable, len(srcs))
+	for i := range srcs {
+		if srcs[i].tbl == nil {
+			return false
+		}
+		jts[i] = joinedTable{tbl: srcs[i].tbl}
+	}
+	e, _ = skipCollateOnly(e)
+	iTab, iCol, ok := wherePlanColumnRef(jts, scopes, e)
+	return ok && iCol >= 0 && iCol < len(srcs[iTab].tbl.cols) && srcs[iTab].tbl.cols[iCol].readsIntRealAsReal(false)
 }

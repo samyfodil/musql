@@ -1666,6 +1666,18 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 	if len(stmt.From) != len(srcs) {
 		return
 	}
+	// tag-select-0230: C deletes a body's ORDER BY that accomplishes nothing,
+	// so no sorter stores its rows.
+	if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1) && !stmt.hasUpdateTarget() && !r41OrderAgg(stmt) {
+		for i := range srcs {
+			if srcs[i].derived == nil {
+				continue
+			}
+			body, cte, _, ok := p.cSubqueryBody(stmt.From[i])
+			srcs[i].orderOmitted = ok && cte == nil && len(body.Compound) == 0 && len(body.OrderBy) != 0 &&
+				body.Limit == nil && body.LimitParam == nil && !cSelectIsAggregate(body)
+		}
+	}
 	entries, ok := p.cEntries(stmt.From)
 	if !ok || len(entries) != len(srcs) {
 		return
@@ -1703,12 +1715,13 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 
 // sortedRecord is s.record for a body whose ORDER BY sorter left its
 // MEM_IntReals to the reader (Program.sortDeferred): they are stored as that
-// sorter's record would, unless C flattened the body into the reader.
+// sorter's record would, unless C flattened the body into the reader or
+// deleted its ORDER BY (orderOmitted).
 func (s *joinSource) sortedRecord() derivedRecord {
 	switch {
 	case s.flatRead:
 		return derivedRaw
-	case s.derived != nil && s.derived.sortDeferred:
+	case s.derived != nil && s.derived.sortDeferred && !s.orderOmitted:
 		return derivedFromRecord
 	}
 	return s.record

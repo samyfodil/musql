@@ -2438,6 +2438,9 @@ type wherePlanResult struct {
 	// settled on for the winning path. wherePlanSingleIndexKey turns it into
 	// autoIndexKey.groupsSorted.
 	isOrdered int8
+	// sorted is pWInfo->sorted: under WHERE_SORTBYGROUP the path delivers the
+	// rows in the ORDER BY's own order, not only group by group.
+	sorted bool
 	// nRow is pWInfo->nRowOut as sqlite3WhereBegin leaves it once planning is
 	// done: the winning path's own row-count accumulator (wherePath.nRow),
 	// reduced by the DISTINCT-without-ORDER-BY heuristic where.c applies on
@@ -2461,6 +2464,21 @@ func (r *wherePlanResult) orderBySatisfied(s *whereSortCtl) bool {
 // the winning path delivers the GROUP BY's groups, so C opens no sorter.
 func (r *wherePlanResult) groupsSorted(s *whereSortCtl) bool {
 	return s != nil && s.groupBy && s.nOrderBy() > 0 && int(r.isOrdered) == s.nOrderBy()
+}
+
+// groupOrderSat reports a GROUP BY, or a DISTINCT that select.c rewrote into
+// one (tag-select-0500), whose groups the winning path delivers in the ORDER
+// BY's order with no sorter: select.c drops the ORDER BY (orderByGrp and
+// sqlite3WhereIsSorted) and no row passes through a record.
+func (r *wherePlanResult) groupOrderSat(s *whereSortCtl) bool {
+	return s != nil && s.sortByGroup && s.nOrderBy() > 0 && int(r.isOrdered) == s.nOrderBy() && r.sorted
+}
+
+// groupSorter reports a GROUP BY under WHERE_SORTBYGROUP whose groups the
+// winning path does not deliver: C reads the rows back from its GROUP BY
+// sorter (groupBySort) and drops the ORDER BY.
+func (r *wherePlanResult) groupSorter(s *whereSortCtl) bool {
+	return s != nil && s.sortByGroup && s.nOrderBy() > 0 && int(r.isOrdered) != s.nOrderBy()
 }
 
 // plainOrderBy reports a sort that is the statement's ORDER BY alone, not a
@@ -2899,6 +2917,7 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 			}
 		}
 	}
+	sorted := false
 	if b.sort.nOrderBy() > 0 && b.sort.sortByGroup &&
 		int(best.isOrdered) == b.sort.nOrderBy() && nLoop > 0 {
 		// WHERE_SORTBYGROUP re-asks the STRICT question (wctrlFlags 0) of a
@@ -2908,6 +2927,7 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 			b.sort.ob, best.loops[:nLoop-1], best.loops[nLoop-1], false, false, false, false)
 		if int(n) == b.sort.nOrderBy() {
 			revMask = m
+			sorted = true
 		}
 	}
 
@@ -2920,7 +2940,8 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 	}
 	res := &wherePlanResult{
 		loops: best.loops, rev: make([]bool, nLoop), isOrdered: best.isOrdered,
-		nRow: b.reportedRowEstimate(best),
+		sorted: sorted,
+		nRow:   b.reportedRowEstimate(best),
 	}
 	for i := range res.rev {
 		res.rev[i] = revMask&(whereMask(1)<<uint(i)) != 0
@@ -3082,6 +3103,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
 		in.winner.orderSat = !w.autoIdx && res.orderBySatisfied(in.sort)
 		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
+		in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)

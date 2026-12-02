@@ -101,6 +101,9 @@ type joinSource struct {
 	// innermost window sub-select (windowInnerReads): the operands read its
 	// expressions ahead of the ORDER BY sorter it brings along.
 	flatRead bool
+	// orderOmitted is set where C deletes this subquery's ORDER BY before
+	// coding it (markRecordRows).
+	orderOmitted bool
 
 	// coroutineRerun marks a subquery C codes as a co-routine in an inner loop
 	// over a body that is not deterministic: its cursor runs the body again at
@@ -145,6 +148,13 @@ type joinSource struct {
 	// groupsSorted is then its GROUP BY verdict (wherePlanWinner.groupsSorted):
 	// whether C's GROUP BY reads its rows from a sorter (cGroupBySorts).
 	groupsKnown, groupsSorted bool
+	// groupOrderSat and pathOrderSat are the planner's verdicts that C codes
+	// no sorter for the ORDER BY: of a GROUP BY query whose loop delivers the
+	// groups in it (wherePlanResult.groupOrderSat), and of a join whose path
+	// satisfies it (autoIndexKey.pathOrderSat).
+	groupOrderSat, pathOrderSat bool
+	// distinctGroupSorter is wherePlanDistinctGroup's sorter verdict.
+	distinctGroupSorter bool
 
 	// noAutoIndex is "PRAGMA automatic_index is OFF" -- whereLoopAddBtree's
 	// "(pParse->db->flags & SQLITE_AutoIndex)!=0" guard, the one input the ported

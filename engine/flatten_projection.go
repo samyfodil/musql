@@ -262,6 +262,10 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if !ok {
 		return stmt
 	}
+	if expand {
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = true
+	}
 	out := stmt
 	for range len(stmt.From) {
 		merged := false
@@ -408,6 +412,8 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 			return nil, false
 		}
 		it = ex
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = false
 	}
 	if it.IndexedBy != "" || it.NotIndexed {
 		return nil, false
@@ -462,6 +468,16 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		cp := *body
 		cp.Limit = nil
 		body = &cp
+	}
+	// A written subquery reading a view: C flattens the view into it, then
+	// it into the parent. The view's name resolves in this statement's scope
+	// only where the subquery was written here (r41Written).
+	if p.r41Written && len(body.CTEs) == 0 && len(body.From) == 1 && body.From[0].Subquery == nil {
+		if ex, ok := p.r37cExpandViewRef(body.From[0]); ok {
+			cp := *body
+			cp.From = []FromItem{ex}
+			body = &cp
+		}
 	}
 	a, ok := p.r41Arm(stmt, i, it, body, nil)
 	if !ok {
