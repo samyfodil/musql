@@ -146,6 +146,10 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		pager.r41ArmsHeld++
 		defer func() { pager.r41ArmsHeld-- }()
 	}
+	if pager != nil {
+		pager.r41LimitHeld++
+		defer func() { pager.r41LimitHeld-- }()
+	}
 
 	seqFrom := compoundSeqFrom(stmt)
 	// The body of an EXISTS: sqlite3CodeSubselect hands sqlite3Select an

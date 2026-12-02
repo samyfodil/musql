@@ -108,7 +108,7 @@ func r38cOuterAllowsLimitTransfer(stmt *SelectStmt) bool {
 	if it.On != nil || len(it.Using) != 0 || it.Natural || it.GroupLen != 0 {
 		return false
 	}
-	if stmt.Limit != nil || stmt.LimitParam != nil || stmt.Offset != nil || stmt.OffsetParam != nil { // (13)
+	if stmt.Limit != nil || stmt.LimitParam != nil || stmt.Offset != nil || stmt.OffsetParam != nil || stmt.cLimitOne { // (13)
 		return false
 	}
 	if stmt.Where != nil { // (19)

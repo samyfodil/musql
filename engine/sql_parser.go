@@ -4251,6 +4251,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if err := p.expectPunct(")"); err != nil {
 				return nil, err
 			}
+			sub.cLimitOne = true
 			return SubqueryExpr{Stmt: sub}, nil
 		}
 		e, err := p.parseExpr()
@@ -4343,6 +4344,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if err := p.expectPunct(")"); err != nil {
 			return nil, err
 		}
+		sub.cLimitOne = true
 		return ExistsExpr{Stmt: sub}, nil
 
 	case t.kind == tkIdent && t.isKw("CAST"):
