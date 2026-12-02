@@ -102,7 +102,8 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 	// were before this engine's sorter for it (joinSource.flatRead). Where
 	// the flattening is not known they are read so too, and the guards below
 	// decline what an operand would read differently. A body whose sorter
-	// was not deferred has lost them.
+	// was not deferred has lost them, as has one that did not take the
+	// sorter of a subquery of its own (orderBelow) for its own.
 	for si := range srcs {
 		s, r := &srcs[si], srcReads[si]
 		if !r.flat && r.real != winInnerUnknown || stmt != nil && stmt.winOverGroups {
@@ -112,7 +113,9 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 		case s.derived != nil && s.derived.sortDeferred:
 			s.flatRead = true
 		case s.derived != nil:
-			ir.sorted = ir.sorted || s.derived.sortRecorded
+			ir.sorted = ir.sorted || s.derived.sortRecorded || r.orderBelow
+		case s.cteItem != nil && s.cteItem.flatBody != nil && r.flat:
+			s.derived, s.cteItem, s.flatRead = s.cteItem.flatBody, nil, true
 		case s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.core != nil:
 			ir.sorted = ir.sorted || len(s.cteItem.binding.core.OrderBy) != 0
 		}
@@ -218,8 +221,12 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 		switch levels[col] {
 		case lvOuter:
 			ir.leaves[col], ir.outer[col] = outerLeaves, true
-			// An aggregate query's result is not a column read here.
-			decline = sh.held
+			// An aggregate query's result is not a column read here. An
+			// enclosing one's column is a TK_AGG_COLUMN, which
+			// selectWindowRewriteExprCb leaves where it is: the operand
+			// reads it as the innermost sub-select would, where that
+			// query reads its FROM clause in place.
+			decline = sh.heldOpen
 			if rawKey[col] {
 				// The rows come sorted by this key as the innermost
 				// sub-select computes it, and are told apart by it as
@@ -366,13 +373,16 @@ type cFlatLift struct {
 	// TK_IF_NULL_ROW node, lifted whole as the column of a subquery C fills
 	// a table with is.
 	outerSide bool
+	// sole: outer is no arm of a compound, nor inside a CTE's body, whose
+	// arms are compiled one by one.
+	sole bool
 }
 
 func newFlatLift(p *ReadOnlyPager, outer *SelectStmt, items []FromItem, i int) *cFlatLift {
 	if p == nil || outer == nil || len(items) != len(outer.From) {
 		return nil
 	}
-	return &cFlatLift{pager: p, outer: outer, i: i, item: items[i]}
+	return &cFlatLift{pager: p, outer: outer, i: i, item: items[i], sole: p.r41LimitHeld == 0 && len(p.cteExpansion) == 0}
 }
 
 // real is whether column j is known to read as a REAL there.
@@ -391,34 +401,12 @@ func (l *cFlatLift) real(j int) bool {
 // to lift. An outer join's side is left out: its columns are TK_IF_NULL_ROW
 // nodes, lifted whole.
 func (l *cFlatLift) flattened() []bool {
-	o, i := l.outer, l.i
-	if i >= len(o.From) || len(o.Compound) != 0 || cSelectIsAggregate(o) {
+	if cSelectIsAggregate(l.outer) {
 		return nil
 	}
-	it := o.From[i]
-	if it.Subquery != l.item.Subquery || it.Table != l.item.Table || it.Schema != l.item.Schema || it.Alias != l.item.Alias {
-		return nil
-	}
-	if it.Join == JoinLeft || it.Join == JoinRight || it.Join == JoinFull || cItemIsLTORJ(o.From, i) {
-		l.outerSide = true
-		return nil
-	}
-	entries, ok := l.pager.cEntries(o.From)
-	if !ok || len(entries) != len(o.From) || entries[i].orig != i || entries[i].sub == nil {
-		return nil
-	}
-	post, ok := l.pager.cPostFlatten(o, entries)
-	if !ok {
-		return nil
-	}
-	for _, e := range post {
-		if e.orig == i && e.sub != nil {
-			l.kept = true
-			return nil
-		}
-	}
-	body := entries[i].sub
-	if len(body.Compound) != 0 {
+	flat, kept, body := l.absorbed()
+	l.kept = kept
+	if !flat {
 		return nil
 	}
 	cols := make([]bool, len(body.Columns))
@@ -430,6 +418,67 @@ func (l *cFlatLift) flattened() []bool {
 	}
 	l.flat = true
 	return cols
+}
+
+// absorbed is whether C certainly flattened the subquery into outer (flat,
+// with its body), or certainly did not (kept). Neither where that cannot be
+// told, as for an outer join's side (outerSide) and a compound body.
+func (l *cFlatLift) absorbed() (flat, kept bool, body *SelectStmt) {
+	o, i := l.outer, l.i
+	if i >= len(o.From) || len(o.Compound) != 0 {
+		return false, false, nil
+	}
+	it := o.From[i]
+	if it.Subquery != l.item.Subquery || it.Table != l.item.Table || it.Schema != l.item.Schema || it.Alias != l.item.Alias {
+		return false, false, nil
+	}
+	if it.Join == JoinLeft || it.Join == JoinRight || it.Join == JoinFull || cItemIsLTORJ(o.From, i) {
+		l.outerSide = true
+		return false, false, nil
+	}
+	entries, ok := l.pager.cEntries(o.From)
+	if !ok || len(entries) != len(o.From) || entries[i].orig != i || entries[i].sub == nil {
+		return false, false, nil
+	}
+	parent := *o
+	parent.soleSelect = l.sole
+	post, ok := l.pager.cPostFlatten(&parent, entries)
+	if !ok {
+		return false, false, nil
+	}
+	for _, e := range post {
+		if e.orig == i && e.sub != nil {
+			return false, true, nil
+		}
+	}
+	body = entries[i].sub
+	if len(body.Compound) != 0 {
+		return false, false, nil
+	}
+	return true, false, body
+}
+
+// aggScopesInPlace is whether an aggregate query reads its FROM clause where
+// it stands: tables, and subqueries C certainly flattened. A column of it is
+// then, to a window query nested in it, an expression over TK_AGG_COLUMN
+// nodes.
+func aggScopesInPlace(owner *aggPlan) bool {
+	if owner == nil {
+		return false
+	}
+	for k := range owner.scopes {
+		ts := &owner.scopes[k]
+		if ts.lift == nil {
+			if ts.noRowid {
+				return false
+			}
+			continue
+		}
+		if flat, _, _ := ts.lift.absorbed(); !flat || ts.coalesceFallback != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // inPlace is whether a window query nested in outer evaluates column j where
@@ -517,6 +566,10 @@ type windowOperandShape struct {
 	cols             []int
 	bare             int
 	any, outer, held bool
+	// heldOpen: what it holds is an aggregate function's value, or a column
+	// of this query's own groups or of an enclosing query not known to read
+	// its FROM clause in place (aggScopesInPlace).
+	heldOpen bool
 }
 
 func windowOperandShapeOf(e Expr, plan *windowPlan) windowOperandShape {
@@ -556,8 +609,12 @@ func windowOperandShapeOf(e Expr, plan *windowPlan) windowOperandShape {
 		case nil, LiteralExpr, ParamExpr:
 		case ColumnExpr:
 			column(x)
-		case groupKeyExpr, groupAggExpr, groupBareColExpr:
-			sh.held = true
+		case groupAggExpr:
+			sh.held, sh.heldOpen = true, true
+		case groupKeyExpr:
+			sh.held, sh.heldOpen = true, sh.heldOpen || !aggScopesInPlace(x.owner)
+		case groupBareColExpr:
+			sh.held, sh.heldOpen = true, sh.heldOpen || !aggScopesInPlace(x.owner)
 		case UnaryExpr, BinaryExpr, IsNullExpr, CollateExpr, CastExpr, BetweenExpr, LikeExpr, GlobExpr, CaseExpr, FuncExpr, RowExpr:
 			wherePlanWalkChildren(e, walk)
 		case InExpr:
@@ -577,6 +634,9 @@ func windowOperandShapeOf(e Expr, plan *windowPlan) windowOperandShape {
 type windowSourceReads struct {
 	real, other uint8
 	flat        bool
+	// orderBelow: the ORDER BY it brought along is a subquery's or view's
+	// of its own FROM clause.
+	orderBelow bool
 }
 
 func (r windowSourceReads) of(real bool) uint8 {
@@ -633,7 +693,8 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		}
 		parent.OrderBy = append(parent.OrderBy, spec.OrderBy...)
 	}
-	post, ok := p.cPostFlatten(&parent, entries)
+	var deep cFlatDeep
+	post, ok := p.cPostFlattenDeep(&parent, entries, &deep)
 	if !ok {
 		return out
 	}
@@ -642,14 +703,18 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		if entries[i].orig != i || entries[i].sub == nil {
 			continue
 		}
-		at := -1
+		at, below := -1, false
 		for k, e := range post {
 			if e.orig == i && e.sub != nil {
 				at = k
 			}
+			below = below || e.orig < 0 && e.root == i && e.sub != nil
+		}
+		if below {
+			continue
 		}
 		if at < 0 {
-			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw, flat: true}
+			out[i] = windowSourceReads{real: winInnerRaw, other: winInnerRaw, flat: true, orderBelow: deep.ordered[i]}
 			continue
 		}
 		out[i].real = winInnerBuffered

@@ -1280,6 +1280,9 @@ type SelectStmt struct {
 	// codes it under: still part of a compound, so a subquery's LIMIT does not
 	// move onto it (flattenSubquery's restriction (15)).
 	mergedArm bool
+	// soleSelect marks a stand-in for a SELECT known to be no arm of a
+	// compound, which decides flattenSubquery's restriction (15).
+	soleSelect bool
 
 	// orderNotC marks a statement a rewrite built (eager_agg.go) whose rows
 	// reach its aggregates in an order of its own rather than the one the

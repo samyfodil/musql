@@ -1996,6 +1996,11 @@ type cteRef struct {
 	// active.
 	orderProvable bool
 
+	// flatBody is the body compiled with its ORDER BY sorter deferred
+	// (Program.sortDeferred), which a window query reads where C flattens
+	// the reference into it (cteFlatBody); nil where that does not arise.
+	flatBody *Program
+
 	// queue is a RECURSIVE CTE reference's compiled queue program
 	// (compileRecursiveCTE, vdbe_recursive_cte.go), opened as an ordinary
 	// derived sub-Program. nil for every other CTE reference.
@@ -2267,8 +2272,40 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 		rightOuter:  it.Join == JoinRight || it.Join == JoinFull,
 		on:          onExpr,
 		derivedSlot: slot,
-		cteItem:     &cteRef{name: cteName, binding: b, outerRowCapPlus1: outerCap, orderProvable: orderProvable, queue: queue},
+		cteItem:     &cteRef{name: cteName, binding: b, outerRowCapPlus1: outerCap, orderProvable: orderProvable, queue: queue, flatBody: p.cteFlatBody(c, cteName, b)},
 	}, nil
+}
+
+// cteFlatBody is b's body as a window query reads it where C flattens the
+// reference into the innermost window sub-select (windowInnerReads): the
+// operands are evaluated ahead of the ORDER BY the body brings along, so its
+// sorter leaves each MEM_IntReal to the reader. The compile leaves no count
+// behind, the reference having been counted already.
+func (p *ReadOnlyPager) cteFlatBody(c *compiler, name string, b *cteBinding) *Program {
+	outer, body := c.flatOuter, b.core
+	if outer == nil || body == nil || b.recursive != nil || b.selfRef != nil || !cHasWindow(outer) ||
+		len(body.OrderBy) == 0 || len(body.Compound) != 0 || len(body.CTEs) != 0 || cSelectIsAggregate(body) || cHasWindow(body) ||
+		!p.mayHoldIntReal() {
+		return nil
+	}
+	for _, seen := range p.cteExpansion {
+		if seen.b == b {
+			return nil
+		}
+	}
+	p.cteExpansion = append(p.cteExpansion, cteExpansionFrame{name: name, b: b})
+	defer func() { p.cteExpansion = p.cteExpansion[:len(p.cteExpansion)-1] }()
+	defer p.enterCTEBodyScope(name, b)()
+	restore := p.nfSnapshotCounts()
+	defer restore()
+	leave := p.enterFromBody()
+	p.sortDeferArmed = true
+	prog, err := compileSubProgram(p, body, derivedOuterBarrier(c))
+	leave()
+	if err != nil || prog.Correlated || !prog.sortDeferred {
+		return nil
+	}
+	return prog
 }
 
 // resolveRecursiveSelfSource is resolveCTESource for a recursive CTE's own name

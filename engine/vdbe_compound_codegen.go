@@ -195,13 +195,19 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	}
 	mergeOrder := compoundMergeOrderOf(stmt, arms)
 	asMerged := make([]bool, len(stmt.Compound)+1)
+	// C codes such a compound as a subquery of a SELECT that takes the ORDER
+	// BY (convertCompoundSelectToSubquery), which a "*" arm does not follow.
+	orderCollates := compoundHasNonUnionAllOp(stmt) && slices.ContainsFunc(stmt.OrderBy, func(ot OrderTerm) bool {
+		_, explicit := topExprCollation(nil, ot.Expr)
+		return explicit
+	})
 
 	compileArm := func(i int, arm *SelectStmt) (*Program, error) {
 		// An arm coded on its own, after the merge, runs as written.
 		asMerged[i] = i >= seqFrom
 		if i < seqFrom && mergeOrder != nil {
 			keys := mergeOrder.of(stmt, i)
-			if a, ok := mergeArmOrdered(arm, arms, i, keys); ok {
+			if a, ok := mergeArmOrdered(arm, arms, i, keys, orderCollates); ok {
 				// Ordered by every result column, the arm's rows arrive in
 				// one order under any plan: it flattens as C's arm does,
 				// which decides whether its rows pass through a sorter. So
@@ -510,6 +516,21 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 	return cols, rows, nil
 }
 
+// mergeArmStarNamed is whether a "*" over items names each column apart from
+// the others, for mergeArmOrdered to order by: a single table, view or CTE,
+// or a join of tables.
+func mergeArmStarNamed(p *ReadOnlyPager, items []FromItem) bool {
+	if len(items) == 1 {
+		return items[0].Subquery == nil
+	}
+	for _, it := range items {
+		if _, _, _, sub := p.cSubqueryBody(it); sub {
+			return false
+		}
+	}
+	return true
+}
+
 // errCompoundIntReal declines a merged arm's row holding the integral value
 // of a REAL VIRTUAL generated column where the arm did not run under C's
 // ORDER BY: whether C's arm sorts it into a record is not known.
@@ -589,8 +610,10 @@ func (mo *compoundMergeOrder) of(stmt *SelectStmt, i int) []compoundMergeKey {
 // pass through a sorter; the rows are the same, and the compound orders them
 // anyway. An arm with no FROM clause is one row, which C sorts through
 // nothing (sqlite3WhereBegin), so it is that as it stands. A "*" item, whose
-// columns the arm has not expanded yet, takes a key by its position alone.
-func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMergeKey) (*SelectStmt, bool) {
+// columns the arm has not expanded yet, takes a key by its position, and a
+// collating sequence by the column's name (mergeArmStarNamed), where the
+// compound's ORDER BY names none itself (orderCollates).
+func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMergeKey, orderCollates bool) (*SelectStmt, bool) {
 	if len(arm.OrderBy) != 0 || i >= len(arms) || !arms[i].ok || len(arms[i].outCols) != len(arms[0].outCols) {
 		return nil, false
 	}
@@ -604,10 +627,17 @@ func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMe
 	for k, key := range keys {
 		var e Expr = LiteralExpr{Val: Value{Typ: Int, I: int64(key.idx + 1)}}
 		if key.coll != "" && !equalFoldName(key.coll, "BINARY") {
-			if star || key.idx >= len(a.Columns) {
+			var x Expr
+			switch {
+			case !star && key.idx < len(a.Columns):
+				x = a.Columns[key.idx].Expr
+			case star && !orderCollates && mergeArmStarNamed(arms[i].ctx.pager, a.From):
+				x = arms[i].outCols[key.idx].expr
+			}
+			if x == nil {
 				return nil, false
 			}
-			e = CollateExpr{X: a.Columns[key.idx].Expr, Name: key.coll}
+			e = CollateExpr{X: x, Name: key.coll}
 		}
 		a.OrderBy[k] = OrderTerm{Expr: e, Desc: key.desc, Nulls: key.nulls}
 	}
