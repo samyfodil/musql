@@ -8,6 +8,9 @@ package engine
 // It parses and resolves but never executes the statement.
 func (p *ReadOnlyPager) ResultDeclTypes(sqlText string) (types []string, ok bool) {
 	prog := p.cachedPlan(sqlText)
+	if prog != nil && prog.spelled != nil {
+		prog = prog.spelled.prog
+	}
 	if prog == nil {
 		// A shape's program answers for every statement of it: a result
 		// column holding a literal it reads is an expression, which declares

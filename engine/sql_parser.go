@@ -1415,6 +1415,7 @@ func (p *parser) peekQualifiedStar() (qualifier string, ok bool) {
 
 func (p *parser) parseSelectList() ([]SelectColumn, error) {
 	var cols []SelectColumn
+	var bare []shapeBare
 	for {
 		if p.peekIsPunct("*") {
 			start := p.toks[p.pos].Start
@@ -1437,6 +1438,10 @@ func (p *parser) parseSelectList() ([]SelectColumn, error) {
 			}
 			named := p.shape.made() > made
 			next := p.pos
+			bareTok := -1
+			if s := p.shape; s != nil && !s.noResult && p.coreDepth == 1 && s.depth == 1 {
+				bareTok = p.litTok(start, e)
+			}
 			// C takes the span up to the START of the lookahead token
 			// (parse.y's scanpt), so a comment between the expression and
 			// the next real token -- a trailing "-- note" included -- is
@@ -1473,6 +1478,9 @@ func (p *parser) parseSelectList() ([]SelectColumn, error) {
 			if named && !hasAlias {
 				p.shape.names = append(p.shape.names, shapeName{col: len(cols), from: start, next: next})
 			}
+			if bareTok >= 0 {
+				bare = append(bare, shapeBare{col: len(cols), tok: bareTok, from: start, next: next, alias: hasAlias})
+			}
 			cols = append(cols, col)
 		}
 		if p.peekIsPunct(",") {
@@ -1480,6 +1488,9 @@ func (p *parser) parseSelectList() ([]SelectColumn, error) {
 			continue
 		}
 		break
+	}
+	if len(bare) > 0 && !p.peekIsKeyword("FROM") {
+		p.shapeBareColumns(cols, bare)
 	}
 	return cols, nil
 }

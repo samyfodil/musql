@@ -209,6 +209,29 @@ func (p *parser) shapeResultColumn() (done func()) {
 	return func() { p.shape.active--; p.shape.result-- }
 }
 
+// shapeBare is a result column that is one literal token, tok: from and next
+// are its tokens, as in shapeName.
+type shapeBare struct {
+	col, tok, from, next int
+	alias                bool
+}
+
+// shapeBareColumns makes the literal of each of bare, the columns of cols
+// that are one literal token, a hidden parameter, in a select with no FROM.
+// One over a table keeps them as written, where native code may read a
+// constant column.
+func (p *parser) shapeBareColumns(cols []SelectColumn, bare []shapeBare) {
+	s := p.shape
+	for _, b := range bare {
+		s.result++
+		cols[b.col].Expr = s.param(b.tok, cols[b.col].Expr.(LiteralExpr).Val)
+		s.result--
+		if !b.alias {
+			s.names = append(s.names, shapeName{col: b.col, from: b.from, next: b.next})
+		}
+	}
+}
+
 // shapeCompare is rowOrBinary with a literal operand made a hidden parameter
 // where the shape allows: lt and rt are the operands' literal tokens, or -1.
 func (p *parser) shapeCompare(op string, l Expr, lt int, r Expr, rt int) Expr {
@@ -547,6 +570,93 @@ func shapeArgs(args []Value, sh *planShape, lits []token) ([]Value, bool) {
 	return out, true
 }
 
+// spelledShape is a statement's text bound to its shape's program: the
+// values its literals give the program's parameters, and its column names.
+// The plan cache's entry under spelledKey holds the texts kept, oldest first,
+// in texts[head:head+n] (wrapping).
+type spelledShape struct {
+	prog  *Program
+	lits  []Value
+	names []string
+
+	texts   []string
+	head, n int
+}
+
+const spelledKey = "\x00spelled"
+
+// params is what runs s's program for its statement, given the statement's
+// own parameters. A program only reads its parameters.
+func (s *spelledShape) params(args []Value) []Value {
+	if s.prog.shape.base == 0 {
+		return s.lits
+	}
+	out := make([]Value, s.prog.shape.base, s.prog.shape.base+len(s.lits))
+	copy(out, args)
+	return append(out, s.lits...)
+}
+
+// dropSpelled drops the oldest text m keeps for its shape's program, and
+// returns its entry, or nil when it keeps none.
+func dropSpelled(m map[string]*Program) *Program {
+	q := m[spelledKey]
+	if q == nil || q.spelled == nil {
+		return nil
+	}
+	s := q.spelled
+	for s.n > 0 {
+		k := s.texts[s.head]
+		s.head = (s.head + 1) % len(s.texts)
+		s.n--
+		if e := m[k]; e != nil && e.spelled != nil && e.spelled.prog != nil {
+			delete(m, k)
+			return e
+		}
+	}
+	return nil
+}
+
+// keepSpelled keeps prog, the program of sqlText's shape, under sqlText, with
+// params, which ran it for sqlText, and names, sqlText's column names. The
+// texts kept fill at most half the cache and only room nothing else needs:
+// each takes the place of the oldest when they are that many or the cache is
+// full, and is the first a compiled program displaces (planCacheRoom), whose
+// compile costs more than a lex.
+func (p *ReadOnlyPager) keepSpelled(sqlText string, prog *Program, params []Value, names []string) {
+	m := p.planCacheFor()
+	q := m[spelledKey]
+	if q == nil || q.spelled == nil {
+		if len(m) >= planCacheMax {
+			return
+		}
+		q = &Program{spelled: &spelledShape{texts: make([]string, planCacheMax/2)}}
+		m[spelledKey] = q
+	}
+	s := q.spelled
+	var e *Program
+	if s.n == len(s.texts) || len(m) >= planCacheMax {
+		if e = dropSpelled(m); e == nil {
+			return
+		}
+	}
+	lits := slices.Clip(params[prog.shape.base:])
+	for i := range lits {
+		lits[i].S = slices.Clip(lits[i].S)
+	}
+	if e == nil {
+		n := &struct {
+			Program
+			s spelledShape
+		}{}
+		n.spelled = &n.s
+		e = &n.Program
+	}
+	*e.spelled = spelledShape{prog: prog, lits: lits, names: names}
+	m[sqlText] = e
+	s.texts[(s.head+s.n)%len(s.texts)] = sqlText
+	s.n++
+}
+
 // planShapesOffForTest compiles every statement with its literals, for a test
 // comparing a shape's answers with a statement's own.
 var planShapesOffForTest bool
@@ -570,7 +680,9 @@ func (p *ReadOnlyPager) shapedPlan(sqlText string, args []Value) (*Program, []Va
 		return nil, nil, nil
 	}
 	planShapeHits.Add(1)
-	return prog, params, shapeColNames(prog.ColNames, prog.shape, sqlText, toks)
+	names := shapeColNames(prog.ColNames, prog.shape, sqlText, toks)
+	p.keepSpelled(sqlText, prog, params, names)
+	return prog, params, names
 }
 
 // shapedProgram is the program compiled for sqlText's shape, and sqlText's
@@ -605,7 +717,7 @@ func (p *ReadOnlyPager) shapedProgram(sqlText string) (*Program, []token, []toke
 // statement this does not make shapes of.
 func (p *ReadOnlyPager) execShaped(stmt *SelectStmt, sqlText string, args []Value) (cols []string, rows [][]Value, ok bool, err error) {
 	if planShapesOffForTest || len(p.attachedReaders) > 0 || p.OwnsTempDatabase() || len(stmt.CTEs) > 0 || len(stmt.Compound) > 0 ||
-		!p.fromPlainTables(stmt.From) {
+		len(stmt.From) > 0 && !p.fromPlainTables(stmt.From) {
 		return nil, nil, false, nil
 	}
 	shaped, rec, perr := parseSelectShape(sqlText)
@@ -636,6 +748,9 @@ func (p *ReadOnlyPager) execShaped(stmt *SelectStmt, sqlText string, args []Valu
 			// The shape's program, just stored, stays: the index names it.
 			planCacheRoom(m, ik, key)
 			m[ik] = &Program{shape: sh}
+		}
+		if err == nil {
+			p.keepSpelled(sqlText, prog, params, cols)
 		}
 	}
 	return cols, rows, true, err

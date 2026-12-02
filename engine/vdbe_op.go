@@ -1295,6 +1295,11 @@ type Program struct {
 	// statement of it binds its literals (plan_shape.go).
 	shape *planShape
 
+	// spelled is set on the entry the plan cache keeps under a statement's
+	// own text once its shape's program has run it, so a repeat of the text
+	// binds its literals without lexing it again.
+	spelled *spelledShape
+
 	// declTypes memoises ResultDeclTypes for the text this program is cached
 	// under, which the plan cache already drops on every change that could move
 	// a declared type.

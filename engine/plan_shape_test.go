@@ -293,6 +293,8 @@ func TestPlanShapeResultColumns(t *testing.T) {
 		{`SELECT a > 5, b = 2 FROM t`, `SELECT a > 7, b = 3 FROM t`, true},
 		{`SELECT likelihood(a > 5, 0.5), a FROM t WHERE b > 2`, `SELECT likelihood(a > 6, 0.5), a FROM t WHERE b > 2`, true},
 		{`SELECT c || 5, a * 2 FROM t WHERE b > 2`, `SELECT c || 5, a * 3 FROM t WHERE b > 2`, true},
+		// A column that is one literal stays as written over a table.
+		{`SELECT a, 5 FROM t WHERE b > 2`, `SELECT a, 6 FROM t WHERE b > 2`, false},
 		// Kept as written: a GROUP BY, HAVING or ORDER BY may match a result
 		// column, and a "*" moves the columns.
 		{`SELECT c || 5, count(*) FROM t GROUP BY c || 5`, `SELECT c || 6, count(*) FROM t GROUP BY c || 6`, false},
