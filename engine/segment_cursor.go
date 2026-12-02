@@ -155,6 +155,10 @@ type segRowSource struct {
 	listKeys []int64
 	listPerm []int
 	listHits []int32
+	// cover is a scan of a segKeyCover's segments (segKeyOrderList), not the
+	// table's; rev walks each of segs from its last row to its first
+	// (revSel).
+	cover, rev bool
 
 	// ahead is the rows a scan has pulled past the cursor's (lookahead), which
 	// next serves, from aheadPos, before pulling more; drained is set once a
@@ -731,6 +735,19 @@ func (src *segRowSource) skip(n int64) int64 {
 			if src.ranged {
 				src.ri, src.end = s.rowidSpan(src.rowidLo, src.rowidHi)
 			}
+			if src.rev {
+				src.revSel(s)
+			}
+		}
+		if src.rev {
+			t := min(n-done, int64(len(src.sel)-src.selPos))
+			src.selPos += int(t)
+			done += t
+			if src.selPos >= len(src.sel) {
+				src.si++
+				src.segOn, src.selPrep, src.selPos = false, nil, 0
+			}
+			continue
 		}
 		t := min(n-done, int64(src.end-src.ri))
 		src.ri += int(t)
@@ -741,6 +758,28 @@ func (src *segRowSource) skip(n int64) int64 {
 		}
 	}
 	return done
+}
+
+// segDescRows is a segment's rows last to first: its last n are the rows of
+// one of n. segRevSel stands for the predicate of the selection a reversed
+// scan walks, which selects every row and is never run.
+var (
+	segDescRows = func() []int64 {
+		r := make([]int64, segmentRows)
+		for i := range r {
+			r[i] = int64(segmentRows - 1 - i)
+		}
+		return r
+	}()
+	segRevSel = new(segSelection)
+)
+
+// revSel readies a reversed scan's walk of s: every row, last to first, as
+// one window of a selection, which native code walks in place as it does a
+// pre-filter's.
+func (src *segRowSource) revSel(s *segment) {
+	src.selPrep, src.sel, src.selPos = segRevSel, segDescRows[segmentRows-s.nRows:], 0
+	src.selHi, src.selScan, src.billPos = src.end, false, src.end
 }
 
 // pull is next past the rows pulled ahead.
@@ -776,6 +815,9 @@ func (src *segRowSource) pull() (s *segment, row int, rowid uint64, ok bool) {
 			if src.ranged {
 				src.ri, src.end = s.rowidSpan(src.rowidLo, src.rowidHi)
 			}
+			if src.rev {
+				src.revSel(s)
+			}
 			if src.filter != nil {
 				src.selPrep, _ = segSelectPrep(s, src.filter, src.ipkCol, src.params)
 				src.sel, src.selPos = src.sel[:0], 0
@@ -788,7 +830,7 @@ func (src *segRowSource) pull() (s *segment, row int, rowid uint64, ok bool) {
 				if src.selPos < len(src.sel) {
 					row = int(src.sel[src.selPos])
 					src.selPos++
-					if src.bill != nil {
+					if src.bill != nil && !src.rev {
 						src.billRows(int64(row - src.billPos))
 						src.billPos = row + 1
 					}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,20 +24,20 @@ import (
 // format version is added, into a directory of its own, leaving the old one.
 
 // formatFixtureDir is the fixture the current format writes: segment file
-// version 7 with a version-7 delta, whose catalog records (a view, a trigger
-// and user_version, after the VACUUM) the v7 fixture's version-6 delta cannot
-// hold.
-const formatFixtureDir = "testdata/format/v7-delta7"
+// version 8, which holds a table's rows in an index's order (ord_k), with a
+// version-7 delta.
+const formatFixtureDir = "testdata/format/v8"
 
 // formatVersionWritten is the segment file version a rewrite writes: a
 // fixture of any older version is written back as this one by its VACUUM.
-const formatVersionWritten = 7
+const formatVersionWritten = 8
 
 // formatFixtureSetup builds the fixture: every storage class and NULL, a
 // NUMERIC column of INTEGERs and a REAL (PhysNumeric, from version 7), a
 // rowid alias and a WITHOUT ROWID table, indexes plain, expression and
-// partial, a view, a trigger, AUTOINCREMENT, vectors and a vector index, and
-// fts4, fts5 and rtree tables. The statements after the VACUUM are what the
+// partial, a view, a trigger, AUTOINCREMENT, vectors and a vector index,
+// fts4, fts5 and rtree tables, and an index on an INTEGER column, whose order
+// the file holds from version 8. The statements after the VACUUM are what the
 // delta log holds: rows, and the catalog records of a view, a trigger and a
 // header word.
 var formatFixtureSetup = []string{
@@ -67,6 +68,9 @@ var formatFixtureSetup = []string{
 	"INSERT INTO seq(v) VALUES ('d')",
 	"INSERT INTO docs5 VALUES ('third', 'quick thinking')",
 	"PRAGMA user_version = 7",
+	"CREATE TABLE ord(k INT, v TEXT)",
+	"INSERT INTO ord VALUES (3, 'c'), (1, 'a'), (2, 'b'), (1, 'z'), (-4, 'm')",
+	"CREATE INDEX ord_k ON ord(k)",
 	"VACUUM",
 	// The delta log.
 	"INSERT INTO kinds VALUES (5, 5, 5.5, 'after', x'05', 5, 5)",
@@ -97,6 +101,14 @@ var formatFixtureQueries = []string{
 	"SELECT id FROM boxes WHERE x0 < 2 AND x1 > 0.5",
 	"PRAGMA user_version",
 	"PRAGMA integrity_check",
+}
+
+// formatFixtureQueriesV8 are answered too on a fixture written from version
+// 8 on, which holds the table they read.
+var formatFixtureQueriesV8 = []string{
+	"SELECT k FROM ord ORDER BY k",
+	"SELECT rowid, k FROM ord ORDER BY k DESC",
+	"SELECT k, v FROM ord ORDER BY k",
 }
 
 // formatAnswer renders one query's rows, each value with its type, or its
@@ -132,9 +144,14 @@ func formatAnswer(db *sql.DB, q string) string {
 	return b.String()
 }
 
-func formatAnswers(db *sql.DB) string {
+// formatAnswers answers the queries of the fixture in dir.
+func formatAnswers(db *sql.DB, dir string) string {
+	qs := formatFixtureQueries
+	if v, _ := strconv.Atoi(strings.TrimPrefix(filepath.Base(dir), "v")); v >= 8 {
+		qs = append(qs[:len(qs):len(qs)], formatFixtureQueriesV8...)
+	}
 	var b strings.Builder
-	for _, q := range formatFixtureQueries {
+	for _, q := range qs {
 		fmt.Fprintf(&b, "%s\n%s\n", q, formatAnswer(db, q))
 	}
 	return b.String()
@@ -174,7 +191,7 @@ func TestFormatFixture(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := formatAnswers(db); got != string(want) {
+			if got := formatAnswers(db, dir); got != string(want) {
 				t.Errorf("%s answers differently from when it was written:\n%s", dir, lineDiff(string(want), got))
 			}
 			for _, s := range []string{"INSERT INTO kinds VALUES (6, 6, 6.0, 'new', x'06', 6, 6)", "VACUUM"} {
@@ -247,7 +264,7 @@ func writeFormatFixture(t *testing.T) {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
-	answers := formatAnswers(db)
+	answers := formatAnswers(db, formatFixtureDir)
 	db.Close()
 	if err := os.MkdirAll(formatFixtureDir, 0o755); err != nil {
 		t.Fatal(err)

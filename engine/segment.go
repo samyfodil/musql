@@ -145,6 +145,13 @@ type segment struct {
 	// keyFirst is, per list of int64 columns, the first one's values in
 	// keyPerm's order (sortedFirst).
 	keyFirst map[string][]int64
+	// keyCovers is, per list of int64 columns, the table's rows in their
+	// order as the file holds them, on the table's first segment with rows
+	// (attachKeyOrders).
+	keyCovers map[string]*segKeyCover
+	// cover is set on a segment of a segKeyCover: a column with no block
+	// there is not NULL but read from the table's own segments.
+	cover *segKeyCover
 	// vseg is native code's view of this segment (segment_vseg.go), built on
 	// first use.
 	vsegMu eqCountMu
@@ -983,6 +990,9 @@ func (s *segment) Value(c, i int) Value {
 	}
 	col := s.cols[c]
 	if col.phys.Width() == 0 {
+		if s.cover != nil {
+			return s.coverValue(c, i)
+		}
 		return Value{Typ: Null}
 	}
 	var raw uint64

@@ -2689,7 +2689,7 @@ func segSync(cur *vdbeCursor, jc *jit.VCursor, sn *jitSnap) {
 			// Last is a position among the window's candidates.
 			cur.segRow, src.selPos = int(src.sel[jc.Last]), int(jc.Last)+1
 			segRowsSelected.Add(int64(moved))
-			if src.bill != nil {
+			if src.bill != nil && !src.rev {
 				// The rows passed over on the way; the ones landed on are
 				// native code's Steps.
 				src.billRows(int64(cur.segRow + 1 - src.billPos - moved))
