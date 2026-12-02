@@ -182,7 +182,12 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 				return false, true
 			}
 		}
-		if len(parent.OrderBy) != 0 && !parent.winSubSelect { // (18)
+		if len(parent.OrderBy) != 0 { // (18)
+			if parent.winSubSelect {
+				// The terms are copies of a window's keys
+				// (exprListAppendList), none an iOrderByCol.
+				return false, true
+			}
 			switch cOrderByAllResultCols(parent) {
 			case triNo:
 				return false, true

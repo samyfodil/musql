@@ -2494,6 +2494,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.regs[op.P1] = recordValue(m.regs[op.P1])
 			}
 
+		case OpIntRealReal:
+			m.regs[op.P1].intReal = false
+
 		case OpCast:
 			m.regs[op.P1] = castValueEnc(m.regs[op.P1], op.P4.(string), m.encoding())
 

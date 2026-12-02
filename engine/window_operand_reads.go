@@ -253,7 +253,8 @@ func windowOuterGuards(c *compiler, plan *windowPlan) {
 		if err != nil || found == nil || rowidTab >= 0 || col == nil {
 			return
 		}
-		if _, other, derived := scopeColumnReads(found.tables, idx, ce.Name); !other || !derived {
+		if real, other, derived := scopeColumnReads(found.tables, idx, ce.Name); !other || !derived ||
+			!real && scopeColumnFlatLifted(found.tables, idx) {
 			return
 		}
 		for _, prev := range plan.projLifts[first:] {
@@ -284,6 +285,99 @@ func windowOuterGuards(c *compiler, plan *windowPlan) {
 	for len(plan.projLiftReads) < len(plan.projLifts) {
 		plan.projLiftReads = append(plan.projLiftReads, winReadDecline)
 	}
+}
+
+// cFlatLift is a FROM-clause subquery of outer, asked whether a window query
+// nested in outer reads one of its columns as a REAL.
+//
+// C codes a correlated subquery after it has flattened the FROM clause of the
+// SELECT around it, so a reference to a flattened subquery's column is by then
+// that column's expression over the subquery's own tables. A window query's
+// sub-selects lift each column of it out of the buffer below
+// (selectWindowRewriteExprCb), a REAL one as a REAL: over a view's
+// y = coalesce(b, 0), with b the REAL generated column, a nested window
+// query's v.y/2 is 0.5 where the view is flattened and 0 where it is not.
+// Evaluating the expression over such columns is the column's own value made
+// a REAL, since nothing but a record tells a MEM_IntReal from one.
+type cFlatLift struct {
+	pager *ReadOnlyPager
+	outer *SelectStmt
+	i     int
+	item  FromItem
+	done  bool
+	cols  []bool
+}
+
+func newFlatLift(p *ReadOnlyPager, outer *SelectStmt, items []FromItem, i int) *cFlatLift {
+	if p == nil || outer == nil || len(items) != len(outer.From) {
+		return nil
+	}
+	return &cFlatLift{pager: p, outer: outer, i: i, item: items[i]}
+}
+
+// real is whether column j is known to read as a REAL there.
+func (l *cFlatLift) real(j int) bool {
+	if l == nil {
+		return false
+	}
+	if !l.done {
+		l.done, l.cols = true, l.flattened()
+	}
+	return j >= 0 && j < len(l.cols) && l.cols[j]
+}
+
+// flattened is, per column of the subquery, whether C certainly flattened it
+// and the column is an expression of no subquery, whose value is not a column
+// to lift. An outer join's side is left out: its columns are TK_IF_NULL_ROW
+// nodes, lifted whole.
+func (l *cFlatLift) flattened() []bool {
+	o, i := l.outer, l.i
+	if i >= len(o.From) || len(o.Compound) != 0 || cSelectIsAggregate(o) {
+		return nil
+	}
+	it := o.From[i]
+	if it.Subquery != l.item.Subquery || it.Table != l.item.Table || it.Schema != l.item.Schema || it.Alias != l.item.Alias {
+		return nil
+	}
+	if it.Join == JoinLeft || it.Join == JoinRight || it.Join == JoinFull || cItemIsLTORJ(o.From, i) {
+		return nil
+	}
+	entries, ok := l.pager.cEntries(o.From)
+	if !ok || len(entries) != len(o.From) || entries[i].orig != i || entries[i].sub == nil {
+		return nil
+	}
+	post, ok := l.pager.cPostFlatten(o, entries)
+	if !ok {
+		return nil
+	}
+	for _, e := range post {
+		if e.orig == i && e.sub != nil {
+			return nil
+		}
+	}
+	body := entries[i].sub
+	if len(body.Compound) != 0 {
+		return nil
+	}
+	cols := make([]bool, len(body.Columns))
+	for j, sc := range body.Columns {
+		if sc.Star {
+			return nil
+		}
+		cols[j] = !exprContainsSubquery(sc.Expr)
+	}
+	return cols
+}
+
+// scopeColumnFlatLifted is cFlatLift.real for flat column idx of tables.
+func scopeColumnFlatLifted(tables []tableScope, idx int) bool {
+	for k := range tables {
+		ts := &tables[k]
+		if idx >= ts.offset && idx < ts.offset+len(ts.cols) {
+			return ts.coalesceFallback == nil && ts.lift.real(idx-ts.offset)
+		}
+	}
+	return false
 }
 
 // windowRawSorted is, for each window class but the innermost, whether its
@@ -803,7 +897,7 @@ func (t *windowSameTally) result() (same, known bool) {
 // answer here. Columns compare by what they resolve to, a rowid and its
 // INTEGER PRIMARY KEY alike. Literals compare by value only where C compares
 // one too: a NULL, a string, or an integer it holds in iValue; a REAL or a
-// larger integer compares by its spelling, which is gone.
+// larger integer compares by its token (LiteralExpr.tok).
 func windowExprSameC(a, b Expr, scopes []tableScope) (same, known bool) {
 	return windowExprSameCalls(a, b, scopes, nil)
 }
@@ -837,11 +931,17 @@ func windowExprSameCalls(a, b Expr, scopes []tableScope, calls []windowCall) (sa
 		if !valueExactEqual(x.Val, y.Val) {
 			return false, true
 		}
+		spelled := x.tok != "" && y.tok != ""
 		switch x.Val.Typ {
 		case Null, Text:
 			return true, true
 		case Int:
-			return true, x.Val.I >= 0 && x.Val.I <= math.MaxInt32
+			if x.Val.I >= 0 && x.Val.I <= math.MaxInt32 {
+				return true, x.tok == "" && y.tok == ""
+			}
+			return x.tok == y.tok, spelled && x.Val.I > 0
+		case Float:
+			return x.tok == y.tok, spelled && x.Val.F >= 0
 		}
 		return false, false
 	case UnaryExpr:
@@ -872,16 +972,19 @@ func windowExprSameCalls(a, b Expr, scopes []tableScope, calls []windowCall) (sa
 		}
 		return windowExprSameCalls(x.X, y.X, scopes, calls)
 	case CastExpr:
-		// The type name is a token C compares byte for byte, and its
-		// spelling is gone: two casts are only ever known to differ.
+		// The type name is a token C compares byte for byte.
 		y, ok := b.(CastExpr)
 		if !ok {
 			return false, false
 		}
-		if same, known := windowExprSameCalls(x.X, y.X, scopes, calls); x.Type != y.Type || known && !same {
+		same, known := windowExprSameCalls(x.X, y.X, scopes, calls)
+		if x.Type != y.Type || known && !same {
 			return false, true
 		}
-		return false, false
+		if x.tok == "" || y.tok == "" {
+			return false, false
+		}
+		return same && x.tok == y.tok, known || x.tok != y.tok
 	case BetweenExpr:
 		y, ok := b.(BetweenExpr)
 		if !ok || x.Not != y.Not {

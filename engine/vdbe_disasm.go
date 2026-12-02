@@ -75,6 +75,7 @@ var opNames = [numOpCodes]string{
 	OpAffinity:             "Affinity",
 	OpRealAffinity:         "RealAffinity",
 	OpIntRealInt:           "IntRealInt",
+	OpIntRealReal:          "IntRealReal",
 	OpCast:                 "Cast",
 	OpFunction:             "Function",
 	OpConnState:            "ConnState",
@@ -345,6 +346,8 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 		return fmt.Sprintf("realaffinity(r[%d])", in.P1)
 	case OpIntRealInt:
 		return fmt.Sprintf("intrealint(r[%d])", in.P1)
+	case OpIntRealReal:
+		return fmt.Sprintf("intrealreal(r[%d])", in.P1)
 	case OpFunction:
 		return fmt.Sprintf("r[%d]=%v(r[%d..%d])", in.P3, in.P4, in.P1, in.P1+in.P2-1)
 	case OpConnState:

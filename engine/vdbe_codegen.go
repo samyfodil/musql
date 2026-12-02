@@ -2758,7 +2758,20 @@ func (c *compiler) emitBufferedLeaf(cursor, colIdx, r, level int) {
 		// windowOuterGuards: what C reads there depends on how it coded
 		// that subquery.
 		c.emit(Instruction{Op: OpIntRealInt, P1: r})
+	} else if oc.cursorColumnFlatLifted(cursor, colIdx) {
+		c.emit(Instruction{Op: OpIntRealReal, P1: r})
 	}
+}
+
+// cursorColumnFlatLifted is cFlatLift.real for column colIdx of the scope
+// cursor reads.
+func (c *compiler) cursorColumnFlatLifted(cursor, colIdx int) bool {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			return sc.coalesceFallback == nil && sc.lift.real(colIdx-sc.colBase)
+		}
+	}
+	return false
 }
 
 // cursorColumnIsReal is whether column colIdx of the scope cursor reads is a

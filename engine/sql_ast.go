@@ -23,6 +23,11 @@ type Expr interface{ exprNode() }
 type LiteralExpr struct {
 	Val Value
 
+	// tok is a number's token as written, kept where C compares two
+	// literals by it rather than by value (sqlite3ExprCompare): a REAL, or
+	// an integer past 32 bits. The lexer has dropped its digit separators.
+	tok string
+
 	// aff is the substituted column's own type affinity (affNone for an
 	// ordinary literal, which is what sqlite3ExprAffinity answers for one).
 	aff affinity
@@ -449,6 +454,9 @@ type NamedWindow struct {
 type CastExpr struct {
 	X    Expr
 	Type string
+	// tok is the type name as written, which C compares byte for byte
+	// (sqlite3ExprCompare); "" where it is not kept.
+	tok string
 }
 
 // WhenClause is one "WHEN <when> THEN <then>" arm of a CaseExpr. For a

@@ -997,6 +997,8 @@ func (b *windowBufCols) reads(own []tableScope) []uint8 {
 				out[i] = winReadReal
 			case other && !real && (isOwn || !derived):
 				out[i] = winReadRecord
+			case other && !real && scopeColumnFlatLifted(found.tables, idx):
+				out[i] = winReadReal
 			}
 		case groupBareColExpr:
 			switch {
