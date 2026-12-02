@@ -568,6 +568,7 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 				return nil, derr
 			}
 			ds.keepSubtype = flattenedSubtypeKeep(c.flatOuter, items, i, it.Subquery, len(ds.tbl.cols))
+			ds.scope.lift = newFlatLift(p, c.flatOuter, items, i)
 			absToSrcs[i] = len(srcs)
 			srcs = append(srcs, ds)
 			// Mirror the base-table branch's RIGHT/FULL coalesce-fallback wiring
@@ -602,6 +603,7 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 				// A MATERIALIZED CTE is an optimization fence (select.c:7797).
 				if cteBind.recursive == nil && cteBind.m10d != cteM10dYes {
 					cs.keepSubtype = flattenedSubtypeKeep(c.flatOuter, items, i, cteBind.core, len(cs.tbl.cols))
+					cs.scope.lift = newFlatLift(p, c.flatOuter, items, i)
 				}
 				absToSrcs[i] = len(srcs)
 				srcs = append(srcs, cs)
@@ -695,6 +697,7 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 				return nil, vserr
 			}
 			vs.keepSubtype = flattenedSubtypeKeep(c.flatOuter, items, i, pcv.selectStmt, len(vs.tbl.cols))
+			vs.scope.lift = newFlatLift(p, c.flatOuter, items, i)
 			// dbIdx tells OpOpenDerived which pager to run this view's own
 			// compiled sub-Program against -- it was compiled with rp (via
 			// resolveViewSource's compileSubProgram(p==rp, ...) call), whose

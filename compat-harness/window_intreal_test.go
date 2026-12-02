@@ -231,6 +231,66 @@ func TestWindowIntRealShapesParity(t *testing.T) {
 	})
 }
 
+// TestWindowIntRealSpellingParity holds such operands to C's answers where
+// what C reads turns on a token's spelling or on its flattener: two windows
+// that are one only if a REAL literal, a large integer or a CAST's type name
+// is written the same; an enclosing query's view or subquery C flattens,
+// whose columns a nested window query then reads as their expressions; and a
+// UNION ALL under a window with keys, which C does not flatten
+// (engine.TestWindowIntRealOperands).
+func TestWindowIntRealSpellingParity(t *testing.T) {
+	driverParity(t, "window-intreal-spelling", []string{
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(7,140737488355327,3),(8,140737488355328,3),(9,-140737488355328,4),(10,-140737488355329,4),(11,9007199254740993,4)`,
+		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+0.5)), quote(min(b) OVER (ORDER BY k+0.5)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+0.5)), quote(min(b) OVER (ORDER BY k+.5)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+1e0)), quote(min(b) OVER (ORDER BY k+1E0)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+1_6.5)), quote(min(b) OVER (ORDER BY k+16.5)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+4294967296)), quote(min(b) OVER (ORDER BY k+4294967296)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k+4294967296)), quote(min(b) OVER (ORDER BY k+0x100000000)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)), quote(min(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)), quote(min(b) OVER (ORDER BY k RANGE BETWEEN 1.50 PRECEDING AND CURRENT ROW)) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS INT))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS int))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS "INT"))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS BIG INT))), quote(min(b) OVER (ORDER BY CAST(k AS BIG  INT))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))), quote(min(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))), quote(min(b) OVER (ORDER BY CAST(k AS VARCHAR (10)))) FROM g`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM v`,
+		`SELECT (SELECT quote(max(v.y/2) OVER ()) || min(k) OVER (ORDER BY k) FROM g LIMIT 1) FROM v`,
+		`SELECT (SELECT quote(max(v.y) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(v.y) FROM g LIMIT 1) FROM v`,
+		`SELECT (SELECT quote(max(v.y) OVER (PARTITION BY v.y)) || '/' || quote(min(v.y) OVER (ORDER BY v.y, k)) || '/' || quote(v.x) FROM g LIMIT 1) FROM v`,
+		`WITH c AS (SELECT k, ifnull(b, a) y FROM g WHERE k < 5) SELECT (SELECT quote(max(c.y) OVER ()) || '/' || quote(min(c.y) OVER (ORDER BY k)) || '/' || quote(c.y/2) FROM g LIMIT 1) FROM c`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) || '/' || quote(w.y/2) FROM g LIMIT 1) FROM g g0 JOIN (SELECT k, coalesce(b,0) y FROM g) w USING (k)`,
+		`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`,
+		`SELECT quote(lag(y) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (PARTITION BY k)) FROM (SELECT k, coalesce(b,0) y, b z FROM g UNION ALL SELECT k+10, coalesce(b,0), b FROM g)`,
+		`SELECT quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (ORDER BY k)) FROM (SELECT k, a z FROM g UNION ALL SELECT k+10, b FROM g)`,
+		`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(y) OVER (ORDER BY k)) FROM (SELECT k, y FROM v UNION ALL SELECT DISTINCT k+10, y FROM v UNION ALL VALUES (30, 1))`,
+	})
+}
+
+// TestWindowIntRealSpellingStaysDeclined pins the neighbours of those shapes
+// that still decline a row holding a MEM_IntReal: C answers each.
+func TestWindowIntRealSpellingStaysDeclined(t *testing.T) {
+	ddl := []string{
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(9,-140737488355328,4)`,
+		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+	}
+	for _, q := range []string{
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`,
+		`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`,
+		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
+	} {
+		assertStaysDeclined(t, ddl, q)
+	}
+}
+
 // TestWindowIntRealGroupOrderStaysDeclined pins the declines of windows over
 // the groups of a GROUP BY of several terms, where such a column holds a
 // MEM_IntReal: C answers, and the order this engine's groups come out in is

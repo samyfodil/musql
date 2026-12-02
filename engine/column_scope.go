@@ -86,6 +86,10 @@ type tableScope struct {
 	// pseudo-rowid on this scope. false for every ordinary table scope.
 	noRowid bool
 
+	// lift, for a subquery, view or CTE of a FROM clause, answers how C reads
+	// its columns from a window query nested in that SELECT (cFlatLift).
+	lift *cFlatLift
+
 	// coalesced maps a lower-cased column name that is a USING/NATURAL right-hand
 	// duplicate on this table to the FROM-item index of its representative
 	// (desugarJoinItem); nil otherwise. An unqualified reference skips this table

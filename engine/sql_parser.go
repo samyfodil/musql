@@ -4218,7 +4218,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 			}
 			return nil, err
 		}
-		return LiteralExpr{Val: v}, nil
+		lit := LiteralExpr{Val: v}
+		if v.Typ != Int || v.I > math.MaxInt32 {
+			lit.tok = t.text
+		}
+		return lit, nil
 
 	case t.kind == tkString:
 		// A string followed by "." is SQLite's "nm DOT nm" column reference,
@@ -4357,14 +4361,31 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if !p.consumeKeyword("AS") {
 			return nil, fmt.Errorf("engine: expected AS in CAST, got %q", p.tokenDesc(p.peek()))
 		}
+		first := p.pos
 		typ, terr := p.parseCastTypeName()
 		if terr != nil {
 			return nil, terr
 		}
+		tok := ""
+		if p.pos > first {
+			// sqlite3ExprAlloc dequotes a type name that opens with a quote.
+			ft := p.toks[first]
+			from, to := ft.Start, p.toks[p.pos-1].End
+			switch {
+			case ft.kind == tkString && p.pos == first+1:
+				tok = ft.str
+			case ft.kind == tkString || ft.quoted:
+				if p.pos == first+1 {
+					tok = ft.text
+				}
+			case from < to && to <= len(p.src):
+				tok = p.src[from:to]
+			}
+		}
 		if err := p.expectPunct(")"); err != nil {
 			return nil, err
 		}
-		return CastExpr{X: x, Type: typ}, nil
+		return CastExpr{X: x, Type: typ, tok: tok}, nil
 
 	case t.kind == tkIdent && t.isKw("RAISE") && !t.quoted && p.peekAt(1).kind == tkPunct && p.peekAt(1).text == "(":
 		// RAISE(...) is a dedicated trigger-program expression, not an ordinary

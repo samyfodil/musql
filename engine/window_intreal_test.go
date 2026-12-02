@@ -78,6 +78,40 @@ func TestWindowIntRealOperands(t *testing.T) {
 		{`SELECT quote(min(min(b)) OVER ()) FROM g GROUP BY p`, `1.0 1.0 1.0`},
 		{`SELECT quote(lag(b) OVER (ORDER BY k)), quote(b), quote(max(b)) FROM g GROUP BY k`, `NULL|1.0|1 1|2.0|2 2|3.0|3 3|NULL|NULL NULL|2.5|2.5 2.5|4.0|4`},
 		{`SELECT quote(lag(max(b)) OVER (ORDER BY k)), quote(first_value(b) OVER ()), quote(first_value(max(b)) OVER (ORDER BY k DESC)) FROM g GROUP BY k`, `NULL|4.0|4 1|4.0|4 2|4.0|4 3|4.0|4 NULL|4.0|4 2.5|4.0|4`},
+		// Two windows are one where every token C compares by its spelling
+		// is the same: a REAL literal's, an integer's past 32 bits, a CAST's
+		// type name as written (a quoted one unquoted, a digit separator
+		// dropped).
+		{`SELECT quote(max(b) OVER (ORDER BY k+0.5)), quote(min(b) OVER (ORDER BY k+0.5)) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k+0.5)), quote(min(b) OVER (ORDER BY k+.5)) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k+1e0)), quote(min(b) OVER (ORDER BY k+1E0)) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k+1_6.5)), quote(min(b) OVER (ORDER BY k+16.5)) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k+4294967296)), quote(min(b) OVER (ORDER BY k+4294967296)) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k+4294967296)), quote(min(b) OVER (ORDER BY k+0x100000000)) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)), quote(min(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)) FROM g`, `1|1 2|1 3|2 3|3 2.5|2.5 4|2.5`},
+		{`SELECT quote(max(b) OVER (ORDER BY k RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)), quote(min(b) OVER (ORDER BY k RANGE BETWEEN 1.50 PRECEDING AND CURRENT ROW)) FROM g`, `1.0|1 2.0|1 3.0|2 3.0|3 2.5|2.5 4.0|2.5`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS INT))) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS int))) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS "INT"))) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS BIG INT))), quote(min(b) OVER (ORDER BY CAST(k AS BIG  INT))) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))), quote(min(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))) FROM g`, `1|1 2|1 3|1 3|1 3|1 4|1`},
+		{`SELECT quote(max(b) OVER (ORDER BY CAST(k AS VARCHAR(10)))), quote(min(b) OVER (ORDER BY CAST(k AS VARCHAR (10)))) FROM g`, `1.0|1 2.0|1 3.0|1 3.0|1 3.0|1 4.0|1`},
+		// An enclosing query's view C flattened is its expressions by the
+		// time the window query is coded, and their columns are lifted: y is
+		// coalesce(b, 0) over a REAL b.
+		{`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM v`, `0.5/6 1.0/6 1.5/6 0/6 1.25/6 2.0/6`},
+		{`SELECT (SELECT quote(max(v.y/2) OVER ()) || min(k) OVER (ORDER BY k) FROM g LIMIT 1) FROM v`, `0.51 1.01 1.51 01 1.251 2.01`},
+		{`SELECT (SELECT quote(max(v.y) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(v.y) FROM g LIMIT 1) FROM v`, `1.0/1/1.0 2.0/2/2.0 3.0/3/3.0 0/0/0 2.5/2.5/2.5 4.0/4/4.0`},
+		{`SELECT (SELECT quote(max(v.y) OVER (PARTITION BY v.y)) || '/' || quote(min(v.y) OVER (ORDER BY v.y, k)) || '/' || quote(v.x) FROM g LIMIT 1) FROM v`, `1.0/1/1.0 2.0/2/2.0 3.0/3/3.0 0/0/NULL 2.5/2.5/2.5 4.0/4/4.0`},
+		{`WITH c AS (SELECT k, ifnull(b, a) y FROM g WHERE k < 5) SELECT (SELECT quote(max(c.y) OVER ()) || '/' || quote(min(c.y) OVER (ORDER BY k)) || '/' || quote(c.y/2) FROM g LIMIT 1) FROM c`, `1.0/1/0.5 2.0/2/1.0 3.0/3/1.5 NULL/NULL/NULL`},
+		{`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) || '/' || quote(w.y/2) FROM g LIMIT 1) FROM g g0 JOIN (SELECT k, coalesce(b,0) y FROM g) w USING (k)`, `1.0/1/0.5 2.0/2/1.0 3.0/3/1.5 0/0/0 2.5/2.5/1.25 4.0/4/2.0`},
+		// A UNION ALL under a window with keys is not flattened (the
+		// sub-select's ORDER BY terms are no result columns), and its arms
+		// run one after the other.
+		{`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`, `NULL 0.5 1.0 1.5 0 1.25 2.0 0.5 1.0 1.5 0 1.25`},
+		{`SELECT quote(lag(y) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (PARTITION BY k)) FROM (SELECT k, coalesce(b,0) y, b z FROM g UNION ALL SELECT k+10, coalesce(b,0), b FROM g)`, `NULL|NULL|NULL 1|1.0|NULL 2|2.0|NULL 3|3.0|NULL 0|NULL|NULL 2.5|2.5|NULL 4|4.0|NULL 1|1.0|NULL 2|2.0|NULL 3|3.0|NULL 0|NULL|NULL 2.5|2.5|NULL`},
+		{`SELECT quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (ORDER BY k)) FROM (SELECT k, a z FROM g UNION ALL SELECT k+10, b FROM g)`, `NULL|NULL 1|0 2|1 3|1 NULL|NULL 2.5|1.25 4|2 1|0.5 2|1.0 3|1.5 NULL|NULL 2.5|1.25`},
+		{`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(y) OVER (ORDER BY k)) FROM (SELECT k, y FROM v UNION ALL SELECT DISTINCT k+10, y FROM v UNION ALL VALUES (30, 1))`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|0 1.25|2.5 2.0|4 0.5|1 1.0|2 1.5|3 0|0 1.25|2.5 2.0|4`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if err != nil {
@@ -101,23 +135,27 @@ func TestWindowIntRealOperands(t *testing.T) {
 	}
 	// What C reads there is not known, so a MEM_IntReal reaching the operand
 	// declines the row:
-	//   - two windows whose terms differ, if at all, in a spelling the
-	//     parser did not keep (a REAL literal's, a CAST's type name);
+	//   - two windows that differ, if at all, in a type name C made of no
+	//     token (an empty one);
 	//   - a window whose rows C leaves in the order the window below sorted
 	//     them, by a key that computes differently there;
-	//   - an enclosing query's view column that is not REAL;
-	//   - a compound subquery, which C may or may not flatten;
+	//   - an enclosing query's subquery column that is not REAL, where C
+	//     does not flatten that subquery, or is not known to;
+	//   - a compound subquery C may flatten (no window key stands in the
+	//     way), or one beside another FROM item;
 	//   - a result column an ORDER BY term stands for, where the sorter does
 	//     not hand its copy back (DISTINCT, or rows that go to a table);
 	//   - windows over the groups of a GROUP BY of several terms, whose
 	//     order is not known to be C's (windowGroupOrderOpen).
 	for _, q := range []string{
-		`SELECT quote(max(b) OVER (ORDER BY k+0.5)), quote(min(b) OVER (ORDER BY k+0.5)) FROM g`,
-		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS INT))), quote(min(b) OVER (ORDER BY CAST(k AS INT))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
 		`SELECT quote(max(y) OVER (PARTITION BY y/2 > 1 ORDER BY k)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k, p)) FROM v`,
-		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM v`,
-		`SELECT (SELECT quote(max(v.y/2) OVER ()) || min(k) OVER (ORDER BY k) FROM g LIMIT 1) FROM v`,
-		`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`,
+		`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`,
+		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
 		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb`,
 		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)`,
 		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY k)), quote(first_value(coalesce(b,0)/2) OVER ()), quote(coalesce(b,0)) FROM g GROUP BY coalesce(b,0), k`,
