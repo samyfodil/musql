@@ -21,7 +21,9 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -62,6 +64,11 @@ type compoundProgram struct {
 	// (multiSelectByMerge), which this port runs in full. len(arms) when an
 	// ORDER BY makes the whole compound a merge.
 	seqFrom int
+	// asMerged[i] is set where arm i ran as C codes it: under the ORDER BY
+	// multiSelectByMerge gives a merged arm, whose rows pass through a
+	// sorter's record only if C's arm needs a sorter. An arm that did not
+	// declines a row holding a MEM_IntReal.
+	asMerged []bool
 	// correlated is true when any ARM bound a column of a query enclosing the
 	// compound (compileCompound threads its caller's compile scope into every
 	// arm). It becomes the wrapper Program's Correlated flag, which is what
@@ -186,16 +193,17 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	if pager != nil {
 		pager.viewRefCount = savedViewRefCount
 	}
-	var mergeColls []string
-	if len(stmt.OrderBy) == 0 && seqFrom > 0 && len(arms) > 0 && arms[0].ok {
-		mergeColls = compoundColumnCollations(arms, len(arms[0].outCols))
-	}
+	mergeOrder := compoundMergeOrderOf(stmt, arms)
+	asMerged := make([]bool, len(stmt.Compound)+1)
 
 	compileArm := func(i int, arm *SelectStmt) (*Program, error) {
-		if i < seqFrom && mergeColls != nil {
-			if a, ok := mergeArmOrdered(arm, mergeColls); ok {
+		// An arm coded on its own, after the merge, runs as written.
+		asMerged[i] = i >= seqFrom
+		if i < seqFrom && mergeOrder != nil {
+			if a, ok := mergeArmOrdered(arm, arms, i, mergeOrder.of(stmt, i)); ok {
 				prog, err := compileSubProgram(pager, a, outer)
 				if !errors.Is(err, errVDBEUnsupported) {
+					asMerged[i] = true
 					return prog, err
 				}
 			}
@@ -236,6 +244,7 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		limit:      stmt.Limit,
 		offset:     stmt.Offset,
 		seqFrom:    seqFrom,
+		asMerged:   asMerged,
 	}
 	if existsBody && stmt.LimitParam == nil {
 		// sqlite3CodeSubselect's LIMIT for an EXISTS: 1 when there is none,
@@ -443,6 +452,9 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 		if aerr != nil {
 			return nil, nil, aerr
 		}
+		if !cp.asMerged[i] && rowsHoldIntReal(armRows) {
+			return nil, nil, errCompoundIntReal
+		}
 		if i == 0 {
 			rows = armRows
 			continue
@@ -458,9 +470,6 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 	}
 
 	if len(cp.orderBy) > 0 {
-		// C sorts each arm through a sorter (multiSelectOrderBy), whose
-		// records hand values back as recordValue does.
-		recordRows(rows)
 		// keyIdx/keyColl were resolved once at compile time (cp.orderByIdx/
 		// cp.orderByColl); exec never re-resolves -- an expression term needs
 		// the arm's select-list expressions, which only compileCompound had.
@@ -484,27 +493,106 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 	return cols, rows, nil
 }
 
-// mergeArmOrdered is arm as multiSelectByMerge codes it in a compound with no
-// ORDER BY: under the one C invents, every result column in turn under the
-// compound's collating sequence (select.c:2997, :3462-3476, :3490). The
-// ORDER BY changes which plan the arm's planner picks; the rows are the same,
-// and combineCompound orders them anyway. A "*" item, whose columns the arm
-// has not expanded yet, leaves the arm as it is.
-func mergeArmOrdered(arm *SelectStmt, colls []string) (*SelectStmt, bool) {
-	if len(arm.From) == 0 || len(arm.OrderBy) != 0 || len(arm.Columns) != len(colls) {
+// errCompoundIntReal declines a merged arm's row holding the integral value
+// of a REAL VIRTUAL generated column where the arm did not run under C's
+// ORDER BY: whether C's arm sorts it into a record is not known.
+var errCompoundIntReal = fmt.Errorf("%w: a compound arm holding a REAL generated column's integer value", errVDBEUnsupported)
+
+func rowsHoldIntReal(rows [][]Value) bool {
+	for _, r := range rows {
+		for i := range r {
+			if r[i].intReal {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// compoundMergeKey is one term of the ORDER BY a merged arm is coded under: a
+// result position, its direction and its collating sequence.
+type compoundMergeKey struct {
+	idx   int
+	desc  bool
+	nulls NullsOrder
+	coll  string
+}
+
+// compoundMergeOrder is the ORDER BY multiSelectByMerge codes a compound's
+// arms under (select.c:2997, :3462-3476, :3490): own, the compound's terms,
+// or none where C invents one; then, for an arm under an operator other than
+// UNION ALL, every result column not among them, in turn.
+type compoundMergeOrder struct {
+	own   []compoundMergeKey
+	colls []string
+}
+
+// compoundMergeOrderOf is stmt's compoundMergeOrder, nil where a term's result
+// position is not known.
+func compoundMergeOrderOf(stmt *SelectStmt, arms []armOutput) *compoundMergeOrder {
+	if len(arms) == 0 || !arms[0].ok {
+		return nil
+	}
+	names := make([]string, len(arms[0].outCols))
+	for i, oc := range arms[0].outCols {
+		names[i] = oc.name
+	}
+	mo := &compoundMergeOrder{colls: compoundColumnCollations(arms, len(names))}
+	for i, ot := range stmt.OrderBy {
+		idx, err := resolveCompoundOrderIndex(ot.Expr, names, arms, i+1)
+		if err != nil {
+			return nil
+		}
+		mo.own = append(mo.own, compoundMergeKey{idx: idx, desc: ot.Desc, nulls: ot.Nulls, coll: resolveCompoundOrderCollation(arms, idx, ot)})
+	}
+	return mo
+}
+
+// of is arm i's keys. The arms group from the left, so arm i is under every
+// operator from the one that joins it on.
+func (mo *compoundMergeOrder) of(stmt *SelectStmt, i int) []compoundMergeKey {
+	all := true
+	for j := max(i-1, 0); j < len(stmt.Compound); j++ {
+		all = all && stmt.Compound[j].Op == "UNION ALL"
+	}
+	if all {
+		return mo.own
+	}
+	keys := slices.Clone(mo.own)
+	for k := range mo.colls {
+		if !slices.ContainsFunc(mo.own, func(key compoundMergeKey) bool { return key.idx == k }) {
+			keys = append(keys, compoundMergeKey{idx: k, coll: mo.colls[k]})
+		}
+	}
+	return keys
+}
+
+// mergeArmOrdered is arm i as multiSelectByMerge codes it, under keys. The
+// ORDER BY changes which plan the arm's planner picks and whether its rows
+// pass through a sorter; the rows are the same, and the compound orders them
+// anyway. An arm with no FROM clause is one row, which C sorts through
+// nothing (sqlite3WhereBegin), so it is that as it stands. A "*" item, whose
+// columns the arm has not expanded yet, takes a key by its position alone.
+func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMergeKey) (*SelectStmt, bool) {
+	if len(arm.OrderBy) != 0 || i >= len(arms) || !arms[i].ok || len(arms[i].outCols) != len(arms[0].outCols) {
 		return nil, false
 	}
+	if len(arm.From) == 0 || len(keys) == 0 {
+		return arm, true
+	}
+	star := slices.ContainsFunc(arm.Columns, func(c SelectColumn) bool { return c.Star })
 	a := *arm
-	a.OrderBy = make([]OrderTerm, len(colls))
-	for k, col := range a.Columns {
-		if col.Star {
-			return nil, false
+	a.mergedArm = true
+	a.OrderBy = make([]OrderTerm, len(keys))
+	for k, key := range keys {
+		var e Expr = LiteralExpr{Val: Value{Typ: Int, I: int64(key.idx + 1)}}
+		if key.coll != "" && !equalFoldName(key.coll, "BINARY") {
+			if star || key.idx >= len(a.Columns) {
+				return nil, false
+			}
+			e = CollateExpr{X: a.Columns[key.idx].Expr, Name: key.coll}
 		}
-		var e Expr = LiteralExpr{Val: Value{Typ: Int, I: int64(k + 1)}}
-		if colls[k] != "" && !equalFoldName(colls[k], "BINARY") {
-			e = CollateExpr{X: col.Expr, Name: colls[k]}
-		}
-		a.OrderBy[k] = OrderTerm{Expr: e}
+		a.OrderBy[k] = OrderTerm{Expr: e, Desc: key.desc, Nulls: key.nulls}
 	}
 	return &a, true
 }

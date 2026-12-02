@@ -138,6 +138,13 @@ type ReadOnlyPager struct {
 	// which an unusable INDEXED BY partial index is a decline and not C's
 	// "no query solution" (indexedByNoSolution, where_plan_indexed_by.go).
 	fromBodyDepth int
+	// sortDeferArmed marks the next compileSubProgram as a FROM-clause
+	// subquery's or view's body, and sortDefers is that body while it
+	// compiles: its ORDER BY sorter keeps a MEM_IntReal, and the query
+	// reading the rows stores it as the sorter's record would
+	// (Program.sortDeferred), unless C flattened the body into that query.
+	sortDeferArmed bool
+	sortDefers     *SelectStmt
 
 	// r41ArmsHeld is non-zero while compileCompound compiles the arms of a
 	// compound this package does not combine the way SQLite does -- an ORDER

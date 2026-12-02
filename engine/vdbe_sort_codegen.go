@@ -161,6 +161,8 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// may read these cursors as its live outer source -- see compiler.rowLive.
 	c.rowLive = true
 	sorterNum := c.allocSorter()
+	revSat := len(srcs) == 1 && srcs[0].revSat
+	defers := c.pager != nil && c.pager.sortDefers == stmt
 
 	// The seeks a constant key allows, as compileScanPlain plans them: they
 	// only narrow the rows the loops read, and the sort below orders them.
@@ -326,7 +328,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
 		}
 		var keep uint16
-		if len(srcs) == 1 && srcs[0].revSat {
+		if revSat || defers {
 			keep = p5KeepReal
 		}
 		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
@@ -479,5 +481,8 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		NResultCol: len(outCols),
 		ColNames:   cols,
 		Correlated: c.correlated,
+		// A backward rowid walk sorts nothing in C, so nothing is owed.
+		sortDeferred: defers && !revSat,
+		sortRecorded: !defers && !revSat,
 	}, nil
 }

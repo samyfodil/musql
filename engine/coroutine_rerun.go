@@ -1700,3 +1700,16 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 		}
 	}
 }
+
+// sortedRecord is s.record for a body whose ORDER BY sorter left its
+// MEM_IntReals to the reader (Program.sortDeferred): they are stored as that
+// sorter's record would, unless C flattened the body into the reader.
+func (s *joinSource) sortedRecord() derivedRecord {
+	switch {
+	case s.flatRead:
+		return derivedRaw
+	case s.derived != nil && s.derived.sortDeferred:
+		return derivedFromRecord
+	}
+	return s.record
+}

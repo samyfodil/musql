@@ -1276,6 +1276,11 @@ type SelectStmt struct {
 	// with the compound, so redirecting the pointer is enough.
 	r35dCompoundOf *SelectStmt
 
+	// mergedArm marks a compound's arm given the ORDER BY multiSelectByMerge
+	// codes it under: still part of a compound, so a subquery's LIMIT does not
+	// move onto it (flattenSubquery's restriction (15)).
+	mergedArm bool
+
 	// orderNotC marks a statement a rewrite built (eager_agg.go) whose rows
 	// reach its aggregates in an order of its own rather than the one the
 	// statement as written would: every order-sensitive aggregate is armed

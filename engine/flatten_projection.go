@@ -386,6 +386,12 @@ type r41Flat struct {
 
 	// p reads the names a subquery's own FROM clause binds (subqueryUntouched).
 	p *ReadOnlyPager
+
+	// winSubs lets substSub reach into a subquery's window functions: set
+	// for an aggregate parent, whose columns such a subquery reads where
+	// they are. A window query nested in any other parent lifts them into
+	// its buffer, which the subquery is left unflattened for (cFlatLift).
+	winSubs bool
 }
 
 func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
@@ -573,6 +579,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		others:  map[string]bool{},
 		scopes:  map[string]bool{},
 		aliases: map[string]bool{},
+		winSubs: cSelectIsAggregate(stmt),
 	}
 	for _, c := range tbl.cols {
 		// A table's hidden column is one the derived table hides and the base
@@ -1459,7 +1466,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		}, func(*SelectStmt) bool { return true }) || !ok) {
 			return e, false
 		}
-		return r41RewriteS(e, col, func(q *SelectStmt) (*SelectStmt, bool) { return walk(q, false) })
+		return r41RewriteW(e, col, func(q *SelectStmt) (*SelectStmt, bool) { return walk(q, false) }, f.winSubs)
 	}
 	walk = func(s *SelectStmt, fromItem bool) (*SelectStmt, bool) {
 		if s == nil {
@@ -1611,7 +1618,24 @@ func r41RewriteQ(e Expr, fn func(ColumnExpr) (Expr, bool), subOK func(*SelectStm
 // r41RewriteS is r41Rewrite that puts subRW's answer in place of every
 // subquery, or fails when subRW is nil or refuses one.
 func r41RewriteS(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStmt) (*SelectStmt, bool)) (Expr, bool) {
+	return r41RewriteW(e, fn, subRW, false)
+}
+
+// r41RewriteW is r41RewriteS that, with winOK, reaches into a window
+// function: its arguments and FILTER like any call's, and its PARTITION BY,
+// ORDER BY and frame offsets only where no reference in them is replaced,
+// since a copy there would bring a collating sequence of its own.
+func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStmt) (*SelectStmt, bool), winOK bool) (Expr, bool) {
 	var ok = true
+	kept := func(e Expr) {
+		if _, kok := r41RewriteS(e, func(ce ColumnExpr) (Expr, bool) {
+			n, cok := fn(ce)
+			same, isCol := n.(ColumnExpr)
+			return n, cok && isCol && same == ce
+		}, nil); e != nil && !kok {
+			ok = false
+		}
+	}
 	sub := func(s *SelectStmt) *SelectStmt {
 		if subRW == nil {
 			ok = false
@@ -1690,8 +1714,20 @@ func r41RewriteS(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 			return x
 		case FuncExpr:
 			if x.Over != nil {
-				ok = false
-				return e
+				if !winOK {
+					ok = false
+					return e
+				}
+				for _, pe := range x.Over.PartitionBy {
+					kept(pe)
+				}
+				for _, ot := range x.Over.OrderBy {
+					kept(ot.Expr)
+				}
+				if fr := x.Over.Frame; fr != nil {
+					kept(fr.Start.Offset)
+					kept(fr.End.Offset)
+				}
 			}
 			x.Args, x.Filter = list(x.Args), rw(x.Filter)
 			if len(x.OrderBy) != 0 {
