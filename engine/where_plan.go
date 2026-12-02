@@ -227,6 +227,8 @@ type wherePlanWinner struct {
 	// groupsSorted is select.c's "sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr":
 	// the loop delivers the GROUP BY's groups, so C opens no sorter for them.
 	groupsKnown, groupsSorted bool
+	// groupOrderSat and groupSorter are wherePlanResult's.
+	groupOrderSat, groupSorter bool
 	// flagsOnly asks for auto and oneRow alone: wherePlanSeedInvariant's later
 	// seeds, which compare nothing else.
 	flagsOnly bool
@@ -354,6 +356,24 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 				keys[level] = &autoIndexKey{}
 			}
 			keys[level].groupsSorted = true
+			keys[level].groupOrderSat = path.sorted
+		}
+	}
+	if in.sort != nil && !in.sort.groupBy && in.sort.sortByGroup {
+		for level := range keys {
+			if keys[level] == nil {
+				keys[level] = &autoIndexKey{}
+			}
+			keys[level].groupOrderSat = !rightJoin && path.groupOrderSat(in.sort)
+			keys[level].groupSorter = rightJoin || path.groupSorter(in.sort)
+		}
+	}
+	if !rightJoin && path.orderBySatisfied(in.sort) {
+		for level := range keys {
+			if keys[level] == nil {
+				keys[level] = &autoIndexKey{}
+			}
+			keys[level].pathOrderSat = true
 		}
 	}
 	return order, keys, path.nRow, true
@@ -556,6 +576,12 @@ type autoIndexKey struct {
 	// groupsArriveOutOfKeyOrder.
 	nEq          int
 	groupsSorted bool
+	// groupOrderSat is wherePlanResult.groupOrderSat, and pathOrderSat a
+	// join's written ORDER BY that its path satisfies in full, so C codes no
+	// sorter for it. Every level carries the path's answer.
+	groupOrderSat, pathOrderSat bool
+	// groupSorter is wherePlanResult.groupSorter; a RIGHT JOIN sets it.
+	groupSorter bool
 
 	// autoEq is how many leading key columns an automatic index's equalities
 	// constrain (constructAutomaticIndex's nKeyCol).

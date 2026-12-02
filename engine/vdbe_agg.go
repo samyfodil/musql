@@ -40,6 +40,9 @@ type aggPlan struct {
 	// (cGroupBySorts): the row block's REAL columns that can hold a
 	// MEM_IntReal, which C's read of the record makes a REAL (OP_RealAffinity).
 	realCols []int
+	// intCols are that row block's other columns of a subquery, which hand a
+	// MEM_IntReal on as it is: the record stores it as an integer.
+	intCols []int
 
 	// cStreams is set on a GROUP BY over one table whose loop C walks in
 	// group order (sqlite3WhereIsOrdered), emitting each group as it ends: what
@@ -125,6 +128,11 @@ func (plan *aggPlan) readRealCols(row []Value) {
 			} else {
 				row[i].intReal = false
 			}
+		}
+	}
+	for _, i := range plan.intCols {
+		if i < len(row) {
+			row[i] = recordValue(row[i])
 		}
 	}
 }

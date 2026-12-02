@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"unsafe"
 )
 
@@ -165,6 +166,10 @@ type compiler struct {
 	// does. Set with stripRowSubtype for a hash-grouped aggregate's argument
 	// registers where C sorts (aggPlan.realCols).
 	realRowLeaves bool
+	// intRowCursors are the subqueries' cursors under realRowLeaves: a column
+	// of theirs that is not REAL reads a MEM_IntReal as the integer the
+	// record holds.
+	intRowCursors []int
 	// bufferedLeaves makes a read of a column it names the value a window
 	// sub-select's buffer gives back: a REAL column a REAL (OP_RealAffinity),
 	// any other the integer its record holds. A subquery compiled beneath
@@ -2738,8 +2743,13 @@ func (c *compiler) emitColumnRead(cursor, colIdx int, isRowid bool, level int) i
 	if !isRowid && c.stripsRowSubtypeAt(level) {
 		c.emit(Instruction{Op: OpClearSubtype, P1: r})
 	}
-	if !isRowid && level == 0 && c.realRowLeaves && c.cursorColumnIsReal(cursor, colIdx) {
-		c.emit(Instruction{Op: OpRealAffinity, P1: r})
+	if !isRowid && level == 0 && c.realRowLeaves {
+		switch {
+		case c.cursorColumnIsReal(cursor, colIdx):
+			c.emit(Instruction{Op: OpRealAffinity, P1: r})
+		case slices.Contains(c.intRowCursors, cursor):
+			c.emit(Instruction{Op: OpIntRealInt, P1: r})
+		}
 	}
 	if !isRowid {
 		c.emitBufferedLeaf(cursor, colIdx, r, level)

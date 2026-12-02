@@ -1292,6 +1292,11 @@ type SelectStmt struct {
 	// flattening: a FROM subquery's LIMIT does not move onto it (restriction
 	// (13)).
 	cLimitOne bool
+
+	// distinctAsGroup asks the planner about the GROUP BY select.c rewrites
+	// this DISTINCT into when its ORDER BY is the result set
+	// (wherePlanDistinctGroup).
+	distinctAsGroup bool
 }
 
 // valuesFold is how sqlite3MultiValues folded a multi-row VALUES clause, which

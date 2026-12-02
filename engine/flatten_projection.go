@@ -23,7 +23,36 @@ func r41SequentialCompound(stmt *SelectStmt) bool {
 // parent FROM and substitutes references, letting the parent's WHERE/ORDER BY drive
 // the plan (select.c:3797). Declines on naming conflicts or subqueries.
 func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
-	return p.r41Flatten(spliceMatchGroups(stmt), true)
+	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
+	p.r41Counting = stmt.mergedArm
+	mark := len(p.r41Counted)
+	out := p.r41Flatten(spliceMatchGroups(stmt), true)
+	p.r41Counted = p.r41Counted[:mark]
+	return out
+}
+
+// r41CountView counts a view the flattener expands, as resolving it would
+// (C's nTabRef++, select.c:6036): its body takes the reference's place, so
+// the compile no longer meets the name. Past maxViewReferences it reports
+// false, and the reference is left for the compile to reject.
+func (p *ReadOnlyPager) r41CountView(name string) bool {
+	if !p.r41Counting {
+		return true
+	}
+	if p.countViewReference(name) != nil {
+		p.viewRefCount[r33sFoldIdent(name)]--
+		return false
+	}
+	p.r41Counted = append(p.r41Counted, r33sFoldIdent(name))
+	return true
+}
+
+// r41Uncount gives back the counts taken since mark.
+func (p *ReadOnlyPager) r41Uncount(mark int) {
+	for _, k := range p.r41Counted[mark:] {
+		p.viewRefCount[k]--
+	}
+	p.r41Counted = p.r41Counted[:mark]
 }
 
 // spliceMatchGroups splices in flat a parenthesized join group holding an fts
@@ -262,6 +291,10 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if !ok {
 		return stmt
 	}
+	if expand {
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = true
+	}
 	out := stmt
 	for range len(stmt.From) {
 		merged := false
@@ -272,10 +305,12 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 				// takes; see r41ParentOKLeft.
 				continue
 			}
+			mark := len(p.r41Counted)
 			if f, ok := p.r41FlattenItem(out, i, expand); ok {
 				out, merged = f, true
 				break
 			}
+			p.r41Uncount(mark)
 			if f, ok := p.r41FlattenMultiItem(out, i, expand); ok {
 				out, merged = f, true
 				break
@@ -403,11 +438,16 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		ex, ok := p.r38cExpandCTERef(it)
 		if !ok {
 			ex, ok = p.r37cExpandViewRef(it)
+			if ok && !p.r41CountView(it.Table) {
+				return nil, false
+			}
 		}
 		if !ok {
 			return nil, false
 		}
 		it = ex
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = false
 	}
 	if it.IndexedBy != "" || it.NotIndexed {
 		return nil, false
@@ -462,6 +502,16 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		cp := *body
 		cp.Limit = nil
 		body = &cp
+	}
+	// A written subquery reading a view: C flattens the view into it, then
+	// it into the parent. The view's name resolves in this statement's scope
+	// only where the subquery was written here (r41Written).
+	if p.r41Written && len(body.CTEs) == 0 && len(body.From) == 1 && body.From[0].Subquery == nil {
+		if ex, ok := p.r37cExpandViewRef(body.From[0]); ok && p.r41CountView(body.From[0].Table) {
+			cp := *body
+			cp.From = []FromItem{ex}
+			body = &cp
+		}
 	}
 	a, ok := p.r41Arm(stmt, i, it, body, nil)
 	if !ok {

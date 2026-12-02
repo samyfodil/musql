@@ -40,22 +40,9 @@ import (
 // pin FAILS and says so: that is the instruction to delete the entry, not a
 // "this declines" assertion that would read as a regression.
 //
-// BOTH are one bug class: an ORDER BY key TIE. The fixture holds INTEGER 1 and
-// REAL 1.0, which compare equal, so which one comes first is decided entirely by
-// the access path -- arrival order here, the walked index there.
+// It is an ORDER BY key TIE. The fixture holds INTEGER 1 and REAL 1.0, which
+// compare equal, so which one comes first is decided by the walked index.
 var r38cKnownDivergent = map[string]string{
-	// multiSelect (select.c:2986) takes multiSelectByMerge whenever the compound
-	// has an ORDER BY: it imposes that ORDER BY on EACH ARM separately, so an arm
-	// may satisfy it from an index, and merges the sorted streams. This package
-	// runs every arm unordered, concatenates and stable-sorts
-	// (execCompoundProgram, engine/vdbe_compound_codegen.go), so ties keep
-	// arrival order. Measured fix: give each arm the compound's ORDER BY as the
-	// ordinal SQLite resolves it to (iOrderByCol) in compileCompound, after
-	// cp.orderByIdx is known -- a stable sort over a concatenation of sorted
-	// streams IS the merge, so nothing else has to change. With that plus lifting
-	// r38cFlattenCompoundArms' sequential-only guard, this cell and idx-cover's
-	// twin both agree and the -short gate gains no divergence.
-	"idx-a/compound-arm-order": "port multiSelectByMerge's per-arm ORDER BY (engine/vdbe_compound_codegen.go)",
 	// SQLite flattens this all the way down to "SELECT a FROM t ORDER BY 1 DESC"
 	// and walks i1 backwards. This package declines the rewrite -- correctly, and
 	// for a reason it must keep: c's body resolves at ITS OWN defining depth

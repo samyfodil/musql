@@ -152,6 +152,18 @@ type ReadOnlyPager struct {
 	// compileSubProgram leaves those arms' plans alone. See
 	// r38cFlattenCompoundArms (flatten_limit_r35c.go) for the measured reason.
 	r41ArmsHeld int
+	// r41Written is set while the flattener is in a subquery written in the
+	// statement being flattened, at any depth, and not in the body of a view
+	// or CTE it expanded: a view named there resolves in the statement's
+	// scope.
+	r41Written bool
+	// r41Counted are the views the flattener expanded and counted
+	// (countViewReference) while flattening, so an attempt it abandons gives
+	// its counts back. It counts only while flattening a merged compound arm
+	// (r41Counting): elsewhere the statement's references are counted where
+	// it is resolved.
+	r41Counted  []string
+	r41Counting bool
 	// r41LimitHeld is non-zero while compileCompound compiles any compound's
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).

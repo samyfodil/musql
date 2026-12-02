@@ -200,11 +200,27 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		// An arm coded on its own, after the merge, runs as written.
 		asMerged[i] = i >= seqFrom
 		if i < seqFrom && mergeOrder != nil {
-			if a, ok := mergeArmOrdered(arm, arms, i, mergeOrder.of(stmt, i)); ok {
+			keys := mergeOrder.of(stmt, i)
+			if a, ok := mergeArmOrdered(arm, arms, i, keys); ok {
+				// Ordered by every result column, the arm's rows arrive in
+				// one order under any plan: it flattens as C's arm does,
+				// which decides whether its rows pass through a sorter.
+				held := 0
+				var restore func()
+				if pager != nil && len(keys) == len(arms[0].outCols) {
+					held, pager.r41ArmsHeld = pager.r41ArmsHeld, 0
+					restore = pager.nfSnapshotCounts()
+				}
 				prog, err := compileSubProgram(pager, a, outer)
+				if pager != nil {
+					pager.r41ArmsHeld += held
+				}
 				if !errors.Is(err, errVDBEUnsupported) {
 					asMerged[i] = true
 					return prog, err
+				}
+				if restore != nil {
+					restore()
 				}
 			}
 		}
