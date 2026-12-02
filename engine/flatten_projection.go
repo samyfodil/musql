@@ -445,9 +445,30 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 			return nil, false
 		}
 	}
+	// A body's LIMIT moves onto the parent (select.c:4695) where restrictions
+	// (8), (9), (13), (14), (15), (19) and (21) allow it.
+	limit := body.Limit
+	if limit != nil || body.LimitParam != nil {
+		if body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
+			p.r41LimitHeld != 0 || !r38cOuterAllowsLimitTransfer(stmt) {
+			return nil, false
+		}
+		cp := *body
+		cp.Limit = nil
+		body = &cp
+	}
 	a, ok := p.r41Arm(stmt, i, it, body, nil)
 	if !ok {
 		return nil, false
+	}
+	if limit != nil {
+		out, ok := a.parent(stmt, i, it)
+		if !ok {
+			return nil, false
+		}
+		cp := *out
+		cp.Limit = limit
+		return &cp, true
 	}
 	if it.Join == JoinLeft {
 		if a.baseTbl == nil || a.b.TableFunc {
@@ -700,10 +721,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		e := ot.Expr
 		if ce, isCol := e.(ColumnExpr); isCol && ce.Qualifier == "" && ce.Schema == "" {
 			if k, aliased := r41BodyAlias(body, ce.Name); aliased {
-				if f.cols[k].expr != nil {
+				if ot.Expr = f.colExpr(k); r41ReadsAsOrdinal(ot.Expr) {
 					return nil, false
 				}
-				ot.Expr = ColumnExpr{Qualifier: f.alias, Name: f.cols[k].base}
 				bodyOrder = append(bodyOrder, ot)
 				continue
 			}
@@ -712,10 +732,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			if lit.Val.Typ != Int || lit.Val.I < 1 || lit.Val.I > int64(len(f.cols)) {
 				return nil, false
 			}
-			if f.cols[lit.Val.I-1].expr != nil {
+			if ot.Expr = f.colExpr(int(lit.Val.I - 1)); r41ReadsAsOrdinal(ot.Expr) {
 				return nil, false
 			}
-			ot.Expr = ColumnExpr{Qualifier: f.alias, Name: f.cols[lit.Val.I-1].base}
 			bodyOrder = append(bodyOrder, ot)
 			continue
 		}
@@ -1196,6 +1215,13 @@ func (f *r41Flat) starColumns() []SelectColumn {
 		}
 	}
 	return out
+}
+
+// r41ReadsAsOrdinal reports whether e, moved into the parent's ORDER BY, would
+// read there as a column ordinal rather than the constant it is.
+func r41ReadsAsOrdinal(e Expr) bool {
+	_, ok := orderByOrdinal(e)
+	return ok
 }
 
 // colExpr is what a reference to derived column k becomes in the parent.

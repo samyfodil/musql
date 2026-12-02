@@ -1273,6 +1273,12 @@ type SelectStmt struct {
 	// statement as written would: every order-sensitive aggregate is armed
 	// (armOrderSensitive) as if its order were unproven.
 	orderNotC bool
+
+	// cLimitOne marks the body of a scalar subquery or an EXISTS, which
+	// sqlite3CodeSubselect gives a LIMIT of its own (expr.c) before
+	// flattening: a FROM subquery's LIMIT does not move onto it (restriction
+	// (13)).
+	cLimitOne bool
 }
 
 // valuesFold is how sqlite3MultiValues folded a multi-row VALUES clause, which

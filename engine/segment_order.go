@@ -470,6 +470,28 @@ func segOrderSiftDownVal(p *segOrderPlan, enc TextEncoding, pb []bool, h []segOr
 //
 // segment.Value hands back a slice INTO the mapped buffer for a TEXT or BLOB, so
 // reading a key costs no copy; the heap retains only `limit` of them.
+// segVirtualRealRows marks a VIRTUAL REAL generated column's integral values
+// intReal, as a row read does (computeGeneratedInto): the segment holds the
+// computed value as a plain REAL, and OpSegEmitRow reads it back as a record
+// would.
+func segVirtualRealRows(rows [][]Value, outCols []int, tbl *resolvedTable) {
+	for i, c := range outCols {
+		if c < 0 || c >= len(tbl.cols) {
+			continue
+		}
+		if col := tbl.cols[c]; !col.IsGenerated() || col.GeneratedStored || col.Aff != affReal {
+			continue
+		}
+		for _, r := range rows {
+			if r[i].Typ == Float {
+				if _, ok := intRealOf(r[i].F); ok {
+					r[i].intReal = true
+				}
+			}
+		}
+	}
+}
+
 func (p *ReadOnlyPager) segOrderLimitValues(rootPage uint32, plan *segOrderPlan, ipkCol int) ([][]Value, bool) {
 	// Gated on the log's size, not on whether a session holds the rows.
 	// The log is reconciled into the merge; when it is large relative to the

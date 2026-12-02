@@ -606,7 +606,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].singlePlanOK = true
-	srcs[0].orderSat = c.planWinner.orderSat
+	srcs[0].orderSat, srcs[0].revSat = c.planWinner.orderSat, c.planWinner.revSat
 	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
@@ -1133,6 +1133,7 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
 			// The rowid scan is walked forward here whatever revMask says.
 			in.winner.orderSat = !w.autoIdx && !res.rev[0] && res.orderBySatisfied(in.sort)
+			in.winner.revSat = !w.autoIdx && res.rev[0] && res.orderBySatisfied(in.sort)
 			in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)

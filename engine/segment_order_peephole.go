@@ -87,7 +87,7 @@ bodyDone:
 		in[pc+2].Op != OpNext {
 		return false
 	}
-	recBase, nRec := in[pc].P1, in[pc].P2
+	recBase, nRec, keep := in[pc].P1, in[pc].P2, in[pc].P5&p5KeepReal
 	if in[pc+1].P1 != sorterNum || in[pc+2].P1 != cursor || in[pc+2].P2 != rewindAt+1 {
 		return false
 	}
@@ -142,7 +142,7 @@ bodyDone:
 		out = append(out, ins)
 	}
 	out = append(out,
-		Instruction{Op: OpSegEmitRow, P1: outBase, P2: emitAt + 3, P3: nOut},
+		Instruction{Op: OpSegEmitRow, P1: outBase, P2: emitAt + 3, P3: nOut, P5: keep},
 		Instruction{Op: OpResultRow, P1: outBase, P2: nOut},
 		Instruction{Op: OpGoto, P2: emitAt},
 		Instruction{Op: OpHalt})

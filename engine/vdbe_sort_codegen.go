@@ -325,7 +325,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		if bound > 0 {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
 		}
-		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg})
+		var keep uint16
+		if len(srcs) == 1 && srcs[0].revSat {
+			keep = p5KeepReal
+		}
+		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
 		c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
 
 		bodyEnd := c.here()

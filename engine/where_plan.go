@@ -220,6 +220,10 @@ type wherePlanWinner struct {
 	// walks its rows in the written ORDER BY's order, as this engine reproduces
 	// that walk, so C codes no sorter.
 	orderSat bool
+	// revSat is a rowid scan walked backward that delivers the ORDER BY: C
+	// codes no sorter, so its rows never pass through a record, while this
+	// engine still sorts them (orderSat stays false).
+	revSat bool
 	// groupsSorted is select.c's "sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr":
 	// the loop delivers the GROUP BY's groups, so C opens no sorter for them.
 	groupsKnown, groupsSorted bool

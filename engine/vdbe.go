@@ -3339,8 +3339,14 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			rec := m.recAlloc(op.P2)
 			owned := m.wctx != nil && m.wctx.db.argsOwned
 			borrow, _ := op.P4.(recBorrow)
+			keep := op.P5&p5KeepReal != 0
 			for i := 0; i < op.P2; i++ {
-				rec[i] = m.recordOf(m.regs[op.P1+i], i < len(borrow) && borrow[i], owned)
+				v := m.regs[op.P1+i]
+				if keep && v.intReal {
+					rec[i] = copyValue(v)
+					continue
+				}
+				rec[i] = m.recordOf(v, i < len(borrow) && borrow[i], owned)
 			}
 			m.recRegs[op.P3] = rec
 
@@ -3540,6 +3546,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if served {
 				segFilterServed.Add(1)
 				m.nRead += min(guardReads(cur, false, -1), m.prologueReadBound(cur, insns, pc+1))
+				segVirtualRealRows(rows, plan.outCols, cur.tbl)
 				m.segRows, m.segRow = rows[min(plan.offset, len(rows)):], 0
 				pc = op.P3
 				continue
@@ -3765,6 +3772,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			for i := 0; i < op.P3 && i < len(row); i++ {
 				// These rows stand in for a sorter's (OpSegOrderLimit), so
 				// they read back as a record would (recordValue).
+				if op.P5&p5KeepReal != 0 && row[i].intReal {
+					m.regs[op.P1+i] = row[i]
+					continue
+				}
 				m.regs[op.P1+i] = recordValue(row[i])
 			}
 

@@ -145,6 +145,10 @@ type ReadOnlyPager struct {
 	// compileSubProgram leaves those arms' plans alone. See
 	// r38cFlattenCompoundArms (flatten_limit_r35c.go) for the measured reason.
 	r41ArmsHeld int
+	// r41LimitHeld is non-zero while compileCompound compiles any compound's
+	// arms: a subquery's LIMIT does not move onto a parent that is part of a
+	// compound (flattenSubquery's restriction (15)).
+	r41LimitHeld int
 	// eagerAggProbing is set while eagerAggregate compiles the statement as
 	// written, so that compile does not rewrite it again.
 	eagerAggProbing bool
