@@ -157,6 +157,10 @@ type ReadOnlyPager struct {
 	// or CTE it expanded: a view named there resolves in the statement's
 	// scope.
 	r41Written bool
+	// r41Counted are the views the flattener expanded and counted
+	// (countViewReference) while flattening, so an attempt it abandons gives
+	// its counts back.
+	r41Counted []string
 	// r41LimitHeld is non-zero while compileCompound compiles any compound's
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).
