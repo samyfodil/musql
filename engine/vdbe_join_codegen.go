@@ -1616,7 +1616,17 @@ func fromlessArmOrderProvable(arm *SelectStmt) bool {
 // key, so its rows already come in that order. needsOuterSafety is true in that
 // case, since outer predicates substituted by flattening could change the
 // choice; the caller must rule that out.
+//
+// Any other body is provable when it reaches no index at all (selectIndexFree).
 func (p *ReadOnlyPager) derivedSubqueryScanOrderProvable(c *compiler, stmt *SelectStmt) (orderProvable, needsOuterSafety bool) {
+	orderProvable, needsOuterSafety = p.derivedPlainScanOrderProvable(c, stmt)
+	if !orderProvable && p.selectIndexFree(stmt) {
+		return true, false
+	}
+	return orderProvable, needsOuterSafety
+}
+
+func (p *ReadOnlyPager) derivedPlainScanOrderProvable(c *compiler, stmt *SelectStmt) (orderProvable, needsOuterSafety bool) {
 	if stmt == nil {
 		return false, false
 	}

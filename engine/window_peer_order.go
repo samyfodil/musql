@@ -304,6 +304,9 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	if anchorMultiOrInPlay(p, srcs, scopes, stmt) {
 		return false
 	}
+	if !windowFlattenedPlansAlike(srcs, scopes, stmt, calls) {
+		return false
+	}
 	if anchorNoIndexInPlay(p, srcs, scopes, stmt) {
 		return true
 	}
@@ -323,6 +326,52 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 		return false
 	}
 	return wherePlanIndexesProvablyInert(p, c, srcs, stmt, opts)
+}
+
+// windowFlattenedPlansAlike reports whether every subquery over an indexed
+// table, whose scan was planned alone (derivedOrderNeedsOuterSafety), is
+// planned alike once C has flattened it into the window's sub-select
+// (window.c:1070). That statement reads only the columns this one names and is
+// ordered by the innermost window's keys, so an index the isolated plan found
+// no use for can cover it or deliver its order. Alike only where the window
+// has no keys and every column of the subquery is named.
+func windowFlattenedPlansAlike(srcs []joinSource, scopes []tableScope, stmt *SelectStmt, calls []windowCall) bool {
+	var jts []joinedTable
+	for i := range srcs {
+		s := &srcs[i]
+		if s.derived == nil || !s.derivedOrderProvable || !s.derivedOrderNeedsOuterSafety {
+			continue
+		}
+		levels := windowLevels(calls)
+		if len(levels) == 0 || s.tbl == nil || len(s.tbl.cols) >= 64 {
+			return false
+		}
+		if inner := calls[levels[len(levels)-1]].spec; inner != nil && len(inner.PartitionBy)+len(inner.OrderBy) > 0 {
+			return false
+		}
+		if jts == nil {
+			jts = joinedTablesFor(srcs)
+		}
+		var named uint64
+		for _, sc := range stmt.Columns {
+			if sc.Star {
+				if sc.StarQualifier == "" || equalFoldName(scopes[i].name, sc.StarQualifier) {
+					named = ^uint64(0)
+				}
+				continue
+			}
+			wherePlanWalkColumns(sc.Expr, func(ce ColumnExpr) bool {
+				if tab, col, ok := wherePlanColumnRef(jts, scopes, ce); ok && tab == i && col >= 0 {
+					named |= uint64(1) << uint(col)
+				}
+				return true
+			})
+		}
+		if all := uint64(1)<<uint(len(s.tbl.cols)) - 1; named&all != all {
+			return false
+		}
+	}
+	return true
 }
 
 // windowInertOpts builds the inertness test's inputs for a window statement:
