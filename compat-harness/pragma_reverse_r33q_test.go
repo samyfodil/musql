@@ -95,7 +95,6 @@ var r33qDeclined = map[string]bool{}
 
 // r33qOpen tracks known-open divergences where the pragma is on.
 var r33qOpen = map[string]bool{
-	"gc without rowid":    true,
 	"limit without rowid": true,
 	"cte materialized":    true,
 }

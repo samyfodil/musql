@@ -20,39 +20,37 @@
 //   - sqlite3EndTable then prices it (estimateIndexWidth, build.c:2784-2787).
 package engine
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // wherePlanWithoutRowidIndexList assembles whereLoopAddBtree's probe chain for a
-// WITHOUT ROWID table. It answers ONLY for the chain that is exactly one index
-// long -- the PRIMARY KEY index alone -- and declines every other WITHOUT ROWID
-// table outright.
+// WITHOUT ROWID table: its CREATE INDEX indexes, newest first, then the PRIMARY
+// KEY index (sqlite3CreateIndex prepends, and the PRIMARY KEY is made with the
+// table). The cost model runs on each exactly as it does on any other, through
+// the same addBtree / addBtreeIndex this file does not duplicate.
 //
-// That restriction is not a shortcut around the cost model: the cost model runs
-// on this index exactly as it does on any other, through the same addBtree /
-// addBtreeIndex this file does not duplicate. What it avoids is the part of
-// convertToWithoutRowidTable/sqlite3CreateIndex that only a SECOND index can
-// reach, and that this port does not reproduce:
-//
-//   - a secondary index over a WITHOUT ROWID table carries the PRIMARY KEY
-//     columns appended behind its own key instead of a rowid, and only the ones
-//     that are not already in that key under the same collation
-//     (isDupColumn/build.c:2274-2293, applied at build.c:4274-4292) -- so its
-//     b-tree ORDER, its colNotIdxed and its covering test all differ from the
-//     rowid-table shape the loop in wherePlanIndexList builds;
-//   - the automatic index a UNIQUE constraint on such a table creates is named
-//     from a counter that the PRIMARY KEY index ITSELF advances while writing no
-//     sqlite_schema row (build.c:4097-4101's "for(pLoop=pTab->pIndex, n=1; ...)"
-//     against convertToWithoutRowidTable's schema-entry bypass, build.c:2439-2446),
-//     so the ordinal wherePlanIndexList verifies is off by one in a way that
-//     depends on WHERE the PRIMARY KEY sits among the constraints. Measured
-//     against the 3.53.3 oracle: "CREATE TABLE w1(a,b,c, UNIQUE(b), PRIMARY
-//     KEY(a)) WITHOUT ROWID" names it sqlite_autoindex_w1_1, while the same two
-//     constraints in the other order name it sqlite_autoindex_w2_2.
-//
-// Both are index-chain SHAPE questions, and getting either wrong picks a
+// A CREATE INDEX index carries the PRIMARY KEY columns behind its own key
+// instead of a rowid (wherePlanWithoutRowidSecondary). One this does not build
+// -- over an expression or a VIRTUAL column, or partial -- declines the table,
+// and so does a UNIQUE constraint: its automatic index is named from a counter
+// that the PRIMARY KEY index ITSELF advances while writing no sqlite_schema row
+// (build.c:4097-4101's "for(pLoop=pTab->pIndex, n=1; ...)" against
+// convertToWithoutRowidTable's schema-entry bypass, build.c:2439-2446), so the
+// ordinal wherePlanIndexList verifies is off by one in a way that depends on
+// WHERE the PRIMARY KEY sits among the constraints. Measured against the
+// 3.53.3 oracle: "CREATE TABLE w1(a,b,c, UNIQUE(b), PRIMARY KEY(a)) WITHOUT
+// ROWID" names it sqlite_autoindex_w1_1, while the same two constraints in the
+// other order name it sqlite_autoindex_w2_2. Getting the chain wrong picks a
 // different loop -- a different row ORDER -- than the oracle walks, which for
-// this port's callers is a wrong answer rather than a slow one. A table with a
-// second index therefore keeps the decline it has always had.
+// this port's callers is a wrong answer rather than a slow one.
+//
+// INDEXED BY leaves the one index it names, a CREATE INDEX one: the PRIMARY
+// KEY index has a name too (sqlite3FindIndex reaches it through the schema's
+// idxHash) and no sqlite_schema row to look it up from here. NOT INDEXED
+// truncates nothing: whereLoopAddBtree consults pSrc->fg.notIndexed only
+// inside the branch that builds sPk.
 //
 // MEASURED, 1,600 randomized two-table shapes (a WITHOUT ROWID table of 1-3
 // PRIMARY KEY columns with varied declared types, per-column and
@@ -67,17 +65,7 @@ import "strings"
 // tables, where over v(a,b) with "CREATE INDEX iv ON v(a DESC)", "SELECT
 // count(*), v.a FROM t, v GROUP BY v.a" emits 3,2,1 on the oracle. That arm now
 // covers a join too (wherePlanOrder stamps groupsSorted on every level).
-func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexedBy string, notIndexed bool, szTabRow logEst) ([]whereIndexInfo, logEst, bool) {
-	if indexedBy != "" || notIndexed {
-		// INDEXED BY names an index by name, and the PRIMARY KEY index of a
-		// WITHOUT ROWID table has one (sqlite3FindIndex reaches it through the
-		// schema's idxHash) without having a sqlite_schema row to look it up
-		// from here. NOT INDEXED is the stranger of the two: whereLoopAddBtree
-		// consults pSrc->fg.notIndexed only inside the branch that builds sPk,
-		// so for a WITHOUT ROWID table it truncates nothing at all. Neither is
-		// reproduced; both decline.
-		return nil, 0, false
-	}
+func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexedBy string, szTabRow logEst) ([]whereIndexInfo, logEst, bool) {
 	if len(tbl.pkColIdx) == 0 {
 		return nil, 0, false
 	}
@@ -86,9 +74,13 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 		return nil, 0, false
 	}
 	tblSQL := ""
+	var created []*SchemaRow
 	for i := range rows {
 		if rows[i].Type == "index" && equalFoldName(rows[i].TblName, tableName) {
-			return nil, 0, false // a second index: see this function's doc comment
+			if rows[i].SQL == "" {
+				return nil, 0, false
+			}
+			created = append(created, &rows[i])
 		}
 		if rows[i].Type == "table" && equalFoldName(rows[i].Name, tableName) {
 			tblSQL = rows[i].SQL
@@ -163,5 +155,73 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 	whereDefaultRowEst(&idx)
 	idx.szIdxRow = whereIndexSzRow(&idx, tbl.cols)
 	whereRecomputeColumnsNotIndexed(&idx)
-	return []whereIndexInfo{idx}, szTabRow, true
+	// pTab->pIndex is newest first, and the PRIMARY KEY is the oldest.
+	out := make([]whereIndexInfo, 0, len(created)+1)
+	for i := len(created) - 1; i >= 0; i-- {
+		sec, ok := wherePlanWithoutRowidSecondary(p, tbl, created[i], &idx)
+		if !ok {
+			return nil, 0, false
+		}
+		out = append(out, sec)
+	}
+	if indexedBy == "" {
+		return append(out, idx), szTabRow, true
+	}
+	for i := range out {
+		if equalFoldName(out[i].name, indexedBy) {
+			return out[i : i+1], szTabRow, true
+		}
+	}
+	return nil, 0, false
+}
+
+// wherePlanWithoutRowidSecondary is the Index sqlite3CreateIndex builds for a
+// CREATE INDEX over a WITHOUT ROWID table: its own key, then each PRIMARY KEY
+// column the key does not already hold under the same collation (isDupColumn,
+// build.c), in the PRIMARY KEY's order and direction. Only a plain index over
+// stored columns is built.
+func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, r *SchemaRow, pk *whereIndexInfo) (whereIndexInfo, bool) {
+	ix, err := p.indexStmtOf(r.SQL)
+	if err != nil || len(ix.cols) == 0 || ix.exprOrPartial {
+		return whereIndexInfo{}, false
+	}
+	idx := whereIndexInfo{name: r.Name, root: r.RootPage, nKeyCol: len(ix.cols), onError: ix.unique, uniqNotNull: ix.unique}
+	for k, cn := range ix.cols {
+		ci := slices.IndexFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, cn) })
+		if cn == "" || ci < 0 || tbl.cols[ci].IsGenerated() && !tbl.cols[ci].GeneratedStored {
+			return whereIndexInfo{}, false
+		}
+		if !tbl.cols[ci].NotNull && !slices.Contains(pk.aiColumn[:pk.nKeyCol], ci) {
+			idx.uniqNotNull = false
+		}
+		coll := effectiveCollation(tbl.cols[ci].Collation)
+		if k < len(ix.collate) && ix.collate[k] != "" {
+			coll = strings.ToUpper(ix.collate[k])
+		}
+		idx.aiColumn = append(idx.aiColumn, ci)
+		idx.azColl = append(idx.azColl, coll)
+		idx.aSortOrder = append(idx.aSortOrder, k < len(ix.desc) && ix.desc[k])
+		idx.exprs = append(idx.exprs, nil)
+	}
+	for j := 0; j < pk.nKeyCol; j++ {
+		dup := false
+		for i := 0; i < idx.nKeyCol; i++ {
+			dup = dup || idx.aiColumn[i] == pk.aiColumn[j] && strings.EqualFold(idx.azColl[i], pk.azColl[j])
+		}
+		if dup {
+			continue
+		}
+		idx.aiColumn = append(idx.aiColumn, pk.aiColumn[j])
+		idx.azColl = append(idx.azColl, pk.azColl[j])
+		idx.aSortOrder = append(idx.aSortOrder, pk.aSortOrder[j])
+		idx.exprs = append(idx.exprs, nil)
+	}
+	whereDefaultRowEst(&idx)
+	idx.szIdxRow = whereIndexSzRow(&idx, tbl.cols)
+	whereRecomputeColumnsNotIndexed(&idx)
+	idx.isCovering = true
+	for j := range tbl.cols {
+		idx.isCovering = idx.isCovering && slices.Contains(idx.aiColumn, j)
+	}
+	return idx, true
 }

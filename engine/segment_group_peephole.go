@@ -134,6 +134,9 @@ func segGroupPeephole(prog *Program) bool {
 		if series || !aggPlanBareOnly(agg) {
 			return false
 		}
+		if segOpensKeyOrdered(in[1]) {
+			return false
+		}
 		for i := 2; i < rewindAt; i++ {
 			switch in[i].Op {
 			case OpAutoIndexOrder, OpSeekRowidHint, OpSeekRowidSetHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound:
@@ -147,8 +150,8 @@ func segGroupPeephole(prog *Program) bool {
 	// changes only by where an overflow falls, the walk may prove at run time
 	// that no order overflows (segIntSumsOrderFree).
 	intOrderFree := false
-	for i := 2; i < rewindAt; i++ {
-		if in[i].Op != OpAutoIndexOrder {
+	for i := 1; i < rewindAt; i++ {
+		if in[i].Op != OpAutoIndexOrder && !segOpensKeyOrdered(in[i]) {
 			continue
 		}
 		for _, it := range aggPlanTemplates(agg) {
@@ -276,4 +279,12 @@ func segGroupPrologue(op OpCode) bool {
 		return true
 	}
 	return segIsScanPrologue(op)
+}
+
+// segOpensKeyOrdered reports an OpenRead of a WITHOUT ROWID table: its scan
+// runs in PRIMARY KEY order, which the segments' rows, kept as written, do
+// not. What reads them in place treats it as it does an OpAutoIndexOrder.
+func segOpensKeyOrdered(open Instruction) bool {
+	t, ok := open.P4.(*resolvedTable)
+	return open.Op == OpOpenRead && ok && t != nil && t.withoutRowid
 }

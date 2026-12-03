@@ -432,6 +432,7 @@ func wherePlanIndexOrderKey(idx *whereIndexInfo, rev bool) *autoIndexKey {
 			k.desc[i] = !k.desc[i]
 		}
 	}
+	k.scanOrder = idx.primaryKey && !rev
 	return k
 }
 
@@ -532,6 +533,11 @@ type autoIndexKey struct {
 	cols  []int
 	colls []string
 	desc  []bool
+
+	// scanOrder marks the order the scan delivers with no key: a WITHOUT
+	// ROWID table's PRIMARY KEY index walked forward. Nothing is sorted for
+	// it; the key says which order that is (groupsArriveOutOfKeyOrder).
+	scanOrder bool
 
 	// rjSweep, on a RIGHT/FULL join operand's key, is the order its
 	// unmatched-row sweep visits the table in (rightJoinSweepKey).

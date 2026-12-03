@@ -8,7 +8,7 @@ import "testing"
 // SQLite 3.53.2:
 //
 //   - a WITHOUT ROWID table: C's verdicts on its GROUP BY and ORDER BY are
-//     taken from the planner, the scan staying this engine's own;
+//     taken from the planner (TestIntRealPlannedSources follows its loop);
 //   - a RIGHT or FULL join under a GROUP BY, which C always sorts, and whose
 //     USING column is the right-hand table's column where the last such
 //     join is a RIGHT JOIN;

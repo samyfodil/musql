@@ -299,7 +299,9 @@ func whereDefaultRowEstFrom(idx *whereIndexInfo, x logEst) {
 	// equality on the rowid matches that trailing key column, taking nEq to
 	// nKeyCol+1 and reading aiRowLogEst[nKeyCol+1]. Sizing it nKeyCol+1 instead
 	// panicked on 7 statements of the corpus (indexedby.test, intpkey.test).
-	a := make([]logEst, idx.nKeyCol+2)
+	// A WITHOUT ROWID table's index carries its PRIMARY KEY columns there
+	// instead, as many as it lacks.
+	a := make([]logEst, max(idx.nKeyCol+2, len(idx.aiColumn)+1))
 	a[0] = x
 	nCopy := len(aVal)
 	if idx.nKeyCol < nCopy {
@@ -414,7 +416,7 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 	}
 	szTabRow := whereTableSzRow(tbl.cols, tbl.ipkIndex)
 	if tbl.withoutRowid {
-		return wherePlanWithoutRowidIndexList(p, tbl, tableName, indexedBy, notIndexed, szTabRow)
+		return wherePlanWithoutRowidIndexList(p, tbl, tableName, indexedBy, szTabRow)
 	}
 
 	// sPk: whereLoopAddBtree's fake Index for the rowid. memset to zero first,
@@ -3196,7 +3198,7 @@ func wherePlanBigNullKey(k *autoIndexKey, w *whereIdxLoop, in wherePlanInput) (*
 		exprs = make([]*selfRowExpr, len(k.cols))
 	}
 	nk.exprs = slices.Insert(slices.Clone(exprs), j, prog)
-	nk.noNulls = k
+	nk.noNulls, nk.scanOrder = k, false
 	return &nk, true
 }
 

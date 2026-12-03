@@ -1544,6 +1544,7 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		left:                         it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:                   it.Join == JoinRight || it.Join == JoinFull,
 		on:                           onExpr,
+		cross:                        it.CrossKeyword,
 		derived:                      prog,
 		derivedSlot:                  slot,
 		derivedNoFrom:                selectHasFromlessArm(it.Subquery),
@@ -1967,6 +1968,7 @@ func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, 
 		left:                         it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:                   it.Join == JoinRight || it.Join == JoinFull,
 		on:                           onExpr,
+		cross:                        it.CrossKeyword,
 		derived:                      prog,
 		derivedSlot:                  slot,
 		derivedNoFrom:                pcv != nil && selectHasFromlessArm(pcv.selectStmt),
@@ -2180,6 +2182,7 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 		left:        it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:  it.Join == JoinRight || it.Join == JoinFull,
 		on:          onExpr,
+		cross:       it.CrossKeyword,
 		derived:     prog,
 		derivedSlot: slot,
 	}, true, nil
@@ -2275,6 +2278,7 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 		left:        it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:  it.Join == JoinRight || it.Join == JoinFull,
 		on:          onExpr,
+		cross:       it.CrossKeyword,
 		derivedSlot: slot,
 		cteItem:     &cteRef{name: cteName, binding: b, outerRowCapPlus1: outerCap, orderProvable: orderProvable, queue: queue, flatBody: p.cteFlatBody(c, cteName, b)},
 	}, nil
@@ -2339,6 +2343,7 @@ func (p *ReadOnlyPager) resolveRecursiveSelfSource(c *compiler, state *joinDesug
 		left:        it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:  it.Join == JoinRight || it.Join == JoinFull,
 		on:          onExpr,
+		cross:       it.CrossKeyword,
 		derivedSlot: slot,
 		cteItem:     &cteRef{name: it.Table, binding: b, recSelf: sr.spec},
 	}, nil
@@ -3492,6 +3497,9 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 		if key == nil || key.multiOr != nil && key.multiOr.passes != nil {
 			// A multi-table WHERE_MULTI_OR level is ordered inside its own loop,
 			// once per outer row: see emitMultiOrGroups.
+			continue
+		}
+		if key.scanOrder {
 			continue
 		}
 		if s := &srcs[plan.execOrder[level]]; s.joinIdxSeek != nil || s.joinSeekKeyExpr != nil {
