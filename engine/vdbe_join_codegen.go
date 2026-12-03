@@ -119,6 +119,11 @@ type joinSource struct {
 	// steady marks a subquery or view whose body is deterministic (cVolatile
 	// false): run ahead of its reader, it gives the same rows.
 	steady bool
+	// cAutoIndex is whether C's plan reads this subquery through an automatic
+	// index, whose record stores a co-routine's rows (constructAutomaticIndex):
+	// triUnknown where the plan is not followed. Set by markCoroutineReruns.
+	cAutoIndex tri
+
 	// cPlanDecided marks every source of a FROM clause whose whole plan
 	// markCoroutineReruns took from the ported planner with its subqueries
 	// admitted (wherePlanMultiTableOrderWith): the loop order and each level's

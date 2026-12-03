@@ -447,7 +447,10 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 	}
 	if body.Distinct && len(body.OrderBy) != 0 {
 		// The DISTINCT-to-GROUP-BY rewrite (select.c ~8180) is not modelled.
-		return 0, false
+		// Lists of different lengths are never rewritten.
+		if len(body.OrderBy) == len(body.Columns) || slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.Star }) {
+			return 0, false
+		}
 	}
 	if cHasWindow(body) && (cSelectIsAggregate(body) || body.Distinct || len(body.OrderBy) != 0) {
 		return 0, false
@@ -652,6 +655,9 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	if !sub {
 		return nil
 	}
+	for i := range srcs {
+		srcs[i].cAutoIndex = triUnknown
+	}
 	// A deterministic body gives C's rows however it is placed, so nothing
 	// here is a decline; C's plan is still taken where it is followed, so an
 	// aggregate reading the arrival order answers (cPlanDecided).
@@ -843,8 +849,29 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	}
 	var auto []bool
 	order, keys, planNRow, ok := wherePlanMultiTableOrderWith(p, c, srcs, stmt, der, &auto)
+	if !ok && stmt.Distinct && len(stmt.OrderBy) != 0 && len(stmt.GroupBy) == 0 && !stmt.distinctAsGroup {
+		// The plan of the GROUP BY C rewrites this DISTINCT into
+		// (tag-select-0500), for its automatic indexes alone.
+		cp := *stmt
+		cp.distinctAsGroup = true
+		var gAuto []bool
+		if gOrder, _, _, gok := wherePlanMultiTableOrderWith(p, c, srcs, &cp, der, &gAuto); gok && len(gAuto) == len(gOrder) {
+			for level, iTab := range gOrder {
+				srcs[iTab].cAutoIndex = triNo
+				if gAuto[level] {
+					srcs[iTab].cAutoIndex = triYes
+				}
+			}
+		}
+	}
 	if !ok || len(auto) != len(order) {
 		return giveUp("in a join whose loop order is not followed")
+	}
+	for level, iTab := range order {
+		srcs[iTab].cAutoIndex = triNo
+		if auto[level] {
+			srcs[iTab].cAutoIndex = triYes
+		}
 	}
 	for level, iTab := range order {
 		if optional && auto[level] && (keys[level] == nil || len(keys[level].cols) == 0) {
@@ -1820,6 +1847,12 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 			srcs[e.orig].record = derivedRecordUnknown
 		case !co:
 			srcs[e.orig].record = derivedFromRecord
+		case len(srcs) > 1 && srcs[e.orig].cAutoIndex == triYes:
+			// The co-routine fills an automatic index, read in its place.
+			srcs[e.orig].record = derivedFromRecord
+		case len(srcs) > 1 && srcs[e.orig].cAutoIndex == triUnknown && !windowed:
+			// Whether one stands between is C's plan, not followed here.
+			srcs[e.orig].record = derivedRecordUnknown
 		case !windowed:
 			srcs[e.orig].record = derivedCoroutine
 		}

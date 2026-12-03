@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -853,6 +854,23 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 			below = below || e.orig < 0 && e.root == i && e.sub != nil
 		}
 		if below {
+			// Flattened down to one subquery C keeps: the sub-select reads
+			// that co-routine's registers, a REAL column of it as a REAL.
+			// An ORDER BY of that subquery's with no LIMIT is one the
+			// body around it, compiled on its own, omits (tag-select-0230),
+			// and the sub-select keeps (SF_OrderByReqd): not followed. Nor
+			// is a sorter of a body between them, which the operands are
+			// evaluated ahead of, known to have been deferred.
+			out[i].orderBelow = deep.ordered[i]
+			kept := post[0].sub
+			if len(post) != 1 || kept == nil || post[0].root != i ||
+				len(kept.OrderBy) != 0 && kept.Limit == nil && kept.LimitParam == nil ||
+				!cBareColumns(p, entries[i].sub, kept, srcs[i].tbl) {
+				continue
+			}
+			if co, certain := p.cCoroutineVerdict(&parent, parent.From, 0, nil); co && certain {
+				out[i] = windowSourceReads{real: winInnerBuffered, other: winInnerRaw, flat: true, orderBelow: deep.ordered[i]}
+			}
 			continue
 		}
 		if at < 0 {
@@ -869,6 +887,62 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		}
 	}
 	return out
+}
+
+// cBareColumns reports that every REAL column of body, whose columns tbl
+// describes, names a result column of kept through each body flattened
+// between them, so the read of it is the read of kept's column. kept is the
+// one subquery left of body's FROM clause, however deep.
+func cBareColumns(p *ReadOnlyPager, body, kept *SelectStmt, tbl *resolvedTable) bool {
+	var bare func(cur *SelectStmt, depth int) ([]bool, bool)
+	bare = func(cur *SelectStmt, depth int) ([]bool, bool) {
+		if cur == nil || depth > 8 || len(cur.Compound) != 0 || len(cur.From) != 1 {
+			return nil, false
+		}
+		sb, _, _, ok := p.cSubqueryBody(cur.From[0])
+		if !ok {
+			return nil, false
+		}
+		names, named := cResultNames(sb)
+		if !named {
+			return nil, false
+		}
+		below := make([]bool, len(names))
+		if sb == kept {
+			for k := range below {
+				below[k] = true
+			}
+		} else if below, ok = bare(sb, depth+1); !ok || len(below) != len(names) {
+			return nil, false
+		}
+		var cols []bool
+		for _, sc := range cur.Columns {
+			if sc.Star {
+				if sc.StarQualifier != "" {
+					return nil, false
+				}
+				cols = append(cols, below...)
+				continue
+			}
+			at := -1
+			if ce, isCol := sc.Expr.(ColumnExpr); isCol && ce.Schema == "" &&
+				(ce.Qualifier == "" || equalFoldName(ce.Qualifier, cur.From[0].Alias)) {
+				at = slices.IndexFunc(names, func(n string) bool { return equalFoldName(n, ce.Name) })
+			}
+			cols = append(cols, at >= 0 && below[at])
+		}
+		return cols, true
+	}
+	cols, ok := bare(body, 0)
+	if !ok || tbl == nil || len(cols) != len(tbl.cols) {
+		return false
+	}
+	for j, col := range tbl.cols {
+		if col.Aff == affReal && !cols[j] {
+			return false
+		}
+	}
+	return true
 }
 
 // windowCompoundFlat is whether the one FROM item of sub, a window's

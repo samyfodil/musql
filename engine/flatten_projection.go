@@ -26,8 +26,58 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(stmt), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowPassThrough(stmt)), true)
 	p.r41Counted = p.r41Counted[:mark]
+	return out
+}
+
+// windowPassThrough takes the one FROM item of a window query out of each
+// "SELECT * FROM (subquery)" wrapped around it. C flattens such a body into
+// the sub-select sqlite3WindowRewrite builds, which then reads the subquery
+// itself: the rows and columns are the same, and what the window operands
+// read of a REAL generated column's integer value (windowInnerReads) is asked
+// of the FROM clause C codes. Only where the database can hold one.
+func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
+	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) ||
+		p.fullColumnNames || p.shortColumnNamesOff || !p.mayHoldIntReal() {
+		return stmt
+	}
+	out := stmt
+	for range 8 {
+		it := out.From[0]
+		body := it.Subquery
+		if body == nil || it.On != nil || len(it.Using) != 0 || it.Natural || it.IndexedBy != "" || it.NotIndexed ||
+			it.GroupLen != 0 || it.GroupAlias != "" || it.HasGroupAlias || it.GroupRebuildID != 0 ||
+			it.NestFromWrapDepth != 0 || len(it.NestedGroupSpan) != 0 || it.NestedNonLeading ||
+			it.NestedGroupID != 0 || it.UpdateTarget || (it.Join != JoinCross && it.Join != JoinInner) {
+			break
+		}
+		if len(body.Compound) != 0 || len(body.CTEs) != 0 || len(body.From) != 1 || body.Where != nil ||
+			len(body.GroupBy) != 0 || body.Having != nil || len(body.OrderBy) != 0 || body.Distinct ||
+			body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
+			body.ValuesArms != 0 || cHasWindow(body) ||
+			len(body.Columns) != 1 || !body.Columns[0].Star || body.Columns[0].StarQualifier != "" {
+			break
+		}
+		in := body.From[0]
+		if in.Subquery == nil || in.On != nil || len(in.Using) != 0 || in.Natural || in.GroupLen != 0 ||
+			len(in.NestedGroupSpan) != 0 || in.NestedNonLeading || in.NestedGroupID != 0 ||
+			(in.Join != JoinCross && in.Join != JoinInner) {
+			break
+		}
+		parent := *out
+		parent.Columns, parent.Windows, parent.OrderBy = nil, nil, nil
+		parent.Distinct = false
+		parent.Limit, parent.LimitParam, parent.Offset, parent.OffsetParam = nil, nil, nil, nil
+		parent.winSubSelect = true
+		if flat, certain := p.cFlattensBody(&parent, parent.From, 0, body, nil); !flat || !certain {
+			break
+		}
+		cp := *out
+		it.Subquery = in.Subquery
+		cp.From = []FromItem{it}
+		out = &cp
+	}
 	return out
 }
 

@@ -2632,7 +2632,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		c.emit(Instruction{Op: OpRecordColumn, P1: rowRec, P2: groupValPayloadOff + i, P3: drainKeyBase + i})
 	}
 	var keyKeep uint16
-	if plan.keySrcs != nil {
+	if plan.keySrcs != nil || srcs[0].groupsKnown && srcs[0].groupsSorted {
 		keyKeep = p5KeepReal
 	}
 	c.emit(Instruction{Op: OpMakeRecord, P1: drainKeyBase, P2: nGroup, P3: rowKeyRec, P5: keyKeep})
