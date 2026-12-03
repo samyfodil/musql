@@ -128,6 +128,13 @@ type windowPlan struct {
 	limit      *int64
 	offset     *int64
 	distinct   bool
+	// subLimit is SelectStmt.winSubLimit: the rows kept of the batch once
+	// sorted by the keys of calls[subLimitCall], C's innermost window.
+	subLimit     *int64
+	subLimitCall int
+	// subLimitStrict: the order the rows arrive in is not known to be C's,
+	// and rows that tie across the cut are declined unless identical.
+	subLimitStrict bool
 	// distinctColls is the collation SELECT DISTINCT dedups each output column
 	// under, or nil when all are BINARY (OpDistinct's and OpGroup's convention),
 	// computed by distinctCollations (vdbe_scan.go).
@@ -474,6 +481,10 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	for i := range order {
 		order[i] = i
 	}
+	order, err := m.windowSubLimit(plan, batch, vals, order)
+	if err != nil {
+		return nil, err
+	}
 	levels, levelOf := windowExecLevels(plan.calls)
 	for li := len(levels) - 1; li >= 0; li-- {
 		lvl := plan.calls[levels[li]]
@@ -512,7 +523,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 		for _, part := range parts {
 			next = append(next, part...)
 		}
-		if len(next) != batch.len() {
+		if len(next) != len(order) {
 			return nil, fmt.Errorf("%w: window partitioning lost rows", errVDBEUnsupported) // defensive: never emit a partial batch
 		}
 		order = next
@@ -2051,6 +2062,14 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		}
 	}
 
+	if stmt.winSubLimit != nil {
+		at, ok := windowInnermostCall(plan)
+		if !ok {
+			return nil, fmt.Errorf("%w: window over a subquery whose LIMIT moves, the innermost window not known", errVDBEUnsupported)
+		}
+		plan.subLimit, plan.subLimitCall = stmt.winSubLimit, at
+	}
+
 	// bindAggOuterRefs marks this compile correlated for every outward
 	// reference, so the enclosing sub-Program is not run once and cached
 	// (runSubOnce has no parent frame for OpOuterColumn/OpOuterAggReg to
@@ -2094,6 +2113,9 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// decides at run time whether the rows actually tied.
 	pathProvable := windowScanPathProvable(c.pager, c, srcs, scopes, stmt, plan.calls)
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))
+	if plan.subLimit != nil {
+		plan.subLimitStrict = windowSubLimitStrict(c, plan, srcs, stmt)
+	}
 	if plan.orderStrict && pathProvable && windowPlainInnerSources(srcs) {
 		plan.loopOnlyStrict = true
 		plan.srcColOfs = make([]int, len(srcs)+1)

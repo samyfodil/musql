@@ -304,7 +304,7 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	if anchorMultiOrInPlay(p, srcs, scopes, stmt) {
 		return false
 	}
-	if windowSubSelectPlanProved(p, c, srcs, stmt, calls) {
+	if windowSubSelectPlanProved(p, c, srcs, stmt, calls, -1) {
 		return true
 	}
 	if !windowFlattenedPlansAlike(srcs, scopes, stmt, calls) {
