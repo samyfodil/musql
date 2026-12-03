@@ -145,6 +145,9 @@ type segment struct {
 	// keyFirst is, per list of int64 columns, the first one's values in
 	// keyPerm's order (sortedFirst).
 	keyFirst map[string][]int64
+	// pkOrder is a WITHOUT ROWID table's rows in PRIMARY KEY order, on its
+	// first segment with rows (segPKOrderOf).
+	pkOrder *segPKOrder
 	// keyCovers is, per list of int64 columns, the table's rows in their
 	// order as the file holds them, on the table's first segment with rows
 	// (attachKeyOrders).

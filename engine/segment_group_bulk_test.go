@@ -42,8 +42,7 @@ func TestColumnarGroupBulkMatchesTheLoop(t *testing.T) {
 		{`SELECT k, min(v), max(v) FROM t GROUP BY k ORDER BY k`, true},
 		{`SELECT k, max(wide), count(*), min(v), sum(v) FROM t GROUP BY k ORDER BY k`, true},
 		{`SELECT wide, max(v) FROM t GROUP BY wide ORDER BY wide`, true},
-		{`SELECT k, max(v), v FROM t GROUP BY k ORDER BY k`, false}, // bare column: anchors
-		{`SELECT k, min(n) FROM t GROUP BY k ORDER BY k`, false},    // NULLs
+		{`SELECT k, min(n) FROM t GROUP BY k ORDER BY k`, false}, // NULLs
 		{`SELECT k, count(DISTINCT v) FROM t GROUP BY k ORDER BY k`, false},
 		{`SELECT id, count(*) FROM t GROUP BY id ORDER BY id LIMIT 20`, false}, // rowid key
 		// A HAVING over aggregates and keys drops its groups before they are
@@ -67,8 +66,13 @@ func TestColumnarGroupBulkMatchesTheLoop(t *testing.T) {
 		{`SELECT k + wide, count(*) FROM t GROUP BY k + wide`, true},
 		{`SELECT v, count(*) FROM t GROUP BY k ORDER BY k`, true},
 		{`SELECT k, id, wide, count(*), sum(v) FROM t GROUP BY k ORDER BY k`, true},
-		{`SELECT n + 1, count(*) FROM t GROUP BY n + 1`, false}, // NULLs
-		{`SELECT k / 2.0, count(*) FROM t GROUP BY k / 2.0`, true}, // a REAL key
+		// A bare column beside the one min() or max() reads the first row
+		// holding that extreme; beside two, the loop's census decides.
+		{`SELECT k, max(v), v FROM t GROUP BY k ORDER BY k`, true},
+		{`SELECT k, min(v), id, wide, count(*) FROM t GROUP BY k ORDER BY k`, true},
+		{`SELECT k, min(v), max(v), id FROM t GROUP BY k ORDER BY k`, false},
+		{`SELECT n + 1, count(*) FROM t GROUP BY n + 1`, false},        // NULLs
+		{`SELECT k / 2.0, count(*) FROM t GROUP BY k / 2.0`, true},     // a REAL key
 		{`SELECT k+1, count(*) FROM t GROUP BY k+1 ORDER BY 1`, false}, // a sorter drains it
 		{`SELECT big * 5, count(*) FROM t GROUP BY big * 5`, false},    // overflow
 	}

@@ -425,6 +425,10 @@ type segKeyMerge struct {
 	// cover, when set, takes each row listed, and the list names none
 	// (segBuildKeyOrder).
 	cover *segCoverBuild
+	// pk, when set, is the order listed in place of any run's: a WITHOUT
+	// ROWID table's rows by its PRIMARY KEY, the next of them left from its
+	// end (fillPK).
+	pk *segPKOrder
 }
 
 // segKeyOrd is a run's next row as the loser tree compares it: (h, t) is
@@ -553,6 +557,7 @@ func (m *segKeyMerge) skip(k int) int {
 		return 0
 	}
 	switch {
+	case m.pk != nil:
 	case !m.merge:
 		for left := k; left > 0; {
 			i := m.heap[0]
@@ -707,6 +712,10 @@ func (m *segKeyMerge) cut(k int) {
 // fill appends the list's next rows to src's, more each time, and lets go of
 // m once none are left.
 func (m *segKeyMerge) fill(src *segRowSource) {
+	if m.pk != nil {
+		m.fillPK(src)
+		return
+	}
 	segs, rows := src.listSegs, src.listRows
 	want := len(rows) + m.chunk
 	m.chunk = min(2*m.chunk, segKeyMergeMax)

@@ -48,7 +48,7 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 	row := growValues(&m.aggRowBuf, plan.agg.nCols)
 	rowids := growValues(&m.aggRowidBuf, len(plan.agg.scopes))
 	keyVals := make([]Value, len(plan.keyRegs))
-	if m.segGroupBulk(segs, plan, -1, row, rowids, keyVals, segWhere{}, make([][]int, len(segs)), nil, make([]segColPlan, width)) == bulkAnswered {
+	if m.segGroupBulk(segs, plan, -1, row, rowids, keyVals, segWhere{}, make([][]int, len(segs)), nil, make([]segColPlan, width), nil) == bulkAnswered {
 		return true
 	}
 	m.hashAgg = saved

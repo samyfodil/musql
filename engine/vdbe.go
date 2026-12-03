@@ -3744,6 +3744,17 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpSegHashAgg:
+			if first, ok := op.P4.(*segAggFirst); ok {
+				served, ferr := m.segAggFirstRow(insns, op, first)
+				if ferr != nil {
+					return nil, ferr
+				}
+				if served {
+					pc = op.P2
+					continue
+				}
+				break
+			}
 			gplan, okPlan := op.P4.(*segGroupPlan)
 			if !okPlan || m.pager == nil {
 				return nil, fmt.Errorf("vdbe: OpSegHashAgg without a plan")
@@ -4655,6 +4666,7 @@ func (m *vdbe) execOpenRead(op *Instruction, insns []Instruction) error {
 	lists := m.cursorLists(insns, op.P1)
 	cur.scanList = op.P5&5 == 0 && lists&listScan != 0
 	cur.idxList = lists&listIdx != 0
+	cur.pkList, cur.pkListOnce = cur.tbl.withoutRowid && lists&listPK != 0, lists&listScan != 0
 	// A cursor native code seeks never rewinds here, but may step here. A
 	// table's rows count (billedCursors).
 	cur.billLeft = math.MaxInt64
@@ -4828,6 +4840,11 @@ const (
 	// rows, or marks them by position, so that the rows of a seek that runs
 	// once may be a segment list, as a correlated seek's are.
 	listIdx
+	// listPK: nothing but an index seek seeks the cursor, and nothing orders
+	// its rows or marks them by position, so that a WITHOUT ROWID table's
+	// may be a segment list in PRIMARY KEY order. A bound on the rows it
+	// counts as read leaves it one.
+	listPK
 )
 
 // cursorListFacts is each of n cursors' listScan and listIdx bits over
@@ -4835,7 +4852,7 @@ const (
 func cursorListFacts(insns []Instruction, n int, buf []uint8) []uint8 {
 	facts := slices.Grow(buf[:0], n)[:n]
 	for i := range facts {
-		facts[i] = listScan | listIdx
+		facts[i] = listScan | listIdx | listPK
 	}
 	for i := range insns {
 		c := insns[i].P1
@@ -4848,8 +4865,10 @@ func cursorListFacts(insns []Instruction, n int, buf []uint8) []uint8 {
 			facts[c] = 0
 		case OpSeekIndexHint:
 			facts[c] &^= listScan
-		case OpRowidReadBound, OpNotExists:
+		case OpRowidReadBound:
 			facts[c] &^= listIdx
+		case OpNotExists:
+			facts[c] &^= listIdx | listPK
 		}
 	}
 	return facts
@@ -4890,8 +4909,9 @@ func (m *vdbe) orderCursor(cur *vdbeCursor, key *autoIndexKey, built bool) error
 	// its PRIMARY KEY columns and so leaves no tie for their order to break.
 	cur.keyOrders = key.multiOr == nil && key.exprs == nil && cur.tbl != nil && cur.tbl.withoutRowid && len(cur.tbl.pkColIdx) > 0 &&
 		!slices.ContainsFunc(cur.tbl.pkColIdx, func(c int) bool { return !slices.Contains(key.cols, c) })
+	cur.ordering = true
 	rerr := cur.rewind()
-	cur.keyOrders = false
+	cur.keyOrders, cur.ordering = false, false
 	if rerr != nil {
 		return rerr
 	}

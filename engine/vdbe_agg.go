@@ -989,6 +989,26 @@ func aggPlanBareOnly(plan *aggPlan) bool {
 	return hp == nil || !hp.usesGroupBare && len(hp.hoisted) == 0 && havingReadsNoRow(hp.rewritten)
 }
 
+// aggPlanBareMagnet is aggPlanBareOnly for a plan with one min()/max() census
+// site: the group's bare columns then read the first row holding that
+// extreme, which the bulk path finds and steps the group with.
+func aggPlanBareMagnet(plan *aggPlan) bool {
+	if plan == nil || plan.anchorCheck != nil || plan.magnet == nil || len(plan.magnet.sites) != 1 {
+		return false
+	}
+	st := plan.magnet.sites[0]
+	if st == nil || st.kind != aggMin && st.kind != aggMax || st.filter != nil || st.distinct || st.orderBy != nil || st.minMaxLastWins {
+		return false
+	}
+	for _, item := range plan.outPlans {
+		if item == nil || len(item.hoisted) != 0 {
+			return false
+		}
+	}
+	hp := plan.havingPlan
+	return hp == nil || !hp.usesGroupBare && len(hp.hoisted) == 0 && havingReadsNoRow(hp.rewritten)
+}
+
 // aggPlanReadsOnlyLoweredColsExceptOrder is the same test without the ORDER BY
 // exclusion, for the columnar GROUP BY recognizer, which accepts only an
 // OpHashAggSort drain, emitted only when ORDER BY is the group keys
