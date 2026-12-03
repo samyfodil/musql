@@ -33,6 +33,13 @@ import "testing"
 // subquery beside another item onto the window's sub-select, which sorts the
 // whole join (windowMovedOrder). One whose terms the item does not hand out,
 // a third item, and a probe an automatic index may reorder decline.
+//
+// L: a subquery that is the right operand of a LEFT JOIN, which C flattens
+// into the window's sub-select, so the innermost window reads a REAL
+// generated column's integer value as the expression made it. Under a
+// window with keys a subquery with an ORDER BY is not flattened
+// (restriction (11)), nor is one with a LIMIT beside another item, and the
+// column is read back from a table as a REAL.
 func TestWindowTiedRows(t *testing.T) {
 	t.Run("A", func(t *testing.T) {
 		intRealAnswers(t, []string{
@@ -180,5 +187,25 @@ func TestWindowTiedRows(t *testing.T) {
 			`SELECT r, c.k, lag(c.k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p DESC) c ON t.a = c.k LEFT JOIN h ON h.k = c.p`,
 			`SELECT k, w, lag(w) OVER () FROM h LEFT JOIN (SELECT a, w FROM u ORDER BY w DESC) q ON q.a = h.k`,
 		})
+	})
+	t.Run("L", func(t *testing.T) {
+		intRealAnswers(t, []string{
+			`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+			`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
+			`CREATE TABLE t(a INT)`,
+			`INSERT INTO t VALUES (1),(2),(3),(4),(5)`,
+		}, []intRealCase{
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k) c ON t.a = c.k+0`, `1.0|NULL 2.0|1 3.0|2 NULL|3 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k) c ON t.a = c.k`, `1.0|NULL 2.0|1 3.0|2 NULL|3 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, b z FROM g) c ON t.a = c.k`, `1.0|NULL 2.0|1 3.0|2 NULL|3 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, b z FROM g) c ON t.a = c.k+0`, `1.0|NULL 2.0|1 3.0|2 NULL|3 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, b z FROM g ORDER BY k DESC) c ON t.a = c.k`, `2.5|NULL NULL|2.5 3.0|NULL 2.0|3 1.0|2`},
+			{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(y/2) FROM t LEFT JOIN c ON t.a = c.k`, `NULL|NULL|0 0.5|1|1 1.0|2|1 1.5|3|0 0|NULL|1.25`},
+			{`SELECT quote(lag(y/2) OVER ()), typeof(lag(z) OVER ()), typeof(max(z+0) OVER ()) FROM t LEFT JOIN (SELECT k, coalesce(b,0) y, b z FROM g) c ON t.a = c.k`, `NULL|null|real 0|real|real 1|real|real 1|real|real 0|null|real`},
+			{`SELECT quote(z), quote(lag(z) OVER (ORDER BY t.a)) FROM t LEFT JOIN (SELECT k, b z FROM g) c ON t.a = c.k`, `1.0|NULL 2.0|1 3.0|2 NULL|3 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER (ORDER BY t.a)) FROM t LEFT JOIN (SELECT k, b z FROM g ORDER BY k) c ON t.a = c.k`, `1.0|NULL 2.0|1.0 3.0|2.0 NULL|3.0 2.5|NULL`},
+			{`SELECT quote(z), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, b z FROM g ORDER BY k LIMIT 4) c ON t.a = c.k+0`, `1.0|NULL 2.0|1.0 3.0|2.0 NULL|3.0 NULL|NULL`},
+			{`SELECT quote(lag(max(y,z)) OVER (ORDER BY c.k)), quote(lag(min(y,z)) OVER (ORDER BY c.k)) FROM t LEFT JOIN (SELECT k, b z, b+0 y FROM g) c ON t.a = c.k`, `NULL|NULL 1.0|1 2.0|2 3.0|3 NULL|NULL`},
+		}, []string{})
 	})
 }

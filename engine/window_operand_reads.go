@@ -113,6 +113,11 @@ func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []j
 		if !r.flat && r.real != winInnerUnknown || stmt != nil && stmt.winOverGroups {
 			continue
 		}
+		if r.flat {
+			// markRecordRows asked how C codes the item in the statement,
+			// which flattens nothing under a window (restriction (25)).
+			s.record = derivedRaw
+		}
 		switch {
 		case s.derived != nil && s.derived.sortDeferred:
 			s.flatRead = true
