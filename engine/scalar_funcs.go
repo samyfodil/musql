@@ -691,12 +691,11 @@ func fnTrim(args []Value, left, right bool) Value {
 // isAggregateCall). Any NULL argument makes the whole result NULL
 // (verified: min(1,2,NULL,0) is NULL, unlike the aggregate form which
 // skips NULLs). Comparison is compareValues' usual SQLite ordering
-// (NULL < numeric < TEXT < BLOB, numeric cross-compared exactly). On a
-// tie, the LATER argument wins and its own type/representation is kept --
-// verified directly: typeof(min(1,1.0)) is "real" (the second, tied
-// argument), typeof(min(1.0,1)) is "integer" (again the second) -- NOT
-// "whichever came first"; C SQLite's own minmaxFunc replaces on >=/<=
-// rather than >/< for exactly this reason.
+// (NULL < numeric < TEXT < BLOB, numeric cross-compared exactly). Among
+// tied arguments min() returns the last and max() the first, each with its
+// own type: minmaxFunc replaces its best on "(cmp(best, arg) ^ mask) >= 0",
+// which is ">=" for min() and a strict "<" for max(). So min(1,1.0) is 1.0
+// and max(1,1.0) is 1.
 func fnMinMaxScalar(name string, args []Value) Value {
 	for _, a := range args {
 		if a.Typ == Null {
@@ -707,7 +706,7 @@ func fnMinMaxScalar(name string, args []Value) Value {
 	isMin := name == "min"
 	for _, a := range args[1:] {
 		c := compareValues(a, best)
-		if (isMin && c <= 0) || (!isMin && c >= 0) {
+		if (isMin && c <= 0) || (!isMin && c > 0) {
 			best = a
 		}
 	}
