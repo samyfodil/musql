@@ -1745,6 +1745,17 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 			srcs[i].record = derivedRaw
 		}
 	}
+	if len(srcs) > 1 {
+		for i := range srcs {
+			srcs[i].cFlattened = sub(srcs[i]) && !slices.ContainsFunc(post, func(e cFromEntry) bool {
+				return e.sub != nil && (e.orig == i || slices.Contains(e.span, i))
+			})
+		}
+	}
+	// A window query reads its subqueries where C's sub-select does
+	// (windowInnerReads), from the values as the body made them.
+	windowed := false
+	nfWalkSelects(stmt, func(x *SelectStmt) { windowed = windowed || cHasWindow(x) })
 	parent := *stmt
 	parent.From = cEntryItems(post)
 	for k, e := range post {
@@ -1756,6 +1767,8 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 			srcs[e.orig].record = derivedRecordUnknown
 		case !co:
 			srcs[e.orig].record = derivedFromRecord
+		case !windowed:
+			srcs[e.orig].record = derivedCoroutine
 		}
 	}
 }

@@ -5087,7 +5087,9 @@ func groupKeyReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, scopes
 			}
 		}
 		if at >= 0 && at < len(reg) {
-			_, reg[at] = keyOf(skipCollateAndLikely(plan.outPlans[at].rewritten))
+			k, ok := skipCollateAndLikely(plan.outPlans[at].rewritten).(groupKeyExpr)
+			_, isKey := keyOf(k)
+			reg[at] = ok && isKey && !k.col
 		}
 	}
 	if sorted && !stmt.Distinct {
@@ -5191,9 +5193,24 @@ func groupKeyReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, scopes
 	}
 }
 
+var errGroupKeyFlattened = fmt.Errorf("%w: a GROUP BY key holding a REAL generated column's integer value from a subquery C flattens into a join", errVDBEUnsupported)
+
 // compileGroupKey compiles the GROUP BY term ge in the scan body, under
 // compiler.realKeyCursors where plan follows its keys' MEM_IntReals.
+//
+// A term reading a column that is not REAL of a subquery C flattened into the
+// join (joinSource.cFlattened) declines on such a value: C's sorter would
+// store it as an integer, and whether C sorts is its plan of another FROM
+// clause.
 func compileGroupKey(c *compiler, plan *aggPlan, srcs []joinSource, ge Expr) (int, error) {
+	r, err := compileGroupKeyExpr(c, plan, srcs, ge)
+	if err == nil && rightJoinItem(srcs) == -1 && c.pager.mayHoldIntReal() && groupKeyReadsFlattened(plan, srcs, ge) {
+		c.emit(Instruction{Op: OpIntRealInt, P1: r, P2: 2})
+	}
+	return r, err
+}
+
+func compileGroupKeyExpr(c *compiler, plan *aggPlan, srcs []joinSource, ge Expr) (int, error) {
 	if plan.keySrcs == nil {
 		return c.compileExpr(ge)
 	}
@@ -5205,6 +5222,31 @@ func compileGroupKey(c *compiler, plan *aggPlan, srcs []joinSource, ge Expr) (in
 		}
 	}
 	return c.compileExpr(ge)
+}
+
+// groupKeyReadsFlattened reports whether the GROUP BY term ge reads a column
+// that is not REAL of a source with cFlattened set.
+func groupKeyReadsFlattened(plan *aggPlan, srcs []joinSource, ge Expr) bool {
+	found := false
+	var walk func(Expr)
+	walk = func(x Expr) {
+		ce, ok := x.(ColumnExpr)
+		if !ok {
+			walkExprOperands(x, walk)
+			return
+		}
+		idx, ok := resolveColumnIndex(plan.scopes, ce)
+		if !ok {
+			return
+		}
+		for i := range srcs {
+			if j := idx - srcs[i].scope.offset; srcs[i].cFlattened && srcs[i].tbl != nil && j >= 0 && j < len(srcs[i].tbl.cols) {
+				found = found || !srcs[i].tbl.cols[j].readsIntRealAsReal(true)
+			}
+		}
+	}
+	walk(ge)
+	return found
 }
 
 // cGroupOrderSorts is whether C keeps the ORDER BY sorter of a GROUP BY whose

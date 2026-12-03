@@ -2491,8 +2491,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 
 		case OpIntRealInt:
 			if m.regs[op.P1].intReal {
-				if op.P2 != 0 {
+				switch op.P2 {
+				case 1:
 					return nil, errGroupKeyIntReal
+				case 2:
+					return nil, errGroupKeyFlattened
 				}
 				m.regs[op.P1] = recordValue(m.regs[op.P1])
 			}

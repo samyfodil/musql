@@ -47,6 +47,9 @@ type groupKeyExpr struct {
 	aff          affinity
 	coll         string
 	collExplicit bool
+	// col marks a reference C resolves to one table's column
+	// (rightJoinColumnInC), which it reads as a column, not as the key.
+	col bool
 
 	// Which aggregate query's block idx counts against; see the owner note
 	// above this type. nil means "the query this expression is an item of".
@@ -1298,6 +1301,25 @@ func refIsRightJoinCoalesced(scopes []tableScope, ce ColumnExpr) bool {
 	return false
 }
 
+// rightJoinColumnInC reports whether lookupName resolves ce, a reference
+// refIsRightJoinCoalesced holds for, to one table's column: a qualified one,
+// or a USING column whose last RIGHT or FULL join is a plain RIGHT JOIN ("Use
+// the right-most table", resolve.c). A FULL JOIN after it builds a coalesce.
+func rightJoinColumnInC(scopes []tableScope, ce ColumnExpr) bool {
+	if ce.Qualifier != "" {
+		return true
+	}
+	lname := r33sFoldIdent(ce.Name)
+	n, plain := 0, false
+	for i := range scopes {
+		if chain, ok := scopes[i].coalesceFallback[lname]; ok {
+			n++
+			plain = len(chain) > 0 && scopes[i].coalesceRightAt[lname] == len(chain)
+		}
+	}
+	return n == 1 && plain
+}
+
 // scopeOfValueIndex maps an ABSOLUTE row-value index -- resolveColumn's idx, the
 // one groupBareColExpr carries -- back to the FROM item that supplies it, or -1
 // when no scope covers it.
@@ -1424,7 +1446,7 @@ func rewriteGroupExpr(e Expr, groupExprs []Expr, groupAffs []affinity, groupColl
 			// Not a plain column in SQLite either -- see this helper. Answer it
 			// from the key tuple, which is exactly what the C's iAMem rewrite
 			// does for a non-column GROUP BY term.
-			return groupKeyExpr{idx: keyIdx, aff: groupAffs[keyIdx], coll: collAt(groupColls, keyIdx).name, collExplicit: collAt(groupColls, keyIdx).explicit}, nil
+			return groupKeyExpr{idx: keyIdx, aff: groupAffs[keyIdx], coll: collAt(groupColls, keyIdx).name, collExplicit: collAt(groupColls, keyIdx).explicit, col: rightJoinColumnInC(scopes, x)}, nil
 		}
 		// A bare column of this query's FROM reads the group's anchor row
 		// (groupBareColExpr), decided per group at run time by magnetWalk; a reference

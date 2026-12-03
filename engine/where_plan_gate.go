@@ -93,6 +93,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		markWherePlanIndexEligibility(p, c, srcs, stmt)
 		return
 	}
+	markRightJoinGroupVerdict(srcs, stmt)
 	if !wherePlanMultiTableSources(p, c, srcs, stmt) {
 		return
 	}
@@ -613,19 +614,29 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	if !ok {
-		if s := &srcs[0]; c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 &&
-			(s.derived != nil || s.cteItem != nil) {
+		s := &srcs[0]
+		w := wherePlanWinner{flagsOnly: true}
+		saved := c.planWinner
+		c.planWinner = &w
+		switch {
+		case c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 && (s.derived != nil || s.cteItem != nil):
 			// Whether C's GROUP BY over a lone subquery reads its rows back
 			// from a sorter. Only the verdict is taken.
-			w := wherePlanWinner{flagsOnly: true}
-			saved := c.planWinner
-			c.planWinner = &w
 			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
 				srcs[0].groupSorter = w.groupSorter
 			}
-			c.planWinner = saved
+		case s.tbl != nil && s.tbl.withoutRowid:
+			// The scan is this engine's own, and so is its sorter: where C
+			// codes none, the record keeps what the row holds (revSat).
+			if _, _, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
+				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
+				srcs[0].groupOrderSat = srcs[0].groupOrderSat || w.groupOrderSat
+				srcs[0].groupSorter = w.groupSorter
+				srcs[0].revSat = w.orderSat || w.revSat
+			}
 		}
+		c.planWinner = saved
 		return
 	}
 	srcs[0].singlePlanOK = true
@@ -818,9 +829,12 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if (s.derived != nil || s.cteItem != nil) && c.outer != nil {
 		return wherePlanSingleDerivedOrder(p, c, srcs, stmt)
 	}
+	// A WITHOUT ROWID table is planned for its verdicts alone: its scan is
+	// this engine's own.
+	verdicts := c.planWinner != nil && c.planWinner.flagsOnly
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
-		s.left || s.rightOuter || s.tbl == nil || s.tbl.withoutRowid ||
+		s.left || s.rightOuter || s.tbl == nil || s.tbl.withoutRowid && !verdicts ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}
@@ -2939,6 +2953,41 @@ func rightJoinItem(srcs []joinSource) int {
 		}
 	}
 	return r
+}
+
+// markRightJoinGroupVerdict stamps the GROUP BY verdicts of a FROM clause
+// that keeps a RIGHT or FULL join, which no plan changes: "We need to do an
+// actual sort for RIGHT JOIN" (where.c, nOBSat = 0), so C reads the groups
+// back from its sorter and drops an ORDER BY that is the GROUP BY's list.
+// Nothing reduces the join where no INNER join has an ON, and the WHERE reads
+// the join's right operand alone (select.c tag-select-0220).
+func markRightJoinGroupVerdict(srcs []joinSource, stmt *SelectStmt) {
+	r := rightJoinItem(srcs)
+	if len(stmt.GroupBy) == 0 || r == -1 {
+		return
+	}
+	if stmt.Where != nil {
+		refs := map[int]bool{}
+		collectTableRefs(stmt.Where, tableScopesOf(srcs), refs)
+		if r < 0 || exprContainsSubquery(stmt.Where) || len(refs) != 1 || !refs[r] {
+			return
+		}
+	}
+	jts := make([]joinedTable, len(srcs))
+	for i := range srcs {
+		if srcs[i].tbl == nil || srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
+			return
+		}
+		jts[i] = joinedTable{tbl: srcs[i].tbl}
+	}
+	ctl, ok := wherePlanSortCtlFor(jts, tableScopesOf(srcs), stmt)
+	if !ok || !ctl.groupBy {
+		return
+	}
+	for i := range srcs {
+		srcs[i].groupsKnown, srcs[i].groupsSorted = true, false
+		srcs[i].groupSorter = ctl.sortByGroup
+	}
 }
 
 // rightJoinPlannable reports whether the ported planner may decide a FROM

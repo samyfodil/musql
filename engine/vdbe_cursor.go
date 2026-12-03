@@ -880,8 +880,11 @@ func derivedRealAffinity(row []Value, tbl *resolvedTable, rec derivedRecord) err
 				return errDerivedIntReal
 			}
 		}
-		if real && row[i].Typ == Int {
+		switch {
+		case real && row[i].Typ == Int:
 			row[i] = Value{Typ: Float, F: float64(row[i].I), Subtype: row[i].Subtype}
+		case real && rec == derivedCoroutine:
+			row[i].intReal = false
 		}
 	}
 	return nil
@@ -894,12 +897,16 @@ func derivedRealAffinity(row []Value, tbl *resolvedTable, rec derivedRecord) err
 // MEM_IntReal as an integer (recordValue). derivedRecordUnknown is a source
 // whose coding is not followed (markRecordRows), and the two differ only for
 // a MEM_IntReal in a column read without REAL affinity, which declines.
+// derivedCoroutine is a co-routine C certainly did not flatten: the read of
+// its REAL column is followed by OP_RealAffinity, which a flattened body's
+// expression is not, so a MEM_IntReal there becomes a plain REAL.
 type derivedRecord uint8
 
 const (
 	derivedRaw derivedRecord = iota
 	derivedFromRecord
 	derivedRecordUnknown
+	derivedCoroutine
 )
 
 var errDerivedIntReal = fmt.Errorf("%w: a REAL generated column's integer value read out of a subquery whose coding is not followed", errVDBEUnsupported)

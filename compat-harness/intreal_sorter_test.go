@@ -135,6 +135,7 @@ func TestIntRealWithoutSorterParity(t *testing.T) {
 		`SELECT DISTINCT p, +b FROM g ORDER BY 1, 2`,
 		`SELECT DISTINCT p, b COLLATE nocase FROM g ORDER BY 1, 2`,
 		`SELECT * FROM (SELECT a y FROM g LIMIT 2) UNION ALL SELECT p FROM g ORDER BY 1 DESC`,
+		`SELECT s.y/2, t.y/2 FROM (SELECT k, y FROM v ORDER BY k+10) s JOIN (SELECT k, y FROM v ORDER BY k+1) t USING (k)`,
 	))
 	driverParity(t, "intreal-sorter-index", append(setup,
 		`CREATE TABLE h(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
