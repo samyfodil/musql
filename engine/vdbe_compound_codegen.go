@@ -212,6 +212,7 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		_, explicit := topExprCollation(nil, ot.Expr)
 		return explicit
 	})
+	converted := orderCollates
 	var realCols []bool
 	mergeStmt := stmt
 	if orderCollates && pager != nil && len(arms) != 0 && arms[0].ok {
@@ -279,9 +280,14 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	// COLLATE y" is renamed through subqueryColumnNames -- the
 	// sqlite3ColumnsFromExprList rule the synthetic "SELECT * FROM
 	// (compound)" applies (select.c:5563-5579, 5902, 2262-2286). A pure
-	// UNION ALL chain keeps its names and needs nothing.
+	// UNION ALL chain keeps its names and needs nothing. The same rule gives
+	// a repeated name its ":N", as a derived table's columns take
+	// (derivedColumnInfos).
 	if compoundOrderByCollateNameQuirk(stmt, firstProg.ColNames) && compoundHasNonUnionAllOp(stmt) {
 		firstProg.ColNames = pager.subqueryColumnNames(&firstCore, firstProg.ColNames)
+	}
+	if converted {
+		firstProg.ColNames = r32mFinishUniqueColumnNames(firstProg.ColNames)
 	}
 
 	cp := &compoundProgram{

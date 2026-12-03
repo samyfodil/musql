@@ -1,6 +1,10 @@
 package engine
 
-import "testing"
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // TestIntRealMoreShapes holds a REAL VIRTUAL generated column's integral
 // value (MEM_IntReal), which only a record stores as an integer, to C's
@@ -183,4 +187,42 @@ func TestIntRealMoreShapes(t *testing.T) {
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10), d AS (SELECT * FROM c) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM d`,
 		`SELECT (SELECT quote(max(w.s) OVER ()) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
 	})
+}
+
+// TestCompoundSubqueryColumnNames holds the column names of a compound C
+// codes as "SELECT * FROM (compound) ORDER BY ..." to C's: the subquery's,
+// where a repeated name takes ":N" and TRUE or FALSE is "columnN"
+// (sqlite3ColumnsFromExprList). A compound C leaves as it is keeps its own.
+func TestCompoundSubqueryColumnNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "n.musq")
+	buildDB(t, path,
+		`CREATE TABLE gn(k INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, u TEXT COLLATE RTRIM, b REAL GENERATED ALWAYS AS (k) VIRTUAL)`,
+		`INSERT INTO gn(k,t,u) VALUES (1,'a','x '),(2,'B','x'),(3,'b','y')`)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	n, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT u, * FROM gn UNION SELECT t, * FROM gn ORDER BY 1 COLLATE NOCASE, 2`, `u|k|t|u:1|b`},
+		{`SELECT k, k, k "k:1", t x, t x, k+1, k+1 FROM gn UNION SELECT 1,2,3,4,5,6,7 ORDER BY 4 COLLATE NOCASE`, `k|k:1|k:2|x|x:1|k+1|k+1:1`},
+		{`SELECT t COLLATE nocase, t, true, TRUE FROM gn UNION SELECT 1,2,3,4 ORDER BY 2 COLLATE NOCASE`, `t|t:1|column3|column4`},
+		{`SELECT "k:1", k, k FROM (SELECT k "k:1", k FROM gn) UNION SELECT 1,2,3 ORDER BY 1 COLLATE NOCASE`, `k:1|k|k:2`},
+		{`SELECT k, k FROM gn UNION ALL SELECT 1,2 ORDER BY 1 COLLATE NOCASE`, `k|k`},
+		{`SELECT k, k FROM gn UNION SELECT 1,2 ORDER BY 1`, `k|k`},
+	} {
+		cols, _, err := p.Query(tc.q)
+		if got := strings.Join(cols, "|"); err != nil || got != tc.want {
+			t.Errorf("file %s: got %s, %v; want %s", tc.q, got, err, tc.want)
+		}
+		cols, _, err = n.Query(tc.q, nil)
+		if got := strings.Join(cols, "|"); err != nil || got != tc.want {
+			t.Errorf("session %s: got %s, %v; want %s", tc.q, got, err, tc.want)
+		}
+	}
 }
