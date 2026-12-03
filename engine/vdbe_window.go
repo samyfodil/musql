@@ -186,6 +186,9 @@ type windowPlan struct {
 	// levelHeads, levelOf, levelAlso and levelsKnown are windowBatchLevels.
 	levelHeads, levelOf, levelAlso []int
 	levelsKnown                    bool
+	// subSort orders the batch ahead of every window, by the ORDER BY C's
+	// flattener moved onto the innermost sub-select (windowMovedOrder).
+	subSort *windowCall
 	// orderDropped: sqlite3WindowRewrite dropped the statement's ORDER BY.
 	orderDropped bool
 	// projNQL/projNQLKnown are the nQueryLoop the projection compiles under:
@@ -490,6 +493,25 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	}
 	levels, levelOf, also := plan.levelHeads, plan.levelOf, plan.levelAlso
 	strict := plan.orderStrict || !plan.levelsKnown
+	// The innermost window has no keys where the batch is sorted first
+	// (windowMovedOrder): its rows come in that order, and the ones that sort
+	// leaves tied are the ones whose order is the scan's.
+	sortAmbiguous := false
+	if plan.subSort != nil {
+		parts, peers, err := m.partitionAndOrder(plan, *plan.subSort, batch, vals, order, false)
+		if err != nil {
+			return nil, err
+		}
+		if strict {
+			if sortAmbiguous, err = m.windowPeerAmbiguous(plan, *plan.subSort, parts, peers, batch, vals); err != nil {
+				return nil, err
+			}
+		}
+		order = order[:0]
+		for _, part := range parts {
+			order = append(order, part...)
+		}
+	}
 	// copies[ci] is call ci as the class of its ORDER BY copy computed it.
 	var copies map[int][]Value
 	for li := len(levels) - 1; li >= 0; li-- {
@@ -506,8 +528,9 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 		// pay for it.
 		peerAmbiguous := false
 		if strict {
-			peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals)
-			if err != nil {
+			if plan.subSort != nil && li == len(levels)-1 {
+				peerAmbiguous = sortAmbiguous
+			} else if peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals); err != nil {
 				return nil, err
 			}
 			if peerAmbiguous && (plan.limit != nil || plan.offset != nil) {
@@ -2164,9 +2187,18 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// rows ARRIVE in the batch provably the order C SQLite feeds its own
 	// window sorter? Arming here costs nothing on its own -- windowPeerAmbiguous
 	// decides at run time whether the rows actually tied.
-	followed := windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan)
-	pathProvable := followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, plan.calls, plan.levelHeads) &&
-		!windowAutoIndexPossible(c, srcs, scopes, stmt) && !windowJoinBelow(c.pager, stmt)
+	moved, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
+	plan.subSort = moved
+	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan))
+	calls, heads := plan.calls, plan.levelHeads
+	if moved != nil {
+		// The sub-select is ordered by the moved terms, as by a window's keys.
+		calls = append(slices.Clone(calls), *moved)
+		heads = append(slices.Clone(heads), len(calls)-1)
+	}
+	pathProvable := !movedOpen && (followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
+		!windowAutoIndexPossible(c, srcs, scopes, stmt) &&
+		(!windowJoinBelow(c.pager, stmt) || windowJoinBodyPlanned(c, stmt, srcs, plan)))
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))
 	if plan.subLimit != nil {
 		plan.subLimitStrict = plan.orderStrict || !followed && windowSubLimitStrict(c, plan, srcs, stmt)

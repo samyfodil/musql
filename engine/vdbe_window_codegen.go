@@ -173,6 +173,12 @@ func planWindowOperands(pager *ReadOnlyPager, plan *windowPlan) ([]Expr, error) 
 			call.filterCol = add(call.filter, false)
 		}
 	}
+	if sub := plan.subSort; sub != nil {
+		sub.orderCols = nil
+		for _, ot := range sub.spec.OrderBy {
+			sub.orderCols = append(sub.orderCols, add(ot.Expr, true))
+		}
+	}
 	plan.nOps = len(opExprs)
 	if refused != nil {
 		return nil, refused

@@ -219,11 +219,18 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 // FROM clause, asked of the items an automatic index would reorder. The left
 // operand of a two-item LEFT JOIN is the outer loop (whereLoopAddAll), which
 // takes none, and one over a table of a single column is that column and the
-// rowid: a probe's rows in the order the scan has them.
+// rowid: a probe's rows in the order the scan has them. So is one over the
+// right operand where that is a subquery of a single column of a table, and
+// one over a right operand a term holds to a single row for each row of the
+// left (windowItemPinned) has no rows to reorder.
 func windowAutoIndexPossible(c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
 	inner := append([]joinSource(nil), srcs...)
 	if len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
 		inner[0].tbl = nil
+		if s := &inner[1]; s.tbl != nil && s.vtabItem == nil && len(stmt.From) == 2 &&
+			(len(s.tbl.cols) == 1 && c.pager.windowItemOneColumn(stmt.From[1]) || windowItemPinned(c.pager, srcs, scopes, stmt, 1)) {
+			s.tbl = nil
+		}
 	}
 	for i := range inner {
 		if s := &inner[i]; s.tbl != nil && len(s.tbl.cols) == 1 && s.derived == nil && s.cteItem == nil && s.vtabItem == nil {
@@ -231,6 +238,322 @@ func windowAutoIndexPossible(c *compiler, srcs []joinSource, scopes []tableScope
 		}
 	}
 	return anchorAutoIndexPossible(c.pager, c, inner, scopes, stmt)
+}
+
+// windowItemOneColumn is whether item is a subquery, view or CTE reading one
+// table and nothing else: flattened, an automatic index over the table holds
+// the one column the statement can name and the rowid, and left alone, one
+// over its rows holds them in the order of the scan.
+func (p *ReadOnlyPager) windowItemOneColumn(item FromItem) bool {
+	body, tbl := p.windowItemPlainBody(item)
+	return body != nil && tbl != nil && len(body.Columns) == 1 && !body.Columns[0].Star && body.Where == nil &&
+		!body.Distinct && len(body.OrderBy) == 0 && body.Limit == nil && body.Offset == nil
+}
+
+// windowItemPlainBody is the body of a subquery, view or CTE item that reads
+// one ordinary table with no aggregate, window or compound, and that table.
+func (p *ReadOnlyPager) windowItemPlainBody(item FromItem) (*SelectStmt, *resolvedTable) {
+	if p == nil {
+		return nil, nil
+	}
+	body, cte, _, ok := p.cSubqueryBody(item)
+	if !ok || body == nil || cte != nil && cte.recursive != nil || len(body.From) != 1 || len(body.Compound) != 0 ||
+		len(body.CTEs) != 0 || body.LimitParam != nil || body.OffsetParam != nil || cSelectIsAggregate(body) || cHasWindow(body) {
+		return nil, nil
+	}
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil || tbl.withoutRowid {
+		return nil, nil
+	}
+	return body, tbl
+}
+
+// windowItemPinned is whether item i of a two-item FROM clause is a subquery,
+// view or CTE held to one row for each row of the other item: a term of the
+// WHERE or of an ON clause equates a column that is its table's INTEGER
+// PRIMARY KEY, distinct on every row, with an expression that names no column
+// of it. No index it is read through has two rows to order.
+func windowItemPinned(p *ReadOnlyPager, srcs []joinSource, scopes []tableScope, stmt *SelectStmt, i int) bool {
+	if srcs[0].rightOuter || srcs[1].rightOuter || srcs[i].derived == nil && srcs[i].cteItem == nil {
+		return false
+	}
+	body, tbl := p.windowItemPlainBody(stmt.From[i])
+	if body == nil || tbl.ipkIndex < 0 || len(srcs[i].tbl.cols) != len(body.Columns) {
+		return false
+	}
+	key := func(col, other Expr) bool {
+		ce, ok := whereSkipCollate(col).(ColumnExpr)
+		if !ok {
+			return false
+		}
+		refs := map[int]bool{}
+		collectTableRefs(ce, scopes, refs)
+		if len(refs) != 1 || !refs[i] {
+			return false
+		}
+		ci, hit := scopes[i].colIndex[r33sFoldIdent(ce.Name)]
+		if !hit || ci >= len(body.Columns) || body.Columns[ci].Star {
+			return false
+		}
+		src, ok := body.Columns[ci].Expr.(ColumnExpr)
+		if !ok || src.Schema != "" || !equalFoldName(src.Name, tbl.cols[tbl.ipkIndex].Name) {
+			return false
+		}
+		if it := body.From[0]; src.Qualifier != "" && !equalFoldName(src.Qualifier, it.Alias) &&
+			(it.Alias != "" || !equalFoldName(src.Qualifier, it.Table)) {
+			return false
+		}
+		orefs := map[int]bool{}
+		collectTableRefs(other, scopes, orefs)
+		return !orefs[i]
+	}
+	conjuncts := splitTopLevelAnd(stmt.Where)
+	for k := range srcs {
+		conjuncts = append(conjuncts, splitTopLevelAnd(srcs[k].on)...)
+	}
+	for _, cj := range conjuncts {
+		be, ok := cj.(BinaryExpr)
+		if !ok || !(be.Op == "=" || be.Op == "==" || equalFoldName(be.Op, "IS")) {
+			continue
+		}
+		if key(be.L, be.R) || key(be.R, be.L) {
+			return true
+		}
+	}
+	return false
+}
+
+// joinArrivesPlanned is whether stmt, a join under an ORDER BY, hands its
+// sorter the rows in the order C's plan of it does, so that rows the ORDER BY
+// leaves tied come out as C's: the ported planner decided the plan under that
+// ORDER BY, or a two-item LEFT JOIN pins the loop order and no index offers
+// another scan. It is asked of a FROM-clause body, which C may flatten into
+// its reader and plan there reading other columns: no index may be in reach
+// for those to cover (selectIndexFree), and no automatic index may order a
+// probe's rows by them (windowAutoIndexPossible).
+func joinArrivesPlanned(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) bool {
+	if p == nil || p.fromBodyDepth == 0 || len(srcs) < 2 || len(stmt.From) != len(srcs) || len(stmt.OrderBy) == 0 || len(stmt.Compound) != 0 ||
+		len(stmt.GroupBy) != 0 || stmt.Distinct || stmt.Having != nil ||
+		stmt.Limit != nil || stmt.LimitParam != nil || stmt.Offset != nil || stmt.OffsetParam != nil ||
+		selectIsAggregateQuery(stmt) || cHasWindow(stmt) || p.ReverseUnorderedSelects() || windowJoinBelow(p, stmt) {
+		return false
+	}
+	scopes := tableScopesOf(srcs)
+	if windowAutoIndexPossible(c, srcs, scopes, stmt) || !p.selectIndexFree(stmt) {
+		return false
+	}
+	if wherePlanIndexOrderDecided(p, c, srcs, stmt) {
+		return true
+	}
+	return len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter &&
+		!anchorMultiOrInPlay(p, srcs, scopes, stmt) && anchorNoIndexInPlay(p, srcs, scopes, stmt)
+}
+
+// windowJoinBodyPlanned is whether the one FROM item of a window query, a
+// subquery joining tables under an ORDER BY, delivers its rows as C's does.
+// With no keys the window's sub-select has no ORDER BY, so the body keeps its
+// own there (tag-select-0230), flattened or not, and the join is planned
+// under it either way. The two plans differ only in the columns read
+// (joinArrivesPlanned).
+func windowJoinBodyPlanned(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
+	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.Where != nil || stmt.winOverGroups || stmt.winSubLimit != nil ||
+		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		!plan.levelsKnown || len(plan.levelHeads) == 0 {
+		return false
+	}
+	if spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec; spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0 {
+		return false
+	}
+	body, _, _, isSub := c.pager.cSubqueryBody(stmt.From[0])
+	if !isSub || body == nil || c.pager.windowOrderedBelow(body.From, 0) {
+		// A subquery of the body with an ORDER BY keeps it where C flattens
+		// the body into the sub-select, and loses it where the body is coded
+		// alone (tag-select-0230).
+		return false
+	}
+	switch s := &srcs[0]; {
+	case s.derived != nil:
+		return s.derived.joinPlanned
+	case s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.queue == nil && s.cteItem.recSelf == nil:
+		probe := s.cteItem.binding.probe.Load()
+		return probe != nil && probe.joinPlanned
+	}
+	return false
+}
+
+// windowItemOrdered is whether item is a subquery, view or CTE with an ORDER
+// BY.
+func (p *ReadOnlyPager) windowItemOrdered(item FromItem) bool {
+	body, _, _, ok := p.cSubqueryBody(item)
+	return ok && body != nil && len(body.OrderBy) != 0
+}
+
+// windowOrderedBelow is whether a subquery, view or CTE among items, or in
+// the FROM clause of one however deep, has an ORDER BY.
+func (p *ReadOnlyPager) windowOrderedBelow(items []FromItem, depth int) bool {
+	for _, it := range items {
+		body, _, _, ok := p.cSubqueryBody(it)
+		if !ok || body == nil {
+			continue
+		}
+		if depth > 8 || len(body.OrderBy) != 0 || p.windowOrderedBelow(body.From, depth+1) {
+			return true
+		}
+		for _, a := range body.Compound {
+			if a.Stmt != nil && (len(a.Stmt.OrderBy) != 0 || p.windowOrderedBelow(a.Stmt.From, depth+1)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// windowMovedOrder finds the ORDER BY that C's flattener moves from a subquery
+// among the several items of a window query's FROM clause onto the innermost
+// window sub-select, where that one has no keys: the sub-select is
+// SF_OrderByReqd (sqlite3WindowRewrite), so tag-select-0230 leaves each
+// subquery its ORDER BY, and flattenSubquery hands the first it takes to the
+// sub-select (select.c:4695), which sorts the whole join by it. by is a
+// window ordered by those terms, written over the item's columns, for the
+// batch to be sorted by ahead of every window (windowPlan.subSort). open is
+// set where an ORDER BY may move and is not followed.
+//
+// The left operand of a two-item LEFT JOIN is the outer loop: its rows in
+// their order, each with its matches, are the join sorted by it.
+func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, open bool) {
+	p := c.pager
+	if p == nil || len(stmt.From) < 2 || stmt.winOverGroups || !slices.ContainsFunc(stmt.From, p.windowItemOrdered) {
+		return nil, false
+	}
+	if len(stmt.From) != len(srcs) || !plan.levelsKnown || len(plan.levelHeads) == 0 {
+		return nil, true
+	}
+	if spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec; spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0 {
+		// Restriction (11): the sub-select has an ORDER BY of its own.
+		return nil, false
+	}
+	asked := *stmt
+	asked.Columns, asked.OrderBy, asked.Windows = nil, nil, nil
+	asked.Distinct = false
+	asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
+	asked.winSubSelect = true
+	for i, it := range stmt.From {
+		if !p.windowItemOrdered(it) {
+			continue
+		}
+		flat, certain := p.cFlattens(&asked, asked.From, i)
+		if !certain {
+			return nil, true
+		}
+		if !flat {
+			continue
+		}
+		if i == 0 && len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
+			return nil, false
+		}
+		// Past two items the loops C nests under the moved ORDER BY are not
+		// followed.
+		terms, ok := p.windowMovedTerms(stmt, srcs, i)
+		if !ok || len(srcs) != 2 {
+			return nil, true
+		}
+		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, false
+	}
+	return nil, false
+}
+
+// windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts
+// by it once C has flattened the item, written over the item's columns: each
+// column a term reads is one the body hands out as it is, so the term
+// computes the same on a row the join extends with NULLs.
+func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int) ([]OrderTerm, bool) {
+	it := stmt.From[i]
+	body, tbl := p.windowItemPlainBody(it)
+	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
+		return nil, false
+	}
+	name := it.Alias
+	if name == "" {
+		name = it.Table
+	}
+	if name == "" {
+		return nil, false
+	}
+	for j, o := range stmt.From {
+		if j != i && (equalFoldName(o.Alias, name) || o.Alias == "" && equalFoldName(o.Table, name)) {
+			return nil, false
+		}
+	}
+	// plain[j] is the table column result column j hands out, or -1.
+	plain := make([]int, len(body.Columns))
+	tableCol := func(ce ColumnExpr) int {
+		if b := body.From[0]; ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, b.Alias) &&
+			(b.Alias != "" || !equalFoldName(ce.Qualifier, b.Table)) {
+			return -1
+		}
+		at := -1
+		for k := range tbl.cols {
+			if equalFoldName(tbl.cols[k].Name, ce.Name) {
+				if at >= 0 {
+					return -1
+				}
+				at = k
+			}
+		}
+		return at
+	}
+	for j, sc := range body.Columns {
+		plain[j] = -1
+		if ce, isCol := sc.Expr.(ColumnExpr); isCol && !sc.Star {
+			plain[j] = tableCol(ce)
+		}
+	}
+	cols := srcs[i].tbl.cols
+	out := func(j int) (Expr, bool) {
+		if j < 0 || j >= len(cols) || plain[j] < 0 {
+			return nil, false
+		}
+		for k := range cols {
+			if k != j && equalFoldName(cols[k].Name, cols[j].Name) {
+				return nil, false
+			}
+		}
+		return ColumnExpr{Qualifier: name, Name: cols[j].Name}, true
+	}
+	terms := make([]OrderTerm, len(body.OrderBy))
+	for k, ot := range body.OrderBy {
+		var core Expr
+		ok := false
+		bare := stripOrderCollate(ot.Expr)
+		if n, isOrd := orderByOrdinal(bare); isOrd {
+			core, ok = out(int(n) - 1)
+		} else if ce, isCol := bare.(ColumnExpr); isCol && ce.Qualifier == "" && ce.Schema == "" &&
+			slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }) {
+			// resolveOrderGroupBy takes a result column's alias first.
+			core, ok = out(slices.IndexFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }))
+		} else {
+			core, ok = r41RewriteS(bare, func(ce ColumnExpr) (Expr, bool) {
+				tc := tableCol(ce)
+				if tc < 0 {
+					return nil, false
+				}
+				return out(slices.Index(plain, tc))
+			}, nil)
+		}
+		if !ok || core == nil {
+			return nil, false
+		}
+		var wrap func(e Expr) Expr
+		wrap = func(e Expr) Expr {
+			if ce, isColl := e.(CollateExpr); isColl {
+				ce.X = wrap(ce.X)
+				return ce
+			}
+			return core
+		}
+		terms[k] = OrderTerm{Expr: wrap(ot.Expr), Desc: ot.Desc, Nulls: ot.Nulls}
+	}
+	return terms, true
 }
 
 // windowJoinBelow is whether a subquery, view or CTE in the FROM clause of a

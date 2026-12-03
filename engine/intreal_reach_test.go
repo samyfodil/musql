@@ -183,6 +183,10 @@ func TestIntRealReachesWindow(t *testing.T) {
 		{`SELECT * FROM gn UNION ALL SELECT * FROM gn ORDER BY 3, 2 DESC, 1`, `2|B|x|2 2|B|x|2 1|a|x |1 1|a|x |1 3|b|y|3 3|b|y|3`},
 		{`SELECT quote(b), quote(b/2), t FROM (SELECT * FROM gn UNION SELECT * FROM gn ORDER BY 2, 1)`, `1.0|0.5|a 2.0|1.0|B 3.0|1.5|b`},
 		{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c LEFT JOIN t ON t.a = c.k`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
+		// The ORDER BY moves onto the window sub-select, which sorts the join by
+		// it (windowMovedOrder): no two rows tie.
+		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, z FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) q JOIN t ON t.a = q.k)`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL`},
+		{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c JOIN t ON t.a = c.k`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL`},
 		{`SELECT (SELECT quote(max(g.b) OVER ()) || '/' || quote(min(coalesce(g.b,0)/2) OVER (ORDER BY g.b, k)) FROM g g2 LIMIT 1) FROM g GROUP BY k`, `1/0.5 2/1.0 3/1.5 NULL/0 2.5/1.25 4/2.0`},
 		{`WITH c AS (SELECT k, coalesce(b,0) y, b z, (SELECT 1) o FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
 		{`SELECT * FROM gc a JOIN gn b USING (k) UNION SELECT * FROM gc a JOIN gn b USING (k)`, `1|a|1.0|a|x |1.0 2|B|2.0|B|x|2.0`},
@@ -201,8 +205,6 @@ func TestIntRealReachesWindow(t *testing.T) {
 	//   - a subquery under a keyless window whose ORDER BY or LIMIT and its
 	//     own FROM clause's cannot both move onto the window sub-select, or
 	//     whose ORDER BY from below is not the one its own sorter took;
-	//   - a CTE with an ORDER BY beside a FROM item whose loop may run
-	//     outside its own;
 	//   - an enclosing subquery's LIMIT in an arm of a compound, which
 	//     restriction (15) keeps where it is;
 	//   - a "*" arm under a collating sequence over a subquery, or a view in
@@ -210,8 +212,6 @@ func TestIntRealReachesWindow(t *testing.T) {
 	declines := []string{
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC LIMIT 4) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(lag(y) OVER ()) FROM c`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) ORDER BY k DESC)`,
-		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, z FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) q JOIN t ON t.a = q.k)`,
-		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c JOIN t ON t.a = c.k`,
 		`SELECT 'x' UNION ALL SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
 		`WITH RECURSIVE r(x, n) AS (SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), 1 FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w UNION ALL SELECT x, n+1 FROM r WHERE n < 1) SELECT x FROM r`,
 		`SELECT * FROM (SELECT * FROM gn) UNION SELECT * FROM gn`,

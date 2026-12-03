@@ -206,6 +206,15 @@ func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []j
 			use(col, call.args[j], ci, true, false)
 		}
 	}
+	if sub := plan.subSort; sub != nil {
+		// The innermost sub-select's own ORDER BY.
+		for i, ot := range sub.spec.OrderBy {
+			if col := atCol(sub.orderCols, i); col >= 0 && col < plan.nOps {
+				levels[col] |= lvInner
+				exprs[col] = ot.Expr
+			}
+		}
+	}
 
 	guarded := open
 	if windowGroupOrderOpen(stmt, srcs) {

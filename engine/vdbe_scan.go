@@ -321,6 +321,13 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 			}
 		}()
 	}
+	if joinArrivesPlanned(p, c, srcs, stmt) {
+		defer func() {
+			if err == nil && prog != nil {
+				prog.joinPlanned = true
+			}
+		}()
+	}
 	planExistsJoinTerms(p, c, srcs, stmt)
 	markCTECoroutine(stmt, srcs)
 	// An INDEXED BY partial index this WHERE does not imply leaves the table

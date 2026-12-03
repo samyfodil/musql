@@ -23,6 +23,16 @@ import "testing"
 // integer value as the arms hold it.
 //
 // N: the same keys under frames of different offsets, another window between.
+//
+// J: a window with no keys over a subquery joining tables under an ORDER BY,
+// whose join arrives as C's plan of it delivers (windowJoinBodyPlanned), and
+// over a LEFT JOIN whose right operand has one row for each row of the left
+// (windowItemPinned) or one column (windowItemOneColumn).
+//
+// O: tied rows of those joins, and the ORDER BY C's flattener moves from a
+// subquery beside another item onto the window's sub-select, which sorts the
+// whole join (windowMovedOrder). One whose terms the item does not hand out,
+// a third item, and a probe an automatic index may reorder decline.
 func TestWindowTiedRows(t *testing.T) {
 	t.Run("A", func(t *testing.T) {
 		intRealAnswers(t, []string{
@@ -111,5 +121,64 @@ func TestWindowTiedRows(t *testing.T) {
 			{`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n`, `2|2|2 5|7|7 4|9|11 6|10|15 1|7|11 3|4|10 7|10|11`},
 			{`SELECT id, group_concat(id) OVER (ORDER BY a ROWS 1+1 PRECEDING), count(*) OVER (ORDER BY b), group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n`, `5|5|2|2,5 2|5,2|6|2 6|5,2,6|3|5,4,6 4|2,6,4|5|2,5,4 3|6,4,3|1|6,1,3 1|4,3,1|7|4,6,1 7|3,1,7|4|1,3,7`},
 		}, []string{})
+	})
+	t.Run("J", func(t *testing.T) {
+		intRealAnswers(t, []string{
+			`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+			`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
+			`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+			`CREATE TABLE s(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) STORED, p INT)`,
+			`INSERT INTO s(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
+			`CREATE TABLE t(a)`,
+			`INSERT INTO t VALUES (1),(2),(3)`,
+		}, []intRealCase{
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT v.k, y, x z FROM v JOIN t ON t.a = v.k ORDER BY v.k+10)`, `NULL|NULL 0.5|1 1.0|2`},
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT v.k, y, x z FROM t JOIN v ON t.a = v.k ORDER BY v.k+10)`, `NULL|NULL 0.5|1 1.0|2`},
+			{`WITH c AS (SELECT g.k, coalesce(b,0) y, b z FROM g JOIN t ON t.a = g.k ORDER BY g.k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`, `NULL|NULL 0.5|1 1.0|2`},
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT v.k, y, x z FROM t JOIN v ON t.a = v.k ORDER BY v.k DESC)`, `NULL|NULL 1.5|3 1.0|2`},
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT v.k, y, x z FROM t LEFT JOIN v ON t.a = v.k+1 ORDER BY v.k DESC)`, `NULL|NULL 1.0|2 0.5|1`},
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT g.k, coalesce(g.b,0) y, s.b z FROM g JOIN (SELECT * FROM s) s USING (k) ORDER BY g.k DESC)`, `NULL|NULL 2.0|4.0 1.25|2.5 0|NULL 1.5|3.0 1.0|2.0`},
+			{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM (g JOIN t ON t.a = g.k) ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`, `NULL|NULL 0.5|1 1.0|2`},
+			{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM t LEFT JOIN c ON t.a = c.k`, `NULL|NULL 0.5|1 1.0|2`},
+			{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(c.y/2) OVER ()), quote(lag(d.z) OVER ()) FROM c LEFT JOIN c d ON c.k = d.k`, `NULL|NULL 0.5|1.0 1.0|2.0 1.5|3.0 0|NULL 1.25|2.5`},
+			{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c LEFT JOIN (SELECT a FROM t) q ON q.a = c.k`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
+			{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM t LEFT JOIN (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) c ON t.a = c.k`, `NULL|NULL 0.5|1 1.0|2`},
+		}, []string{})
+	})
+	t.Run("O", func(t *testing.T) {
+		intRealAnswers(t, []string{
+			`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+			`INSERT INTO g(k,a,p) VALUES (1,1,2),(2,2,1),(3,3,2),(4,NULL,1),(5,2.5,2),(6,4,3),(9223372036854775800,7,3),(9223372036854775801,8,1),(9223372036854775805,9,2)`,
+			`CREATE TABLE t(a)`,
+			`INSERT INTO t VALUES (2),(1),(3),(2),(1),(NULL),(9),(9223372036854775805),(9223372036854775800),(2.0),('2'),(9223372036854775801),(9223372036854775800)`,
+			`CREATE TABLE u(a, w)`,
+			`INSERT INTO u VALUES (1,'z'),(2,'y'),(1,'a'),(2,'b'),(3,'c'),(1,'m'),(2.0,'a'),(NULL,'q'),(1.0,'b')`,
+			`CREATE TABLE h(k INTEGER PRIMARY KEY, a, p)`,
+			`INSERT INTO h VALUES (1,'x',2),(2,'w',1),(3,'v',2),(4,'u',1),(5,'t',2)`,
+			`CREATE VIEW vo AS SELECT k, a, p FROM g ORDER BY p DESC`,
+			`CREATE TABLE n(k INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE, p)`,
+			`INSERT INTO n VALUES (1,'b',1),(2,'A',2),(3,'a',1),(4,'B',2),(5,NULL,1)`,
+		}, []intRealCase{
+			{`SELECT r, lag(r) OVER () FROM (SELECT g.k, t.rowid r, g.p FROM g JOIN t ON t.a = g.k ORDER BY g.p)`, `1| 4|1 10|4 11|10 12|11 2|12 3|2 5|3 8|5 9|8 13|9`},
+			{`SELECT r, lag(r) OVER () FROM (SELECT g.k, t.rowid r, g.p FROM t JOIN g ON t.a = g.k ORDER BY g.p DESC)`, `9| 13|9 2|13 3|2 5|3 8|5 1|8 4|1 10|4 11|10 12|11`},
+			{`SELECT r, k, lag(r) OVER () FROM (SELECT g.k, t.rowid r FROM t LEFT JOIN g ON t.a = g.k ORDER BY g.p)`, `6|| 7||6 1|2|7 4|2|1 10|2|4 11|2|10 12|9223372036854775801|11 2|1|12 3|3|2 5|1|3 8|9223372036854775805|5 9|9223372036854775800|8 13|9223372036854775800|9`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT t.rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY k DESC) c ON t.a = c.k`, `8|9223372036854775805| 12|9223372036854775801|9223372036854775805 9|9223372036854775800|9223372036854775801 13|9223372036854775800|9223372036854775800 3|3|9223372036854775800 1|2|3 4|2|2 10|2|2 11|2|2 2|1|2 5|1|1 6||1 7||`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p) c ON t.a = c.k`, `6|| 7|| 1|2| 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 2|1|9223372036854775801 3|3|1 5|1|3 8|9223372036854775805|1 9|9223372036854775800|9223372036854775805 13|9223372036854775800|9223372036854775800`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY 3 DESC) c ON t.a = c.k`, `9|9223372036854775800| 13|9223372036854775800|9223372036854775800 2|1|9223372036854775800 3|3|1 5|1|3 8|9223372036854775805|1 1|2|9223372036854775805 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 6||9223372036854775801 7||`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, p AS k2, a AS p FROM g ORDER BY p) c ON t.a = c.k`, `6|| 7|| 2|1| 5|1|1 1|2|1 4|2|2 10|2|2 11|2|2 3|3|2 9|9223372036854775800|3 13|9223372036854775800|9223372036854775800 12|9223372036854775801|9223372036854775800 8|9223372036854775805|9223372036854775801`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY abs(k-3), -p) c ON t.a = c.k`, `6|| 7|| 3|3| 1|2|3 4|2|2 10|2|2 11|2|2 2|1|2 5|1|1 9|9223372036854775800|1 13|9223372036854775800|9223372036854775800 12|9223372036854775801|9223372036854775800 8|9223372036854775805|9223372036854775801`},
+			{`SELECT k, w, lag(w) OVER () FROM h c LEFT JOIN (SELECT w FROM u ORDER BY w) q ON q.w > 'b' AND c.k < 3`, `3|| 4|| 5|| 1|c| 2|c|c 1|m|c 2|m|m 1|q|m 2|q|q 1|y|q 2|y|y 1|z|y 2|z|z`},
+			{`SELECT r, c.k, lag(c.k) OVER () FROM (SELECT k, a, p FROM g ORDER BY p DESC) c RIGHT JOIN (SELECT rowid r, a FROM t) t ON t.a = c.k`, `9|9223372036854775800| 13|9223372036854775800|9223372036854775800 2|1|9223372036854775800 5|1|1 3|3|1 8|9223372036854775805|3 1|2|9223372036854775805 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 6||9223372036854775801 7||`},
+			{`WITH c AS (SELECT k, a, p FROM g ORDER BY p DESC) SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN c ON t.a = c.k`, `9|9223372036854775800| 13|9223372036854775800|9223372036854775800 2|1|9223372036854775800 3|3|1 5|1|3 8|9223372036854775805|1 1|2|9223372036854775805 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 6||9223372036854775801 7||`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN vo ON t.a = vo.k`, `9|9223372036854775800| 13|9223372036854775800|9223372036854775800 2|1|9223372036854775800 3|3|1 5|1|3 8|9223372036854775805|1 1|2|9223372036854775805 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 6||9223372036854775801 7||`},
+			{`SELECT h.k, s, lag(s) OVER () FROM h LEFT JOIN (SELECT k, s FROM n ORDER BY s) c ON c.k = h.k`, `5|| 2|A| 3|a|A 1|b|a 4|B|b`},
+			{`SELECT k, a, lag(k) OVER () FROM (SELECT k, p FROM g ORDER BY k DESC) c LEFT JOIN (SELECT a FROM t) q ON q.a = c.k`, `9223372036854775805|9223372036854775805| 9223372036854775801|9223372036854775801|9223372036854775805 9223372036854775800|9223372036854775800|9223372036854775801 9223372036854775800|9223372036854775800|9223372036854775800 6||9223372036854775800 5||6 4||5 3|3|4 2|2|3 2|2|2 2|2.0|2 2|2|2 1|1|2 1|1|1`},
+			{`SELECT r, k, lag(k) OVER (), sum(r) OVER (ORDER BY r) FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p DESC) c ON t.a = c.k`, `1|2||1 2|1|2|3 3|3|1|6 4|2|3|10 5|1|2|15 6||1|21 7|||28 8|9223372036854775805||36 9|9223372036854775800|9223372036854775805|45 10|2|9223372036854775800|55 11|2|2|66 12|9223372036854775801|2|78 13|9223372036854775800|9223372036854775801|91`},
+		}, []string{
+			`SELECT w, lag(w) OVER () FROM (SELECT g.k, u.w FROM g JOIN u ON u.a = g.k ORDER BY g.p)`,
+			`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a FROM g ORDER BY p) c ON t.a = c.k`,
+			`SELECT r, c.k, lag(c.k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p DESC) c ON t.a = c.k LEFT JOIN h ON h.k = c.p`,
+			`SELECT k, w, lag(w) OVER () FROM h LEFT JOIN (SELECT a, w FROM u ORDER BY w DESC) q ON q.a = h.k`,
+		})
 	})
 }

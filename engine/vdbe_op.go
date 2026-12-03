@@ -1321,6 +1321,9 @@ type Program struct {
 	// (compileScanAttempt). UPDATE ... FROM reads it to keep the last of
 	// several rows matching one target row, as C's OP_Insert does.
 	orderDecided bool
+	// joinPlanned: the program is a join under an ORDER BY whose rows reach
+	// the sorter in the order C's plan delivers them (joinArrivesPlanned).
+	joinPlanned bool
 
 	Insns      []Instruction
 	vmJIT      unsafe.Pointer // *vmJIT: the native code jitCode compiled for Insns, or noVMJIT
