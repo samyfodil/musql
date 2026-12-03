@@ -4379,14 +4379,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if terr != nil {
 			return nil, terr
 		}
-		tok := ""
+		tok, noTok := "", p.pos == first
 		if p.pos > first {
 			// sqlite3ExprAlloc dequotes a type name that opens with a quote.
 			ft := p.toks[first]
 			from, to := ft.Start, p.toks[p.pos-1].End
 			switch {
 			case ft.kind == tkString && p.pos == first+1:
-				tok = ft.str
+				tok, noTok = ft.str, ft.str == ""
 			case ft.kind == tkString || ft.quoted:
 				if p.pos == first+1 {
 					tok = ft.text
@@ -4398,7 +4398,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if err := p.expectPunct(")"); err != nil {
 			return nil, err
 		}
-		return CastExpr{X: x, Type: typ, tok: tok}, nil
+		return CastExpr{X: x, Type: typ, tok: tok, noTok: noTok}, nil
 
 	case t.kind == tkIdent && t.isKw("RAISE") && !t.quoted && p.peekAt(1).kind == tkPunct && p.peekAt(1).text == "(":
 		// RAISE(...) is a dedicated trigger-program expression, not an ordinary
@@ -5054,6 +5054,11 @@ type columnInfo struct {
 	// though Aff says so (a compound's SQLITE_AFF_FLEXNUM), or not known to
 	// be: reading it applies no OP_RealAffinity (derivedRealAffinity).
 	noRealRead bool
+	// liftsReal marks a column of the derived table a window over groups
+	// reads (compileScanGroupedWindow) that is an enclosing query's column
+	// C lifts into the window's buffer as a REAL: its MEM_IntReal reads as
+	// one there. liftOpen marks one whose lift is not followed.
+	liftsReal, liftOpen bool
 	// Hidden marks a virtual-table HIDDEN column (vtab.go): one that is a real,
 	// name-resolvable column (usable in WHERE and in an explicit select-list
 	// reference, and carried in every materialized row) but omitted from a

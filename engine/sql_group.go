@@ -1640,7 +1640,7 @@ func rewriteGroupExpr(e Expr, groupExprs []Expr, groupAffs []affinity, groupColl
 		if err != nil {
 			return nil, err
 		}
-		return CastExpr{X: xx, Type: x.Type, tok: x.tok}, nil
+		return CastExpr{X: xx, Type: x.Type, tok: x.tok, noTok: x.noTok}, nil
 	case CaseExpr:
 		var base Expr
 		if x.Base != nil {

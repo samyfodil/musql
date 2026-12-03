@@ -271,40 +271,160 @@ func TestWindowIntRealSpellingParity(t *testing.T) {
 	})
 }
 
-// TestWindowIntRealSpellingStaysDeclined pins the neighbours of those shapes
-// that still decline a row holding a MEM_IntReal: C answers each.
-func TestWindowIntRealSpellingStaysDeclined(t *testing.T) {
-	ddl := []string{
+// TestWindowIntRealSubSelectsParity holds to C's answers the shapes that
+// declined until #430 was closed, and their neighbours: an empty CAST type
+// name; a window whose sort C dropped; an enclosing query's subquery column
+// lifted whole or through a chain of flattened subqueries; a UNION ALL C
+// flattens into a keyless window's sub-select, or runs as a co-routine; an
+// ORDER BY term standing for a result column under DISTINCT and in a lone
+// subquery; windows over the groups of a GROUP BY of several terms; an
+// enclosing query's column under windows over groups.
+//
+// Some show on any table: two windows of the same keys and different frames
+// are two sub-selects, a GROUP BY of several terms holding the rowid comes out
+// in rowid order, a GROUP BY ordinal names the statement's result column, and
+// an ORDER BY that begins the first window's keys is dropped
+// (engine.TestWindowIntRealSubSelects).
+func TestWindowIntRealSubSelectsParity(t *testing.T) {
+	driverParity(t, "window-intreal-subselects", []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
 		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(9,-140737488355328,4)`,
 		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
-	}
-	for _, q := range []string{
+		`CREATE VIEW vd AS SELECT DISTINCT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW vl AS SELECT k, b x, coalesce(b,0) y, p FROM g LIMIT 10`,
+		`CREATE VIEW vv AS SELECT k, x, y, p FROM v`,
+		`CREATE TABLE h(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO h(k,a,p) VALUES (1,3,2),(2,1,1),(3,7,1),(4,2,3),(5,NULL,1),(6,1.5,2),(7,140737488355328,2),(8,-140737488355329,1)`,
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
+		`SELECT quote(max(y) OVER (PARTITION BY y/2 > 1 ORDER BY k)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k, p)) FROM v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
 		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`,
 		`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`,
-		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
-	} {
-		assertStaysDeclined(t, ddl, q)
-	}
-}
-
-// TestWindowIntRealGroupOrderStaysDeclined pins the declines of windows over
-// the groups of a GROUP BY of several terms, where such a column holds a
-// MEM_IntReal: C answers, and the order this engine's groups come out in is
-// not known to be C's (engine.windowGroupOrderOpen).
-func TestWindowIntRealGroupOrderStaysDeclined(t *testing.T) {
-	ddl := []string{
-		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
-		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(9,-140737488355328,4)`,
-	}
-	for _, q := range []string{
+		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)`,
 		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY k)), quote(first_value(coalesce(b,0)/2) OVER ()), quote(coalesce(b,0)) FROM g GROUP BY coalesce(b,0), k`,
 		`SELECT quote(first_value(b) OVER ()), quote(b) FROM g GROUP BY coalesce(b,0), k`,
 		`SELECT quote(first_value(max(b)) OVER ()), quote(lag(b) OVER ()) FROM g GROUP BY p, k`,
 		`SELECT quote(max(b) OVER (PARTITION BY p)), quote(max(max(b)) OVER (PARTITION BY p ORDER BY k)), quote(min(max(b)/2) OVER (PARTITION BY p ORDER BY k)) FROM g GROUP BY k, p`,
+		`SELECT (SELECT quote(max(v.y/2) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(v.y) || '/' || quote(v.x)  FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y, b x FROM g) v`,
+		`SELECT (SELECT quote(max(v.y/2) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(v.y) || '/' || quote(v.x)  FROM g LIMIT 1) FROM g g0 LEFT JOIN (SELECT DISTINCT k, coalesce(b,0) y, b x FROM g) v USING (k)`,
+		`SELECT (SELECT quote(lag(v.y/2) OVER ()) || '/' || quote(v.y)  FROM g LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
+		`SELECT (SELECT quote((SELECT v.y/2)) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) || '/' || quote(w.y/2) FROM g LIMIT 1) FROM (SELECT * FROM v) w`,
+		`SELECT (SELECT quote(max(w.z) OVER ()) || '/' || quote(min(w.z) OVER (ORDER BY k)) || '/' || quote(w.z/2) FROM g LIMIT 1) FROM (SELECT k, y z FROM (SELECT k, y FROM v)) w`,
+		`SELECT (SELECT quote(max(w.z) OVER ()) || '/' || quote(min(w.z) OVER (ORDER BY k)) || '/' || quote(w.z/2) FROM g LIMIT 1) FROM (SELECT k, y z FROM (SELECT k, y FROM v) ORDER BY k DESC) w`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT k, y FROM v) w`,
+		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w GROUP BY k`,
+		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY 1 DESC`,
+		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(lag(b) OVER (ORDER BY k)) FROM g ORDER BY mb`,
+		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()), quote(lag(b) OVER (ORDER BY k DESC)) FROM g ORDER BY 3, 1`,
+		`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb DESC LIMIT 3`,
+		`SELECT count(*), group_concat(mb) FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)`,
+		`SELECT quote(mb/2), quote(mn/2) FROM (SELECT max(b) OVER (ORDER BY k) mb, min(b) OVER () mn FROM g ORDER BY mb)`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) UNION ALL SELECT 1, 2`,
+		`SELECT quote(lag(b) OVER ()), quote(lag(-p) OVER ()), quote(first_value(max(b)) OVER (ORDER BY -p)), k, p FROM g GROUP BY -p, k`,
+		`SELECT quote(lag(coalesce(b,0)) OVER ()), quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(coalesce(b,0)), quote(coalesce(b,0)/2), k, p FROM g GROUP BY k, coalesce(b,0)`,
+		`SELECT quote(lag(b) OVER ()), quote(b), quote(max(b)), k, p FROM g GROUP BY p, k HAVING count(*) > 0`,
+		`SELECT quote(first_value(max(b)) OVER ()), quote(lag(b) OVER ()), k, p FROM g GROUP BY b, p`,
+		`SELECT quote(lag(b) OVER ()), quote(b), quote(sum(b)), p FROM g GROUP BY b > 2, p`,
+		`SELECT (SELECT quote(lag(g.b) OVER ()) || '/' || quote(g.b) || quote(lag(max(g2.b)) OVER (ORDER BY g2.k)) FROM g g2 GROUP BY g2.k LIMIT 1 OFFSET 1) FROM g`,
+		`SELECT (SELECT quote(lag(g.b) OVER ()) || '/' || quote(g.b) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g`,
+		`SELECT (SELECT quote(lag(g.b) OVER ()) || '/' || quote(lag(max(g2.b)) OVER (ORDER BY g2.k)) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM g`,
+		`SELECT (SELECT quote(lag(g.b) OVER ()) || '/' || quote(g.b) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM g`,
+		`SELECT (SELECT quote(v.y) || '/' || quote(lag(v.y) OVER ()) || '/' || quote(lag(v.x) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM v`,
+		`SELECT (SELECT quote(v.y) || '/' || quote(lag(v.y) OVER ()) || '/' || quote(lag(v.x) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM (SELECT DISTINCT * FROM v) v`,
+		`SELECT (SELECT quote(g.b) || '/' || quote(lag(g.b) OVER ()) || '/' || quote(lag(g.b) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM g LEFT JOIN g g3 USING (k)`,
+		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(v.x) || count(*) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1) FROM (SELECT DISTINCT * FROM v) v`,
+		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.x) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM (SELECT DISTINCT * FROM v) v`,
+		`SELECT quote(lag(y) OVER ()), quote(lag(z) OVER ()), quote(lag(z/2) OVER ()), quote(y), quote(z) FROM (SELECT k, coalesce(b,0) y, b z FROM g UNION ALL SELECT k+10, coalesce(b,0), b FROM g)`,
+		`SELECT quote(lag(z) OVER ()), quote(z), quote(z/2) FROM (SELECT k, a z FROM g UNION ALL SELECT k+10, b FROM g)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM v UNION ALL SELECT k+10, y FROM v) WHERE k > 2`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y), count(*) OVER () FROM (SELECT k, y FROM v UNION ALL SELECT k+10, y FROM v UNION ALL SELECT k+20, (SELECT b FROM g g2 WHERE g2.k=g.k) FROM g)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, a FROM g)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, 5 FROM g)`,
+		`SELECT quote(lag(coalesce(z,0)) OVER ()), quote(lag(z) OVER ()), quote(first_value(z) OVER ()), quote(sum(z) OVER ()), quote(max(z) OVER ()), quote(z), quote(z/2) FROM (SELECT k, b z FROM g UNION ALL SELECT k, b FROM g)`,
+		`SELECT quote(lag((SELECT z)) OVER ()), quote(lag(z+0) OVER ()), quote((SELECT z)), quote(z), quote(lag(y) OVER ()), quote(y) FROM (SELECT k, a, b z, coalesce(b, 0) y FROM g UNION ALL SELECT k, a, b, ifnull(b, 1) FROM g WHERE k < 4)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM v UNION ALL SELECT k, y, x FROM v)`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2)), quote(lag(y) OVER (ORDER BY y/2, k DESC)), k, quote(y) FROM v`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2 DESC)), quote(lag(y) OVER (ORDER BY y/2 DESC, k DESC)), k, quote(y) FROM v`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2 > 1)), quote(lag(y) OVER (ORDER BY y/2 > 1, k DESC)), quote(first_value(y/2) OVER (ORDER BY y/2 > 1, k DESC, p)), k, quote(y) FROM v`,
+		`SELECT quote(sum(y) OVER (PARTITION BY y/2 > 1)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k DESC)), count(*) OVER (), k, quote(y) FROM v`,
+		`SELECT count(*) OVER (), quote(sum(y) OVER (PARTITION BY y/2 > 1)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k DESC)), k, quote(y) FROM v`,
+		`SELECT quote(sum(y) OVER (PARTITION BY y/2 > 1)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k DESC)), k, quote(y) FROM v ORDER BY y/2 > 1`,
+		`SELECT quote(sum(b) OVER (PARTITION BY b/2 > 1)), quote(lag(b) OVER (PARTITION BY b/2 > 1 ORDER BY k DESC)), k, quote(b) FROM g`,
+		`SELECT quote(sum(y) OVER (PARTITION BY p ORDER BY y/2)), quote(lag(y) OVER (PARTITION BY p ORDER BY y/2, k)), quote(first_value(y) OVER (PARTITION BY p ORDER BY y/2, k, a)), k, quote(y) FROM v JOIN g USING (k, p)`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2 > 1 DESC)), k FROM v ORDER BY y/2 > 1 DESC`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2 > 1 DESC)), k, quote(y) FROM v ORDER BY y/2 > 1 DESC, k DESC`,
+		`SELECT quote(sum(y) OVER (ORDER BY y/2 > 1 DESC, k)), k, quote(y) FROM v ORDER BY y/2 > 1 DESC`,
+		`SELECT DISTINCT quote(sum(y) OVER (ORDER BY y/2 > 1 DESC, k)), k, quote(y) FROM v ORDER BY y/2 > 1 DESC`,
+		`SELECT quote(sum(y) OVER (PARTITION BY y/2 > 1)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k DESC)), k, quote(y) FROM v ORDER BY y/2 > 1 LIMIT 3 OFFSET 2`,
+		`SELECT * FROM (SELECT quote(sum(y) OVER (ORDER BY y/2 > 1 DESC, k)), k, quote(y) FROM v ORDER BY y/2 > 1 DESC)`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS ))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS INT))) FROM g`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ''))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
+		`SELECT quote(CAST(b AS)), typeof(CAST(k AS)), quote(lag(CAST(b AS)) OVER ()) FROM g`,
+		`SELECT quote(lag(b) OVER ()), quote(lag(-p) OVER ()), quote(first_value(max(b)) OVER (ORDER BY -p)), k, p FROM h GROUP BY -p, k`,
+		`SELECT quote(lag(b) OVER ()), quote(lag(-p) OVER ()), quote(first_value(max(b)) OVER (ORDER BY -p)), k, p FROM h GROUP BY p, k`,
+		`SELECT quote(lag(b) OVER ()), quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(max(b)), k, p FROM h GROUP BY coalesce(b,0), k`,
+		`SELECT quote(first_value(b) OVER ()), quote(b), quote(lag(b) OVER (ORDER BY p)), p FROM h GROUP BY p, k`,
+		`SELECT lag(1) OVER (ORDER BY p DESC), lag(k) OVER (), first_value(1) OVER (ORDER BY p DESC), max(k) OVER (ORDER BY p), last_value(k) OVER (ORDER BY p DESC), k FROM h`,
+		`SELECT lag(1) OVER (ORDER BY p DESC), lag(k) OVER (), sum(k) OVER (ORDER BY p DESC), sum(k) OVER (ORDER BY p DESC ROWS 1 PRECEDING), lead(k) OVER (), k FROM h`,
+		`SELECT row_number() OVER (ORDER BY p), rank() OVER (ORDER BY p), lag(k) OVER (), dense_rank() OVER (ORDER BY p), ntile(2) OVER (ORDER BY p), k FROM h`,
+		`SELECT max(k) OVER (PARTITION BY p), lag(k) OVER (ORDER BY a), row_number() OVER (PARTITION BY p), first_value(k) OVER (ORDER BY a), k FROM h`,
+		`SELECT quote(lag(1) OVER (ORDER BY p DESC)), quote(lag(p) OVER ()), quote(first_value(max(b)) OVER (ORDER BY p DESC)), k, p FROM g GROUP BY p`,
+		`SELECT lag(1) OVER (ORDER BY p DESC), lag(p) OVER (), first_value(max(a)) OVER (ORDER BY p DESC), p FROM (SELECT k, a, p FROM g LIMIT 10) GROUP BY p`,
+		`SELECT lag(a) OVER (), a, k, p FROM g GROUP BY 3, 4`,
+		`SELECT lag(p) OVER (), p + 1, count(*) FROM g GROUP BY 2`,
+		`SELECT p+k, lag(a) OVER (), p FROM g GROUP BY 3`,
+		`SELECT p+k, lag(a) OVER (), p, count(*) FROM g GROUP BY 3 ORDER BY 3 DESC`,
+		`SELECT lag(p) OVER (), p COLLATE nocase, count(*) FROM g GROUP BY 2 COLLATE binary`,
+		`SELECT quote(b), quote(coalesce(b,0)), quote(coalesce(b,0)/2), k FROM g GROUP BY coalesce(b,0), k`,
+		`SELECT quote(b), quote(max(b)), k, p FROM g GROUP BY -p, k`,
+		`SELECT quote(b), quote(max(b)), k, p FROM g GROUP BY -p, k LIMIT 3`,
+		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(coalesce(b,0)), k, p FROM g GROUP BY coalesce(b,0)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(coalesce(b,0)), k, p FROM g GROUP BY p, coalesce(b,0)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER ()), quote(coalesce(b,0)), k, p FROM g GROUP BY coalesce(b,0), p`,
+		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(sum(coalesce(b,0)) OVER (ORDER BY p)), quote(coalesce(b,0)), k, p FROM g GROUP BY coalesce(b,0)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(first_value(coalesce(b,0)) OVER ()), quote(coalesce(b,0)), k, p FROM g GROUP BY coalesce(b,0)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER ()), quote(lag(coalesce(b,0)/2) OVER ()), k FROM g GROUP BY coalesce(b,0), k`,
+		`SELECT quote(lag(coalesce(b,0)) OVER ()), quote(lag(coalesce(b,0)/2) OVER ()), k FROM g GROUP BY k, coalesce(b,0)`,
+		`SELECT quote(sum(coalesce(b,0)) OVER (ORDER BY p)), quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(coalesce(b,0)), k, p FROM g GROUP BY coalesce(b,0)`,
+		`SELECT quote(sum(coalesce(b,0)) OVER ()), quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(max(coalesce(b,0)) OVER ()), k, p FROM g GROUP BY coalesce(b,0)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER w), quote(lead(coalesce(b,0)) OVER w), quote(first_value(coalesce(b,0)) OVER w), k, p FROM g GROUP BY coalesce(b,0), p WINDOW w AS (ORDER BY k)`,
+		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)) x, k FROM g GROUP BY coalesce(b,0) ORDER BY quote(lag(coalesce(b,0)) OVER (ORDER BY p)) DESC, k`,
+	})
+}
+
+// TestWindowIntRealSubSelectsStayDeclined pins the neighbours that still
+// decline a row holding a MEM_IntReal: C answers each.
+func TestWindowIntRealSubSelectsStayDeclined(t *testing.T) {
+	ddl := []string{
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(9,-140737488355328,4)`,
+		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW vd AS SELECT DISTINCT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW vl AS SELECT k, b x, coalesce(b,0) y, p FROM g LIMIT 10`,
+		`CREATE VIEW vv AS SELECT k, x, y, p FROM v`,
+		`CREATE TABLE h(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO h(k,a,p) VALUES (1,3,2),(2,1,1),(3,7,1),(4,2,3),(5,NULL,1),(6,1.5,2),(7,140737488355328,2),(8,-140737488355329,1)`,
+	}
+	for _, q := range []string{
+		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, b s FROM g UNION ALL SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) FROM g) w`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb), g g2 WHERE g2.k=1`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) ORDER BY 1 DESC`,
+		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x, g g2 WHERE g2.k=1`,
+		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x ORDER BY 1`,
+		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
+		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c, c c2 WHERE c.mb=c2.mb`,
+		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM v UNION ALL SELECT k+10, y FROM v), g g2 WHERE g2.k = 1`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vd UNION ALL SELECT k, y, x FROM vd)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vl UNION ALL SELECT k, y, x FROM vl)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM v UNION ALL SELECT k, y, x FROM vd)`,
 	} {
 		assertStaysDeclined(t, ddl, q)
 	}

@@ -1501,7 +1501,13 @@ func appendUniqueFold(names []string, name string) []string {
 func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarState, i int, it FromItem, offset int) (joinSource, error) {
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
-	prog, perr := compileSubProgram(p, it.Subquery, derivedOuterBarrier(c))
+	body := it.Subquery
+	if p.windowBodyOmitsRefs(c.flatOuter, i, body) {
+		co := *body
+		co.rowsOut = true
+		body = &co
+	}
+	prog, perr := compileSubProgram(p, body, derivedOuterBarrier(c))
 	leave()
 	if perr != nil {
 		return joinSource{}, perr // already wrapped errVDBEUnsupported

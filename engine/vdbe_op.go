@@ -1292,6 +1292,9 @@ type Program struct {
 	sortDeferred bool
 	// sortRecorded: the ORDER BY sorter stored them as integers itself.
 	sortRecorded bool
+	// groupsDelivered: the loop delivers the GROUP BY's groups as C's does,
+	// which then opens no sorter, and they come out in its order.
+	groupsDelivered bool
 
 	// memberRows: the program is an IN subquery's, whose rows only answer
 	// whether a value is among them, so a row identical to one it already

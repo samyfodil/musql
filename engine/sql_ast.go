@@ -455,8 +455,11 @@ type CastExpr struct {
 	X    Expr
 	Type string
 	// tok is the type name as written, which C compares byte for byte
-	// (sqlite3ExprCompare); "" where it is not kept.
-	tok string
+	// (sqlite3ExprCompare); "" where it is not kept. noTok: none is
+	// written, "CAST(x AS)" or "CAST(x AS '')", and the name C keeps is the
+	// empty one.
+	tok   string
+	noTok bool
 }
 
 // WhenClause is one "WHEN <when> THEN <then>" arm of a CaseExpr. For a

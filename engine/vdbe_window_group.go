@@ -58,6 +58,7 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
 )
 
 // compileScanGroupedWindow compiles an AGGREGATE SELECT (GROUP BY, or a
@@ -112,6 +113,7 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 	}
 
 	h := &groupWindowHoist{noOwnFrom: len(baseSrcs) == 0}
+	h.keyArgs, h.keyCalls = windowKeyArgs(p, stmt, outCols)
 	winCols := make([]outputColumn, len(outCols))
 	for i, oc := range outCols {
 		e, herr := h.rewrite(oc.expr)
@@ -173,11 +175,38 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 		h.ref(LiteralExpr{Val: Value{Typ: Int}})
 	}
 
+	// A GROUP BY ordinal names a result column of the statement, which the
+	// derived query's own list is not: the term is that column's expression
+	// (sqlite3ResolveOrderGroupBy).
+	groupBy := stmt.GroupBy
+	for i, ge := range stmt.GroupBy {
+		n, isOrd := orderByOrdinal(stripOrderCollate(ge))
+		if !isOrd {
+			continue
+		}
+		if n < 1 || int(n) > len(outCols) {
+			return nil, semanticf("engine: %s GROUP BY term out of range - should be between 1 and %d", ordinalWord(i+1), len(outCols))
+		}
+		resolved := outCols[n-1].expr
+		if exprHasWindow(resolved) {
+			return nil, fmt.Errorf("%w: window function in WHERE/GROUP BY/HAVING", errVDBEUnsupported)
+		}
+		if containsAggregate(resolved) {
+			return nil, semanticf("engine: aggregate functions are not allowed in the GROUP BY clause")
+		}
+		if ce, isCollate := ge.(CollateExpr); isCollate {
+			resolved = CollateExpr{X: resolved, Name: ce.Name}
+		}
+		if i == 0 || &groupBy[0] == &stmt.GroupBy[0] {
+			groupBy = append([]Expr(nil), groupBy...)
+		}
+		groupBy[i] = resolved
+	}
 	inner := &SelectStmt{
 		Columns: make([]SelectColumn, len(h.exprs)),
 		From:    stmt.From,
 		Where:   stmt.Where,
-		GroupBy: stmt.GroupBy,
+		GroupBy: groupBy,
 		Having:  stmt.Having,
 	}
 	for i, e := range h.exprs {
@@ -242,8 +271,110 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 	if serr != nil {
 		return nil, serr
 	}
+	hoistedOuterLifts(p, enclosing, scopes, h.exprs, srcs)
 	c.scopes = joinScopes(srcs)
 	return compileScanWindow(c, winStmt, srcs, tableScopesOf(srcs), winCols)
+}
+
+// hoistedOuterLifts marks each hoisted reference to an enclosing query's
+// column by how C's window buffer gives it back (columnInfo.liftsReal): it is
+// a TK_COLUMN lifted like any other, a REAL one read back as a REAL
+// (sqlite3ColumnDefault), as is the expression a flattened subquery's column
+// has become (cFlatLift). A subquery's column lifted whole is the integer the
+// record holds, the derived table's own reading.
+func hoistedOuterLifts(p *ReadOnlyPager, enclosing *compiler, own []tableScope, exprs []Expr, srcs []joinSource) {
+	if enclosing == nil || len(srcs) != 1 || srcs[0].tbl == nil || !p.mayHoldIntReal() {
+		return
+	}
+	ownCtx := &evalCtx{tables: own}
+	var aff *evalCtx
+	for i, e := range exprs {
+		ce, isCol := e.(ColumnExpr)
+		if !isCol || i >= len(srcs[0].tbl.cols) {
+			continue
+		}
+		if found, _, _, _, err := resolveColumnEx(ownCtx, ce); err == nil && found == ownCtx {
+			continue
+		}
+		if aff == nil {
+			aff = enclosing.affCtx()
+		}
+		found, idx, col, rowidTab, err := resolveColumnEx(aff, ce)
+		if err != nil || found == nil || rowidTab >= 0 || col == nil {
+			continue
+		}
+		c := &srcs[0].tbl.cols[i]
+		switch real, other, derived := scopeColumnReads(found.tables, idx, ce.Name); {
+		case real && !other && (!scopeColumnDerived(found.tables, idx) || scopeColumnFlatLifted(found.tables, idx)):
+			c.liftsReal = true
+		case other && !real && !derived:
+		case other && !real && scopeColumnFlatLifted(found.tables, idx):
+			c.liftsReal = true
+		case other && !real && scopeColumnKeptLifted(found.tables, idx):
+		default:
+			c.liftOpen = true
+		}
+	}
+}
+
+// windowKeyArgs is the GROUP BY terms, bare columns aside, and the window
+// functions of the statement's innermost class of sqlite3WindowCompare. C
+// appends a window function's argument whole to its sub-select's result list
+// (window.c:1032), and the innermost sub-select is the aggregate query, which
+// reads an argument that is a term as the term's key: the integer its
+// sorter's record holds, where a MEM_IntReal went in. The argument of any
+// other class is computed again from the columns the buffer below gives back.
+func windowKeyArgs(p *ReadOnlyPager, stmt *SelectStmt, outCols []outputColumn) ([]Expr, []windowCall) {
+	if len(stmt.GroupBy) == 0 || !p.mayHoldIntReal() {
+		return nil, nil
+	}
+	var terms []Expr
+	for _, g := range stmt.GroupBy {
+		if _, isCol := g.(ColumnExpr); !isCol {
+			terms = append(terms, g)
+		}
+	}
+	if terms == nil {
+		return nil, nil
+	}
+	var calls []windowCall
+	for _, oc := range outCols {
+		rewriteWindowCalls(oc.expr, &calls)
+	}
+	for _, ot := range stmt.OrderBy {
+		rewriteWindowCalls(ot.Expr, &calls)
+	}
+	levels, of := windowExecLevels(calls)
+	var inner []windowCall
+	for ci := range calls {
+		if of[ci] == len(levels)-1 {
+			inner = append(inner, calls[ci])
+		}
+	}
+	return terms, inner
+}
+
+// keyCall is whether x is one of keyCalls: the same function over the same
+// window is in the same class.
+func (h *groupWindowHoist) keyCall(x FuncExpr) bool {
+	for i := range h.keyCalls {
+		c := &h.keyCalls[i]
+		if c.name == r33sFoldIdent(x.Name) && (c.spec == x.Over || reflect.DeepEqual(c.spec, x.Over)) {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeColumnDerived is whether flat column idx of tables is a subquery's.
+func scopeColumnDerived(tables []tableScope, idx int) bool {
+	for k := range tables {
+		ts := &tables[k]
+		if idx >= ts.offset && idx < ts.offset+len(ts.cols) {
+			return ts.noRowid
+		}
+	}
+	return true
 }
 
 // windowQueryMinMaxCensus is minMaxCensus for an aggregate query that ALSO has
@@ -341,6 +472,10 @@ type groupWindowHoist struct {
 	// It lets the subquery guards below skip the "names a column" refusal:
 	// see their own doc comments for the citation and reasoning.
 	noOwnFrom bool
+	// keyArgs are the GROUP BY terms a window function's argument is lifted
+	// whole as, where the function is one of keyCalls (windowKeyArgs).
+	keyArgs  []Expr
+	keyCalls []windowCall
 	// specTerm is set while rewriteSpec is lifting a window SPECIFICATION's
 	// own PARTITION BY / ORDER BY term, and it changes exactly one thing: a
 	// subquery met there is lifted WHOLE instead of being refused.
@@ -461,6 +596,15 @@ func (h *groupWindowHoist) rewrite(e Expr) (Expr, error) {
 			args, err := h.rewriteList(x.Args)
 			if err != nil {
 				return nil, err
+			}
+			if h.keyCall(x) {
+				for i, a := range x.Args {
+					for _, g := range h.keyArgs {
+						if reflect.DeepEqual(g, a) {
+							args[i] = h.ref(a)
+						}
+					}
+				}
 			}
 			out.Args = args
 			f, err := h.rewrite(x.Filter)

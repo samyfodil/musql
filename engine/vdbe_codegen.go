@@ -2797,7 +2797,9 @@ func (c *compiler) emitBufferedLeaf(cursor, colIdx, r, level int) {
 	if !own && (level == 0 || !c.bufferedOuter) {
 		return
 	}
-	if oc.cursorColumnIsReal(cursor, colIdx) {
+	if own && oc.cursorColumnLiftsReal(cursor, colIdx) {
+		c.emit(Instruction{Op: OpIntRealReal, P1: r})
+	} else if oc.cursorColumnIsReal(cursor, colIdx) {
 		raw, known := true, true
 		if !own {
 			raw, known = oc.cursorColumnInPlace(cursor, colIdx)
@@ -2817,7 +2819,32 @@ func (c *compiler) emitBufferedLeaf(cursor, colIdx, r, level int) {
 		c.emit(Instruction{Op: OpIntRealInt, P1: r})
 	} else if oc.cursorColumnFlatLifted(cursor, colIdx) {
 		c.emit(Instruction{Op: OpIntRealReal, P1: r})
+	} else if oc.cursorColumnKeptLifted(cursor, colIdx) {
+		c.emit(Instruction{Op: OpIntRealInt, P1: r})
 	}
+}
+
+// cursorColumnLiftsReal is columnInfo.liftsReal for column colIdx of the scope
+// cursor reads.
+func (c *compiler) cursorColumnLiftsReal(cursor, colIdx int) bool {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			j := colIdx - sc.colBase
+			return j >= 0 && j < len(sc.cols) && sc.cols[j].liftsReal
+		}
+	}
+	return false
+}
+
+// cursorColumnKeptLifted is cFlatLift.wholeLifted for column colIdx of the
+// scope cursor reads.
+func (c *compiler) cursorColumnKeptLifted(cursor, colIdx int) bool {
+	for _, sc := range c.scopes {
+		if sc.cursor == cursor {
+			return sc.coalesceFallback == nil && sc.lift.wholeLifted(colIdx-sc.colBase)
+		}
+	}
+	return false
 }
 
 // cursorColumnFlatLifted is cFlatLift.real for column colIdx of the scope

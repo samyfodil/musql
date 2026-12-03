@@ -199,10 +199,39 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 		if p.r41CompoundNotFlattened(parent, arms) {
 			return false, true
 		}
+		if same, known := p.cArmsSameAffinities(arms); known && !same {
+			return false, true
+		}
 		return false, false
 	}
 	if unknown15 {
 		return false, false
+	}
+	return true, true
+}
+
+// cArmsSameAffinities is restriction (17h) over a compound's arms, an
+// ordinary function's call counted as the expression of no affinity it is
+// (cArmAffinities). Asked only where the database can hold a MEM_IntReal,
+// which is what a compound C flattens reads differently.
+func (p *ReadOnlyPager) cArmsSameAffinities(arms []*SelectStmt) (same, known bool) {
+	if !p.mayHoldIntReal() {
+		return false, false
+	}
+	first := *arms[0]
+	first.Compound = nil
+	aff0, ok := p.cArmAffinities(&first, true)
+	if !ok {
+		return false, false
+	}
+	for _, a := range arms[1:] {
+		affs, aok := p.cArmAffinities(a, true)
+		if !aok || len(affs) != len(aff0) {
+			return false, false
+		}
+		if !slices.Equal(affs, aff0) {
+			return false, true
+		}
 	}
 	return true, true
 }
