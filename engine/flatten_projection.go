@@ -603,7 +603,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// unless a LIMIT needs it or the parent aggregates with something other
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
 	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1) &&
-		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) {
+		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
 		cp := *body
 		cp.OrderBy = nil
 		body = &cp
@@ -631,7 +631,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// being flattened at all when the parent's result set is "complex"
 		// (select.c:7869-7876: SF_ComplexResult, a function or subquery anywhere
 		// in the result list, select.c:6342).
-		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || r41ComplexResult(stmt) {
+		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
 			return nil, false
 		}
 	}
