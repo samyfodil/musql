@@ -216,6 +216,16 @@ type vdbeCursor struct {
 	// orders or marks: its rows may be a list over the segments
 	// (segScanList), walked again on each rewind, rather than built.
 	scanList bool
+	// pkList is a WITHOUT ROWID table's scan that nothing but an index seek
+	// seeks, orders or marks: its rows may be a list over the segments in
+	// PRIMARY KEY order (segPKOrderScan) rather than built and sorted.
+	// pkListOnce is one nothing seeks at all, whose list stands for every
+	// rewind. ordering is set while OpAutoIndexOrder rewinds the cursor for
+	// rows to sort.
+	pkList, pkListOnce, ordering bool
+	// segOneRow is set while segAggFirstRow rewinds the cursor to read its
+	// first row alone (segRowSourceWins).
+	segOneRow bool
 
 	// pendingOrder is an OpAutoIndexOrder not yet applied: the rows are put
 	// in its order at the first rewind or seek (applyPendingOrder).
@@ -425,6 +435,34 @@ func (cur *vdbeCursor) idxSeekRowids() ([]int64, bool) {
 		}
 	}
 	return cur.pager.SeekIndexRowidsByKeys(cur.tbl.root, keys)
+}
+
+// sortSeekList puts an index seek's listed rows, which come in rowid order,
+// in the order the cursor reads them: a WITHOUT ROWID table's in its PRIMARY
+// KEY's, then idxSeekOrder's over that. false where sortListBy declines.
+func (cur *vdbeCursor) sortSeekList(src *segRowSource) bool {
+	enc := cur.pager.encoding()
+	if key := cur.tbl.pkOrderKey(); key != nil && !cur.keyOrders && !src.sortListBy(key, noSeekPins, enc) {
+		return false
+	}
+	return src.sortListBy(cur.idxSeekOrder, cur.seekPins, enc)
+}
+
+func noSeekPins(int) bool { return false }
+
+// billScanAround counts as read the rows a seek of a WITHOUT ROWID table left
+// out of the n it lists, where C has no index to seek them by: no key is a
+// declared index's, nor the PRIMARY KEY's leading column, so C's loop is a
+// scan of the whole table.
+func (cur *vdbeCursor) billScanAround(n int) {
+	if !cur.tbl.withoutRowid || cur.idxSeekDeclared || len(cur.tbl.pkColIdx) == 0 {
+		return
+	}
+	lead := cur.tbl.pkColIdx[0]
+	if cur.idxSeekCol == lead || slices.ContainsFunc(cur.idxSeekMore, func(k idxSeekKey) bool { return k.col == lead }) {
+		return
+	}
+	cur.filterPassed = max(0, cur.tableRows()-int64(n))
 }
 
 // listsOnce reports whether the index seek just positioned on a segment list
@@ -1430,13 +1468,16 @@ func (cur *vdbeCursor) rewind() error {
 		// it skips could raise -- since fetching its rows one by one costs
 		// far more than walking them (seekNarrowRatio).
 		prunesOnly := cur.idxSeekRaiseFree && cur.idxSeekOrder == nil && cur.streamable
+		if cur.idxSeekConfigured && cur.tbl.withoutRowid && pkListsOffForTest {
+			cur.idxSeekConfigured = false
+		}
 		if cur.idxSeekConfigured && prunesOnly && cur.seekIsWide() {
 			if n, ok := cur.seekEstimate(); ok && cur.idxSeekDeclared {
 				cur.walkCap = int64(n) + 1
 			}
 			cur.idxSeekConfigured = false
 		}
-		if cur.idxSeekConfigured && !cur.tbl.withoutRowid {
+		if cur.idxSeekConfigured {
 			if cur.idxListReady && cur.pointSrc.list {
 				cur.segSrc, cur.segCur = &cur.pointSrc, nil
 				cur.pointSrc.listPos = 0
@@ -1445,7 +1486,8 @@ func (cur *vdbeCursor) rewind() error {
 			}
 			cur.idxListReady = false
 			if cur.seekReseek || cur.idxListOnce || cur.idxList {
-				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
+				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && cur.sortSeekList(src) {
+					cur.billScanAround(len(src.listRows))
 					segIndexSeeksServed.Add(1)
 					cur.seekGen = seekGens.Add(1)
 					cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
@@ -1472,7 +1514,8 @@ func (cur *vdbeCursor) rewind() error {
 				// no OpAutoIndexOrder permutes in place or OpMultiOrTag tags
 				// by position (idxList).
 				if cur.seekReseek || cur.idxListOnce || cur.idxList {
-					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && src.sortListBy(cur.idxSeekOrder, cur.seekPins, cur.pager.encoding()) {
+					if src, served := cur.pager.segListSeek(cur, rowids, &cur.pointSrc); served && cur.sortSeekList(src) {
+						cur.billScanAround(len(src.listRows))
 						cur.seekGen = seekGens.Add(1)
 						// Positioned, not built, as a rowid seek is above.
 						cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols
@@ -1511,6 +1554,12 @@ func (cur *vdbeCursor) rewind() error {
 				if cur.seekReseek {
 					cur.seekSlab = slab
 				}
+				// A seek's rows come in rowid order, which a WITHOUT ROWID
+				// table's synthetic one is not: its own is its PRIMARY KEY's.
+				if cur.tbl.withoutRowid && !cur.keyOrders {
+					cur.orderByWithoutRowidPK()
+				}
+				cur.billScanAround(len(cur.rows))
 				if cur.idxSeekOrder != nil {
 					autoIndexOrderCursor(cur, cur.idxSeekOrder, cur.pager.encoding())
 				}
@@ -1519,6 +1568,10 @@ func (cur *vdbeCursor) rewind() error {
 				cur.rowidNull = false
 				return nil
 			}
+		}
+		// A key no column index answers, sought in the PRIMARY KEY order.
+		if cur.idxSeekConfigured && cur.pkList && !cur.keyOrders && !cur.ordering && cur.pager.segPKSeek(cur) {
+			return nil
 		}
 		// A seek the segments cannot serve is a scan -- the lazy one where this
 		// cursor may stream, as it would have been with no seek planned. An
@@ -1531,7 +1584,17 @@ func (cur *vdbeCursor) rewind() error {
 				return nil
 			}
 		}
-		if cur.scanList && cur.pendingOrder == nil && !cur.ranged {
+		if cur.pkList && !cur.keyOrders && !cur.ordering && cur.pendingOrder == nil && !cur.ranged {
+			// The rows in PRIMARY KEY order, positioned on rather than
+			// built and sorted; then in the order of the index walk a seek
+			// fell back from.
+			if cur.pager.segPKOrderScan(cur) {
+				segPKListsServed.Add(1)
+				cur.keyListReady = cur.pkListOnce && cur.segSrc.list
+				return nil
+			}
+		}
+		if cur.scanList && !cur.tbl.withoutRowid && cur.pendingOrder == nil && !cur.ranged {
 			if src := cur.pager.segScanList(cur, &cur.pointSrc); src != nil {
 				cur.seekGen = seekGens.Add(1)
 				cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
@@ -2270,27 +2333,9 @@ func (cur *vdbeCursor) orderByWithoutRowidPKOf(tbl *tableMeta) {
 // needed for a segment-backed table; the key's direction and collations come
 // from the declaration, as an index key's do.
 func (cur *vdbeCursor) orderByWithoutRowidPK() {
-	if len(cur.rows) < 2 || len(cur.tbl.pkColIdx) == 0 {
-		return
+	if key := cur.tbl.pkOrderKey(); key != nil && len(cur.rows) >= 2 {
+		autoIndexOrderCursor(cur, key, cur.pager.encoding())
 	}
-	key := &autoIndexKey{
-		cols:  make([]int, 0, len(cur.tbl.pkColIdx)),
-		colls: make([]string, 0, len(cur.tbl.pkColIdx)),
-		desc:  make([]bool, 0, len(cur.tbl.pkColIdx)),
-	}
-	for i, c := range cur.tbl.pkColIdx {
-		if c < 0 || c >= len(cur.tbl.cols) {
-			return
-		}
-		key.cols = append(key.cols, c)
-		key.colls = append(key.colls, cur.tbl.cols[c].Collation)
-		desc := false
-		if i < len(cur.tbl.pkDesc) {
-			desc = cur.tbl.pkDesc[i]
-		}
-		key.desc = append(key.desc, desc)
-	}
-	autoIndexOrderCursor(cur, key, cur.pager.encoding())
 }
 
 // materializeWriteHits builds a write cursor's rows from the rowids a seek

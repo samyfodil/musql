@@ -49,6 +49,8 @@ type resolvedTable struct {
 	// segPlans caches segColPlansFor: the per-column read rules a lazy segment
 	// read applies, which are properties of the table alone.
 	segPlans atomic.Pointer[[]segColPlan]
+	// pkKey caches pkOrderKey.
+	pkKey atomic.Pointer[autoIndexKey]
 
 	// colIdx caches buildColIndex(cols) for every scope built over this table.
 	colIdx atomic.Pointer[map[string]int]

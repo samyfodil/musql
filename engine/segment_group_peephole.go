@@ -1,6 +1,10 @@
 package engine
 
-import "github.com/samyfodil/musql/internal/jit"
+import (
+	"slices"
+
+	"github.com/samyfodil/musql/internal/jit"
+)
 
 // Recognizer for hash-drained GROUP BY over columnar tables. A separate matcher
 // (like ORDER BY) due to its own skeleton. Replaces only the scan loop; the drain
@@ -129,27 +133,57 @@ func segGroupPeephole(prog *Program) bool {
 	// group's whole last row (segGroupBulk), which an order other than the
 	// rowids' would move. ORDER BY excluded: OpHashAggSort emits only for the
 	// group keys (no evaluation).
-	bare := false
+	// A WITHOUT ROWID table's rows arrive in PRIMARY KEY order, or an
+	// OpAutoIndexOrder's, which the walk keeps where each group's rows then
+	// run in the PRIMARY KEY's order or its reverse (segGroupPKOrder): pkDir.
+	pkDir, pkInts := 0, false
+	if segOpensKeyOrdered(in[1]) {
+		var groupCols []int
+		for i := 0; plainKey && i < in[keyAt].P2; i++ {
+			if c, ok := regCol[in[keyAt].P1+i]; ok {
+				groupCols = append(groupCols, c)
+			}
+		}
+		var order *autoIndexKey
+		orders := 0
+		for i := 2; i < rewindAt; i++ {
+			if in[i].Op == OpAutoIndexOrder {
+				order, _ = in[i].P4.(*autoIndexKey)
+				orders++
+			}
+		}
+		if orders == 0 || orders == 1 && order != nil {
+			pkDir, pkInts = segGroupPKOrder(in[1].P4.(*resolvedTable), order, groupCols)
+		}
+	}
+	bare, magnet := false, false
 	if !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
-		if series || !aggPlanBareOnly(agg) {
+		magnet = aggPlanBareMagnet(agg)
+		if series || !magnet && !aggPlanBareOnly(agg) {
 			return false
 		}
-		if segOpensKeyOrdered(in[1]) {
+		if segOpensKeyOrdered(in[1]) && pkDir == 0 {
 			return false
 		}
 		for i := 2; i < rewindAt; i++ {
 			switch in[i].Op {
-			case OpAutoIndexOrder, OpSeekRowidHint, OpSeekRowidSetHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound:
+			case OpSeekRowidHint, OpSeekRowidSetHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound:
 				return false
+			case OpAutoIndexOrder:
+				if pkDir == 0 {
+					return false
+				}
 			}
 		}
 		bare = true
 	}
 	// OpAutoIndexOrder uses index order, not ROWID order; order-sensitive
-	// aggregates must decline -- but for a sum, total or avg, which an order
-	// changes only by where an overflow falls, the walk may prove at run time
-	// that no order overflows (segIntSumsOrderFree).
-	intOrderFree := false
+	// aggregates must decline where the walk cannot keep it -- but for a sum,
+	// total or avg, which an order changes only by where an overflow falls,
+	// the walk may prove at run time that no order overflows
+	// (segIntSumsOrderFree), and then takes the segments' own order, the
+	// cheaper to read, though it could keep the scan's.
+	intOrderFree, ordered, others := false, bare, false
 	for i := 1; i < rewindAt; i++ {
 		if in[i].Op != OpAutoIndexOrder && !segOpensKeyOrdered(in[i]) {
 			continue
@@ -158,15 +192,26 @@ func segGroupPeephole(prog *Program) bool {
 			if !it.orderSensitive() {
 				continue
 			}
-			if (it.kind == aggSum || it.kind == aggTotal || it.kind == aggAvg) && !it.distinct && it.filter == nil && it.orderBy == nil {
+			sum := (it.kind == aggSum || it.kind == aggTotal || it.kind == aggAvg) && !it.distinct && it.filter == nil && it.orderBy == nil
+			switch {
+			case sum:
 				intOrderFree = true
-				continue
+			case pkDir == 0:
+				return false
+			default:
+				others = true
 			}
-			return false
+			ordered = ordered || pkDir != 0
 		}
 	}
+	if others {
+		intOrderFree = false
+	}
+	if !ordered {
+		pkDir = 0
+	}
 
-	gplan := &segGroupPlan{agg: agg, seg: step.P2, preds: preds, lists: lists, bare: bare, series: series, intOrderFree: intOrderFree}
+	gplan := &segGroupPlan{agg: agg, seg: step.P2, preds: preds, lists: lists, bare: bare, magnet: magnet, series: series, intOrderFree: intOrderFree, pkOrder: pkDir, pkIntKeys: pkInts}
 	argsAt := bodyAt
 	if plainKey {
 		for i := 0; i < keyN; i++ {
@@ -279,6 +324,63 @@ func segGroupPrologue(op OpCode) bool {
 		return true
 	}
 	return segIsScanPrologue(op)
+}
+
+// segGroupPKOrder says how the rows of each group of a WITHOUT ROWID table's
+// scan run when the scan is in order's order, or with none the PRIMARY KEY's:
+// 1 in the PRIMARY KEY's order, -1 in its reverse, 0 in neither. Under an
+// order, a column of groupCols, the GROUP BY's plain columns, is one value
+// throughout a group, so it orders nothing there, and the columns left must
+// run as the PRIMARY KEY's left do, every one the same way round. One value
+// is only sure of INTEGERs, which no collation groups or orders apart: ints
+// reports that the answer holds for keys that are.
+func segGroupPKOrder(tbl *resolvedTable, order *autoIndexKey, groupCols []int) (dir int, ints bool) {
+	pk := tbl.pkOrderKey()
+	if pk == nil {
+		return 0, false
+	}
+	if order == nil {
+		return 1, false
+	}
+	if order.multiOr != nil || order.exprs != nil || len(order.colls) < len(order.cols) || len(order.desc) < len(order.cols) {
+		return 0, false
+	}
+	coll := func(c int) string { return effectiveCollation(tbl.cols[c].Collation) }
+	type term struct {
+		col  int
+		desc bool
+	}
+	var rest []term
+	for k, c := range order.cols {
+		if c < 0 || c >= len(tbl.cols) || !equalFoldName(effectiveCollation(order.colls[k]), coll(c)) {
+			return 0, false
+		}
+		if !slices.Contains(groupCols, c) {
+			rest = append(rest, term{c, order.desc[k]})
+		}
+	}
+	at := 0
+	for k, c := range pk.cols {
+		if slices.Contains(groupCols, c) {
+			continue
+		}
+		if at >= len(rest) || rest[at].col != c {
+			return 0, false
+		}
+		d := 1
+		if rest[at].desc != pk.desc[k] {
+			d = -1
+		}
+		if dir != 0 && d != dir {
+			return 0, false
+		}
+		dir = d
+		at++
+	}
+	if dir == 0 {
+		dir = 1 // a group is one row
+	}
+	return dir, len(groupCols) > 0
 }
 
 // segOpensKeyOrdered reports an OpenRead of a WITHOUT ROWID table: its scan

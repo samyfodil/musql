@@ -316,7 +316,7 @@ func (p *ReadOnlyPager) segPointSeek(cur *vdbeCursor, rid int64, into *segRowSou
 // not the segments' to answer; a rowid with no row is skipped, as the fetch it
 // replaces dropped it.
 func (p *ReadOnlyPager) segListSeek(cur *vdbeCursor, rids []int64, into *segRowSource) (src *segRowSource, served bool) {
-	if !p.segSeekable(cur) {
+	if !p.segListable(cur) {
 		return nil, false
 	}
 	segs, rows := into.listSegs[:0], into.listRows[:0]
@@ -355,7 +355,7 @@ func oneSegment(segs []*segment) *segment {
 // positioned, where the seek is any other, or matches so much of the table
 // that SeekIndexRowidsByKeys would leave it to the scan.
 func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (src *segRowSource, served bool) {
-	if !p.segSeekable(cur) || len(cur.idxSeekMore) > 0 || cur.idxSeekSet != nil || cur.idxSeekRange != nil || cur.idxSeekCol < 0 || cur.idxSeekCol >= len(cur.tbl.cols) {
+	if !p.segListable(cur) || len(cur.idxSeekMore) > 0 || cur.idxSeekSet != nil || cur.idxSeekRange != nil || cur.idxSeekCol < 0 || cur.idxSeekCol >= len(cur.tbl.cols) {
 		return nil, false
 	}
 	probe, root := cur.idxSeekProbe, cur.tbl.root
@@ -574,6 +574,12 @@ func (p *ReadOnlyPager) segSeekable(cur *vdbeCursor) bool {
 		!cur.tbl.withoutRowid && !cur.hasGeneratedCols()
 }
 
+// segListable is segSeekable for an index seek's list, which a WITHOUT ROWID
+// table's rows, sorted by its PRIMARY KEY (sortSeekList), may be too.
+func (p *ReadOnlyPager) segListable(cur *vdbeCursor) bool {
+	return segLazyRows && p != nil && p.segs != nil && cur != nil && cur.tbl != nil && !cur.hasGeneratedCols()
+}
+
 // segRowOf is the segment and row index holding rowid rid, for a seek. served
 // is false when the segments are not the whole answer for that row; a nil
 // segment with served true is a miss.
@@ -650,7 +656,7 @@ func (p *ReadOnlyPager) segRowOf(cur *vdbeCursor, rid int64) (seg *segment, row 
 // wants at most half the table's columns. The two losing shapes above are
 // exactly the ones that fail both tests.
 func segRowSourceWins(cur *vdbeCursor) bool {
-	if segRowSourceForced {
+	if segRowSourceForced || cur.segOneRow {
 		return true
 	}
 	if cur.segFilter != nil {

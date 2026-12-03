@@ -58,6 +58,12 @@ type segGroupAcc struct {
 	// read when there is no min()/max() census (segGroupPlan.bare).
 	firstSeg int
 	firstRow int
+	// firstRank is that row's place in the scan's order where it is not the
+	// segments' own (segGroupPK.ranks), negated for the reverse.
+	firstRank int32
+	// ext is the extreme a min() or max() census reads at firstRow, when the
+	// bare columns' row is its first (segGroupPlan.magnet).
+	ext int64
 	// lastDelta is the argument values of the group's last row when that row is
 	// a delta row (the walk steps the log's rows after every segment's, so a
 	// group with any is last-stepped on one); nil when it is lastSeg/lastRow.
@@ -169,7 +175,7 @@ const (
 
 // w, when not empty, is the WHERE: only rows satisfying it are summed, and a
 // group none of whose rows does never gets a bucket, as in the row walk.
-func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan) int {
+func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK) int {
 	if len(plan.keyCols) != 1 || plan.agg.anchorCheck != nil {
 		return bulkNotEligible
 	}
@@ -273,6 +279,31 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		return bulkAnswered // no rows: no groups, which is what the walk would leave
 	}
 
+	// The argument of the min() or max() whose first extreme row the bare
+	// columns read, and which of the two it is.
+	ext, extMax := -1, false
+	if plan.magnet {
+		st := plan.agg.magnet.sites[0]
+		a, ok := argOf[st.rowRegs[aggExprArg]-1]
+		if !ok {
+			return bulkNotEligible
+		}
+		ext, extMax = a, st.kind == aggMax
+	}
+	// A bare column reads its group's first row in the scan's order: the
+	// lowest of rank, where that is not the segments' own.
+	var rank [][]int32
+	sign := int32(1)
+	if plan.bare && pk != nil {
+		var ok bool
+		if rank, ok = pk.ranks(); !ok {
+			return bulkNotEligible
+		}
+		if pk.rev {
+			sign = -1
+		}
+	}
+
 	// Sum every group. Nothing is written to the VM until this succeeds. Each
 	// segment builds its own partial groups (on its own goroutine under
 	// WithWorkers); merging them in segment order keeps every group's LAST row
@@ -301,7 +332,11 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		}
 		pt.t = newSegGroupTable(dense, tlo, thi)
 		skip, sk := skips[si], 0
-		if w.empty() && dense && len(skip) == 0 && segGroupDenseFlat(s, plan.argCols, b.key, b.args, needSum, needMM, tlo, si, pt.t, plan.bare) {
+		var rk []int32
+		if rank != nil {
+			rk = rank[si]
+		}
+		if w.empty() && dense && len(skip) == 0 && ext < 0 && segGroupDenseFlat(s, plan.argCols, b.key, b.args, needSum, needMM, tlo, si, pt.t, plan.bare, rk, sign) {
 			return true
 		}
 		if !w.empty() && !w.filterable(s) {
@@ -337,8 +372,18 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 				}
 			}
 			g := add(pt.t, &pt.slab, b.key[r])
-			if g.n++; g.n == 1 {
-				g.firstSeg, g.firstRow = si, r
+			g.n++
+			var at int32
+			if rk != nil {
+				at = sign * rk[r]
+			}
+			switch {
+			case ext >= 0:
+				if v := b.args[ext][r]; g.n == 1 || segExtBefore(v, at, g.ext, g.firstRank, extMax, rk != nil) {
+					g.firstSeg, g.firstRow, g.firstRank, g.ext = si, r, at, v
+				}
+			case g.n == 1 || rk != nil && at < g.firstRank:
+				g.firstSeg, g.firstRow, g.firstRank = si, r, at
 			}
 			g.lastSeg, g.lastRow = si, r
 			for a, col := range b.args {
@@ -386,6 +431,14 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			return true
 		}
 		g.n += from.n
+		switch {
+		case ext >= 0:
+			if segExtBefore(from.ext, from.firstRank, g.ext, g.firstRank, extMax, rank != nil) {
+				g.firstSeg, g.firstRow, g.firstRank, g.ext = from.firstSeg, from.firstRow, from.firstRank, from.ext
+			}
+		case rank != nil && from.firstRank < g.firstRank:
+			g.firstSeg, g.firstRow, g.firstRank = from.firstSeg, from.firstRow, from.firstRank
+		}
 		g.lastSeg, g.lastRow = from.lastSeg, from.lastRow
 		for a := range na {
 			g.mins[a], g.maxs[a] = min(g.mins[a], from.mins[a]), max(g.maxs[a], from.maxs[a])
@@ -518,6 +571,9 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			row[c] = val
 		}
 		lastArg := func(a int) int64 {
+			if a == ext {
+				return g.ext // the census is stepped with the row it anchors
+			}
 			if g.lastDelta != nil {
 				return g.lastDelta[a]
 			}
@@ -577,6 +633,17 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	return bulkAnswered
 }
 
+// segExtBefore reports whether a row holding v at place at takes a group's
+// bare columns from the one holding ext at place first: a greater v for a
+// max(), a lesser for a min(), and of two equal the earlier in the scan,
+// which ranked says at and first tell (else the row already held is).
+func segExtBefore(v int64, at int32, ext int64, first int32, isMax, ranked bool) bool {
+	if v != ext {
+		return (v > ext) == isMax
+	}
+	return ranked && at < first
+}
+
 // segGroupDenseFlat is one segment's per-group work for dense keys, written as
 // one tight loop per statistic over flat per-key arrays rather than one loop
 // over rows that updates a struct per row. It is used only when every summed
@@ -584,7 +651,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 // carry no check; it reports false otherwise, and the checked loop runs.
 // Results land in t, empty, exactly as the row loop leaves them.
 func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
-	needSum, needMM []bool, lo int64, si int, t *segGroupTable, bare bool) bool {
+	needSum, needMM []bool, lo int64, si int, t *segGroupTable, bare bool, rank []int32, sign int32) bool {
 	for a, need := range needSum {
 		if !need {
 			continue
@@ -604,15 +671,25 @@ func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
 		n[i]++
 		last[i] = int32(r)
 	}
-	var first []int32
+	var first, firstRank []int32
 	if bare {
 		first = make([]int32, width)
 		for i := range first {
 			first[i] = -1
 		}
-		for r, k := range keys {
-			if i := k - lo; first[i] < 0 {
-				first[i] = int32(r)
+		switch {
+		case rank == nil:
+			for r, k := range keys {
+				if i := k - lo; first[i] < 0 {
+					first[i] = int32(r)
+				}
+			}
+		default:
+			firstRank = make([]int32, width)
+			for r, k := range keys {
+				if i, x := k-lo, sign*rank[r]; first[i] < 0 || x < firstRank[i] {
+					first[i], firstRank[i] = int32(r), x
+				}
 			}
 		}
 	}
@@ -663,6 +740,9 @@ func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
 		g.n, g.lastSeg, g.lastRow = n[i], si, int(last[i])
 		if first != nil {
 			g.firstSeg, g.firstRow = si, int(first[i])
+		}
+		if firstRank != nil {
+			g.firstRank = firstRank[i]
 		}
 		g.sums, g.mins, g.maxs, ints = ints[:na:na], ints[na:2*na:2*na], ints[2*na:3*na:3*na], ints[3*na:]
 		g.abs, uints = uints[:na:na], uints[na:]

@@ -407,7 +407,8 @@ const (
 	// it serves. P4(*segGroupPlan): which columns feed which registers. Per row
 	// it writes the key and aggregate arguments into the scan body's registers
 	// and calls hashAggStepRow, so no aggregate is reimplemented
-	// (segment_group.go).
+	// (segment_group.go). With P4(*segAggFirst) it guards an aggregate loop
+	// with no GROUP BY instead, P3 its OpAggStep (segment_agg_first.go).
 	// OpSegProgram runs a compiled loop body over a columnar table: the
 	// recogniser lowered the opcodes between Rewind and AggStep into the JIT's
 	// IR, and this runs the machine code. P1: destination. P2: cursor. P3:

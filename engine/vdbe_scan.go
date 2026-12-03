@@ -114,7 +114,7 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 		}
 		if !segPeepholesOffForTest && !segPeephole(prog) && !segVectorPeephole(prog) && !segOrderPeephole(prog) &&
 			!segGroupPeephole(prog) && !segDistinctPeephole(prog) && !segJoinPeephole(prog) && !segJoinGroupPeephole(prog) && !segJoinHashPeephole(prog) && !segJoinTopPeephole(prog) {
-			if !segProgPeephole(prog) {
+			if !segProgPeephole(prog) && !segAggFirstPeephole(prog) {
 				segSeriesPairPeephole(prog)
 			}
 		}
@@ -1199,7 +1199,7 @@ func detectIndexSeekKey(c *compiler, srcs []joinSource, where Expr, ranges bool)
 	conjuncts, at := seekConjunctsAt(where)
 	cjs := splitTopLevelAnd(where)
 	for i, s := range srcs {
-		if s.derived != nil || s.tbl == nil || s.tbl.withoutRowid || s.left || s.rightOuter {
+		if s.derived != nil || s.tbl == nil || s.left || s.rightOuter {
 			continue
 		}
 		if s.notIndexed {
@@ -1270,8 +1270,14 @@ func detectIndexSeekKey(c *compiler, srcs []joinSource, where Expr, ranges bool)
 		if ranges {
 			// C walks a range of a declared index only: its automatic index
 			// is built for equalities.
+			// A WITHOUT ROWID table's PRIMARY KEY is one, though its leading
+			// column's candidate here is the column's own index.
+			pk := -1
+			if s.tbl.withoutRowid && len(s.tbl.pkColIdx) > 0 {
+				pk = s.tbl.pkColIdx[0]
+			}
 			for _, cd := range cands {
-				if cd.name != "" {
+				if cd.name != "" || cd.leadingCol == pk {
 					declared = append(declared, cd)
 				}
 			}

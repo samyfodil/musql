@@ -16,8 +16,16 @@ type segGroupPlan struct {
 	// or avg, so the walk may take rowid order where segIntSumsOrderFree
 	// proves no order of its arguments overflows.
 	intOrderFree bool
-	keyCols []int // table column for each GROUP BY key, -1 for keyProg's
-	keyRegs []int // register the scan body writes that key into
+	// pkOrder, when not zero, says the answer reads the order of each
+	// group's rows -- a bare column, group_concat -- and that it is a
+	// WITHOUT ROWID table's PRIMARY KEY order (1) or its reverse (-1): the
+	// walk keeps it (segGroupPKOrder), or declines. With intOrderFree, only
+	// sums read it beside a bare column, and need it only where an order
+	// could overflow one. pkIntKeys says it holds only for INTEGER keys.
+	pkOrder   int
+	pkIntKeys bool
+	keyCols   []int // table column for each GROUP BY key, -1 for keyProg's
+	keyRegs   []int // register the scan body writes that key into
 	// keyProg computes the one key when it is an expression, a block a
 	// segment (segGroupKeys). keyReal is that key a REAL, handed back as its
 	// bits.
@@ -28,7 +36,10 @@ type segGroupPlan struct {
 	series bool
 	// bare is a plan whose outputs read the group's bare columns: each group
 	// is stepped with its whole last row, which only the bulk path does.
-	bare    bool
+	bare bool
+	// magnet says the bare columns' row is the first holding the extreme of
+	// the plan's one min() or max() (aggPlanBareMagnet), not the group's first.
+	magnet  bool
 	argCols []int // table column for each lowered aggregate argument
 	argRegs []int // register the scan body writes that argument into
 	agg     *aggPlan
@@ -92,7 +103,10 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	if !mergeable {
 		return false
 	}
-	if plan.intOrderFree && (len(deltaLive) != 0 || slices.ContainsFunc(skips, func(s []int) bool { return len(s) != 0 }) || !segIntSumsOrderFree(segs, plan.argCols)) {
+	// sumsFree: no order of the rows changes a sum, which is all of the
+	// scan's order the aggregates read.
+	sumsFree := plan.intOrderFree && len(deltaLive) == 0 && !segAnySkips(skips) && segIntSumsOrderFree(segs, plan.argCols)
+	if plan.intOrderFree && !sumsFree && plan.pkOrder == 0 {
 		return false
 	}
 	// The row every step will be handed: correctly shaped, never read. See the
@@ -104,7 +118,11 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	// first time it sees one (append([]Value(nil), keyVals...)) and otherwise
 	// only hashes it, so nothing downstream retains this slice.
 	keyVals := make([]Value, len(plan.keyRegs))
-	switch m.segGroupBulk(segs, plan, segTableIPK(m, plan), row, rowids, keyVals, w, skips, deltaLive, segColPlansFor(tbl)) {
+	var pk *segGroupPK
+	if plan.pkOrder != 0 {
+		pk = &segGroupPK{p: p, tbl: tbl, segs: segs, rev: plan.pkOrder < 0}
+	}
+	switch m.segGroupBulk(segs, plan, segTableIPK(m, plan), row, rowids, keyVals, w, skips, deltaLive, segColPlansFor(tbl), pk) {
 	case bulkAnswered:
 		return true
 	case bulkFailed:
@@ -112,6 +130,9 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	}
 	if plan.keyProg != nil || plan.bare {
 		return false // the row walk reads neither a computed key nor a whole row
+	}
+	if pk != nil && !sumsFree {
+		return len(deltaLive) == 0 && !segAnySkips(skips) && m.segHashAggWalkPK(segs, plan, w, pk, row, rowids, keyVals)
 	}
 	for si, s := range segs {
 		skip, sk := skips[si], 0
@@ -320,4 +341,151 @@ func segIntSumsOrderFree(segs []*segment, cols []int) bool {
 		}
 	}
 	return n == 0 || bound < math.MaxInt64/n
+}
+
+// segGroupPK is the PRIMARY KEY order of the WITHOUT ROWID table a grouped
+// walk reads, found when the walk first needs it: order is nil where the
+// segments are not the whole table (segPKSegments), and at is each of segs'
+// place among the order's segments, -1 for one with no rows.
+type segGroupPK struct {
+	p    *ReadOnlyPager
+	tbl  *resolvedTable
+	segs []*segment
+	rev  bool
+
+	asked bool
+	order *segPKOrder
+	at    []int
+}
+
+func (g *segGroupPK) get() *segPKOrder {
+	if g.asked {
+		return g.order
+	}
+	g.asked = true
+	key := g.tbl.pkOrderKey()
+	if pkListsOffForTest || key == nil || hasGeneratedCols(g.tbl.cols) {
+		return nil
+	}
+	rows, ok := g.p.segs.pkSegments(g.tbl)
+	if !ok {
+		return nil
+	}
+	at := make([]int, len(g.segs))
+	n := 0
+	for i, s := range g.segs {
+		at[i] = -1
+		if s.nRows == 0 {
+			continue
+		}
+		if n >= len(rows) || rows[n] != s {
+			return nil
+		}
+		at[i] = n
+		n++
+	}
+	if n != len(rows) {
+		return nil
+	}
+	if g.order = segPKOrderOf(rows, key, segColPlansFor(g.tbl), g.p.encoding()); g.order != nil {
+		g.at = at
+	}
+	return g.order
+}
+
+// ranks is each row of segs' place in the order the walk reads, by segment:
+// lower comes first.
+func (g *segGroupPK) ranks() ([][]int32, bool) {
+	o := g.get()
+	if o == nil {
+		return nil, false
+	}
+	rk := o.ranks()
+	out := make([][]int32, len(g.segs))
+	for i, k := range g.at {
+		if k >= 0 {
+			out[i] = rk[k]
+		}
+	}
+	return out, true
+}
+
+// segHashAggWalkPK is segHashAggWalk's row walk in the PRIMARY KEY order of a
+// WITHOUT ROWID table, or its reverse, over segments that are the whole
+// table: the order C's scan steps an aggregate's rows in.
+func (m *vdbe) segHashAggWalkPK(segs []*segment, plan *segGroupPlan, w segWhere, pk *segGroupPK, row, rowids, keyVals []Value) bool {
+	o := pk.get()
+	if o == nil {
+		return false
+	}
+	ipk := segTableIPK(m, plan)
+	keyCols, argCols := make([][]segColReader, len(o.segs)), make([][]segColReader, len(o.segs))
+	pass := make([][]uint8, len(o.segs))
+	for si, s := range o.segs {
+		var ok bool
+		if keyCols[si], ok = segColReaders(s, plan.keyCols, ipk); !ok {
+			return false
+		}
+		if plan.pkIntKeys && slices.ContainsFunc(keyCols[si], func(r segColReader) bool { return r.kind != segColInt }) {
+			return false
+		}
+		if argCols[si], ok = segColReaders(s, plan.argCols, ipk); !ok {
+			return false
+		}
+		if w.empty() {
+			continue
+		}
+		if !w.filterable(s) {
+			return false
+		}
+		live := make([]uint8, s.nRows)
+		for i := range live {
+			live[i] = 1
+		}
+		for lo := 0; lo < s.nRows; lo += segFilterBatch {
+			if !w.apply(s, lo, live[lo:min(lo+segFilterBatch, s.nRows)]) {
+				return false
+			}
+		}
+		pass[si] = live
+	}
+	for i := range o.ord {
+		if i&0xffff == 0xffff && m.interrupted() {
+			return false
+		}
+		e := o.ord[i]
+		if pk.rev {
+			e = o.ord[len(o.ord)-1-i]
+		}
+		si, r := int(e>>32), int(uint32(e))
+		if pass[si] != nil && pass[si][r] == 0 {
+			continue
+		}
+		s := o.segs[si]
+		for k := range plan.keyRegs {
+			val, ok := keyCols[si][k].value(s, r)
+			if !ok {
+				return false
+			}
+			m.regs[plan.keyRegs[k]] = val
+			if c := plan.keyCols[k]; c >= 0 && c < len(row) {
+				row[c] = val
+			}
+			keyVals[k] = val
+		}
+		for k := range plan.argRegs {
+			val, ok := argCols[si][k].value(s, r)
+			if !ok {
+				return false
+			}
+			m.regs[plan.argRegs[k]] = val
+			if c := plan.argCols[k]; c >= 0 && c < len(row) {
+				row[c] = val
+			}
+		}
+		if err := m.hashAggStepRow(plan.agg, keyVals, plan.seg, row, rowids); err != nil {
+			return false
+		}
+	}
+	return true
 }

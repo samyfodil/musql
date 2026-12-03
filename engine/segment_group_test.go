@@ -33,7 +33,9 @@ func TestColumnarGroupByMatchesTheLoop(t *testing.T) {
 		{`SELECT id, count(*) FROM t GROUP BY id`, true}, // rowid-alias key
 		{`SELECT k, max(v) FROM t GROUP BY k`, true},
 		{`SELECT k, min(v), max(v) FROM t GROUP BY k`, true},
-		{`SELECT k, max(v), s FROM t GROUP BY k`, false},
+		// A bare column beside the one max(): the first row holding it.
+		{`SELECT k, max(v), s FROM t GROUP BY k`, true},
+		{`SELECT k, min(v), max(v), s FROM t GROUP BY k`, false},
 		// A HAVING over aggregates, keys and constants reads no row.
 		{`SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 10`, true},
 		{`SELECT k, count(*) FROM t GROUP BY k HAVING sum(v) > 0 ORDER BY k`, true},             // an aggregate not in the output
