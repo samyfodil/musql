@@ -30,6 +30,9 @@ func TestWindowIntRealOperands(t *testing.T) {
 		{`SELECT quote(lag(a, 1, b) OVER (ORDER BY k)), quote(first_value(b) OVER (PARTITION BY p)) FROM g`, `1.0|1 1|1 2|3 3|3 NULL|3 2.5|4`},
 		{`SELECT quote(max(coalesce(b, a)) OVER (ORDER BY k)), quote(min(ifnull(b, 0)) OVER ()) FROM g`, `1.0|0 2.0|0 3.0|0 3.0|0 3.0|0 4.0|0`},
 		{`SELECT quote(max(b) OVER (ORDER BY k)), json_group_array(b) OVER () FROM g`, `1.0|[1.0,2.0,3.0,null,2.5,4.0] 2.0|[1.0,2.0,3.0,null,2.5,4.0] 3.0|[1.0,2.0,3.0,null,2.5,4.0] 3.0|[1.0,2.0,3.0,null,2.5,4.0] 3.0|[1.0,2.0,3.0,null,2.5,4.0] 4.0|[1.0,2.0,3.0,null,2.5,4.0]`},
+		// A subquery's LIMIT moves onto a SELECT that is no arm of a compound
+		// (restriction (15)), which flattens it.
+		{`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`, `0.5/6 1.0/6 1.5/6 0/6 1.25/6 2.0/6`},
 		// like(pattern, x): the pattern's window is resolved first, so it is
 		// the outer one.
 		{`SELECT CASE WHEN quote(max(b) OVER (ORDER BY k)) LIKE quote(min(b) OVER ()) THEN 'eq' ELSE quote(max(b) OVER (ORDER BY k)) || '/' || quote(min(b) OVER ()) END FROM g`, `1/1.0 2/1.0 3/1.0 3/1.0 3/1.0 4/1.0`},
@@ -150,7 +153,6 @@ func TestWindowIntRealOperands(t *testing.T) {
 	for _, q := range []string{
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
 		`SELECT quote(max(y) OVER (PARTITION BY y/2 > 1 ORDER BY k)), quote(lag(y) OVER (PARTITION BY y/2 > 1 ORDER BY k, p)) FROM v`,
-		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
 		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`,

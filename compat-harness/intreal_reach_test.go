@@ -5,16 +5,21 @@ import "testing"
 // TestIntRealReachesWindowParity holds the places a REAL VIRTUAL generated
 // column's integral value reaches a window operand, and the queries beside
 // them, to C's answers: the arms of a compound C merges, a subquery with an
-// ORDER BY that C flattens under a keyless window, a subquery of an aggregate
-// query, and an enclosing subquery's column that is itself a subquery
-// (engine.TestIntRealReachesWindow).
+// ORDER BY that C flattens under a keyless window with the subqueries, views
+// or CTE of its own FROM clause, a subquery of an aggregate query, an
+// enclosing subquery's column that is itself a subquery, and a "*" arm under
+// a collating sequence (engine.TestIntRealReachesWindow).
 func TestIntRealReachesWindowParity(t *testing.T) {
 	driverParity(t, "intreal-reach", []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
 		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
 		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW v2 AS SELECT k, y, x z FROM v`,
 		`CREATE TABLE gc(k INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, b REAL GENERATED ALWAYS AS (k) VIRTUAL)`,
 		`INSERT INTO gc(k,t) VALUES (1,'a'),(2,'B')`,
+		`CREATE TABLE gn(k INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, u TEXT COLLATE RTRIM, b REAL GENERATED ALWAYS AS (k) VIRTUAL)`,
+		`INSERT INTO gn(k,t,u) VALUES (1,'a','x '),(2,'B','x'),(3,'b','y')`,
+		`CREATE TABLE t(a)`, `INSERT INTO t VALUES (1),(2),(3),(4),(5)`,
 		`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION SELECT k+10, coalesce(b,0) FROM g)`,
 		`SELECT quote(lag(y/2) OVER (ORDER BY k)) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g ORDER BY 1)`,
 		`SELECT quote(lag(y) OVER ()), quote(lag(z) OVER ()), quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10)`,
@@ -95,5 +100,36 @@ func TestIntRealReachesWindowParity(t *testing.T) {
 		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) || '/' || quote(w.s) FROM g LIMIT 1) FROM g g0 LEFT JOIN (SELECT k, b s FROM g) w USING (k)`,
 		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) || '/' || quote(w.s) FROM g LIMIT 1) FROM g g0 LEFT JOIN (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w USING (k)`,
 		`SELECT k, t, b FROM gc UNION SELECT k, t, b FROM gc`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, x z FROM v ORDER BY k+10)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10))`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g) ORDER BY k+10)`,
+		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
+		`SELECT * FROM gc UNION SELECT * FROM gc`,
+		`SELECT (SELECT quote(max(v.y/2) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(max(v.x) OVER ()) FROM g LIMIT 1) FROM v GROUP BY k`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM v2 ORDER BY k DESC)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10 LIMIT 4))`,
+		`SELECT quote(y), quote(z), quote(y/2), quote(lag(y/2) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10))`,
+		`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g) ORDER BY k+10)`,
+		`WITH c(kk, yy, zz) AS (SELECT k, coalesce(b,0), b FROM g ORDER BY k+10) SELECT quote(max(yy/2) OVER ()), quote(min(yy) OVER (ORDER BY kk)), quote(max(zz) OVER ()) FROM c`,
+		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)) FROM c`,
+		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), (SELECT count(*) FROM c) FROM c`,
+		`SELECT (SELECT quote(max(w.y/2) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) || '/' || quote(max(w.z) OVER ()) FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y, b z FROM g LIMIT 3) w`,
+		`SELECT * FROM (SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w)`,
+		`SELECT (SELECT quote(max(v.y/2) OVER ()) || '/' || quote(min(v.y) OVER (ORDER BY k)) || '/' || quote(max(v.x) OVER ()) FROM g LIMIT 1), count(*) FROM v`,
+		`SELECT (SELECT quote(max(g.b) OVER ()) || '/' || quote(min(g.b) OVER (ORDER BY k)) || '/' || quote(max(coalesce(g.b,0)/2) OVER ()) FROM g g2 LIMIT 1) FROM g GROUP BY k`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) || '/' || quote(w.s) FROM g LIMIT 1), max(k) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
+		`SELECT * FROM gn UNION SELECT * FROM gn`,
+		`SELECT * FROM gn INTERSECT SELECT * FROM gn`,
+		`SELECT * FROM gn UNION SELECT k+10, t, u, b FROM gn`,
+		`SELECT u, * FROM gn UNION SELECT t, * FROM gn`,
+		`SELECT * FROM gn UNION ALL SELECT * FROM gn ORDER BY 3, 2 DESC, 1`,
+		`SELECT quote(b), quote(b/2), t FROM (SELECT * FROM gn UNION SELECT * FROM gn ORDER BY 2, 1)`,
+		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c LEFT JOIN t ON t.a = c.k`,
+		`SELECT (SELECT quote(max(g.b) OVER ()) || '/' || quote(min(coalesce(g.b,0)/2) OVER (ORDER BY g.b, k)) FROM g g2 LIMIT 1) FROM g GROUP BY k`,
+		`WITH c AS (SELECT k, coalesce(b,0) y, b z, (SELECT 1) o FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`,
+		`SELECT * FROM gc a JOIN gn b USING (k) UNION SELECT * FROM gc a JOIN gn b USING (k)`,
+		`SELECT * FROM gn JOIN gc USING (k) UNION ALL SELECT * FROM gn JOIN gc USING (k) ORDER BY 2 DESC, 1`,
 	})
 }

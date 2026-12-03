@@ -267,6 +267,7 @@ func TestWindowIntRealSpellingParity(t *testing.T) {
 		`SELECT quote(lag(y) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (PARTITION BY k)) FROM (SELECT k, coalesce(b,0) y, b z FROM g UNION ALL SELECT k+10, coalesce(b,0), b FROM g)`,
 		`SELECT quote(lag(z) OVER (ORDER BY k)), quote(lag(z/2) OVER (ORDER BY k)) FROM (SELECT k, a z FROM g UNION ALL SELECT k+10, b FROM g)`,
 		`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(y) OVER (ORDER BY k)) FROM (SELECT k, y FROM v UNION ALL SELECT DISTINCT k+10, y FROM v UNION ALL VALUES (30, 1))`,
+		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`,
 	})
 }
 
@@ -280,7 +281,6 @@ func TestWindowIntRealSpellingStaysDeclined(t *testing.T) {
 	}
 	for _, q := range []string{
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
-		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT k, coalesce(b,0) y FROM g LIMIT 10) v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM (SELECT DISTINCT k, coalesce(b,0) y FROM g) v`,
 		`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`,
 		`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`,

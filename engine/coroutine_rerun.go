@@ -130,7 +130,7 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 	// matters with a LIMIT, which (8) refuses in a join anyway. Every
 	// restriction refuses alike, so it is asked only once none of the others
 	// has.
-	unknown15 := subLimit && len(items) == 1 && !isAgg && !parent.winSubSelect
+	unknown15 := subLimit && len(items) == 1 && !isAgg && !parent.winSubSelect && !parent.soleSelect
 	if len(last.From) == 0 { // (7)
 		return false, true
 	}
@@ -1130,6 +1130,19 @@ type cFromEntry struct {
 	orig int
 	// span is a group's member indexes in the FROM clause as written.
 	span []int
+	// here: an item an inline subquery's body brought up, whose names
+	// resolve in this scope all the same (cFlatDeep). root is the index, in
+	// the FROM clause as written, of the item it came out of, and depth how
+	// many bodies down.
+	here        bool
+	root, depth int
+}
+
+// cFlatDeep has cPostFlatten follow the subqueries and views an inline
+// subquery's body names, which resolve in the scope the subquery is written
+// in. ordered[i]: a body below item i's own brought its ORDER BY up.
+type cFlatDeep struct {
+	ordered []bool
 }
 
 // cEntries is items as sqlite3Select's FROM list: a parenthesized join group
@@ -1188,7 +1201,21 @@ func cEntryItems(es []cFromEntry) []FromItem {
 // false where a verdict is not certain, or a body brings up a subquery whose
 // name resolves outside this scope.
 func (p *ReadOnlyPager) cPostFlatten(parent *SelectStmt, entries []cFromEntry) ([]cFromEntry, bool) {
+	return p.cPostFlattenDeep(parent, entries, nil)
+}
+
+// cPostFlattenDeep is cPostFlatten, following nested bodies when deep is
+// non-nil: for a window sub-select, which keeps every body's ORDER BY
+// (SF_OrderByReqd). A body's ORDER BY and LIMIT then move onto the parent as
+// flattenSubquery moves them (select.c:4660-4690).
+func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntry, deep *cFlatDeep) ([]cFromEntry, bool) {
 	cur := append([]cFromEntry(nil), entries...)
+	if deep != nil {
+		deep.ordered = make([]bool, len(cur))
+		for k := range cur {
+			cur[k].root = k
+		}
+	}
 	state := *parent
 	for guard := 0; guard < 64; guard++ {
 		merged := false
@@ -1196,7 +1223,7 @@ func (p *ReadOnlyPager) cPostFlatten(parent *SelectStmt, entries []cFromEntry) (
 			if cur[i].sub == nil {
 				continue
 			}
-			if cur[i].orig < 0 && !cur[i].group {
+			if cur[i].orig < 0 && !cur[i].group && !cur[i].here {
 				return nil, false
 			}
 			items := cEntryItems(cur)
@@ -1208,6 +1235,17 @@ func (p *ReadOnlyPager) cPostFlatten(parent *SelectStmt, entries []cFromEntry) (
 				continue
 			}
 			body := cur[i].sub
+			inline := false
+			if deep != nil && !cur[i].group {
+				if len(body.OrderBy) != 0 {
+					state.OrderBy = body.OrderBy
+					deep.ordered[cur[i].root] = deep.ordered[cur[i].root] || cur[i].depth > 0
+				}
+				if body.Limit != nil || body.LimitParam != nil {
+					state.Limit, state.LimitParam = body.Limit, body.LimitParam
+				}
+				inline = (cur[i].orig >= 0 || cur[i].here) && cur[i].cte == nil && cur[i].it.Subquery != nil && len(body.CTEs) == 0
+			}
 			var spliced []cFromEntry
 			if cur[i].group {
 				for k, it := range body.From {
@@ -1223,11 +1261,18 @@ func (p *ReadOnlyPager) cPostFlatten(parent *SelectStmt, entries []cFromEntry) (
 				}
 			} else {
 				for k, it := range body.From {
-					e := cFromEntry{it: it, orig: -1}
+					e := cFromEntry{it: it, orig: -1, root: cur[i].root, depth: cur[i].depth + 1}
 					if k == 0 {
 						e.it.Join, e.it.CrossKeyword = cur[i].it.Join, cur[i].it.CrossKeyword
 					}
-					if it.Subquery != nil || it.GroupLen != 0 {
+					if inline {
+						if it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.NestedNonLeading || it.NestedGroupID != 0 {
+							return nil, false
+						}
+						if sb, cte, _, ok := p.cSubqueryBody(it); ok {
+							e.sub, e.cte, e.here = sb, cte, true
+						}
+					} else if it.Subquery != nil || it.GroupLen != 0 {
 						e.sub = it.Subquery
 						if e.sub == nil {
 							return nil, false
