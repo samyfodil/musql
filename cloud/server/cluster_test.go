@@ -659,9 +659,11 @@ func TestClusterStateFromCRDT(t *testing.T) {
 			return err == nil
 		})
 	}
+	// The import's rows are visible before importState renames its file.
 	for _, f := range []string{"state.musq.crdt", "state.musq.imported"} {
-		if _, err := os.Stat(filepath.Join(cfgs[0].DataDir, f)); err != nil {
-			t.Errorf("%s: %v", f, err)
-		}
+		eventually(t, f, func() bool {
+			_, err := os.Stat(filepath.Join(cfgs[0].DataDir, f))
+			return err == nil
+		})
 	}
 }
