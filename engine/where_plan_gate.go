@@ -631,7 +631,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		case s.tbl != nil && s.tbl.withoutRowid:
 			// The scan is this engine's own, and so is its sorter: where C
 			// codes none, the record keeps what the row holds (revSat).
-			if _, _, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
+			if _, nRow, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
+				c.planNRow, c.planNRowOK = nRow, c.outer == nil || c.nQueryLoopKnown
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
 				srcs[0].groupOrderSat = srcs[0].groupOrderSat || w.groupOrderSat
 				srcs[0].groupSorter = w.groupSorter
@@ -1383,18 +1384,20 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 		bigNull := slices.ContainsFunc(stmt.OrderBy, wherePlanSortBigNull)
 		if stmt.Distinct && len(stmt.OrderBy) == len(outExprs) && len(stmt.OrderBy) > 0 && (!bigNull || stmt.distinctAsGroup) {
 			// The DISTINCT-to-GROUP-BY rewrite (select.c ~8180) needs the lists to match in
-			// length and term by term; this declines on length alone, so "SELECT DISTINCT a
-			// FROM t ORDER BY b" (not rewritten by C) is also declined. Narrowing it widens
-			// what the planner decides and needs its own tests.
-			if !stmt.distinctAsGroup {
+			// length and term by term. It is planned only when asked for
+			// (distinctAsGroup); a statement C does not rewrite, its lists
+			// provably differing, is the plain DISTINCT below.
+			if !stmt.distinctAsGroup && !wherePlanDistinctKeepsOrderBy(jts, scopes, stmt, outExprs, outAlias) {
 				return nil, false
 			}
+		}
+		if stmt.Distinct && stmt.distinctAsGroup && len(stmt.OrderBy) == len(outExprs) && len(stmt.OrderBy) > 0 {
 			// The rewrite as C plans it: the result set is the GROUP BY under
 			// WHERE_DISTINCTBY, carrying the ORDER BY's DESC bits
 			// (sqlite3CopySortOrder), and the two lists compare equal.
 			for i, ot := range stmt.OrderBy {
 				o, ook := wherePlanResolveSortExpr(jts, scopes, ot.Expr, outExprs, outAlias)
-				if !ook || wherePlanSortBigNull(ot) || !exprEqual(outExprs[i], o) || exprContainsSubquery(o) {
+				if !ook || wherePlanSortBigNull(ot) || !wherePlanSameSortExpr(jts, scopes, outExprs[i], o) || exprContainsSubquery(o) {
 					return nil, false
 				}
 				t, ok := wherePlanSortTermFromResolved(jts, scopes, outExprs[i], ot.Desc, false)
@@ -1446,6 +1449,50 @@ func wherePlanSortBigNull(ot OrderTerm) bool {
 	return ot.Nulls != NullsDefault && ot.NullsFirst() == ot.Desc
 }
 
+// wherePlanDistinctKeepsOrderBy reports that select.c does not rewrite this
+// DISTINCT into a GROUP BY (tag-select-0500) although its ORDER BY is as long
+// as its result set: sqlite3ExprListCompare finds a pair of terms that differ.
+// Only a pair that provably differs counts: two columns that resolve to
+// different ones, or a column against any other expression.
+func wherePlanDistinctKeepsOrderBy(jts []joinedTable, scopes []tableScope, stmt *SelectStmt, outExprs []Expr, outAlias []string) bool {
+	differs := false
+	for i, ot := range stmt.OrderBy {
+		o, ok := wherePlanResolveSortExpr(jts, scopes, ot.Expr, outExprs, outAlias)
+		if !ok {
+			return false
+		}
+		oc, oIsCol := o.(ColumnExpr)
+		ec, eIsCol := outExprs[i].(ColumnExpr)
+		switch {
+		case oIsCol && eIsCol:
+			ot, ocol, ok1 := wherePlanColumnRef(jts, scopes, oc)
+			et, ecol, ok2 := wherePlanColumnRef(jts, scopes, ec)
+			if !ok1 || !ok2 {
+				return false
+			}
+			differs = differs || ot != et || ocol != ecol
+		case oIsCol != eIsCol:
+			differs = true
+		}
+	}
+	return differs
+}
+
+// wherePlanSameSortExpr is exprEqual, with two column references equal where
+// they resolve to one column, however each is qualified.
+func wherePlanSameSortExpr(jts []joinedTable, scopes []tableScope, a, b Expr) bool {
+	ac, aok := a.(ColumnExpr)
+	bc, bok := b.(ColumnExpr)
+	if aok && bok {
+		at, acol, ok1 := wherePlanColumnRef(jts, scopes, ac)
+		bt, bcol, ok2 := wherePlanColumnRef(jts, scopes, bc)
+		if ok1 && ok2 {
+			return at == bt && acol == bcol
+		}
+	}
+	return exprEqual(a, b)
+}
+
 // wherePlanSortTermOf reduces one ORDER BY / GROUP BY / result-set expression to
 // a whereSortTerm, resolving it the way resolve.c does first: an ORDINAL and an
 // explicit result-column ALIAS are both replaced by the select-list expression
@@ -1473,6 +1520,7 @@ func wherePlanSortTermFromResolved(jts []joinedTable, scopes []tableScope, resol
 	if resolved == nil {
 		return t, false
 	}
+	resolved = wherePlanRightJoinColumn(scopes, resolved)
 	refs := map[int]bool{}
 	collectTableRefs(resolved, scopes, refs)
 	for i := range refs {
@@ -1532,6 +1580,39 @@ func wherePlanSortTermFromResolved(jts []joinedTable, scopes []tableScope, resol
 		t.coll = effectiveCollation(n)
 	}
 	return t, true
+}
+
+// wherePlanRightJoinColumn spells a sort term that is an unqualified USING
+// column of a plain RIGHT JOIN as the right-hand table's column, which is
+// what lookupName resolves it to ("Use the right-most table", resolve.c).
+func wherePlanRightJoinColumn(scopes []tableScope, e Expr) Expr {
+	pin := func(ce ColumnExpr) (ColumnExpr, bool) {
+		if ce.Qualifier != "" || ce.UsingPinned || !refIsRightJoinCoalesced(scopes, ce) || !rightJoinColumnInC(scopes, ce) {
+			return ce, false
+		}
+		lname := r33sFoldIdent(ce.Name)
+		for i := range scopes {
+			if chain := scopes[i].coalesceFallback[lname]; len(chain) > 0 {
+				ce.UsingPinned, ce.UsingPinnedItem = true, chain[len(chain)-1]
+				return ce, true
+			}
+		}
+		return ce, false
+	}
+	switch x := e.(type) {
+	case ColumnExpr:
+		if ce, ok := pin(x); ok {
+			return ce
+		}
+	case CollateExpr:
+		if in, isCol := x.X.(ColumnExpr); isCol {
+			if ce, ok := pin(in); ok {
+				x.X = ce
+				return x
+			}
+		}
+	}
+	return e
 }
 
 // wherePlanResolveSortExpr is sqlite3ResolveOrderGroupBy (resolve.c): an ORDER
