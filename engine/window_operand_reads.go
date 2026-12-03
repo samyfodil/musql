@@ -117,7 +117,7 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 		case s.cteItem != nil && s.cteItem.flatBody != nil && r.flat:
 			s.derived, s.cteItem, s.flatRead = s.cteItem.flatBody, nil, true
 		case s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.core != nil:
-			ir.sorted = ir.sorted || len(s.cteItem.binding.core.OrderBy) != 0
+			ir.sorted = ir.sorted || len(s.cteItem.binding.core.OrderBy) != 0 || r.orderBelow
 		}
 	}
 	// real: the column reads as a REAL through a buffer. derived: it is a

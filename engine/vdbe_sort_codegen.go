@@ -21,6 +21,8 @@
 // LIMIT-truncated unordered scan.
 package engine
 
+import "slices"
+
 // orderKeySrc is one resolved ORDER BY term, decided ONCE, at compile time,
 // rather than per row:
 //
@@ -334,6 +336,12 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		var keep uint16
 		if revSat || defers {
 			keep = p5KeepReal
+		} else if c.pager != nil && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.cFlattened }) && c.pager.mayHoldIntReal() {
+			// Whether C sorts is its plan of the FROM clause it flattened
+			// the subquery into.
+			for i := range len(orderKeys) + len(outCols) {
+				c.emit(Instruction{Op: OpIntRealInt, P1: keyBase + i, P2: 3})
+			}
 		}
 		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
 		c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})

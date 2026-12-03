@@ -1137,6 +1137,11 @@ type cFromEntry struct {
 	// many bodies down.
 	here        bool
 	root, depth int
+	// scope, when non-nil, is the CTE (scopeName) whose body brought the
+	// item up: a name in it is followed only where it resolves there as it
+	// does here.
+	scope     *cteBinding
+	scopeName string
 }
 
 // cFlatDeep has cPostFlatten follow the subqueries and views an inline
@@ -1245,7 +1250,12 @@ func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntr
 				if body.Limit != nil || body.LimitParam != nil {
 					state.Limit, state.LimitParam = body.Limit, body.LimitParam
 				}
-				inline = (cur[i].orig >= 0 || cur[i].here) && cur[i].cte == nil && cur[i].it.Subquery != nil && len(body.CTEs) == 0
+				inline = (cur[i].orig >= 0 || cur[i].here) && len(body.CTEs) == 0 &&
+					(cur[i].cte == nil && cur[i].it.Subquery != nil || cur[i].cte != nil && p.mayHoldIntReal())
+			}
+			scope, scopeName := cur[i].scope, cur[i].scopeName
+			if cur[i].cte != nil {
+				scope, scopeName = cur[i].cte, cur[i].it.Table
 			}
 			var spliced []cFromEntry
 			if cur[i].group {
@@ -1262,7 +1272,7 @@ func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntr
 				}
 			} else {
 				for k, it := range body.From {
-					e := cFromEntry{it: it, orig: -1, root: cur[i].root, depth: cur[i].depth + 1}
+					e := cFromEntry{it: it, orig: -1, root: cur[i].root, depth: cur[i].depth + 1, scope: scope, scopeName: scopeName}
 					if k == 0 {
 						e.it.Join, e.it.CrossKeyword = cur[i].it.Join, cur[i].it.CrossKeyword
 					}
@@ -1270,7 +1280,16 @@ func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntr
 						if it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.NestedNonLeading || it.NestedGroupID != 0 {
 							return nil, false
 						}
-						if sb, cte, _, ok := p.cSubqueryBody(it); ok {
+						sb, cte, _, ok := p.cSubqueryBody(it)
+						if scope != nil {
+							leave := p.enterCTEBodyScope(scopeName, scope)
+							sb2, cte2, _, ok2 := p.cSubqueryBody(it)
+							leave()
+							if ok != ok2 || cte != cte2 || sb != sb2 || cte == scope {
+								return nil, false
+							}
+						}
+						if ok {
 							e.sub, e.cte, e.here = sb, cte, true
 						}
 					} else if it.Subquery != nil || it.GroupLen != 0 {
@@ -1735,6 +1754,7 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 		// A lone item that would be a co-routine reaches the query as the
 		// body made it whether it is flattened or not.
 		if len(entries) == 1 && entries[0].sub != nil && sub(srcs[0]) {
+			srcs[0].cFlatLoneOpen = true
 			if co, certain := p.cCoroutineVerdict(stmt, stmt.From, 0, nil); co && certain {
 				srcs[0].record = derivedRaw
 			}
@@ -1746,17 +1766,20 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 			srcs[i].record = derivedRaw
 		}
 	}
-	if len(srcs) > 1 {
-		for i := range srcs {
-			srcs[i].cFlattened = sub(srcs[i]) && !slices.ContainsFunc(post, func(e cFromEntry) bool {
-				return e.sub != nil && (e.orig == i || slices.Contains(e.span, i))
-			})
+	for i := range srcs {
+		flat := sub(srcs[i]) && !slices.ContainsFunc(post, func(e cFromEntry) bool {
+			return e.sub != nil && (e.orig == i || slices.Contains(e.span, i))
+		})
+		if len(srcs) > 1 {
+			srcs[i].cFlattened = flat
+		} else {
+			srcs[i].cFlatLone = flat
 		}
 	}
 	// A window query reads its subqueries where C's sub-select does
-	// (windowInnerReads), from the values as the body made them.
-	windowed := false
-	nfWalkSelects(stmt, func(x *SelectStmt) { windowed = windowed || cHasWindow(x) })
+	// (windowInnerReads), from the values as the body made them. One nested
+	// in this query reads a column of it as this query does.
+	windowed := cHasWindow(stmt)
 	parent := *stmt
 	parent.From = cEntryItems(post)
 	for k, e := range post {
