@@ -206,6 +206,10 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 			return nil, lerr
 		}
 		stmt = lifted
+		if stmt.winSubLimit != nil {
+			// The join the LIMIT came off is flattened as any other.
+			stmt = p.windowFlattenJoin(stmt)
+		}
 	}
 	pushed, perr := p.windowWherePushDown(stmt)
 	if perr != nil {

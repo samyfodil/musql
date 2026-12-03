@@ -1,5 +1,7 @@
 package engine
 
+import "slices"
+
 // windowSubSelectPlanProved reports whether the rows of a window query's one
 // subquery reach the window in the order C's rows do, by C's own plan.
 //
@@ -21,80 +23,11 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff {
 		return false
 	}
-	if inner < 0 {
-		levels := windowLevels(calls)
-		if len(levels) != 1 {
-			return false
-		}
-		inner = levels[0]
-	}
-	sub := *stmt
-	sub.Columns, sub.Windows, sub.OrderBy = nil, nil, nil
-	sub.Distinct = false
-	sub.Limit, sub.LimitParam, sub.Offset, sub.OffsetParam = nil, nil, nil, nil
-	sub.winSubSelect, sub.winSubLimit = true, nil
-	ok := true
-	seen := map[string]bool{}
-	var named func(e Expr)
-	named = func(e Expr) {
-		switch x := e.(type) {
-		case nil:
-		case ColumnExpr:
-			if k := r33sFoldIdent(x.Schema) + "." + r33sFoldIdent(x.Qualifier) + "." + r33sFoldIdent(x.Name); !seen[k] {
-				seen[k] = true
-				sub.Columns = append(sub.Columns, SelectColumn{Expr: x})
-			}
-		case FuncExpr:
-			if x.Over != nil {
-				return
-			}
-			walkExprOperands(e, named)
-		case SubqueryExpr, ExistsExpr, InExpr:
-			ok = false
-		default:
-			walkExprOperands(e, named)
-		}
-	}
-	for _, sc := range stmt.Columns {
-		if sc.Star {
-			sub.Columns = append(sub.Columns, sc)
-			continue
-		}
-		named(sc.Expr)
-	}
-	for _, ot := range stmt.OrderBy {
-		named(ot.Expr)
-	}
-	operand := func(e Expr) {
-		if exprHasWindow(e) || !r41Walk(e, func(Expr) {}) {
-			ok = false
-		}
-		sub.Columns = append(sub.Columns, SelectColumn{Expr: e})
-	}
-	if spec := calls[inner].spec; spec != nil {
-		for _, e := range spec.PartitionBy {
-			sub.OrderBy = append(sub.OrderBy, OrderTerm{Expr: e})
-			operand(e)
-		}
-		for _, ot := range spec.OrderBy {
-			sub.OrderBy = append(sub.OrderBy, ot)
-			operand(ot.Expr)
-		}
-	}
-	for _, call := range calls {
-		for _, a := range call.args {
-			operand(a)
-		}
-		if call.filter != nil {
-			operand(call.filter)
-		}
-	}
+	subp, ok := windowSubSelectStmt(stmt, calls, inner)
 	if !ok {
 		return false
 	}
-	if len(sub.Columns) == 0 {
-		sub.Columns = []SelectColumn{{Expr: LiteralExpr{Val: Value{Typ: Int, I: 0}}, Text: "0"}}
-	}
+	sub := *subp
 	// C's own verdicts on each body, down to the table.
 	entries, ok := p.cEntries(stmt.From)
 	if !ok || len(entries) != 1 {
@@ -162,4 +95,201 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		}
 	}
 	return true
+}
+
+// windowSubSelectStmt is the sub-select sqlite3WindowRewrite moves a window
+// query's FROM and WHERE into (window.c:1002-1084), as the planner sees it:
+// the columns the statement names, then the keys of calls[inner]'s window,
+// which order it, and every window's arguments and filter.
+func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*SelectStmt, bool) {
+	sub := *stmt
+	sub.Columns, sub.Windows, sub.OrderBy = nil, nil, nil
+	sub.Distinct = false
+	sub.Limit, sub.LimitParam, sub.Offset, sub.OffsetParam = nil, nil, nil, nil
+	sub.winSubSelect, sub.winSubLimit = true, nil
+	ok := true
+	seen := map[string]bool{}
+	var named func(e Expr)
+	named = func(e Expr) {
+		switch x := e.(type) {
+		case nil:
+		case ColumnExpr:
+			if k := r33sFoldIdent(x.Schema) + "." + r33sFoldIdent(x.Qualifier) + "." + r33sFoldIdent(x.Name); !seen[k] {
+				seen[k] = true
+				sub.Columns = append(sub.Columns, SelectColumn{Expr: x})
+			}
+		case FuncExpr:
+			if x.Over != nil {
+				return
+			}
+			walkExprOperands(e, named)
+		case SubqueryExpr, ExistsExpr, InExpr:
+			ok = false
+		default:
+			walkExprOperands(e, named)
+		}
+	}
+	for _, sc := range stmt.Columns {
+		if sc.Star {
+			sub.Columns = append(sub.Columns, sc)
+			continue
+		}
+		named(sc.Expr)
+	}
+	for _, ot := range stmt.OrderBy {
+		// A term standing for a result column names what that column does.
+		if ce, isCol := ot.Expr.(ColumnExpr); isCol && ce.Qualifier == "" && ce.Schema == "" &&
+			slices.ContainsFunc(stmt.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }) {
+			continue
+		}
+		named(ot.Expr)
+	}
+	operand := func(e Expr) {
+		if exprHasWindow(e) || !r41Walk(e, func(Expr) {}) {
+			ok = false
+		}
+		sub.Columns = append(sub.Columns, SelectColumn{Expr: e})
+	}
+	if spec := calls[inner].spec; spec != nil {
+		for _, e := range spec.PartitionBy {
+			sub.OrderBy = append(sub.OrderBy, OrderTerm{Expr: e})
+			operand(e)
+		}
+		for _, ot := range spec.OrderBy {
+			sub.OrderBy = append(sub.OrderBy, ot)
+			operand(ot.Expr)
+		}
+	}
+	for ci, call := range calls {
+		// A window of another class moves into the sub-select whole, its
+		// keys with it.
+		if spec := call.spec; spec != nil && ci != inner && spec != calls[inner].spec {
+			for _, e := range spec.PartitionBy {
+				operand(e)
+			}
+			for _, ot := range spec.OrderBy {
+				operand(ot.Expr)
+			}
+		}
+		for _, a := range call.args {
+			operand(a)
+		}
+		if call.filter != nil {
+			operand(call.filter)
+		}
+	}
+	if !ok {
+		return nil, false
+	}
+	if len(sub.Columns) == 0 {
+		sub.Columns = []SelectColumn{{Expr: LiteralExpr{Val: Value{Typ: Int, I: 0}}, Text: "0"}}
+	}
+	return &sub, true
+}
+
+// windowFollowJoinPlan hands the join of a window query to C's plan of the
+// sub-select its FROM clause moves into, ordered by the innermost window's
+// keys: the loop order and each level's index, automatic ones included, whose
+// keys order the rows a level delivers. It reports whether the plan is
+// followed.
+func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
+	p := c.pager
+	if p == nil || len(srcs) < 2 || !plan.levelsKnown || len(plan.levelHeads) == 0 || stmt.winOverGroups ||
+		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		p.ReverseUnorderedSelects() {
+		return false
+	}
+	for i := range srcs {
+		if srcs[i].wherePlanOK || srcs[i].derived != nil || srcs[i].cteItem != nil || srcs[i].vtabItem != nil {
+			return false
+		}
+	}
+	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
+		return false
+	}
+	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	if !ok {
+		return false
+	}
+	sub.Limit = stmt.winSubLimit
+	return markWherePlanJoin(p, c, srcs, sub)
+}
+
+// windowAutoIndexPossible is anchorAutoIndexPossible for a window query's
+// FROM clause, asked of the items an automatic index would reorder. The left
+// operand of a two-item LEFT JOIN is the outer loop (whereLoopAddAll), which
+// takes none, and one over a table of a single column is that column and the
+// rowid: a probe's rows in the order the scan has them.
+func windowAutoIndexPossible(c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
+	inner := append([]joinSource(nil), srcs...)
+	if len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
+		inner[0].tbl = nil
+	}
+	for i := range inner {
+		if s := &inner[i]; s.tbl != nil && len(s.tbl.cols) == 1 && s.derived == nil && s.cteItem == nil && s.vtabItem == nil {
+			s.tbl = nil
+		}
+	}
+	return anchorAutoIndexPossible(c.pager, c, inner, scopes, stmt)
+}
+
+// windowJoinBelow is whether a subquery, view or CTE in the FROM clause of a
+// window query joins tables of its own, however deep. C flattens such a body
+// into the window's sub-select and plans the join again there, under the
+// window's keys and reading only the columns the statement names: another
+// loop order, or an automatic index over other columns, than the body's own.
+func windowJoinBelow(p *ReadOnlyPager, stmt *SelectStmt) bool {
+	if p == nil {
+		return false
+	}
+	var joins func(items []FromItem, depth int) bool
+	joins = func(items []FromItem, depth int) bool {
+		for _, it := range items {
+			body, _, _, ok := p.cSubqueryBody(it)
+			if !ok || body == nil {
+				continue
+			}
+			if depth > 8 {
+				return true
+			}
+			arms := []*SelectStmt{body}
+			for _, a := range body.Compound {
+				if a.Stmt != nil {
+					arms = append(arms, a.Stmt)
+				}
+			}
+			for _, a := range arms {
+				if len(a.From) > 1 || joins(a.From, depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return joins(stmt.From, 0)
+}
+
+// windowFollowScanPlan is windowFollowJoinPlan for one table: the index C's
+// plan of the sub-select walks it through orders the scan.
+func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
+	p := c.pager
+	if p == nil || len(srcs) != 1 || len(stmt.From) != 1 || !plan.levelsKnown || len(plan.levelHeads) == 0 ||
+		stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
+		selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		return false
+	}
+	s := &srcs[0]
+	if s.singlePlanOK || s.wherePlanOK || s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil {
+		return false
+	}
+	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
+		return false
+	}
+	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	if !ok {
+		return false
+	}
+	sub.Limit = stmt.winSubLimit
+	markWherePlanIndexEligibility(p, c, srcs, sub)
+	return s.singlePlanOK
 }

@@ -49,8 +49,8 @@ type windowIntReals struct {
 	// this query through its own sorter's record (windowSourceReads.sorted),
 	// so what its MEM_IntReals were is lost.
 	sorted bool
-	// runs[ci]: call ci's window takes its partitions and peers from the
-	// rows as the window below sorted them (windowRawSorted).
+	// runs[k]: window class k takes its partitions and peers from the rows
+	// as the window below sorted them (windowRawSorted).
 	runs []bool
 }
 
@@ -162,21 +162,14 @@ func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []j
 	var rawSorted, runs []bool
 	if lay.ok {
 		rawSorted, runs = windowRawSorted(plan, lay.heads)
-		// The batch computes a level per class only where its levels are
-		// the layout's (windowExecLevels).
-		levels, of := windowExecLevels(plan.calls)
+		// The batch computes a level per class (windowBatchLevels).
 		for ci := range plan.calls {
-			if len(levels) != lay.n || lay.mixed[ci] || of[ci] != lay.class[ci] {
+			if lay.mixed[ci] {
 				runs = nil
 				break
 			}
 		}
-		if runs != nil {
-			ir.runs = make([]bool, len(plan.calls))
-			for ci := range plan.calls {
-				ir.runs[ci] = runs[lay.class[ci]]
-			}
-		}
+		ir.runs = runs
 	}
 	levels := make([]uint8, plan.nOps)
 	isArg := make([]bool, plan.nOps)
@@ -1002,12 +995,14 @@ func cBareColumns(p *ReadOnlyPager, body, kept *SelectStmt, tbl *resolvedTable) 
 }
 
 // windowCompoundFlat is whether the one FROM item of sub, a window's
-// sub-select with no ORDER BY, is a UNION ALL subquery C certainly flattens
-// into it (flattenSubquery's restriction (17)). The sub-select is then the
-// compound: each arm evaluates the operands over its own FROM clause, as it
-// would the one arm of any other flattened subquery.
+// sub-select, is a UNION ALL subquery C certainly flattens into it
+// (flattenSubquery's restriction (17)). The sub-select is then the compound:
+// each arm evaluates the operands over its own FROM clause, as it would the
+// one arm of any other flattened subquery. Under a window with keys the arms
+// are sorted by them and merged (multiSelectOrderBy), which restriction (18)
+// lets through for every key but an integer (cFlattensBody).
 func (p *ReadOnlyPager) windowCompoundFlat(sub *SelectStmt, entries []cFromEntry) bool {
-	if len(entries) != 1 || len(sub.OrderBy) != 0 || len(sub.From) != 1 || len(p.cteExpansion) != 0 {
+	if len(entries) != 1 || len(sub.From) != 1 || len(p.cteExpansion) != 0 {
 		return false
 	}
 	body := sub.From[0].Subquery
@@ -1082,6 +1077,11 @@ type windowLayout struct {
 	class []int
 	mixed []bool
 	heads []*windowCall
+	// headIdx[k] is heads[k]'s index in the calls. copyClass[ci] is the class
+	// that computes call ci a second time, for the ORDER BY term standing for
+	// its result column, or -1.
+	headIdx   []int
+	copyClass []int
 }
 
 func (l *windowLayout) level(ci int) uint8 {
@@ -1273,6 +1273,14 @@ func windowLayoutOf(plan *windowPlan) *windowLayout {
 	}
 	for _, h := range heads {
 		l.heads = append(l.heads, &calls[h])
+	}
+	l.headIdx = heads
+	l.copyClass = make([]int, len(calls))
+	for ci := range calls {
+		l.copyClass[ci] = -1
+		if copied[ci] {
+			l.copyClass[ci] = copyClass[ci]
+		}
 	}
 	l.ok, l.n = true, n
 	return l

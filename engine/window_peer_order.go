@@ -275,8 +275,8 @@ func errWindowPeerOrder(name string) error {
 // concatenation of sub-scans (anchorMultiOrInPlay), and a join loop order this
 // engine reproduces (anchorLoopOrderProvable).
 func windowArrivalOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, scopes []tableScope,
-	stmt *SelectStmt, calls []windowCall) bool {
-	return windowScanPathProvable(p, c, srcs, scopes, stmt, calls) &&
+	stmt *SelectStmt, calls []windowCall, levels []int) bool {
+	return windowScanPathProvable(p, c, srcs, scopes, stmt, calls, levels) &&
 		anchorLoopOrderProvable(srcs, scopes, stmt.Where)
 }
 
@@ -285,9 +285,12 @@ func windowArrivalOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource
 // order the loops around them end up nested in. Split out because the LOOP-ORDER
 // half has a run-time escape the access-path half does not (see
 // windowPeerLoopImmune), and that escape is only sound once this half holds.
+//
+// levels is a call of each of C's window classes, the statement's own first
+// and the innermost last (windowBatchLevels).
 func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, scopes []tableScope,
-	stmt *SelectStmt, calls []windowCall) bool {
-	if p == nil {
+	stmt *SelectStmt, calls []windowCall, levels []int) bool {
+	if p == nil || len(levels) == 0 {
 		return false
 	}
 	// "PRAGMA reverse_unordered_selects" makes whereReverseScanOrder
@@ -304,10 +307,10 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	if anchorMultiOrInPlay(p, srcs, scopes, stmt) {
 		return false
 	}
-	if windowSubSelectPlanProved(p, c, srcs, stmt, calls, -1) {
+	if windowSubSelectPlanProved(p, c, srcs, stmt, calls, levels[len(levels)-1]) {
 		return true
 	}
-	if !windowFlattenedPlansAlike(srcs, scopes, stmt, calls) {
+	if !windowFlattenedPlansAlike(srcs, scopes, stmt, calls, levels) {
 		return false
 	}
 	if anchorNoIndexInPlay(p, srcs, scopes, stmt) {
@@ -324,7 +327,7 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	// "CREATE INDEX i2 ON t1(b)", not inert at all but keyed on the very column
 	// the window partitions by), and a statement is provable only when every
 	// index is one or the other.
-	opts, ok := windowInertOpts(srcs, scopes, calls)
+	opts, ok := windowInertOpts(srcs, scopes, calls, levels)
 	if !ok {
 		return false
 	}
@@ -338,14 +341,13 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 // ordered by the innermost window's keys, so an index the isolated plan found
 // no use for can cover it or deliver its order. Alike only where the window
 // has no keys and every column of the subquery is named.
-func windowFlattenedPlansAlike(srcs []joinSource, scopes []tableScope, stmt *SelectStmt, calls []windowCall) bool {
+func windowFlattenedPlansAlike(srcs []joinSource, scopes []tableScope, stmt *SelectStmt, calls []windowCall, levels []int) bool {
 	var jts []joinedTable
 	for i := range srcs {
 		s := &srcs[i]
 		if s.derived == nil || !s.derivedOrderProvable || !s.derivedOrderNeedsOuterSafety {
 			continue
 		}
-		levels := windowLevels(calls)
 		if len(levels) == 0 || s.tbl == nil || len(s.tbl.cols) >= 64 {
 			return false
 		}
@@ -420,8 +422,7 @@ func windowFlattenedPlansAlike(srcs []joinSource, scopes []tableScope, stmt *Sel
 //
 // ok == false when the shape is one this reasoning does not cover, which leaves
 // the caller on anchorNoIndexInPlay alone.
-func windowInertOpts(srcs []joinSource, scopes []tableScope, calls []windowCall) (*wherePlanInertOpts, bool) {
-	levels := windowLevels(calls)
+func windowInertOpts(srcs []joinSource, scopes []tableScope, calls []windowCall, levels []int) (*wherePlanInertOpts, bool) {
 	if len(levels) == 0 {
 		return nil, false
 	}
@@ -437,7 +438,7 @@ func windowInertOpts(srcs []joinSource, scopes []tableScope, calls []windowCall)
 	}
 	return &wherePlanInertOpts{
 		sortExprs: sortExprs,
-		exempt:    windowPeerConstantIndexFn(srcs, scopes, calls),
+		exempt:    windowPeerConstantIndexFn(srcs, scopes, calls, levels),
 	}, true
 }
 
@@ -522,8 +523,7 @@ func exprListEqual(a, b []Expr) bool {
 // A nil result (no usable peer keys) exempts nothing, which is the same answer
 // as before this existed.
 func windowPeerConstantIndexFn(srcs []joinSource, scopes []tableScope,
-	calls []windowCall) func(int, *whereIndexInfo) bool {
-	levels := windowLevels(calls)
+	calls []windowCall, levels []int) func(int, *whereIndexInfo) bool {
 	if len(levels) == 0 {
 		return nil
 	}

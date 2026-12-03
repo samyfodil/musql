@@ -185,14 +185,22 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 		if len(parent.OrderBy) != 0 { // (18)
 			if parent.winSubSelect {
 				// The terms are copies of a window's keys
-				// (exprListAppendList), none an iOrderByCol.
-				return false, true
-			}
-			switch cOrderByAllResultCols(parent) {
-			case triNo:
-				return false, true
-			case triUnknown:
-				return false, false
+				// (exprListAppendList). Resolving the sub-select finds each in
+				// its result list, where sqlite3WindowRewrite put it, and
+				// makes it that column's iOrderByCol (resolveOrderGroupBy);
+				// an integer key became a NULL the list does not hold.
+				for _, ot := range parent.OrderBy {
+					if windowKeyIsInteger(ot.Expr) {
+						return false, true
+					}
+				}
+			} else {
+				switch cOrderByAllResultCols(parent) {
+				case triNo:
+					return false, true
+				case triUnknown:
+					return false, false
+				}
 			}
 		}
 		// (23) and (17h): the affinity comparison is compoundHasDifferentAffinities.

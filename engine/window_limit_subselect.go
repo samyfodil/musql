@@ -24,7 +24,11 @@ import (
 // statement is not, takes the statement's WHERE, and has no LIMIT of its own:
 // restrictions (8), (9) and (19) are asked of the statement, (13) and (21)
 // never refuse. A subquery C leaves alone keeps its LIMIT. With no window
-// keyed the rows are counted as they come either way, and nothing moves.
+// keyed the rows are counted as they come, in the order of the sub-select's
+// scan: the LIMIT of a subquery over tables moves all the same, for the
+// window code to tell whether that order is known (windowSubLimitStrict).
+// One further down, or beside an ORDER BY, stays, and the statement declines
+// where the scan under it is not known to be C's (compileScanWindow).
 func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, error) {
 	if p == nil || stmt == nil || stmt.winSubLimit != nil || stmt.winLimitStays || len(stmt.From) != 1 || len(stmt.Compound) != 0 ||
 		stmt.Where != nil || len(stmt.GroupBy) != 0 || stmt.Having != nil || !cHasWindow(stmt) {
@@ -75,7 +79,7 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 	for _, ot := range stmt.OrderBy {
 		walk(ot.Expr)
 	}
-	if !ok || agg || len(keys) == 0 {
+	if !ok || agg || len(keys) == 0 && !p.windowLimitOverTables(stmt.From[0]) {
 		return stmt, nil
 	}
 	parent := *stmt
@@ -88,12 +92,30 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 	case winLimitStays:
 		return stmt, nil
 	case winLimitUnknown:
+		if len(keys) == 0 {
+			return stmt, nil
+		}
 		return nil, fmt.Errorf("%w: window over a subquery whose LIMIT C SQLite may apply after the window's sort", errVDBEUnsupported)
 	}
 	out := *stmt
 	out.From = []FromItem{it}
 	out.winSubLimit = lim
 	return &out, nil
+}
+
+// windowLimitOverTables is whether item is a subquery with a LIMIT, no ORDER
+// BY and no compound, whose FROM clause holds tables only.
+func (p *ReadOnlyPager) windowLimitOverTables(item FromItem) bool {
+	body, _, _, ok := p.cSubqueryBody(item)
+	if !ok || body == nil || body.Limit == nil || len(body.OrderBy) != 0 || len(body.Compound) != 0 {
+		return false
+	}
+	for _, it := range body.From {
+		if _, _, _, isSub := p.cSubqueryBody(it); isSub || it.TableFunc || it.GroupLen != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 const (
@@ -341,17 +363,14 @@ func (m *vdbe) windowSubLimit(plan *windowPlan, batch *windowRows, vals [][]Valu
 
 // windowSubLimitStrict is whether the rows the LIMIT keeps of a tie are not
 // known to be the ones C keeps: the first to arrive, in the order of C's scan
-// of the sub-select the LIMIT moved to. With no keys the rows are counted as
-// they come, as the subquery's own LIMIT counted them. With keys the order is
-// known from C's plan of the sub-select, or over tables with no index to
-// walk, each read alone through its subqueries: a join C plans again under
-// the window's ORDER BY, and a table with an index it may read through that
-// index. The arms of a UNION ALL are merged, the left one first on a tie
+// of the sub-select the LIMIT moved to. The order is known from C's plan of
+// the sub-select, or over tables with no index to walk, each read alone
+// through its subqueries: a join C plans again under the window's ORDER BY,
+// and a table with an index it may read through that index, with keys or
+// without: the sub-select reads only the columns the statement names, which
+// an index the subquery's own scan had no use for may cover. The arms of a UNION ALL are merged, the left one first on a tie
 // (multiSelectByMerge).
 func windowSubLimitStrict(c *compiler, plan *windowPlan, srcs []joinSource, stmt *SelectStmt) bool {
-	if spec := plan.calls[plan.subLimitCall].spec; spec == nil || len(spec.PartitionBy)+len(spec.OrderBy) == 0 {
-		return false
-	}
 	if windowSubSelectPlanProved(c.pager, c, srcs, stmt, plan.calls, plan.subLimitCall) {
 		return false
 	}

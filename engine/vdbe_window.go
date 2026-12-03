@@ -183,6 +183,9 @@ type windowPlan struct {
 	// MEM_IntReal: nothing else makes a key compute differently one
 	// sub-select down, and sorting by it again is then the same order.
 	levelRuns []bool
+	// levelHeads, levelOf, levelAlso and levelsKnown are windowBatchLevels.
+	levelHeads, levelOf, levelAlso []int
+	levelsKnown                    bool
 	// orderDropped: sqlite3WindowRewrite dropped the statement's ORDER BY.
 	orderDropped bool
 	// projNQL/projNQLKnown are the nQueryLoop the projection compiles under:
@@ -472,10 +475,10 @@ func windowExecLevels(calls []windowCall) (levels, of []int) {
 // (PARTITION BY a%2 ORDER BY a) FROM t" over (1,A)(2,B)(3,C)(3,D)(5,E)(7,F)
 // emits B first.
 //
-// Specs differing only in frame share a level here, where SQLite
-// (sqlite3WindowCompare) opens two; that is sound because stable sorts by K,
-// anything, then K again equal one sort by K over the middle. Each call still
-// uses its own frame.
+// The levels are C's window classes where those are known
+// (windowBatchLevels): two windows of the same keys whose frames differ are
+// two levels, and one written between them sorts the rows the inner one
+// delivered, which the outer one then sees tied in that order.
 func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][]Value) ([]int, error) {
 	order := make([]int, batch.len())
 	for i := range order {
@@ -485,10 +488,13 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	if err != nil {
 		return nil, err
 	}
-	levels, levelOf := windowExecLevels(plan.calls)
+	levels, levelOf, also := plan.levelHeads, plan.levelOf, plan.levelAlso
+	strict := plan.orderStrict || !plan.levelsKnown
+	// copies[ci] is call ci as the class of its ORDER BY copy computed it.
+	var copies map[int][]Value
 	for li := len(levels) - 1; li >= 0; li-- {
 		lvl := plan.calls[levels[li]]
-		runs := levels[li] < len(plan.levelRuns) && plan.levelRuns[levels[li]]
+		runs := li < len(plan.levelRuns) && plan.levelRuns[li]
 		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order, runs)
 		if err != nil {
 			return nil, err
@@ -499,20 +505,43 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 		// windowPeerEnds is O(n) per partition and an unarmed plan must not
 		// pay for it.
 		peerAmbiguous := false
-		if plan.orderStrict {
+		if strict {
 			peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals)
 			if err != nil {
 				return nil, err
 			}
+			if peerAmbiguous && (plan.limit != nil || plan.offset != nil) {
+				// Which rows of a tie the LIMIT shows is their order.
+				return nil, errWindowPeerOrder(lvl.name)
+			}
 		}
 		for ci, call := range plan.calls {
-			if call.spec != nil && levelOf[ci] != li {
+			copyHere := ci < len(also) && also[ci] == li
+			if call.spec != nil && levelOf[ci] != li && !copyHere {
 				continue
 			}
 			if err := m.computeWindowCall(plan, call, ci, parts, peers, batch, vals, peerAmbiguous); err != nil {
 				return nil, err
 			}
 			clearWindowCallSubtype(call.name, ci, parts, vals)
+			switch {
+			case copyHere:
+				col := make([]Value, len(vals))
+				for ri := range vals {
+					col[ri] = vals[ri][ci]
+				}
+				if copies == nil {
+					copies = map[int][]Value{}
+				}
+				copies[ci] = col
+			case copies[ci] != nil:
+				// The ORDER BY sorts by the copy and the row shows this one.
+				for ri := range vals {
+					if !valueExactEqual(copies[ci][ri], vals[ri][ci]) {
+						return nil, fmt.Errorf("%w: ORDER BY of a window function's result column whose copy one sub-select down computes another value", errVDBEUnsupported)
+					}
+				}
+			}
 		}
 		if !runs {
 			if perr := m.sortPartitionsByKey(plan, lvl, parts, batch, vals); perr != nil {
@@ -529,6 +558,29 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 		order = next
 	}
 	return order, nil
+}
+
+// windowBatchLevels is the levels computeWindowLevels runs, outermost first:
+// heads[k] is a call of level k's window and of[ci] the level whose value
+// call ci shows. They are C's window classes (windowLayout) where those are
+// known. also[ci] is a second level computing ci, or -1: the class of the copy
+// an ORDER BY term standing for its result column sorts by, where the row
+// shows the statement's own. known is false where the nest is not C's for
+// certain, and rows a level leaves tied then decline.
+func windowBatchLevels(plan *windowPlan) (heads, of, also []int, known bool) {
+	lay := windowLayoutOf(plan)
+	if !lay.ok || lay.n == 0 || len(lay.headIdx) != lay.n {
+		heads, of = windowExecLevels(plan.calls)
+		return heads, of, nil, len(heads) <= 1
+	}
+	also = make([]int, len(plan.calls))
+	for ci := range also {
+		also[ci] = -1
+		if c := lay.copyClass[ci]; c >= 0 && c != lay.class[ci] {
+			also[ci] = c
+		}
+	}
+	return lay.headIdx, lay.class, also, true
 }
 
 // sortPartitionsByKey orders whole partitions by their own PARTITION BY key,
@@ -2069,6 +2121,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		}
 		plan.subLimit, plan.subLimitCall = stmt.winSubLimit, at
 	}
+	plan.levelHeads, plan.levelOf, plan.levelAlso, plan.levelsKnown = windowBatchLevels(plan)
 
 	// bindAggOuterRefs marks this compile correlated for every outward
 	// reference, so the enclosing sub-Program is not run once and cached
@@ -2111,10 +2164,21 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// rows ARRIVE in the batch provably the order C SQLite feeds its own
 	// window sorter? Arming here costs nothing on its own -- windowPeerAmbiguous
 	// decides at run time whether the rows actually tied.
-	pathProvable := windowScanPathProvable(c.pager, c, srcs, scopes, stmt, plan.calls)
+	followed := windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan)
+	pathProvable := followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, plan.calls, plan.levelHeads) &&
+		!windowAutoIndexPossible(c, srcs, scopes, stmt) && !windowJoinBelow(c.pager, stmt)
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))
 	if plan.subLimit != nil {
-		plan.subLimitStrict = windowSubLimitStrict(c, plan, srcs, stmt)
+		plan.subLimitStrict = plan.orderStrict || !followed && windowSubLimitStrict(c, plan, srcs, stmt)
+	} else if plan.orderStrict && len(stmt.From) == 1 && len(plan.levelHeads) != 0 {
+		// A LIMIT C's flattener may bring into a sub-select with no keys
+		// counts the rows as that sub-select's scan delivers them.
+		spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec
+		if body, _, _, isSub := c.pager.cSubqueryBody(stmt.From[0]); isSub && body != nil &&
+			(spec == nil || len(spec.PartitionBy)+len(spec.OrderBy) == 0) &&
+			(body.Limit != nil || body.LimitParam != nil || c.pager.windowChainHasLimit(body, 0)) {
+			return nil, fmt.Errorf("%w: window with no keys over a subquery whose LIMIT counts rows in a scan order not known to be C SQLite's", errVDBEUnsupported)
+		}
 	}
 	if plan.orderStrict && pathProvable && windowPlainInnerSources(srcs) {
 		plan.loopOnlyStrict = true

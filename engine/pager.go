@@ -164,6 +164,10 @@ type ReadOnlyPager struct {
 	// it is resolved.
 	r41Counted  []string
 	r41Counting bool
+	// r41WinParent is set while the flattener takes a join into a window
+	// query (windowFlattenJoin): the parent C flattens into is the window's
+	// sub-select, and the copies land in window functions too.
+	r41WinParent bool
 	// r41LimitHeld is non-zero while compileCompound compiles any compound's
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).
