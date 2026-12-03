@@ -329,6 +329,68 @@ func TestEagerAggregateSession(t *testing.T) {
 	}
 }
 
+// TestEagerAggregateSessionReads: #543. A session's read loads the row
+// stores of the tables it touches, which hold what the committed blocks do, so
+// the statements after the first are still joined per key: with a LIMIT or
+// OFFSET, which cut the groups after they are formed, with min/max beside
+// count(*), and with or without ANALYZE's stats. The answers are C SQLite's.
+func TestEagerAggregateSessionReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.musq")
+	buildDB(t, path, eagerAggSchema...)
+	db, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Discard()
+	j := ` FROM fa a JOIN d USING (k) JOIN fb b USING (k) GROUP BY `
+	cases := [][2]string{
+		{`SELECT d.g, count(*)` + j + `d.g LIMIT 3`, `g0|11155 g1|12788 g2|12831`},
+		{`SELECT d.g, count(*), max(b.y)` + j + `d.g LIMIT 3 OFFSET 2`, `g2|12831|33.0 g3|12787|33.0 g4|12751|33.0`},
+		{`SELECT d.g, count(*), min(b.y), min(a.r)` + j + `d.g LIMIT 2`, `g0|11155|0.0|0.0 g1|12788|0.0|0.0`},
+		{`SELECT d.h, d.g, count(*), min(a.x), max(b.t)` + j + `d.g, d.h LIMIT 4 OFFSET 5`, `0|g1|1591|0|e 1|g1|3230|0|e 2|g1|1634|0|e 3|g1|3103|0|e`},
+		{`SELECT d.g, count(*), max(b.y), min(b.y)` + j + `d.g ORDER BY d.g DESC LIMIT 2`, `g6|11155|33.0|0.0 g5|11235|33.0|0.0`},
+		{`SELECT d.h, count(*), count(a.x), max(a.x)` + j + `d.h ORDER BY count(*) LIMIT 3 OFFSET 1`, `3|16019|13760|10 4|16019|13761|10 0|17530|15020|10`},
+		{`SELECT d.g, count(*), min(b.t)` + j + `d.g LIMIT -1 OFFSET 5`, `g5|11235|a g6|11155|a`},
+		{`SELECT d.g, count(*), max(a.x)` + j + `d.g LIMIT 0`, ``},
+		{`SELECT d.g, count(*), max(a.x)` + j + `d.g HAVING count(*) > 9000 LIMIT 2 OFFSET 1`, `g1|12788|10 g2|12831|10`},
+		{`SELECT d.g, count(*), max(b.y), min(a.x)` + j + `d.g`, `g0|11155|33.0|0 g1|12788|33.0|0 g2|12831|33.0|0 g3|12787|33.0|0 g4|12751|33.0|0 g5|11235|33.0|0 g6|11155|33.0|0`},
+	}
+	check := func(when string) {
+		for _, c := range cases {
+			stmt, err := parseSelectStatement(c[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			pg, err := db.SnapshotPager()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pg.eagerAggregate(stmt) == nil {
+				t.Errorf("%s: %s: not rewritten", when, c[0])
+			}
+			_, rows, err := db.Query(c[0], nil)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", when, c[0], err)
+			}
+			if got := renderShell(rows); got != c[1] {
+				t.Errorf("%s: %s:\n got %s\nwant %s", when, c[0], got, c[1])
+			}
+		}
+	}
+	check("unread")
+	check("read")
+	if err := db.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	check("analyzed")
+	for _, s := range []string{`INSERT INTO fc VALUES (1, 2)`, `BEGIN`, `INSERT INTO fc VALUES (3, 4)`} {
+		if err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("another table written")
+}
+
 // TestEagerAggregateFanout: the rewrite fires on the facts' own rows per key,
 // not on their size against the dim's. Facts with many keys, or a key per
 // row, joined to a small dim make a small join, which the per-key subqueries,

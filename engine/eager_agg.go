@@ -689,7 +689,7 @@ func (ea *eaState) candidate(t *eaTable) bool {
 // tieFree reports that no two of the values t holds in col compare equal with
 // different bytes: col is BINARY, holds no INTEGER beside a REAL and no -0.0,
 // each segment stores it as one class with no exception and no short row, and
-// no write session's rows are pending. A group's key and its min and max are
+// the session holds no write to t. A group's key and its min and max are
 // then the same value from whichever of its equal rows the per-key join
 // reaches first, where C's pick from its own join order (1 or 1.0, 0.0 or
 // -0.0, 'a' or 'A').
@@ -701,7 +701,10 @@ func (ea *eaState) tieFree(t *eaTable, col int) bool {
 	if !eaBinary(t.rt.cols[col]) || src == nil {
 		return false
 	}
-	if _, loaded := src.live[t.rt.root]; loaded {
+	// A session's table keeps its committed blocks (buildSegSource) until the
+	// session writes it; reading it loads its row store, which holds the same
+	// rows.
+	if _, committed := src.byRoot[t.rt.root]; !committed && src.isLive(t.rt.root) {
 		return false
 	}
 	var ints, reals bool
