@@ -69,6 +69,15 @@ type compoundProgram struct {
 	// sorter's record only if C's arm needs a sorter. An arm that did not
 	// declines a row holding a MEM_IntReal.
 	asMerged []bool
+	// viaSubquery is a compound C codes as "SELECT * FROM (compound) ORDER
+	// BY ..." (convertCompoundSelectToSubquery): the ORDER BY's SELECT reads
+	// each column of the compound as a subquery's, a REAL one through
+	// OP_RealAffinity (realCols), whatever the arms' sorters stored.
+	// rowsOut: the rows are the statement's result, which that SELECT's
+	// sorter stores on the way.
+	viaSubquery bool
+	realCols    []bool
+	rowsOut     bool
 	// correlated is true when any ARM bound a column of a query enclosing the
 	// compound (compileCompound threads its caller's compile scope into every
 	// arm). It becomes the wrapper Program's Correlated flag, which is what
@@ -193,14 +202,31 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	if pager != nil {
 		pager.viewRefCount = savedViewRefCount
 	}
-	mergeOrder := compoundMergeOrderOf(stmt, arms)
 	asMerged := make([]bool, len(stmt.Compound)+1)
 	// C codes such a compound as a subquery of a SELECT that takes the ORDER
-	// BY (convertCompoundSelectToSubquery), which a "*" arm does not follow.
+	// BY and the LIMIT (convertCompoundSelectToSubquery): its arms merge
+	// under no ORDER BY of the compound's (viaSubquery). Where the columns'
+	// affinities are not folded that is not followed, and a "*" arm takes no
+	// collating sequence.
 	orderCollates := compoundHasNonUnionAllOp(stmt) && slices.ContainsFunc(stmt.OrderBy, func(ot OrderTerm) bool {
 		_, explicit := topExprCollation(nil, ot.Expr)
 		return explicit
 	})
+	converted := orderCollates
+	var realCols []bool
+	mergeStmt := stmt
+	if orderCollates && pager != nil && len(arms) != 0 && arms[0].ok {
+		inner := *stmt
+		inner.OrderBy, inner.Limit, inner.Offset, inner.LimitParam, inner.OffsetParam = nil, nil, nil, nil, nil
+		if types, ok := pager.compoundColumnTypes(&inner, false); ok && len(types) == len(arms[0].outCols) {
+			mergeStmt, orderCollates = &inner, false
+			realCols = make([]bool, len(types))
+			for i, t := range types {
+				realCols[i] = t.aff == affReal && !t.flexnum
+			}
+		}
+	}
+	mergeOrder := compoundMergeOrderOf(mergeStmt, arms)
 
 	compileArm := func(i int, arm *SelectStmt) (*Program, error) {
 		// An arm coded on its own, after the merge, runs as written.
@@ -254,9 +280,14 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	// COLLATE y" is renamed through subqueryColumnNames -- the
 	// sqlite3ColumnsFromExprList rule the synthetic "SELECT * FROM
 	// (compound)" applies (select.c:5563-5579, 5902, 2262-2286). A pure
-	// UNION ALL chain keeps its names and needs nothing.
+	// UNION ALL chain keeps its names and needs nothing. The same rule gives
+	// a repeated name its ":N", as a derived table's columns take
+	// (derivedColumnInfos).
 	if compoundOrderByCollateNameQuirk(stmt, firstProg.ColNames) && compoundHasNonUnionAllOp(stmt) {
 		firstProg.ColNames = pager.subqueryColumnNames(&firstCore, firstProg.ColNames)
+	}
+	if converted {
+		firstProg.ColNames = r32mFinishUniqueColumnNames(firstProg.ColNames)
 	}
 
 	cp := &compoundProgram{
@@ -268,6 +299,12 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		offset:     stmt.Offset,
 		seqFrom:    seqFrom,
 		asMerged:   asMerged,
+	}
+	if realCols != nil {
+		if len(realCols) != firstProg.NResultCol {
+			return nil, errCompoundIntReal
+		}
+		cp.viaSubquery, cp.realCols, cp.rowsOut = true, realCols, stmt.rowsOut
 	}
 	if existsBody && stmt.LimitParam == nil {
 		// sqlite3CodeSubselect's LIMIT for an EXISTS: 1 when there is none,
@@ -475,7 +512,7 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 		if aerr != nil {
 			return nil, nil, aerr
 		}
-		if !cp.asMerged[i] && rowsHoldIntReal(armRows) {
+		if !cp.asMerged[i] && !cp.viaSubquery && rowsHoldIntReal(armRows) {
 			return nil, nil, errCompoundIntReal
 		}
 		if i == 0 {
@@ -488,6 +525,12 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 		// row-equality.
 		rows, err = combineCompound(cp.ops[i-1], rows, armRows, cp.collations, pager.encoding())
 		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if cp.viaSubquery {
+		if rows, err = cp.subqueryRealAffinity(rows); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -535,6 +578,39 @@ func mergeArmStarNamed(p *ReadOnlyPager, items []FromItem) bool {
 // of a REAL VIRTUAL generated column where the arm did not run under C's
 // ORDER BY: whether C's arm sorts it into a record is not known.
 var errCompoundIntReal = fmt.Errorf("%w: a compound arm holding a REAL generated column's integer value", errVDBEUnsupported)
+
+// subqueryRealAffinity is the read of a viaSubquery compound's rows by the
+// SELECT that orders them. A MEM_IntReal in a column of another affinity is
+// the integer that SELECT's sorter stores, where the rows are the statement's
+// result; anywhere else it declines, an enclosing query reading it ahead of
+// the sorter where C flattens that SELECT into it.
+func (cp *compoundProgram) subqueryRealAffinity(rows [][]Value) ([][]Value, error) {
+	for r, row := range rows {
+		copied := false
+		for i := range row {
+			v := row[i]
+			switch {
+			case i < len(cp.realCols) && cp.realCols[i] && v.Typ == Int:
+				v = Value{Typ: Float, F: float64(v.I), Subtype: v.Subtype}
+			case i < len(cp.realCols) && cp.realCols[i] && v.intReal:
+				v.intReal = false
+			case v.intReal && cp.rowsOut:
+				v = recordValue(v)
+			case v.intReal:
+				return nil, errCompoundIntReal
+			default:
+				continue
+			}
+			if !copied {
+				row = slices.Clone(row)
+				rows[r] = row
+				copied = true
+			}
+			row[i] = v
+		}
+	}
+	return rows, nil
+}
 
 func rowsHoldIntReal(rows [][]Value) bool {
 	for _, r := range rows {
@@ -612,7 +688,9 @@ func (mo *compoundMergeOrder) of(stmt *SelectStmt, i int) []compoundMergeKey {
 // nothing (sqlite3WhereBegin), so it is that as it stands. A "*" item, whose
 // columns the arm has not expanded yet, takes a key by its position, and a
 // collating sequence by the column's name (mergeArmStarNamed), where the
-// compound's ORDER BY names none itself (orderCollates).
+// compound's ORDER BY names none itself (orderCollates). An integer under a
+// collating sequence would read as a position, so it is spelled as the
+// constant it is.
 func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMergeKey, orderCollates bool) (*SelectStmt, bool) {
 	if len(arm.OrderBy) != 0 || i >= len(arms) || !arms[i].ok || len(arms[i].outCols) != len(arms[0].outCols) {
 		return nil, false
@@ -636,6 +714,9 @@ func mergeArmOrdered(arm *SelectStmt, arms []armOutput, i int, keys []compoundMe
 			}
 			if x == nil {
 				return nil, false
+			}
+			if r41ReadsAsOrdinal(x) {
+				x = BinaryExpr{Op: "+", L: x, R: LiteralExpr{Val: Value{Typ: Int}}}
 			}
 			e = CollateExpr{X: x, Name: key.coll}
 		}

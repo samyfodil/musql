@@ -497,6 +497,11 @@ type r41Flat struct {
 	scopes  map[string]bool   // folded scope names of the other FROM items
 	aliases map[string]bool   // folded explicit aliases of the parent's result columns
 
+	// otherOf is the one other FROM item exposing a column name, by its own
+	// name; "" where more than one does, or it has no name to itself. Only
+	// in a database that can hold a REAL generated column's integer value.
+	otherOf map[string]string
+
 	// aliasExpr is each explicit parent alias's result expression, already
 	// substituted (nil for one that holds an aggregate or window function), and
 	// aliasOn says the clause being rewritten can see it -- see parentRef.
@@ -730,6 +735,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		}
 		f.base[r33sFoldIdent(c.Name)] = c.Name
 	}
+	if p.mayHoldIntReal() {
+		f.otherOf = map[string]string{}
+	}
 	for j, o := range stmt.From {
 		if j == i {
 			continue
@@ -738,11 +746,27 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if !ok {
 			return nil, false
 		}
+		named := name != "" && !f.scopes[r33sFoldIdent(name)] && o.Schema == "" && len(o.Using) == 0 && !o.Natural
 		if name != "" {
+			if dup := r33sFoldIdent(name); f.scopes[dup] {
+				for c, q := range f.otherOf {
+					if r33sFoldIdent(q) == dup {
+						f.otherOf[c] = ""
+					}
+				}
+			}
 			f.scopes[r33sFoldIdent(name)] = true
 		}
 		for _, c := range cols {
-			f.others[r33sFoldIdent(c)] = true
+			l := r33sFoldIdent(c)
+			if f.otherOf != nil {
+				if _, seen := f.otherOf[l]; seen || f.others[l] || !named {
+					f.otherOf[l] = ""
+				} else {
+					f.otherOf[l] = name
+				}
+			}
+			f.others[l] = true
 		}
 	}
 	if f.dName != "" && !f.scopes[r33sFoldIdent(f.dName)] {
@@ -1429,7 +1453,14 @@ func (f *r41Flat) parentRef(ce ColumnExpr) (Expr, bool) {
 	}
 	if f.others[l] {
 		if isBase {
-			return nil, false // would turn ambiguous
+			// It would turn ambiguous, so it is given the name of the one
+			// item it reads; a result alias of that name is read first by
+			// an ORDER BY, which this cannot tell from here.
+			if q := f.otherOf[l]; q != "" && !f.aliases[l] {
+				ce.Qualifier = q
+				return ce, true
+			}
+			return nil, false
 		}
 		return ce, true
 	}
@@ -1761,9 +1792,10 @@ func r41RewriteS(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 }
 
 // r41RewriteW is r41RewriteS that, with winOK, reaches into a window
-// function: its arguments and FILTER like any call's, and its PARTITION BY,
-// ORDER BY and frame offsets only where no reference in them is replaced,
-// since a copy there would bring a collating sequence of its own.
+// function: its arguments and FILTER like any call's, its PARTITION BY and
+// ORDER BY only where a reference in them is replaced by a column, and its
+// frame offsets where none is, since any other copy there would bring a
+// collating sequence of its own.
 func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStmt) (*SelectStmt, bool), winOK bool) (Expr, bool) {
 	var ok = true
 	kept := func(e Expr) {
@@ -1774,6 +1806,20 @@ func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 		}, nil); e != nil && !kok {
 			ok = false
 		}
+	}
+	// A PARTITION BY or ORDER BY term: a reference replaced by a column
+	// keeps that column's collating sequence.
+	key := func(e Expr) Expr {
+		n, kok := r41RewriteS(e, func(ce ColumnExpr) (Expr, bool) {
+			n, cok := fn(ce)
+			_, isCol := n.(ColumnExpr)
+			return n, cok && isCol
+		}, nil)
+		if e != nil && !kok {
+			ok = false
+			return e
+		}
+		return n
 	}
 	sub := func(s *SelectStmt) *SelectStmt {
 		if subRW == nil {
@@ -1857,12 +1903,16 @@ func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 					ok = false
 					return e
 				}
-				for _, pe := range x.Over.PartitionBy {
-					kept(pe)
+				over := *x.Over
+				over.PartitionBy = make([]Expr, len(x.Over.PartitionBy))
+				for k, pe := range x.Over.PartitionBy {
+					over.PartitionBy[k] = key(pe)
 				}
-				for _, ot := range x.Over.OrderBy {
-					kept(ot.Expr)
+				over.OrderBy = append([]OrderTerm(nil), x.Over.OrderBy...)
+				for k := range over.OrderBy {
+					over.OrderBy[k].Expr = key(over.OrderBy[k].Expr)
 				}
+				x.Over = &over
 				if fr := x.Over.Frame; fr != nil {
 					kept(fr.Start.Offset)
 					kept(fr.End.Offset)

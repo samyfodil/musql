@@ -100,6 +100,9 @@ type joinSource struct {
 	// engine reads as a subquery: C plans another FROM clause, so whether
 	// its GROUP BY sorts is not known here. Set by markRecordRows.
 	cFlattened bool
+	// cFlatLone is cFlattened for the one item of a FROM clause, and
+	// cFlatLoneOpen that whether C flattens it is not known.
+	cFlatLone, cFlatLoneOpen bool
 
 	// flatRead is set on a window query's subquery that C flattens into the
 	// innermost window sub-select (windowInnerReads): the operands read its
@@ -2292,7 +2295,7 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 func (p *ReadOnlyPager) cteFlatBody(c *compiler, name string, b *cteBinding) *Program {
 	outer, body := c.flatOuter, b.core
 	if outer == nil || body == nil || b.recursive != nil || b.selfRef != nil || !cHasWindow(outer) ||
-		len(body.OrderBy) == 0 || len(body.Compound) != 0 || len(body.CTEs) != 0 || cSelectIsAggregate(body) || cHasWindow(body) ||
+		len(body.Compound) != 0 || len(body.CTEs) != 0 || cSelectIsAggregate(body) || cHasWindow(body) ||
 		!p.mayHoldIntReal() {
 		return nil
 	}

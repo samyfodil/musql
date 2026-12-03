@@ -187,6 +187,10 @@ func TestIntRealReachesWindow(t *testing.T) {
 		{`WITH c AS (SELECT k, coalesce(b,0) y, b z, (SELECT 1) o FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
 		{`SELECT * FROM gc a JOIN gn b USING (k) UNION SELECT * FROM gc a JOIN gn b USING (k)`, `1|a|1.0|a|x |1.0 2|B|2.0|B|x|2.0`},
 		{`SELECT * FROM gn JOIN gc USING (k) UNION ALL SELECT * FROM gn JOIN gc USING (k) ORDER BY 2 DESC, 1`, `2|B|x|2|B|2 2|B|x|2|B|2 1|a|x |1|a|1 1|a|x |1|a|1`},
+		{`WITH c AS (SELECT k, y, x z FROM v ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
+		{`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`, `1.0/1.0|6`},
+		{`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`, `1.0/1.0|6`},
+		{`SELECT * FROM gn UNION SELECT * FROM gn ORDER BY t COLLATE BINARY`, `2|B|x|2.0 1|a|x |1.0 3|b|y|3.0`},
 	}
 	// What C reads there is not followed, so a row holding a MEM_IntReal
 	// declines:
@@ -196,13 +200,11 @@ func TestIntRealReachesWindow(t *testing.T) {
 	//     own FROM clause's cannot both move onto the window sub-select, or
 	//     whose ORDER BY from below is not the one its own sorter took;
 	//   - a CTE with an ORDER BY beside a FROM item whose loop may run
-	//     outside its own, or over a view;
+	//     outside its own;
 	//   - an enclosing subquery's LIMIT in an arm of a compound, which
 	//     restriction (15) keeps where it is;
-	//   - an aggregate query's column of a subquery C did not flatten, under
-	//     two windows;
-	//   - a "*" arm under a collating sequence in a compound whose ORDER BY
-	//     names one, or over a subquery, or a view in a join.
+	//   - a "*" arm under a collating sequence over a subquery, or a view in
+	//     a join.
 	declines := []string{
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(lag(y) OVER ()) FROM (SELECT * FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC)))`,
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC LIMIT 4) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(lag(y) OVER ()) FROM c`,
@@ -211,12 +213,8 @@ func TestIntRealReachesWindow(t *testing.T) {
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, z FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) q JOIN t ON t.a = q.k)`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT DISTINCT k, coalesce(b,0) y, b z FROM g) ORDER BY k+10)`,
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c JOIN t ON t.a = c.k`,
-		`WITH c AS (SELECT k, y, x z FROM v ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`,
 		`SELECT 'x' UNION ALL SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
 		`WITH RECURSIVE r(x, n) AS (SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), 1 FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w UNION ALL SELECT x, n+1 FROM r WHERE n < 1) SELECT x FROM r`,
-		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
-		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
-		`SELECT * FROM gn UNION SELECT * FROM gn ORDER BY t COLLATE BINARY`,
 		`SELECT * FROM (SELECT * FROM gn) UNION SELECT * FROM gn`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC) ORDER BY k+10))`,
 		`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10))`,

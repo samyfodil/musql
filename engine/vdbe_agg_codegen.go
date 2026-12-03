@@ -2367,6 +2367,8 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	annotateJoinSeeks(c, srcs, jplan)
 	deferredWhere := andConjuncts(jplan.deferred)
 
+	loneFlat := flatLoneAgain(c.pager, stmt, srcs)
+
 	body := func() error {
 		var whereJumps []int
 		if deferredWhere != nil {
@@ -2401,6 +2403,14 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 					continue
 				}
 				c.emit(Instruction{Op: OpColumn, P1: s.scope.cursor, P2: j, P3: colBase + colSlot(s.scope.offset+j)})
+				if loneFlat != nil && !loneFlat[j] {
+					c.emit(Instruction{Op: OpIntRealInt, P1: colBase + colSlot(s.scope.offset+j), P2: 3})
+				}
+			}
+		}
+		if loneFlat != nil {
+			for i := range gp.groupExprs {
+				c.emit(Instruction{Op: OpIntRealInt, P1: groupValBase + i, P2: 3})
 			}
 		}
 		for i, s := range srcs {
@@ -2424,6 +2434,8 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 			// each row off the cursor.
 			var keep uint16
 			if srcs[0].groupsKnown && srcs[0].groupsSorted || plan.keySrcs != nil {
+				keep = p5KeepReal
+			} else if loneFlat != nil {
 				keep = p5KeepReal
 			}
 			c.emit(Instruction{Op: OpMakeRecord, P1: recBase, P2: recWidth, P3: recReg, P5: keep})
@@ -5194,6 +5206,34 @@ func groupKeyReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, scopes
 }
 
 var errGroupKeyFlattened = fmt.Errorf("%w: a GROUP BY key holding a REAL generated column's integer value from a subquery C flattens into a join", errVDBEUnsupported)
+
+var errSortFlattened = fmt.Errorf("%w: a sorted row holding a REAL generated column's integer value from a subquery C flattens", errVDBEUnsupported)
+
+// flatLoneAgain is non-nil for a GROUP BY over one subquery that C flattens
+// and this engine did not, where the planner gave no verdict on C's sorter:
+// that sorter stores the columns of the tables the subquery reads, and the
+// subquery's expressions are evaluated again from them. again[j]: column j
+// reads none of them outside a subquery of its own, so its value is the same
+// either way and keeps its MEM_IntReal. Any other column, and a GROUP BY
+// key, declines on one: what it is then is C's plan of another FROM clause.
+func flatLoneAgain(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource) []bool {
+	if p == nil || len(srcs) != 1 || len(stmt.From) != 1 || srcs[0].groupsKnown || srcs[0].tbl == nil ||
+		!srcs[0].cFlatLone && !srcs[0].cFlatLoneOpen || !p.mayHoldIntReal() {
+		return nil
+	}
+	again := make([]bool, len(srcs[0].tbl.cols))
+	body, _, _, ok := p.cSubqueryBody(stmt.From[0])
+	if !ok || srcs[0].cFlatLoneOpen || len(body.Compound) != 0 || len(body.Columns) != len(again) {
+		return again
+	}
+	for j, col := range body.Columns {
+		if col.Star {
+			return make([]bool, len(again))
+		}
+		again[j] = wherePlanWalkColumnsSub(col.Expr, func(ColumnExpr) bool { return false }, func(*SelectStmt) bool { return true })
+	}
+	return again
+}
 
 // compileGroupKey compiles the GROUP BY term ge in the scan body, under
 // compiler.realKeyCursors where plan follows its keys' MEM_IntReals.

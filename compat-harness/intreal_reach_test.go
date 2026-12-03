@@ -131,5 +131,9 @@ func TestIntRealReachesWindowParity(t *testing.T) {
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z, (SELECT 1) o FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`,
 		`SELECT * FROM gc a JOIN gn b USING (k) UNION SELECT * FROM gc a JOIN gn b USING (k)`,
 		`SELECT * FROM gn JOIN gc USING (k) UNION ALL SELECT * FROM gn JOIN gc USING (k) ORDER BY 2 DESC, 1`,
+		`WITH c AS (SELECT k, y, x z FROM v ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
+		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), count(*) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
+		`SELECT * FROM gn UNION SELECT * FROM gn ORDER BY t COLLATE BINARY`,
 	})
 }

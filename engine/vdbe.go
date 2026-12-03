@@ -2496,6 +2496,8 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					return nil, errGroupKeyIntReal
 				case 2:
 					return nil, errGroupKeyFlattened
+				case 3:
+					return nil, errSortFlattened
 				}
 				m.regs[op.P1] = recordValue(m.regs[op.P1])
 			}
