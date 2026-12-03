@@ -96,6 +96,10 @@ type joinSource struct {
 	// record is how a subquery's, view's or CTE's rows reach this query
 	// (derivedRecord). Set by markRecordRows.
 	record derivedRecord
+	// cFlattened is set on a join's subquery that C flattens and this
+	// engine reads as a subquery: C plans another FROM clause, so whether
+	// its GROUP BY sorts is not known here. Set by markRecordRows.
+	cFlattened bool
 
 	// flatRead is set on a window query's subquery that C flattens into the
 	// innermost window sub-select (windowInnerReads): the operands read its

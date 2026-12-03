@@ -287,6 +287,12 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if p == nil || stmt == nil || len(stmt.From) == 0 || p.fullColumnNames || p.shortColumnNamesOff {
 		return stmt
 	}
+	if u := p.r41UsingAsOn(stmt); u != stmt {
+		if out := p.r41Flatten(u, expand); out != u {
+			return out
+		}
+		return stmt
+	}
 	ok, left := r41ParentOKLeft(stmt)
 	if !ok {
 		return stmt
@@ -321,6 +327,89 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 	}
 	return out
+}
+
+// r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
+// for, "l.c = r.c" (sqlite3ProcessJoin), so that the flattener takes a
+// statement C flattens. The two differ in what "*" shows and in what an
+// unqualified name of a USING column reads, so a statement holding either is
+// left alone, as is a column more than one earlier item has. Only where the
+// database can hold a REAL generated column's integer value, which is what
+// an unflattened subquery reads differently.
+func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
+	using := map[string]bool{}
+	for _, it := range stmt.From {
+		for _, c := range it.Using {
+			using[r33sFoldIdent(c)] = true
+		}
+	}
+	if len(using) == 0 || len(stmt.Compound) != 0 || !p.mayHoldIntReal() {
+		return stmt
+	}
+	for _, c := range stmt.Columns {
+		if c.Star && c.StarQualifier == "" {
+			return stmt
+		}
+	}
+	names := make([]string, len(stmt.From))
+	cols := make([]map[string]bool, len(stmt.From))
+	seen := map[string]bool{}
+	for i, it := range stmt.From {
+		bare := it
+		bare.Using = nil
+		name, cs, ok := p.r41ItemNames(bare)
+		if !ok || name == "" || seen[r33sFoldIdent(name)] || it.Schema != "" {
+			return stmt
+		}
+		seen[r33sFoldIdent(name)] = true
+		names[i], cols[i] = name, map[string]bool{}
+		for _, c := range cs {
+			cols[i][r33sFoldIdent(c)] = true
+		}
+	}
+	own := *stmt
+	own.CTEs = nil
+	own.From = append([]FromItem(nil), stmt.From...)
+	for i := range own.From {
+		own.From[i].Subquery = nil
+	}
+	if !r41WalkStmt(&own, func(ce ColumnExpr) bool {
+		return ce.Qualifier != "" || !using[r33sFoldIdent(ce.Name)]
+	}, func(string) bool { return true }) {
+		return stmt
+	}
+	out := *stmt
+	out.From = append([]FromItem(nil), stmt.From...)
+	for i, it := range stmt.From {
+		if len(it.Using) == 0 {
+			continue
+		}
+		if it.Join != JoinInner && it.Join != JoinLeft || it.On != nil || it.Natural {
+			return stmt
+		}
+		var on Expr
+		for _, c := range it.Using {
+			lc, left := r33sFoldIdent(c), -1
+			for k := 0; k < i; k++ {
+				if cols[k][lc] {
+					if left >= 0 {
+						return stmt
+					}
+					left = k
+				}
+			}
+			if left < 0 || !cols[i][lc] {
+				return stmt
+			}
+			var eq Expr = BinaryExpr{Op: "=", L: ColumnExpr{Qualifier: names[left], Name: c}, R: ColumnExpr{Qualifier: names[i], Name: c}}
+			if on != nil {
+				eq = BinaryExpr{Op: "AND", L: on, R: eq}
+			}
+			on = eq
+		}
+		out.From[i].On, out.From[i].Using = on, nil
+	}
+	return &out
 }
 
 // r41ParentOKLeft is r41ParentOK, except that a LEFT JOIN is let through

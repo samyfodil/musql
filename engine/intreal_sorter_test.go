@@ -152,8 +152,8 @@ func TestIntRealWithoutSorter(t *testing.T) {
 		{`SELECT DISTINCT p, +b FROM g ORDER BY 1, 2`, `1|1 1|2 2| 2|2.5 2|3 3|4`},
 		{`SELECT DISTINCT p, b COLLATE nocase FROM g ORDER BY 1, 2`, `1|1.0 1|2.0 2| 2|2.5 2|3.0 3|4.0`},
 		{`SELECT * FROM (SELECT a y FROM g LIMIT 2) UNION ALL SELECT p FROM g ORDER BY 1 DESC`, `3 2 2 2 2 1 1 1`},
+		{`SELECT s.y/2, t.y/2 FROM (SELECT k, y FROM v ORDER BY k+10) s JOIN (SELECT k, y FROM v ORDER BY k+1) t USING (k)`, `0.5|0.5 1.0|1.0 1.5|1.5 0|0 1.25|1.25 2.0|2.0`},
 	}, []string{
-		`SELECT s.y/2, t.y/2 FROM (SELECT k, y FROM v ORDER BY k+10) s JOIN (SELECT k, y FROM v ORDER BY k+1) t USING (k)`,
 		`SELECT k, y FROM (SELECT k, y FROM v) s JOIN g USING (k) ORDER BY 1`,
 	})
 	// An index that delivers the ORDER BY or the groups.
