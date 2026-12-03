@@ -3198,7 +3198,7 @@ func wherePlanBigNullKey(k *autoIndexKey, w *whereIdxLoop, in wherePlanInput) (*
 		exprs = make([]*selfRowExpr, len(k.cols))
 	}
 	nk.exprs = slices.Insert(slices.Clone(exprs), j, prog)
-	nk.noNulls = k
+	nk.noNulls, nk.scanOrder = k, false
 	return &nk, true
 }
 

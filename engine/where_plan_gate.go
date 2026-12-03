@@ -581,6 +581,7 @@ func whereReversedScanKey(k *autoIndexKey) *autoIndexKey {
 	for i := range k.desc {
 		k.desc[i] = !k.desc[i]
 	}
+	k.scanOrder = false
 	return k
 }
 
@@ -615,19 +616,29 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	if !ok {
-		if s := &srcs[0]; c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 &&
-			(s.derived != nil || s.cteItem != nil) {
+		s := &srcs[0]
+		w := wherePlanWinner{flagsOnly: true}
+		saved := c.planWinner
+		c.planWinner = &w
+		switch {
+		case c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 && (s.derived != nil || s.cteItem != nil):
 			// Whether C's GROUP BY over a lone subquery reads its rows back
 			// from a sorter. Only the verdict is taken.
-			w := wherePlanWinner{flagsOnly: true}
-			saved := c.planWinner
-			c.planWinner = &w
 			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
 				srcs[0].groupSorter = w.groupSorter
 			}
-			c.planWinner = saved
+		case s.tbl != nil && s.tbl.withoutRowid:
+			// The scan is this engine's own, and so is its sorter: where C
+			// codes none, the record keeps what the row holds (revSat).
+			if _, _, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
+				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
+				srcs[0].groupOrderSat = srcs[0].groupOrderSat || w.groupOrderSat
+				srcs[0].groupSorter = w.groupSorter
+				srcs[0].revSat = w.orderSat || w.revSat
+			}
 		}
+		c.planWinner = saved
 		return
 	}
 	srcs[0].singlePlanOK = true
@@ -820,12 +831,21 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if (s.derived != nil || s.cteItem != nil) && c.outer != nil {
 		return wherePlanSingleDerivedOrder(p, c, srcs, stmt)
 	}
-	// An UPDATE's or DELETE's loop over a WITHOUT ROWID table is not
-	// followed: its index is covering by its columns only in a SELECT
-	// (where.c, "HasRowid(pTab) || pWInfo->pSelect!=0").
+	// A WITHOUT ROWID table has no index this engine walks: following a loop
+	// means sorting every row the scan reads. An aggregate does, since its
+	// values can depend on the loop's order (and the PRIMARY KEY walked
+	// forward is the scan's own order, sorted for nothing). Any other
+	// statement is planned for its verdicts alone, at the cost of the order
+	// of rows no ORDER BY tells apart.
+	//
+	// An UPDATE's or DELETE's loop over one is not followed: its index is
+	// covering by its columns only in a SELECT (where.c, "HasRowid(pTab) ||
+	// pWInfo->pSelect!=0").
+	verdicts := c.planWinner != nil && c.planWinner.flagsOnly
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
-		s.left || s.rightOuter || s.tbl == nil || s.tbl.withoutRowid && c.onePassPlan ||
+		s.left || s.rightOuter || s.tbl == nil ||
+		s.tbl.withoutRowid && (c.onePassPlan || !verdicts && !selectIsAggregateQuery(stmt)) ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}

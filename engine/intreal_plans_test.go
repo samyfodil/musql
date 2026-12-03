@@ -7,11 +7,11 @@ import "testing"
 // answers where the answer follows from C's plan of a source this engine did
 // not plan. Measured against C SQLite 3.53.2:
 //
-//   - a WITHOUT ROWID table is planned like any other, its CREATE INDEX
-//     indexes included: its rows are read in the order of the loop C chose
-//     (an index, or the PRIMARY KEY walked either way), so a bare column
-//     comes from C's row of its group, and C's verdicts on the GROUP BY and
-//     ORDER BY sorters are the planner's. One with a UNIQUE constraint is
+//   - a WITHOUT ROWID table is planned with its CREATE INDEX indexes. An
+//     aggregate reads its rows in the order of the loop C chose (an index,
+//     or the PRIMARY KEY walked either way), so a bare column comes from
+//     C's row of its group; any other statement takes C's verdicts on its
+//     sorters and keeps this engine's scan. One with a UNIQUE constraint is
 //     still not planned;
 //   - a join holding a subquery C does not flatten takes the planner's
 //     verdict that its path delivers the ORDER BY, so C codes no sorter; and
@@ -55,10 +55,8 @@ func TestIntRealPlannedSources(t *testing.T) {
 		{`SELECT p, b, (SELECT b FROM w3 WHERE k=2) FROM w3 GROUP BY p ORDER BY p DESC`, `3|4.0|2.0 2|3.0|2.0 1|1.0|2.0`},
 		{`SELECT p, b, count(*) FROM w2 GROUP BY p`, `1|1.0|2 2|3.0|3 3|4.0|1`},
 		{`SELECT p, b, count(*) FROM w2 GROUP BY p ORDER BY p DESC`, `3|4.0|1 2|2.5|3 1|2.0|2`},
-		{`SELECT b, p FROM w2 ORDER BY p DESC`, `4.0|3 2.5|2 |2 3.0|2 2.0|1 1.0|1`},
 		{`SELECT b, p FROM w2 WHERE p > 1 ORDER BY p`, `3.0|2 |2 2.5|2 4.0|3`},
 		{`SELECT k, b FROM w2 WHERE p IN (3,1) ORDER BY p`, `1|1.0 2|2.0 6|4.0`},
-		{`SELECT k, b FROM w2 WHERE p = 2 OR k = 1`, `3|3.0 4| 5|2.5 1|1.0`},
 		{`SELECT max(p), b, k FROM w2`, `3|4.0|6`},
 		{`SELECT k, b FROM w2 NOT INDEXED ORDER BY p`, `1|1.0 2|2.0 3|3.0 4| 5|2.5 6|4.0`},
 		{`SELECT b+0, count(*) FROM w2 GROUP BY p, k`, `1.0|1 2.0|1 3.0|1 |1 2.5|1 4.0|1`},
@@ -66,29 +64,19 @@ func TestIntRealPlannedSources(t *testing.T) {
 		{`SELECT p, b FROM w3 GROUP BY p`, `1|2.0 2|2.5 3|4.0`},
 		{`SELECT p, k, b FROM w3 GROUP BY p, k`, `1|2|2.0 1|1|1.0 2|5|2.5 2|4| 2|3|3.0 3|6|4.0`},
 		{`SELECT p, k, b, group_concat(k) FROM w3 GROUP BY p ORDER BY p DESC`, `3|6|4.0|6 2|3|3.0|3,4,5 1|1|1.0|1,2`},
-		{`SELECT b, p, k FROM w3 ORDER BY p DESC`, `4.0|3|6 3.0|2|3 |2|4 2.5|2|5 1.0|1|1 2.0|1|2`},
-		{`SELECT DISTINCT p, b FROM w3 ORDER BY p DESC`, `3|4.0 2|3.0 2| 2|2.5 1|1.0 1|2.0`},
 		{`SELECT p, k, b FROM w3 GROUP BY p ORDER BY p DESC LIMIT 2`, `3|6|4.0 2|3|3.0`},
-		{`SELECT k, b FROM w3 WHERE p > 1 ORDER BY p DESC LIMIT 2`, `6|4.0 3|3.0`},
 		{`SELECT p, group_concat(k) FROM w4 GROUP BY p`, `1|1,2 2|3,4,5 3|6`},
 		{`SELECT p, k, b FROM w4 GROUP BY p ORDER BY p DESC`, `3|6|4.0 2|5|2.5 1|2|2.0`},
-		{`SELECT k, b, p FROM w4 ORDER BY p DESC`, `6|4.0|3 5|2.5|2 4||2 3|3.0|2 2|2.0|1 1|1.0|1`},
 		{`SELECT a%2, group_concat(k) FROM w4 GROUP BY 1`, `|4 0|2,5,6 1|1,3`},
 		{`SELECT p, k, b FROM w5 GROUP BY p`, `3|6|4.0 2|3|3.0 1|1|1.0`},
 		{`SELECT p, k, b FROM w5 GROUP BY k, p`, `3|6|4.0 2|3|3.0 2|4| 2|5|2.5 1|1|1.0 1|2|2.0`},
-		{`SELECT k, b, p FROM w5 ORDER BY p`, `2|2.0|1 1|1.0|1 5|2.5|2 4||2 3|3.0|2 6|4.0|3`},
 		{`SELECT k, t, b FROM w6 ORDER BY p DESC, a`, `6|a|4.0 1|e|9.0 4|d| 5|b|2.5 3|c|3.0 1|B|1.0 2|A|2.0 5|C|7.0`},
 		{`SELECT k, t, b FROM w6 ORDER BY t COLLATE BINARY DESC`, `1|e|9.0 4|d| 3|c|3.0 5|b|2.5 6|a|4.0 5|C|7.0 1|B|1.0 2|A|2.0`},
 		{`SELECT k, t, b FROM w6 ORDER BY q DESC`, `6|a|4.0 5|C|7.0 5|b|2.5 4|d| 3|c|3.0 2|A|2.0 1|e|9.0 1|B|1.0`},
-		{`SELECT q FROM w6`, `10 11 20 30 40 50 55 60`},
-		{`SELECT p, a FROM w6`, `3|4 3|9 2| 2|2.5 2|3 1|1 1|2 1|7`},
-		{`SELECT k, t, b FROM w6 WHERE p IN (3, 1) ORDER BY p`, `5|C|7.0 2|A|2.0 1|B|1.0 1|e|9.0 6|a|4.0`},
-		{`SELECT k, t, b FROM w6 WHERE q = 10 OR p = 2`, `1|B|1.0 4|d| 5|b|2.5 3|c|3.0`},
 		{`SELECT p, a, group_concat(k), b, t FROM w6 GROUP BY a, p`, `3|4|6|4.0|a 3|9|1|9.0|e 2||4||d 2|2.5|5|2.5|b 2|3|3|3.0|c 1|1|1|1.0|B 1|2|2|2.0|A 1|7|5|7.0|C`},
 		{`SELECT t, group_concat(k), b FROM w6 GROUP BY t COLLATE BINARY`, `A|2|2.0 B|1|1.0 C|5|7.0 a|6|4.0 b|5|2.5 c|3|3.0 d|4| e|1|9.0`},
 		{`SELECT coalesce(b,0), count(*) FROM w6 GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1 7|1 9|1`},
 		{`SELECT max(q), k, t FROM w6`, `60|6|a`},
-		{`SELECT k, t, b FROM w6 INDEXED BY w6t ORDER BY p`, `2|A|2 1|B|1 5|C|7 5|b|2.5 3|c|3 4|d| 6|a|4 1|e|9`},
 		{`SELECT p, group_concat(k) FROM w6 INDEXED BY w6p GROUP BY p`, `3|6,1 2|4,5,3 1|1,2,5`},
 		{`SELECT x.k, y.k, x.b, y.b FROM h y JOIN w6 x ON x.p = y.p`, `6|6|4.0|4.0 1|6|9.0|4.0 4|3||3.0 4|4|| 4|5||2.5 5|3|2.5|3.0 5|4|2.5| 5|5|2.5|2.5 3|3|3.0|3.0 3|4|3.0| 3|5|3.0|2.5 1|1|1.0|1.0 1|2|1.0|2.0 2|1|2.0|1.0 2|2|2.0|2.0 5|1|7.0|1.0 5|2|7.0|2.0`},
 		{`SELECT y.k, (SELECT group_concat(x.k) FROM w6 x WHERE x.p = y.p) FROM h y`, `1|1,2,5 2|1,2,5 3|4,5,3 4|4,5,3 5|4,5,3 6|6,1`},

@@ -192,6 +192,10 @@ type vdbeCursor struct {
 	// idxSeekOrder is the key a correlated index seek's rows are sorted by
 	// (indexSeekHint.order), nil to keep them in rowid order.
 	idxSeekOrder *autoIndexKey
+	// keyOrders is set while orderCursor materializes a WITHOUT ROWID
+	// table's rows it is about to sort by a key: the PRIMARY KEY sort a
+	// rewind gives them is skipped.
+	keyOrders bool
 	// idxSeekRaiseFree is indexSeekHint.raiseFree.
 	idxSeekRaiseFree bool
 	// idxListOnce is set by OpAutoIndexOrder on an index seek that runs once:
@@ -1590,7 +1594,7 @@ func (cur *vdbeCursor) rewind() error {
 		// k=k+1" leaves THREE rows in C -- which walks 3,2,1, so every move
 		// lands on a key just vacated -- and ONE here, walking 1,2,3 where each
 		// move replaces the row ahead of it.
-		if cur.tbl.withoutRowid {
+		if cur.tbl.withoutRowid && !cur.keyOrders {
 			cur.orderByWithoutRowidPK()
 		}
 		if cur.idxSeekOrder != nil {

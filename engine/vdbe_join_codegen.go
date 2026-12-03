@@ -3499,6 +3499,9 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			// once per outer row: see emitMultiOrGroups.
 			continue
 		}
+		if key.scanOrder {
+			continue
+		}
 		if s := &srcs[plan.execOrder[level]]; s.joinIdxSeek != nil || s.joinSeekKeyExpr != nil {
 			// A correlated seek re-reads its rows on every rewind, in an order
 			// annotateJoinSeeks proved is this key's (joinSeekReproducesKey).
