@@ -855,6 +855,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		srcs[iTab].idxOrderKey = k
 		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
 		srcs[iTab].groupOrderSat, srcs[iTab].groupSorter = k.groupOrderSat, k.groupSorter
+		srcs[iTab].pathOrderSat = k.pathOrderSat
 	}
 	for i := range srcs {
 		srcs[i].wherePlanOK = true

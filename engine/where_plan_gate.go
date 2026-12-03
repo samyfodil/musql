@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -34,6 +35,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 	if p == nil || c == nil || stmt == nil {
 		return
 	}
+	reduceRightJoin(srcs, stmt)
 	defer func() {
 		if len(srcs) > 1 && stmt.Distinct {
 			srcs[0].groupOrderSat, srcs[0].distinctGroupSorter = wherePlanDistinctGroup(p, c, srcs, stmt)
@@ -252,9 +254,9 @@ func wherePlanMultiTableSourcesWith(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		// ftsMatchForcedOrder (used by computeExecOrder and anchorLoopOrderProvable).
 		// With three or more, the other items' order is a cost tie this does not model.
 		//
-		// WITHOUT ROWID tables are allowed: their probe chain is just the PRIMARY KEY
-		// index (where.c:4034, wherePlanWithoutRowidIndexList, which declines a second
-		// index), whose order is the PK walk this engine already does.
+		// WITHOUT ROWID tables are allowed: their probe chain is their own indexes and
+		// the PRIMARY KEY index (where.c:4034, wherePlanWithoutRowidIndexList), and the
+		// winner's key orders the rows this engine scans.
 		if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 			s.catalogScope != scopeAny ||
 			s.tbl == nil || (s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
@@ -477,12 +479,11 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 		if !colUsedOK && len(idxs) > 1 {
 			// idxs[0] is the fake sPk, so len > 1 means this item has a REAL
 			// index whose covering test colUsed answers. Then an inexact one is
-			// a decline after all. A WITHOUT ROWID table never reaches this:
-			// its chain has no sPk and is exactly one index long (see
-			// wherePlanWithoutRowidIndexList), and that one index is
-			// unconditionally covering (build.c:2435), so
+			// a decline after all. So does a WITHOUT ROWID table's second
+			// index (wherePlanWithoutRowidIndexList); its PRIMARY KEY index
+			// alone is unconditionally covering (build.c:2435), so
 			// whereLoopAddBtree's "m = pSrc->colUsed & pProbe->colNotIdxed"
-			// (where.c:4194) never reads colUsed for it either.
+			// (where.c:4194) never reads colUsed for it.
 			return nil, nil, 0, false
 		}
 		items[i] = whereItem{
@@ -614,29 +615,19 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	if !ok {
-		s := &srcs[0]
-		w := wherePlanWinner{flagsOnly: true}
-		saved := c.planWinner
-		c.planWinner = &w
-		switch {
-		case c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 && (s.derived != nil || s.cteItem != nil):
+		if s := &srcs[0]; c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 &&
+			(s.derived != nil || s.cteItem != nil) {
 			// Whether C's GROUP BY over a lone subquery reads its rows back
 			// from a sorter. Only the verdict is taken.
+			w := wherePlanWinner{flagsOnly: true}
+			saved := c.planWinner
+			c.planWinner = &w
 			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
 				srcs[0].groupSorter = w.groupSorter
 			}
-		case s.tbl != nil && s.tbl.withoutRowid:
-			// The scan is this engine's own, and so is its sorter: where C
-			// codes none, the record keeps what the row holds (revSat).
-			if _, _, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
-				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
-				srcs[0].groupOrderSat = srcs[0].groupOrderSat || w.groupOrderSat
-				srcs[0].groupSorter = w.groupSorter
-				srcs[0].revSat = w.orderSat || w.revSat
-			}
+			c.planWinner = saved
 		}
-		c.planWinner = saved
 		return
 	}
 	srcs[0].singlePlanOK = true
@@ -829,12 +820,12 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if (s.derived != nil || s.cteItem != nil) && c.outer != nil {
 		return wherePlanSingleDerivedOrder(p, c, srcs, stmt)
 	}
-	// A WITHOUT ROWID table is planned for its verdicts alone: its scan is
-	// this engine's own.
-	verdicts := c.planWinner != nil && c.planWinner.flagsOnly
+	// An UPDATE's or DELETE's loop over a WITHOUT ROWID table is not
+	// followed: its index is covering by its columns only in a SELECT
+	// (where.c, "HasRowid(pTab) || pWInfo->pSelect!=0").
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
-		s.left || s.rightOuter || s.tbl == nil || s.tbl.withoutRowid && !verdicts ||
+		s.left || s.rightOuter || s.tbl == nil || s.tbl.withoutRowid && c.onePassPlan ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}
@@ -884,8 +875,7 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	// colUsed is read only to ask whether a REAL index covers the statement
 	// (whereLoopAddBtree's "m = pSrc->colUsed & pProbe->colNotIdxed"); a table
 	// whose chain is the fake sPk alone never asks, so an inexact colUsed is
-	// no reason to decline it. A WITHOUT ROWID table's one index is covering
-	// unconditionally, but this arm does not take those.
+	// no reason to decline it.
 	if !colUsedOK && (len(idxs) != 1 || !idxs[0].ipk) {
 		return nil, 0, false
 	}
@@ -913,7 +903,7 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	in := wherePlanInput{
 		items: []whereItem{{
 			cols: s.tbl.cols, tabName: r33sFoldIdent(s.tbl.name),
-			colUsed: usedBits, colUsedOK: true,
+			colUsed: usedBits, colUsedOK: true, noRowid: s.tbl.withoutRowid,
 			ipkIndex: s.tbl.ipkIndex, szTabRow: szTabRow, idxs: idxs,
 			nRowLogEst: nRowLogEst, nRowLogEstSet: true,
 			indexedBy: stmt.From[0].IndexedBy != "", notIndexed: stmt.From[0].NotIndexed,
@@ -1148,12 +1138,15 @@ func sameAutoIndexKey(a, b *autoIndexKey) bool {
 // wherePlanSingleTableSolve is wherePlanSingleTableIndexOrder's solver half, for
 // an input whose nQueryLoop is settled.
 func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []whereIndexInfo, terms []whereIdxTerm, sortCtl *whereSortCtl, reverseOrder bool) (*autoIndexKey, logEst, bool) {
-	if stmt.From[0].IndexedBy == "" && len(idxs) < 2 && !wherePlanTermsHaveOr(terms) &&
+	if stmt.From[0].IndexedBy == "" && len(idxs) < 2 && !in.items[0].noRowid && !wherePlanTermsHaveOr(terms) &&
 		!(reverseOrder && (sortCtl.nOrderBy() == 0 || sortCtl.distinctCandidate)) {
 		// Only the rowid scan to choose: its order is this engine's own. Except an OR
 		// term: whereLoopAddOr can build a WHERE_MULTI_OR loop over sub-scans even with no
 		// index, returning their concatenation ("WHERE rowid>2 OR rowid<2" returns the
 		// rowid>2 run first).
+		//
+		// A WITHOUT ROWID table's PRIMARY KEY walk has a direction to choose, and
+		// an ORDER BY on part of its key leaves it observable.
 		//
 		// A reverse rowid scan requested by ORDER BY is not followed: an ORDER BY on the
 		// rowid is total, so the direction is unobservable, and a key would force
@@ -2955,27 +2948,97 @@ func rightJoinItem(srcs []joinSource) int {
 	return r
 }
 
+// reduceRightJoin makes the one RIGHT JOIN of srcs an INNER join where the
+// WHERE cannot hold on a row that NULL-extends an item to its left (select.c
+// tag-select-0220, the JT_LTORJ arm): the rows are the same, and C plans and
+// runs the join as the inner one. Under JT_LTORJ every ON term is pruned
+// (impliesNotNullRow), so only the WHERE's own terms are asked; an unqualified
+// USING column is the right-hand table's, or a coalesce(), never the item's.
+func reduceRightJoin(srcs []joinSource, stmt *SelectStmt) {
+	r := rightJoinItem(srcs)
+	if r < 1 || srcs[r].left || stmt.Where == nil || groupPresent(srcs) {
+		return
+	}
+	w := wherePlanNonNullWalk{jts: joinedTablesFor(srcs), scopes: tableScopesOf(srcs), coalesceIsFunc: true}
+	for _, t := range whereSplitTopAnd(stmt.Where) {
+		for w.iTab = 0; w.iTab < r; w.iTab++ {
+			if wherePlanImpliesNonNullRow(t, w) {
+				srcs[r].rightOuter = false
+				return
+			}
+		}
+	}
+}
+
+// rightJoinMayReduce reports whether where could make C drop every RIGHT
+// join of srcs, the first of them at f (select.c tag-select-0220): only an
+// item left of f that the WHERE forces to be non-NULL does, and
+// impliesNotNullRow finds one in a term that reads it, in both arms of an OR.
+// The ON terms count for nothing there (EP_OuterON, and EP_InnerON under
+// JT_LTORJ, are pruned). An unqualified USING column a RIGHT or FULL join
+// coalesces is the right-hand table's or a coalesce(), neither left of f.
+func rightJoinMayReduce(srcs []joinSource, f int, where Expr) bool {
+	scopes := tableScopesOf(srcs)
+	var reads func(Expr) map[int]bool
+	reads = func(e Expr) map[int]bool {
+		refs := map[int]bool{}
+		if b, ok := e.(BinaryExpr); ok && b.row == nil && (equalFoldName(b.Op, "AND") || equalFoldName(b.Op, "OR")) {
+			l, r := reads(b.L), reads(b.R)
+			for i := range l {
+				if r[i] || equalFoldName(b.Op, "AND") {
+					refs[i] = true
+				}
+			}
+			if equalFoldName(b.Op, "AND") {
+				maps.Copy(refs, r)
+			}
+			return refs
+		}
+		var walk func(Expr)
+		walk = func(x Expr) {
+			switch t := x.(type) {
+			case nil, LiteralExpr, ParamExpr, SubqueryExpr, ExistsExpr:
+				// A subquery is never walked (sqlite3WalkSelect with no
+				// xSelectCallback).
+			case ColumnExpr:
+				if t.Qualifier != "" || !refIsRightJoinCoalesced(scopes, t) {
+					collectTableRefs(t, scopes, refs)
+				}
+			case InExpr:
+				// TK_IN over a SELECT prunes.
+				if t.Sub == nil {
+					walkExprOperands(x, walk)
+				}
+			case FuncExpr, UnaryExpr, IsNullExpr, CollateExpr, CastExpr, BinaryExpr, BetweenExpr, LikeExpr, GlobExpr, RowExpr, CaseExpr:
+				walkExprOperands(x, walk)
+			default:
+				collectTableRefs(e, scopes, refs)
+			}
+		}
+		walk(e)
+		return refs
+	}
+	for i := range reads(where) {
+		if i < f {
+			return true
+		}
+	}
+	return false
+}
+
 // markRightJoinGroupVerdict stamps the GROUP BY verdicts of a FROM clause
 // that keeps a RIGHT or FULL join, which no plan changes: "We need to do an
 // actual sort for RIGHT JOIN" (where.c, nOBSat = 0), so C reads the groups
 // back from its sorter and drops an ORDER BY that is the GROUP BY's list.
-// Nothing reduces the join where no INNER join has an ON, and the WHERE reads
-// the join's right operand alone (select.c tag-select-0220).
+// One is kept where the WHERE cannot reduce them all (rightJoinMayReduce).
 func markRightJoinGroupVerdict(srcs []joinSource, stmt *SelectStmt) {
-	r := rightJoinItem(srcs)
-	if len(stmt.GroupBy) == 0 || r == -1 {
+	f := slices.IndexFunc(srcs, func(s joinSource) bool { return s.rightOuter })
+	if len(stmt.GroupBy) == 0 || f == -1 || rightJoinMayReduce(srcs, f, stmt.Where) {
 		return
-	}
-	if stmt.Where != nil {
-		refs := map[int]bool{}
-		collectTableRefs(stmt.Where, tableScopesOf(srcs), refs)
-		if r < 0 || exprContainsSubquery(stmt.Where) || len(refs) != 1 || !refs[r] {
-			return
-		}
 	}
 	jts := make([]joinedTable, len(srcs))
 	for i := range srcs {
-		if srcs[i].tbl == nil || srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
+		if srcs[i].tbl == nil {
 			return
 		}
 		jts[i] = joinedTable{tbl: srcs[i].tbl}

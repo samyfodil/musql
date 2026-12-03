@@ -781,10 +781,11 @@ func r37cViewItem(it FromItem, body *SelectStmt) FromItem {
 		name = it.Table
 	}
 	return FromItem{
-		Alias:    name,
-		Join:     it.Join,
-		On:       it.On,
-		Subquery: body,
+		Alias:        name,
+		Join:         it.Join,
+		CrossKeyword: it.CrossKeyword,
+		On:           it.On,
+		Subquery:     body,
 	}
 }
 
