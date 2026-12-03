@@ -964,8 +964,10 @@ func (b *windowBufCols) slot(c *compiler, x ColumnExpr, nested bool) (int, bool)
 // subquery's reference to an enclosing query, or to its aggregate, is left in
 // place and read as it is (window.c:754-770).
 //
-// An enclosing query's subquery column that is not REAL declines: flattened
-// there, it is an expression over other columns by the time C lifts it.
+// An enclosing query's subquery column that is not REAL is, where C flattened
+// that subquery, an expression over other columns by the time C lifts it
+// (cFlatLift.real), and the integer a record holds where C lifts it whole
+// (cFlatLift.wholeLifted). Where neither is known it declines.
 func (b *windowBufCols) reads(own []tableScope) []uint8 {
 	out := make([]uint8, len(b.exprs))
 	ownCtx := &evalCtx{tables: own}
@@ -999,6 +1001,8 @@ func (b *windowBufCols) reads(own []tableScope) []uint8 {
 				out[i] = winReadRecord
 			case other && !real && scopeColumnFlatLifted(found.tables, idx):
 				out[i] = winReadReal
+			case other && !real && scopeColumnKeptLifted(found.tables, idx):
+				out[i] = winReadRecord
 			}
 		case groupBareColExpr:
 			switch {

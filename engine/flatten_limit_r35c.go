@@ -280,6 +280,13 @@ type r37cRawAffinity struct {
 // sqlite3ExprAffinity returns 0 for, which rules out TK_CAST, TK_SELECT,
 // TK_VECTOR, TK_COLLATE and TK_FUNCTION; an arm holding one declines.
 func (p *ReadOnlyPager) r37cArmAffinities(core *SelectStmt) ([]r37cRawAffinity, bool) {
+	return p.cArmAffinities(core, false)
+}
+
+// cArmAffinities is r37cArmAffinities, taking with funcs a call of an
+// ordinary function too: its affExpr is 0 (only the coalesce() C makes of a
+// RIGHT JOIN's USING column defers to its argument).
+func (p *ReadOnlyPager) cArmAffinities(core *SelectStmt, funcs bool) ([]r37cRawAffinity, bool) {
 	if core == nil {
 		return nil, false
 	}
@@ -303,9 +310,13 @@ func (p *ReadOnlyPager) r37cArmAffinities(core *SelectStmt) ([]r37cRawAffinity, 
 	ctx := &evalCtx{tables: scopes}
 	out := make([]r37cRawAffinity, len(outCols))
 	for i, oc := range outCols {
-		switch oc.expr.(type) {
+		switch x := oc.expr.(type) {
 		case ColumnExpr:
 			out[i] = r37cRawAffinity{isColumn: true, aff: exprAffinity(ctx, oc.expr)}
+		case FuncExpr:
+			if !funcs || x.Over != nil || isAggregateCall(x) {
+				return nil, false
+			}
 		case LiteralExpr, ParamExpr, UnaryExpr, BinaryExpr, IsNullExpr,
 			InExpr, BetweenExpr, LikeExpr, GlobExpr, MatchExpr, CaseExpr, ExistsExpr:
 			out[i] = r37cRawAffinity{} // sqlite3ExprAffinity returns affExpr == 0

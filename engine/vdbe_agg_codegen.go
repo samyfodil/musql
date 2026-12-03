@@ -2761,6 +2761,8 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		NResultCol: nOut,
 		ColNames:   outColNames(gp.outCols),
 		Correlated: c.correlated,
+
+		groupsDelivered: scanOrderGroups && srcs[0].groupsKnown && srcs[0].groupsSorted,
 	}, nil
 }
 
@@ -3006,6 +3008,8 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 		NResultCol: nOut,
 		ColNames:   outColNames(gp.outCols),
 		Correlated: c.correlated,
+
+		groupsDelivered: scanOrder && srcs[0].groupsKnown && srcs[0].groupsSorted,
 	}, nil
 }
 
@@ -3379,6 +3383,11 @@ func groupsArriveOutOfKeyOrder(srcs []joinSource, scopes []tableScope, gp *group
 	// wherePathSatisfiesOrderBy's own answer for the winning loop
 	// (where_plan_index.go), including the pre-loop pinned terms and the nEq skip;
 	// an earlier re-derivation here got many eq-pinned shapes wrong.
+	if key == nil && len(srcs) == 1 && n > 1 && src.groupsKnown && src.groupsSorted {
+		// The rowid scan delivers the groups of several terms, one of them
+		// the rowid: they come out in its order, whichever term it is.
+		return true
+	}
 	if key == nil || n == 0 || !key.groupsSorted {
 		return false
 	}

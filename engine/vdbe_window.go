@@ -172,6 +172,12 @@ type windowPlan struct {
 	// projLiftReads[i] is how the batch stores projLifts[i]'s MEM_IntReal
 	// (windowBufCols.reads).
 	projLiftReads []uint8
+	// levelRuns is windowIntReals.runs, where the database can hold a
+	// MEM_IntReal: nothing else makes a key compute differently one
+	// sub-select down, and sorting by it again is then the same order.
+	levelRuns []bool
+	// orderDropped: sqlite3WindowRewrite dropped the statement's ORDER BY.
+	orderDropped bool
 	// projNQL/projNQLKnown are the nQueryLoop the projection compiles under:
 	// the window query's own pre-loop value (compileScanWindow).
 	projNQL      logEst
@@ -409,6 +415,38 @@ func windowLevels(calls []windowCall) []int {
 	return levels
 }
 
+// windowExecLevels is windowLevels with a level per class of
+// sqlite3WindowCompare, which tells two windows of the same keys apart by
+// their frames (windowFrameOfC): lag() and first_value() over one ORDER BY
+// are two nested sub-selects, and a window written between them runs over
+// the rows as the inner one sorted them. of[ci] is call ci's level.
+func windowExecLevels(calls []windowCall) (levels, of []int) {
+	of = make([]int, len(calls))
+	for ci := range calls {
+		c := &calls[ci]
+		at := -1
+		for k, li := range levels {
+			h := &calls[li]
+			if h.spec != c.spec && !sameWindowSpec(h.spec, c.spec) {
+				continue
+			}
+			fh, okh := windowFrameOfC(h)
+			fc, okc := windowFrameOfC(c)
+			if okh && okc && (fh.mode != fc.mode || fh.start.Type != fc.start.Type || fh.end.Type != fc.end.Type || fh.exclude != fc.exclude) {
+				continue
+			}
+			at = k
+			break
+		}
+		if at < 0 {
+			at = len(levels)
+			levels = append(levels, ci)
+		}
+		of[ci] = at
+	}
+	return levels, of
+}
+
 // computeWindowLevels fills vals[row][call] and returns the order rows are
 // emitted in. It walks the levels innermost first: each level partitions and
 // orders the rows as the level below left them, computes its calls, and
@@ -436,11 +474,11 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	for i := range order {
 		order[i] = i
 	}
-	levels := windowLevels(plan.calls)
+	levels, levelOf := windowExecLevels(plan.calls)
 	for li := len(levels) - 1; li >= 0; li-- {
 		lvl := plan.calls[levels[li]]
-		spec := lvl.spec
-		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order)
+		runs := levels[li] < len(plan.levelRuns) && plan.levelRuns[levels[li]]
+		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order, runs)
 		if err != nil {
 			return nil, err
 		}
@@ -457,11 +495,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 			}
 		}
 		for ci, call := range plan.calls {
-			cs := call.spec
-			if cs == nil {
-				cs = spec
-			}
-			if cs != spec && !sameWindowSpec(cs, spec) {
+			if call.spec != nil && levelOf[ci] != li {
 				continue
 			}
 			if err := m.computeWindowCall(plan, call, ci, parts, peers, batch, vals, peerAmbiguous); err != nil {
@@ -469,8 +503,10 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 			}
 			clearWindowCallSubtype(call.name, ci, parts, vals)
 		}
-		if perr := m.sortPartitionsByKey(plan, lvl, parts, batch, vals); perr != nil {
-			return nil, perr
+		if !runs {
+			if perr := m.sortPartitionsByKey(plan, lvl, parts, batch, vals); perr != nil {
+				return nil, perr
+			}
 		}
 		next := make([]int, 0, batch.len())
 		for _, part := range parts {
@@ -524,8 +560,9 @@ func (m *vdbe) sortPartitionsByKey(plan *windowPlan, lvl windowCall, parts [][]i
 
 // sameWindowSpec reports whether two window specs are the SAME sort order for
 // windowLevels' purposes: structurally identical PARTITION BY / ORDER BY
-// expressions and directions. Frame differences do not affect the sort -- see
-// computeWindowLevels for why sharing a level between them is exact. Structural
+// expressions and directions. Frame differences do not affect the sort; the
+// batch still computes two frames C tells apart at a level each
+// (windowExecLevels). Structural
 // equality is deliberately conservative -- two specs it cannot prove equal just
 // become two levels sorting by the same keys, which a stable sort makes
 // idempotent.
@@ -624,7 +661,7 @@ func (m *vdbe) windowFinal(plan *windowPlan) ([][]Value, error) {
 		if len(plan.orderExprs) > 0 {
 			ok = make([]Value, len(plan.orderExprs))
 			for j := range plan.orderExprs {
-				if plan.orderOrdinal[j] >= 0 {
+				if plan.projOrder[j] < 0 {
 					ok[j] = o[plan.orderOrdinal[j]]
 					continue
 				}
@@ -661,7 +698,7 @@ func (m *vdbe) windowFinal(plan *windowPlan) ([][]Value, error) {
 		rows = kept
 	}
 
-	if len(plan.orderExprs) > 0 {
+	if len(plan.orderExprs) > 0 && !plan.orderDropped {
 		// Each ORDER BY term compares under its own COLLATING SEQUENCE, the
 		// same rule an ordinary (window-free) ORDER BY follows: with
 		// "color TEXT COLLATE NOCASE", "... FROM fruits ORDER BY color" is
@@ -764,6 +801,16 @@ func windowOuterOrderDropped(plan *windowPlan) bool {
 		if c.spec != spec && !reflect.DeepEqual(c.spec, spec) {
 			return false
 		}
+	}
+	return windowOrderIsPrefix(plan, spec)
+}
+
+// windowOrderIsPrefix is whether the statement's ORDER BY is the beginning of
+// spec's PARTITION BY and ORDER BY, the first window's, which is when
+// sqlite3WindowRewrite drops it.
+func windowOrderIsPrefix(plan *windowPlan, spec *WindowSpec) bool {
+	if spec == nil || len(plan.orderExprs) == 0 {
+		return false
 	}
 	type key struct {
 		e     Expr
@@ -945,7 +992,10 @@ func (m *vdbe) outerOrderCollations(plan *windowPlan, batch *windowRows, vals []
 //
 // With an ORDER BY it also returns each partition's peer groups, found on the
 // keys it sorted by (windowLevelPeers).
-func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int) ([][]int, *windowLevelPeers, error) {
+//
+// runs: C dropped this window's sort (windowRawSorted). A partition is then a
+// run of rows with one key, and its rows stay as they arrive.
+func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int, runs bool) ([][]int, *windowLevelPeers, error) {
 	spec := lvl.spec
 	if spec == nil {
 		spec = &WindowSpec{}
@@ -979,6 +1029,7 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 	partColls := m.windowKeyCollations(plan, spec.PartitionBy, batch, vals)
 	byKey := map[string]int{}
 	var buf []byte
+	var last string
 	for _, i := range order {
 		if len(spec.PartitionBy) == 0 {
 			break
@@ -988,6 +1039,15 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 			return nil, nil, err
 		}
 		buf = appendCollatedKeyBytes(buf[:0], pk, partColls, m.encoding())
+		if runs {
+			if len(parts) != 0 && string(buf) == last {
+				parts[len(parts)-1] = append(parts[len(parts)-1], i)
+				continue
+			}
+			last = string(buf)
+			parts = append(parts, []int{i})
+			continue
+		}
 		if j, seen := byKey[string(buf)]; seen {
 			parts[j] = append(parts[j], i)
 			continue
@@ -1025,8 +1085,12 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 				}
 				ks = append(ks, keyed{at, i, flat[len(flat)-nk:]})
 			}
-			// Ties keep the partition's order: at breaks them.
+			// Ties keep the partition's order: at breaks them. Under runs
+			// every row ties.
 			slices.SortFunc(ks, func(a, b keyed) int {
+				if runs {
+					return a.at - b.at
+				}
 				for k := range a.k {
 					x, y := a.k[k], b.k[k]
 					if x.Typ == Float && y.Typ == Float || x.Typ == Int && y.Typ == Int {
@@ -1840,6 +1904,21 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	for _, oc := range outCols {
 		plan.outs = append(plan.outs, rewriteWindowCalls(oc.expr, &plan.calls))
 	}
+	// A DISTINCT statement's sorter does not hand a result column back from
+	// the ORDER BY term standing for it (windowLayoutOf): the term is a copy
+	// with windows of its own, computed where C computes them. Only a
+	// MEM_IntReal tells the two apart.
+	copyTerm := func(idx int) Expr {
+		if !stmt.Distinct || !stmt.rowsOut || c.pager == nil || !c.pager.mayHoldIntReal() {
+			return nil
+		}
+		n := len(plan.calls)
+		e := rewriteWindowCalls(outCols[idx].expr, &plan.calls)
+		if len(plan.calls) == n {
+			return nil
+		}
+		return e
+	}
 	for oi, ot := range stmt.OrderBy {
 		// A bare ORDINAL ("ORDER BY 2") names an OUTPUT column, not the
 		// constant 2 -- evaluating it as an expression yielded the same value
@@ -1851,14 +1930,14 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 					sqliteOrdinalWord(oi+1), len(outCols))
 			}
 			plan.orderOrdinal = append(plan.orderOrdinal, int(n)-1)
-			plan.orderExprs = append(plan.orderExprs, nil)
+			plan.orderExprs = append(plan.orderExprs, copyTerm(int(n)-1))
 		} else if idx := outputAliasIndex(outCols, stripOrderCollate(ot.Expr)); idx >= 0 {
 			// A bare ORDER BY name matching an output ALIAS names that output
 			// column, which is the only way to sort by a window function's
 			// result: "SELECT a, sum(b) OVER (ORDER BY a) AS abc FROM t1
 			// ORDER BY abc" (verified directly) used to fail "no such column".
 			plan.orderOrdinal = append(plan.orderOrdinal, idx)
-			plan.orderExprs = append(plan.orderExprs, nil)
+			plan.orderExprs = append(plan.orderExprs, copyTerm(idx))
 		} else {
 			plan.orderOrdinal = append(plan.orderOrdinal, -1)
 			plan.orderExprs = append(plan.orderExprs, rewriteWindowCalls(ot.Expr, &plan.calls))
@@ -2088,6 +2167,13 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	deferredWhere := andConjuncts(jplan.deferred)
 
 	intReals := windowIntRealPlan(c.pager, stmt, plan, srcs)
+	if intReals.runs != nil && c.pager.mayHoldIntReal() {
+		// With its ORDER BY dropped the statement's rows leave as its first
+		// window left them, which sorted them by keys computed one
+		// sub-select down, or took them as they came.
+		plan.levelRuns = intReals.runs
+		plan.orderDropped = windowOrderIsPrefix(plan, plan.calls[0].spec)
+	}
 	if intReals.sorted && c.pager.mayHoldIntReal() {
 		return nil, errWindowIntReal
 	}

@@ -48,6 +48,9 @@ type windowIntReals struct {
 	// this query through its own sorter's record (windowSourceReads.sorted),
 	// so what its MEM_IntReals were is lost.
 	sorted bool
+	// runs[ci]: call ci's window takes its partitions and peers from the
+	// rows as the window below sorted them (windowRawSorted).
+	runs []bool
 }
 
 // mayHoldIntReal is whether some table a statement on p can see may have a
@@ -125,6 +128,7 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 	real := make([]bool, plan.nCols)
 	derived := make([]bool, plan.nCols)
 	inner := make([]uint8, plan.nCols)
+	open := make([]bool, plan.nCols)
 	at := map[[2]int]int{}
 	for si, s := range srcs {
 		isDerived := s.tbl.name == ""
@@ -134,8 +138,9 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 				continue
 			}
 			at[[2]int{s.scope.cursor, s.scope.colBase + j}] = k
-			real[k] = col.readsIntRealAsReal(isDerived)
+			real[k] = col.readsIntRealAsReal(isDerived) || col.liftsReal
 			derived[k] = isDerived
+			open[k] = col.liftOpen
 			if real[k] {
 				ir.reads[k] = winReadReal
 			}
@@ -153,9 +158,24 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 	innerLeaves := leavesOf(func(k int) bool { return inner[k] == winInnerBuffered })
 	outerLeaves := leavesOf(func(int) bool { return true })
 
-	var rawSorted []bool
+	var rawSorted, runs []bool
 	if lay.ok {
-		rawSorted = windowRawSorted(plan, lay.heads)
+		rawSorted, runs = windowRawSorted(plan, lay.heads)
+		// The batch computes a level per class only where its levels are
+		// the layout's (windowExecLevels).
+		levels, of := windowExecLevels(plan.calls)
+		for ci := range plan.calls {
+			if len(levels) != lay.n || lay.mixed[ci] || of[ci] != lay.class[ci] {
+				runs = nil
+				break
+			}
+		}
+		if runs != nil {
+			ir.runs = make([]bool, len(plan.calls))
+			for ci := range plan.calls {
+				ir.runs[ci] = runs[lay.class[ci]]
+			}
+		}
 	}
 	levels := make([]uint8, plan.nOps)
 	isArg := make([]bool, plan.nOps)
@@ -166,8 +186,8 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 			return
 		}
 		lv := lay.level(ci)
-		if lv == lvOuter {
-			rawKey[col] = rawKey[col] || key && rawSorted[lay.class[ci]]
+		if cls := lay.class[ci]; lv == lvOuter && !(runs != nil && runs[cls]) {
+			rawKey[col] = rawKey[col] || key && rawSorted[cls]
 		}
 		levels[col] |= lv
 		isArg[col] = isArg[col] || arg
@@ -193,8 +213,8 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 		}
 	}
 
-	guarded := make([]bool, plan.nCols)
-	if windowGroupOrderOpen(stmt) {
+	guarded := open
+	if windowGroupOrderOpen(stmt, srcs) {
 		for k := range guarded {
 			guarded[k] = true
 		}
@@ -276,17 +296,37 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 	return ir
 }
 
+// windowBodyOmitsRefs is whether body, the one FROM item of parent, is a
+// window query whose sorter hands a result column back from the ORDER BY
+// term standing for it, as the statement's own does (windowLayoutOf): C keeps
+// the ORDER BY of a lone subquery under no ORDER BY (tag-select-0230), never
+// flattens a window query, and yields its rows from a co-routine, which is no
+// table (selectInnerLoop's SQLITE_ECEL_OMITREF).
+func (p *ReadOnlyPager) windowBodyOmitsRefs(parent *SelectStmt, i int, body *SelectStmt) bool {
+	if p == nil || parent == nil || body == nil || i != 0 || len(parent.From) != 1 || parent.From[0].Subquery != body {
+		return false
+	}
+	if len(body.OrderBy) == 0 || len(body.Compound) != 0 || !cHasWindow(body) || p.fromBodyDepth != 1 ||
+		len(parent.OrderBy) != 0 || len(parent.Compound) != 0 || parent.hasUpdateTarget() || !p.mayHoldIntReal() {
+		return false
+	}
+	co, certain := p.cCoroutineVerdict(parent, parent.From, 0, nil)
+	return co && certain
+}
+
 // windowGroupOrderOpen is whether stmt's windows run over the groups of a
-// GROUP BY of several terms. C takes such terms in whatever order a scan
-// delivers them (WHERE_GROUPBY), and the order this engine's groups come out
-// in is not known to be C's there, which a window sees. Such a query declines
-// a row holding a MEM_IntReal, as it did before an operand over one was
-// answered.
-func windowGroupOrderOpen(stmt *SelectStmt) bool {
+// GROUP BY of several terms that C reads back from its sorter, or is not
+// known to take from its loop: what an operand that is one of the terms reads
+// there is not followed. Such a query declines a row holding a MEM_IntReal.
+// Groups the loop delivers come out in its order (Program.groupsDelivered).
+func windowGroupOrderOpen(stmt *SelectStmt, srcs []joinSource) bool {
 	if stmt == nil || !stmt.winOverGroups || len(stmt.From) != 1 || stmt.From[0].Subquery == nil {
 		return false
 	}
-	return len(stmt.From[0].Subquery.GroupBy) > 1
+	if len(stmt.From[0].Subquery.GroupBy) <= 1 {
+		return false
+	}
+	return len(srcs) != 1 || srcs[0].derived == nil || !srcs[0].derived.groupsDelivered
 }
 
 // windowOuterGuards buffers each column of an enclosing query's subquery that
@@ -315,7 +355,7 @@ func windowOuterGuards(c *compiler, plan *windowPlan) {
 			return
 		}
 		if real, other, derived := scopeColumnReads(found.tables, idx, ce.Name); !other || !derived ||
-			!real && scopeColumnFlatLifted(found.tables, idx) {
+			!real && (scopeColumnFlatLifted(found.tables, idx) || scopeColumnKeptLifted(found.tables, idx)) {
 			return
 		}
 		for _, prev := range plan.projLifts[first:] {
@@ -409,15 +449,81 @@ func (l *cFlatLift) flattened() []bool {
 	if !flat {
 		return nil
 	}
-	cols := make([]bool, len(body.Columns))
-	for j, sc := range body.Columns {
-		if sc.Star {
-			return nil
-		}
-		cols[j] = !exprContainsSubquery(sc.Expr)
+	cols, ok := l.liftCols(body, 0)
+	if !ok {
+		return nil
 	}
 	l.flat = true
 	return cols
+}
+
+// liftCols is, per column of a body C flattened, whether it is an expression
+// of no subquery, a column of a body flattened below it being that body's
+// expression. ok is false where a name is not followed: a star over a table,
+// or a body over more than the one subquery.
+func (l *cFlatLift) liftCols(body *SelectStmt, depth int) ([]bool, bool) {
+	var below []bool
+	var names []string
+	nested := false
+	for _, it := range body.From {
+		sub, _, _, isSub := l.pager.cSubqueryBody(it)
+		if !isSub {
+			continue
+		}
+		if len(body.From) != 1 || depth > 8 || len(sub.Compound) != 0 {
+			return nil, false
+		}
+		var ok bool
+		if below, ok = l.liftCols(sub, depth+1); !ok {
+			return nil, false
+		}
+		if ns, named := cResultNames(sub); named {
+			names = ns
+		}
+		nested = true
+	}
+	var cols []bool
+	for _, sc := range body.Columns {
+		if sc.Star {
+			if !nested || sc.StarQualifier != "" {
+				return nil, false
+			}
+			cols = append(cols, below...)
+			continue
+		}
+		lifted := !exprContainsSubquery(sc.Expr)
+		if lifted && nested {
+			if names == nil {
+				return nil, false
+			}
+			known := true
+			var walk func(Expr)
+			walk = func(e Expr) {
+				ce, isCol := e.(ColumnExpr)
+				if !isCol {
+					wherePlanWalkChildren(e, walk)
+					return
+				}
+				at := -1
+				for k, n := range names {
+					if strings.EqualFold(n, ce.Name) {
+						at = k
+					}
+				}
+				if at < 0 || at >= len(below) {
+					known = false
+					return
+				}
+				lifted = lifted && below[at]
+			}
+			walk(sc.Expr)
+			if !known {
+				return nil, false
+			}
+		}
+		cols = append(cols, lifted)
+	}
+	return cols, true
 }
 
 // absorbed is whether C certainly flattened the subquery into outer (flat,
@@ -442,14 +548,20 @@ func (l *cFlatLift) absorbed() (flat, kept bool, body *SelectStmt) {
 	}
 	parent := *o
 	parent.soleSelect = l.sole
-	post, ok := l.pager.cPostFlatten(&parent, entries)
+	var deep cFlatDeep
+	post, ok := l.pager.cPostFlattenDeep(&parent, entries, &deep)
 	if !ok {
 		return false, false, nil
 	}
+	below := false
 	for _, e := range post {
 		if e.orig == i && e.sub != nil {
 			return false, true, nil
 		}
+		below = below || e.orig < 0 && !e.group && e.root == i && e.sub != nil
+	}
+	if below {
+		return false, false, nil
 	}
 	body = entries[i].sub
 	if len(body.Compound) != 0 {
@@ -526,13 +638,36 @@ func scopeColumnFlatLifted(tables []tableScope, idx int) bool {
 	return false
 }
 
+// scopeColumnKeptLifted is whether flat column idx of tables is a column of a
+// subquery C lifts whole whether or not it flattened it: one it certainly kept,
+// a TK_COLUMN, or an outer join's side, a TK_IF_NULL_ROW node where flattened.
+func scopeColumnKeptLifted(tables []tableScope, idx int) bool {
+	for k := range tables {
+		ts := &tables[k]
+		if idx >= ts.offset && idx < ts.offset+len(ts.cols) {
+			return ts.coalesceFallback == nil && ts.lift.wholeLifted(idx-ts.offset)
+		}
+	}
+	return false
+}
+
+func (l *cFlatLift) wholeLifted(j int) bool {
+	if l == nil {
+		return false
+	}
+	l.real(j)
+	return l.kept || l.outerSide
+}
+
 // windowRawSorted is, for each window class but the innermost, whether its
 // rows reach it in the order the innermost sub-select sorted them:
 // sqlite3WindowRewrite drops a sub-select's ORDER BY, the window above's
 // PARTITION BY and ORDER BY, when its own window's begins with the same terms
 // (window.c:1004-1014), and so on down. A comparison that is not known counts
-// as the same.
-func windowRawSorted(plan *windowPlan, heads []*windowCall) []bool {
+// as the same. runs[c] is that class c's own sort is certainly dropped: the
+// window then takes its partitions and peers from the rows as they arrive,
+// telling them apart by its keys as it computes them.
+func windowRawSorted(plan *windowPlan, heads []*windowCall) (sorted, runs []bool) {
 	n := len(heads)
 	keys := func(s *WindowSpec) []OrderTerm {
 		if s == nil {
@@ -544,17 +679,20 @@ func windowRawSorted(plan *windowPlan, heads []*windowCall) []bool {
 		}
 		return append(out, s.OrderBy...)
 	}
-	out := make([]bool, n)
+	sorted, runs = make([]bool, n), make([]bool, n)
 	for c := n - 2; c >= 0; c-- {
 		a, b := keys(heads[c].spec), keys(heads[c+1].spec)
 		elided := len(a) != 0 && len(a) <= len(b)
+		certain := elided
 		for i := 0; elided && i < len(a); i++ {
 			same, known := windowExprSameC(a[i].Expr, b[i].Expr, plan.scopes)
 			elided = a[i].Desc == b[i].Desc && a[i].NullsFirst() == b[i].NullsFirst() && (same || !known)
+			certain = certain && elided && known
 		}
-		out[c] = elided && (c+1 == n-1 || out[c+1])
+		sorted[c] = elided && (c+1 == n-1 || sorted[c+1])
+		runs[c] = certain
 	}
-	return out
+	return sorted, runs
 }
 
 // windowOperandShape is what an operand reads: cols, the scanned columns it
@@ -693,6 +831,10 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		}
 		parent.OrderBy = append(parent.OrderBy, spec.OrderBy...)
 	}
+	if p.windowCompoundFlat(&parent, entries) {
+		out[0] = windowSourceReads{real: winInnerRaw, other: winInnerRaw}
+		return out
+	}
 	var deep cFlatDeep
 	post, ok := p.cPostFlattenDeep(&parent, entries, &deep)
 	if !ok {
@@ -727,6 +869,50 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		}
 	}
 	return out
+}
+
+// windowCompoundFlat is whether the one FROM item of sub, a window's
+// sub-select with no ORDER BY, is a UNION ALL subquery C certainly flattens
+// into it (flattenSubquery's restriction (17)). The sub-select is then the
+// compound: each arm evaluates the operands over its own FROM clause, as it
+// would the one arm of any other flattened subquery.
+func (p *ReadOnlyPager) windowCompoundFlat(sub *SelectStmt, entries []cFromEntry) bool {
+	if len(entries) != 1 || len(sub.OrderBy) != 0 || len(sub.From) != 1 || len(p.cteExpansion) != 0 {
+		return false
+	}
+	body := sub.From[0].Subquery
+	if body == nil || len(body.Compound) == 0 || entries[0].sub != body || len(body.CTEs) != 0 ||
+		body.Limit != nil || body.LimitParam != nil || body.ValuesArms != 0 {
+		return false
+	}
+	// Every restriction that refuses is certain; what is left is (17h).
+	if flat, certain := p.cFlattensBody(sub, sub.From, 0, body, nil); flat || certain {
+		return false
+	}
+	arms := []*SelectStmt{body}
+	for _, a := range body.Compound {
+		arms = append(arms, a.Stmt)
+	}
+	// An arm reads tables, or the one view C flattens into it in turn: a
+	// subquery it kept would be read through OP_RealAffinity.
+	for _, a := range arms {
+		for k, it := range a.From {
+			vb, _, _, isSub := p.cSubqueryBody(it)
+			if !isSub {
+				continue
+			}
+			if flat, certain := p.cFlattens(a, a.From, k); len(a.From) != 1 || !flat || !certain {
+				return false
+			}
+			for _, vit := range vb.From {
+				if _, _, _, nested := p.cSubqueryBody(vit); nested {
+					return false
+				}
+			}
+		}
+	}
+	same, known := p.cArmsSameAffinities(arms)
+	return same && known
 }
 
 // The levels a call's operands may be evaluated at.
@@ -881,9 +1067,13 @@ func windowLayoutOf(plan *windowPlan) *windowLayout {
 		}
 	}
 	copied := make([]bool, len(calls))
+	// bare[ci]: a term standing for ci's result column has no calls of its
+	// own, and sorts by the column's value.
+	bare := make([]bool, len(calls))
 	for j := range ordCalls {
 		if a := alias[j]; a >= 0 {
 			for _, ci := range outCalls[a] {
+				bare[ci] = bare[ci] || len(ordCalls[j]) == 0
 				if first[ci] && !copied[ci] {
 					copied[ci] = true
 					below = append(below, moved{ci, true})
@@ -934,7 +1124,7 @@ func windowLayoutOf(plan *windowPlan) *windowLayout {
 		switch {
 		case plan.rowsOut && !plan.distinct:
 			l.class[ci] = copyClass[ci]
-		case copyClass[ci] == n-1:
+		case bare[ci] && copyClass[ci] == n-1:
 			l.mixed[ci] = true
 		}
 	}
@@ -1147,7 +1337,7 @@ func windowExprSameCalls(a, b Expr, scopes []tableScope, calls []windowCall) (sa
 		if x.Type != y.Type || known && !same {
 			return false, true
 		}
-		if x.tok == "" || y.tok == "" {
+		if x.tok == "" && !x.noTok || y.tok == "" && !y.noTok {
 			return false, false
 		}
 		return same && x.tok == y.tok, known || x.tok != y.tok
