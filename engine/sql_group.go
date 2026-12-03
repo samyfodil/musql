@@ -277,6 +277,15 @@ type itemPlan struct {
 	// walk honours the owner. Kept as the plan-time fact.
 	foreignAgg bool
 
+	// keyOps[i] is what this item's read of GROUP BY key i makes of a
+	// MEM_IntReal, where C reads the keys back from its GROUP BY sorter
+	// (groupKeyReads); nil leaves every key as it is.
+	keyOps []uint8
+	// colKeys maps a row column a HAVING term C moves into the WHERE reads
+	// to the GROUP BY key that is that column, which holds it as the row
+	// had it.
+	colKeys map[int]int
+
 	// prog is rewritten COMPILED against a register block holding this group's
 	// finalized accumulators, its key tuple and its anchor row -- what
 	// OpAggResult runs instead of walking the tree (compileAggItemProgram,

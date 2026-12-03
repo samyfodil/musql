@@ -153,6 +153,9 @@ type joinSource struct {
 	// groups in it (wherePlanResult.groupOrderSat), and of a join whose path
 	// satisfies it (autoIndexKey.pathOrderSat).
 	groupOrderSat, pathOrderSat bool
+	// groupSorter is wherePlanResult.groupSorter: C drops the ORDER BY of a
+	// GROUP BY it reads back from its sorter.
+	groupSorter bool
 	// distinctGroupSorter is wherePlanDistinctGroup's sorter verdict.
 	distinctGroupSorter bool
 

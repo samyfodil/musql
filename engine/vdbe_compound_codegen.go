@@ -204,10 +204,11 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 			if a, ok := mergeArmOrdered(arm, arms, i, keys); ok {
 				// Ordered by every result column, the arm's rows arrive in
 				// one order under any plan: it flattens as C's arm does,
-				// which decides whether its rows pass through a sorter.
+				// which decides whether its rows pass through a sorter. So
+				// does any arm that may hold a MEM_IntReal, in C's own plan.
 				held := 0
 				var restore func()
-				if pager != nil && len(keys) == len(arms[0].outCols) {
+				if pager != nil && (len(keys) == len(arms[0].outCols) || pager.mayHoldIntReal()) {
 					held, pager.r41ArmsHeld = pager.r41ArmsHeld, 0
 					restore = pager.nfSnapshotCounts()
 				}

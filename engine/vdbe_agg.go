@@ -43,6 +43,9 @@ type aggPlan struct {
 	// intCols are that row block's other columns of a subquery, which hand a
 	// MEM_IntReal on as it is: the record stores it as an integer.
 	intCols []int
+	// keySrcs, set with them, is where GROUP BY key i can take a MEM_IntReal
+	// from (keySrcsOf); nil where no key can.
+	keySrcs []uint8
 
 	// cStreams is set on a GROUP BY over one table whose loop C walks in
 	// group order (sqlite3WhereIsOrdered), emitting each group as it ends: what
@@ -520,6 +523,7 @@ func (a *aggAccumulators) anchorRow(plan *aggPlan, buf *anchorRowBuf, groupKey [
 		row[c] = v
 	}
 	if a.fromKeys {
+		plan.readRealCols(row)
 		// Nothing reads a key-read group's rowids; they are NULL.
 		if len(buf.rowids) != len(plan.scopes) {
 			buf.rowids = make([]Value, len(plan.scopes))

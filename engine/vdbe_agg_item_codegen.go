@@ -370,6 +370,9 @@ func compileAggItemProgram(pager *ReadOnlyPager, enclosing *compiler, plan *aggP
 	if !ok {
 		return nil
 	}
+	for _, k := range it.colKeys {
+		nKey = max(nKey, k+1)
+	}
 	p := &aggItemProgram{
 		nAgg:   len(it.aggTemplates),
 		nKey:   nKey,
@@ -440,6 +443,16 @@ func compileAggItemProgram(pager *ReadOnlyPager, enclosing *compiler, plan *aggP
 				regs:     colRegsOf(c.aggRegs.col, p.colBase, sc.offset, len(sc.cols)),
 				rowidReg: p.rowidBase + i,
 			})
+		}
+	}
+	for j := 0; j < p.nKey && j < len(it.keyOps); j++ {
+		switch it.keyOps[j] {
+		case keyOpInt:
+			c.emit(Instruction{Op: OpIntRealInt, P1: p.keyBase + j})
+		case keyOpReal:
+			c.emit(Instruction{Op: OpIntRealReal, P1: p.keyBase + j})
+		case keyOpDecline:
+			c.emit(Instruction{Op: OpIntRealInt, P1: p.keyBase + j, P2: 1})
 		}
 	}
 	reg, err := c.compileExpr(tree)

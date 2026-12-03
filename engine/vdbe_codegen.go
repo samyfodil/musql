@@ -170,6 +170,11 @@ type compiler struct {
 	// of theirs that is not REAL reads a MEM_IntReal as the integer the
 	// record holds.
 	intRowCursors []int
+	// realKeyCursors are the subqueries' cursors while a GROUP BY key is
+	// compiled for a sorter C reads back (aggPlan.keySrcs): C reads a REAL
+	// column of theirs as a REAL (OP_RealAffinity), a table's VIRTUAL
+	// generated one as the MEM_IntReal it computes.
+	realKeyCursors []int
 	// bufferedLeaves makes a read of a column it names the value a window
 	// sub-select's buffer gives back: a REAL column a REAL (OP_RealAffinity),
 	// any other the integer its record holds. A subquery compiled beneath
@@ -1749,6 +1754,11 @@ func (c *compiler) compileExpr(e Expr) (int, error) {
 		if x.isRowid {
 			return c.aggResultRegOrBuffer(aggRegRowid, x.rowidTableIdx, x, x.owner)
 		}
+		if x.owner == nil && c.aggRegs != nil && c.aggRegs.item != nil {
+			if k, ok := c.aggRegs.item.colKeys[x.idx]; ok {
+				return c.aggResultRegOrBuffer(aggRegKey, k, x, x.owner)
+			}
+		}
 		return c.aggResultRegOrBuffer(aggRegCol, x.idx, x, x.owner)
 
 	case RaiseExpr:
@@ -2750,6 +2760,9 @@ func (c *compiler) emitColumnRead(cursor, colIdx int, isRowid bool, level int) i
 		case slices.Contains(c.intRowCursors, cursor):
 			c.emit(Instruction{Op: OpIntRealInt, P1: r})
 		}
+	}
+	if !isRowid && level == 0 && slices.Contains(c.realKeyCursors, cursor) && c.cursorColumnIsReal(cursor, colIdx) {
+		c.emit(Instruction{Op: OpIntRealReal, P1: r})
 	}
 	if !isRowid {
 		c.emitBufferedLeaf(cursor, colIdx, r, level)
