@@ -132,10 +132,8 @@ func TestIntRealRestPlans(t *testing.T) {
 		{`SELECT g.k, s.y, typeof(s.y), s.b FROM g JOIN (SELECT a, lag(coalesce(b,0)) OVER (ORDER BY k) y, b FROM g) s ON s.a = g.p`, `1||null|1.0 2||null|1.0 3|1|integer|2.0 4|1|integer|2.0 5|1|integer|2.0 6|2|integer|3.0`},
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k LIMIT 5) ORDER BY k DESC))`, `NULL|NULL 1.25|2.5 0|NULL 1.5|3.0 1.0|2.0`},
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g LIMIT 5) ORDER BY k+10 LIMIT 4))`, `NULL|NULL 0.5|1.0 1.0|2.0 1.5|3.0`},
-	}, []string{
-		// A compound subquery beside another FROM item.
-		`SELECT g.k, s.y, typeof(s.y), s.b FROM g JOIN (SELECT a, coalesce(b,0) y, b FROM g UNION ALL SELECT a, coalesce(b,0) y, b FROM h) s ON s.a = g.p`,
-	})
+		{`SELECT g.k, s.y, typeof(s.y), s.b FROM g JOIN (SELECT a, coalesce(b,0) y, b FROM g UNION ALL SELECT a, coalesce(b,0) y, b FROM h) s ON s.a = g.p`, `1|1.0|real|1.0 2|1.0|real|1.0 3|2.0|real|2.0 4|2.0|real|2.0 5|2.0|real|2.0 6|3.0|real|3.0 1|1.0|real|1.0 2|1.0|real|1.0 3|2.0|real|2.0 4|2.0|real|2.0 5|2.0|real|2.0 6|3.0|real|3.0`},
+	}, nil)
 }
 
 // TestIntRealRestWindows holds the same value to C's answers under a window

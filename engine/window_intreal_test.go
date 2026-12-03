@@ -132,6 +132,7 @@ func TestWindowIntRealOperands(t *testing.T) {
 		{`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM g g0 LEFT JOIN v ON v.k=g0.k`, `0/6 1/6 1/6 0/6 1.25/6 2/6`},
 		{`SELECT (SELECT quote(max(w.y) OVER ()) || '/' || quote(min(w.y) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, y FROM v) w`, `1.0/1 2.0/2 3.0/3 0/0 2.5/2.5 4.0/4`},
 		{`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g)`, `NULL 0.5 1.0 1.5 0 1.25 2.0 0.5 1.0 1.5 0 1.25`},
+		{`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`, `NULL 0.5 1.0 1.5 0 1.25`},
 		{`SELECT DISTINCT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb`, `1.0|1.0 2.0|1.0 3.0|1.0 4.0|1.0`},
 		{`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)`, `1|1.0 2|1.0 3|1.0 3|1.0 3|1.0 4|1.0`},
 		{`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY k)), quote(first_value(coalesce(b,0)/2) OVER ()), quote(coalesce(b,0)) FROM g GROUP BY coalesce(b,0), k`, `NULL|0.5|1.0 1.0|0.5|2.0 2.0|0.5|3.0 3.0|0.5|0 0|0.5|2.5 2.5|0.5|4.0`},
@@ -157,16 +158,6 @@ func TestWindowIntRealOperands(t *testing.T) {
 		}
 		if g := strings.Join(got, " "); g != tc.want {
 			t.Errorf("%s:\n got  %s\n want %s", tc.q, g, tc.want)
-		}
-	}
-	// What C reads there is not known, so a MEM_IntReal reaching the operand
-	// declines the row: a compound subquery beside another FROM item, which C
-	// runs as a co-routine or fills a table with by its plan of the join.
-	for _, q := range []string{
-		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
-	} {
-		if _, rows, err := p.Query(q); !errors.Is(err, errWindowIntReal) {
-			t.Errorf("%s: got %v, %v; want a decline", q, rows, err)
 		}
 	}
 }
@@ -244,6 +235,9 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 		{`SELECT quote(lag(coalesce(z,0)) OVER ()), quote(lag(z) OVER ()), quote(first_value(z) OVER ()), quote(sum(z) OVER ()), quote(max(z) OVER ()), quote(z), quote(z/2) FROM (SELECT k, b z FROM g UNION ALL SELECT k, b FROM g)`, `NULL|NULL|1|25.0|4|1.0|0.5 1.0|1.0|1|25.0|4|2.0|1.0 2.0|2.0|1|25.0|4|3.0|1.5 3.0|3.0|1|25.0|4|NULL|NULL 0|NULL|1|25.0|4|2.5|1.25 2.5|2.5|1|25.0|4|4.0|2.0 4.0|4.0|1|25.0|4|1.0|0.5 1.0|1.0|1|25.0|4|2.0|1.0 2.0|2.0|1|25.0|4|3.0|1.5 3.0|3.0|1|25.0|4|NULL|NULL 0|NULL|1|25.0|4|2.5|1.25 2.5|2.5|1|25.0|4|4.0|2.0`},
 		{`SELECT quote(lag((SELECT z)) OVER ()), quote(lag(z+0) OVER ()), quote((SELECT z)), quote(z), quote(lag(y) OVER ()), quote(y) FROM (SELECT k, a, b z, coalesce(b, 0) y FROM g UNION ALL SELECT k, a, b, ifnull(b, 1) FROM g WHERE k < 4)`, `NULL|NULL|1.0|1.0|NULL|1 1|1.0|2.0|2.0|1|2 2|2.0|3.0|3.0|2|3 3|3.0|NULL|NULL|3|0 NULL|NULL|2.5|2.5|0|2.5 2.5|2.5|4.0|4.0|2.5|4 4|4.0|1.0|1.0|4|1 1|1.0|2.0|2.0|1|2 2|2.0|3.0|3.0|2|3`},
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM v UNION ALL SELECT k, y, x FROM v)`, `NULL|NULL|1.0|1 0.5|1|2.0|2 1.0|2|3.0|3 1.5|3|NULL|0 0|NULL|2.5|2.5 1.25|2.5|4.0|4 2.0|4|1.0|1 0.5|1|2.0|2 1.0|2|3.0|3 1.5|3|NULL|0 0|NULL|2.5|2.5 1.25|2.5|4.0|4`},
+		{`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`, `NULL 0.5 1.0 1.5 0 1.25`},
+		{`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, b s FROM g UNION ALL SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) FROM g) w`, `1.0/1 2.0/2 3.0/3 NULL/NULL 2.5/2.5 4.0/4 1/1 2/2 3/3 NULL/NULL 2.5/2.5 4/4`},
+		{`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM v UNION ALL SELECT k+10, y FROM v), g g2 WHERE g2.k = 1`, `NULL|1 0.5|2 1.0|3 1.5|0 0|2.5 1.25|4 2.0|1 0.5|2 1.0|3 1.5|0 0|2.5 1.25|4`},
 		{`SELECT quote(sum(y) OVER (ORDER BY y/2)), quote(lag(y) OVER (ORDER BY y/2, k DESC)), k, quote(y) FROM v`, `1|NULL|4|0 1|0|1|1 3|1|2|2 5.5|2|5|2.5 8.5|2.5|3|3 12.5|3|6|4`},
 		{`SELECT quote(sum(y) OVER (ORDER BY y/2 DESC)), quote(lag(y) OVER (ORDER BY y/2 DESC, k DESC)), k, quote(y) FROM v`, `4|NULL|6|4 7|4|3|3 9.5|3|5|2.5 11.5|2.5|2|2 12.5|2|1|1 12.5|1|4|0`},
 		{`SELECT quote(sum(y) OVER (ORDER BY y/2 > 1)), quote(lag(y) OVER (ORDER BY y/2 > 1, k DESC)), quote(first_value(y/2) OVER (ORDER BY y/2 > 1, k DESC, p)), k, quote(y) FROM v`, `3|NULL|0|4|0 3|0|0|2|2 3|2|0|1|1 9.5|1|0|6|4 9.5|4|0|5|2.5 12.5|2.5|0|3|3`},
@@ -312,10 +306,8 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 		}
 	}
 	// Declined where a MEM_IntReal reaches it, C answering each:
-	//   - a compound subquery beside another FROM item, or C flattens over
-	//     a subquery an arm keeps, read there through OP_RealAffinity;
-	//   - the UNION ALL of #524 that C flattens into a query whose nested
-	//     window reads each arm's column its own way;
+	//   - a compound C flattens over a subquery an arm keeps, read there
+	//     through OP_RealAffinity;
 	//   - a window subquery's ORDER BY term standing for a result column,
 	//     where C deletes that ORDER BY (beside another FROM item, under an
 	//     ORDER BY) or the query around it is flattened into another, and
@@ -323,8 +315,6 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 	//   - an enclosing outer join's column under windows over groups;
 	//   - a type name that is an empty quoted identifier.
 	for _, q := range []string{
-		`SELECT quote(lag(y/2) OVER (ORDER BY c.k)) FROM g JOIN (SELECT k, coalesce(b,0) y FROM g UNION ALL SELECT k+10, coalesce(b,0) FROM g) c USING (k)`,
-		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, b s FROM g UNION ALL SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) FROM g) w`,
 		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb), g g2 WHERE g2.k=1`,
 		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) ORDER BY 1 DESC`,
 		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x, g g2 WHERE g2.k=1`,
@@ -332,7 +322,6 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
 		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c, c c2 WHERE c.mb=c2.mb`,
 		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
-		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM v UNION ALL SELECT k+10, y FROM v), g g2 WHERE g2.k = 1`,
 		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vd UNION ALL SELECT k, y, x FROM vd)`,

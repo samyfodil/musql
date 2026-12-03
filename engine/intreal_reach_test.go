@@ -198,8 +198,6 @@ func TestIntRealReachesWindow(t *testing.T) {
 	}
 	// What C reads there is not followed, so a row holding a MEM_IntReal
 	// declines:
-	//   - a compound body C flattens, whose arms read the column each its own
-	//     way;
 	//   - a subquery under a keyless window whose ORDER BY or LIMIT and its
 	//     own FROM clause's cannot both move onto the window sub-select, or
 	//     whose ORDER BY from below is not the one its own sorter took;
@@ -211,7 +209,6 @@ func TestIntRealReachesWindow(t *testing.T) {
 	//     a join.
 	declines := []string{
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC LIMIT 4) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(lag(y) OVER ()) FROM c`,
-		`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, b s FROM g UNION ALL SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) FROM g) w`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) ORDER BY k DESC)`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, z FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) q JOIN t ON t.a = q.k)`,
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM c JOIN t ON t.a = c.k`,

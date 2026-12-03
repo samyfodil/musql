@@ -1250,7 +1250,9 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 	if stmt.LimitParam != nil || stmt.OffsetParam != nil {
 		return nil, false
 	}
-	if selectHasWindow(stmt) || orderByHasWindow(stmt) {
+	// A window's sub-select is ordered by the window's keys and computes no
+	// window function of its own (window.c:1002-1013).
+	if !stmt.winSubSelect && (selectHasWindow(stmt) || orderByHasWindow(stmt)) {
 		return nil, false
 	}
 	outExprs, outAlias, ok := wherePlanSelectListExprs(stmt, jts, scopes)

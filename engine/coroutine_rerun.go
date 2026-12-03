@@ -847,6 +847,29 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		}
 		der[i] = wherePlanDerivedItem{nRow: est, correlated: prog != nil && prog.Correlated, subOB: subOB, coroutine: sq.co}
 	}
+	if cHasWindow(stmt) {
+		c.winSubPlan = func(sub *SelectStmt) ([]bool, bool) {
+			d := make(map[int]wherePlanDerivedItem, len(der))
+			for i, item := range der {
+				ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
+				if !ok {
+					return nil, false
+				}
+				item.subOB = ob
+				d[i] = item
+			}
+			var auto []bool
+			order, _, _, ok := wherePlanMultiTableOrderWith(p, c, srcs, sub, d, &auto)
+			if !ok || len(auto) != len(order) || len(order) != len(srcs) {
+				return nil, false
+			}
+			out := make([]bool, len(srcs))
+			for level, iTab := range order {
+				out[iTab] = auto[level]
+			}
+			return out, true
+		}
+	}
 	var auto []bool
 	order, keys, planNRow, ok := wherePlanMultiTableOrderWith(p, c, srcs, stmt, der, &auto)
 	if !ok && stmt.Distinct && len(stmt.OrderBy) != 0 && len(stmt.GroupBy) == 0 && !stmt.distinctAsGroup {

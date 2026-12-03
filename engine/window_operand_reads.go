@@ -88,7 +88,7 @@ const (
 	winInnerUnknown
 )
 
-func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, srcs []joinSource) *windowIntReals {
+func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []joinSource) *windowIntReals {
 	payload := plan.nCols + len(srcs)
 	ir := &windowIntReals{
 		reads:  make([]uint8, payload+plan.nOps),
@@ -100,7 +100,7 @@ func windowIntRealPlan(p *ReadOnlyPager, stmt *SelectStmt, plan *windowPlan, src
 	if lay.ok {
 		innerSpec = lay.heads[lay.n-1].spec
 	}
-	srcReads := windowInnerReads(p, stmt, srcs, innerSpec, lay.ok)
+	srcReads := windowInnerReads(c, stmt, srcs, innerSpec, lay.ok)
 	// A subquery C flattens brings its ORDER BY along, and the sub-select
 	// evaluates the operands ahead of that sorter: its rows are read as they
 	// were before this engine's sorter for it (joinSource.flatRead). Where
@@ -801,7 +801,8 @@ func (r windowSourceReads) of(real bool) uint8 {
 //     subquery yields it. Beside another FROM item an automatic index may
 //     stand between, whose record this does not place;
 //   - materialized: every column comes back out of a record.
-func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spec *WindowSpec, known bool) []windowSourceReads {
+func windowInnerReads(c *compiler, stmt *SelectStmt, srcs []joinSource, spec *WindowSpec, known bool) []windowSourceReads {
+	p := c.pager
 	out := make([]windowSourceReads, len(srcs))
 	for i := range out {
 		out[i] = windowSourceReads{real: winInnerUnknown, other: winInnerUnknown}
@@ -836,6 +837,8 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 		out[0] = windowSourceReads{real: winInnerRaw, other: winInnerRaw}
 		return out
 	}
+	var auto []bool
+	planned := false
 	var deep cFlatDeep
 	post, ok := p.cPostFlattenDeep(&parent, entries, &deep)
 	if !ok {
@@ -884,9 +887,62 @@ func windowInnerReads(p *ReadOnlyPager, stmt *SelectStmt, srcs []joinSource, spe
 			out[i].other = winInnerBuffered
 		case len(post) == 1:
 			out[i].other = winInnerRaw
+		default:
+			// Beside another FROM item the plan of the sub-select says
+			// whether an automatic index stands between.
+			if auto == nil && !planned {
+				auto, planned = windowSubSelectAuto(c, stmt, &parent, entries, post, srcs), true
+			}
+			switch {
+			case auto == nil:
+			case auto[i]:
+				out[i].other = winInnerBuffered
+			default:
+				out[i].other = winInnerRaw
+			}
 		}
 	}
 	return out
+}
+
+// windowSubSelectAuto is, for each FROM item of a window query whose
+// sub-select C flattens nothing into, whether C's plan of that sub-select
+// (parent's FROM and ORDER BY) reads it through an automatic index; nil where
+// the plan is not followed. The sub-select names every column the statement's
+// select list does (selectWindowRewriteExprCb), so it is planned over that
+// list; one whose own ORDER BY would add columns to it is not followed, nor
+// one whose result set may be long enough to weigh on a sort's cost as that
+// list does not (whereSortingCost counts its columns by thirties).
+func windowSubSelectAuto(c *compiler, stmt, parent *SelectStmt, entries, post []cFromEntry, srcs []joinSource) []bool {
+	if c.winSubPlan == nil || len(post) != len(entries) || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
+		len(stmt.Windows) != 0 || len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) {
+		return nil
+	}
+	n := 4*len(stmt.Columns) + len(parent.OrderBy)
+	for i := range srcs {
+		if srcs[i].tbl == nil {
+			return nil
+		}
+		n += len(srcs[i].tbl.cols)
+	}
+	if n > 30 {
+		return nil
+	}
+	for k, e := range post {
+		if e.orig != k || e.sub != entries[k].sub {
+			return nil
+		}
+	}
+	sub := *stmt
+	sub.Distinct = false
+	sub.Limit, sub.LimitParam, sub.Offset, sub.OffsetParam = nil, nil, nil, nil
+	sub.OrderBy = parent.OrderBy
+	sub.winSubSelect = true
+	auto, ok := c.winSubPlan(&sub)
+	if !ok {
+		return nil
+	}
+	return auto
 }
 
 // cBareColumns reports that every REAL column of body, whose columns tbl
