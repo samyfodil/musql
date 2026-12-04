@@ -135,6 +135,9 @@ type segment struct {
 	// Lazily built zone maps, one per int64 column. See segment_zone.go.
 	zoneMu eqCountMu
 	zones  map[int]*segZones
+	// wholeMags is, per REAL column, the magnitude its values reach when
+	// each is a whole number (realWholeMag), MaxUint64 otherwise.
+	wholeMags map[int]uint64
 	// keyOrder is, per list of int64 columns, whether the rows ascend on them
 	// (segRowsInKeyOrder).
 	keyOrderMu eqCountMu

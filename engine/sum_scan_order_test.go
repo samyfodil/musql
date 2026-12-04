@@ -77,6 +77,53 @@ func TestSumScanOrder(t *testing.T) {
 	}
 }
 
+// TestSumScanOrderStored: the rows are gathered into C's order only where
+// the order can change a sum. Integer sums under a WHERE's branches, and
+// sums of REALs that are whole numbers adding up within 2^53, run as the
+// segments hold them; a row more of magnitude, a fraction, or a product past
+// 2^53 gathers.
+func TestSumScanOrderStored(t *testing.T) {
+	if !jitEnabled || !vmJITEnabled {
+		t.Skip("the columnar aggregates need the JIT")
+	}
+	path := filepath.Join(t.TempDir(), "s.musq")
+	buildDB(t, path, sumOrderSetup...)
+	query := sumOrderOpen(t, path, false, nil)
+	for _, tc := range []struct {
+		q      string
+		stored bool
+	}{
+		{`SELECT sum(r) FROM wm`, true},
+		{`SELECT avg(r) FROM wm WHERE g = 1 OR k = 2`, true},
+		{`SELECT total(r), avg(a) FROM (SELECT * FROM wm WHERE g = 1 OR n IS NULL)`, true},
+		{`SELECT sum(n) FROM wm`, true},
+		{`SELECT sum(abs(r)) FROM wm`, true},
+		{`SELECT sum(CASE WHEN g = 1 THEN r ELSE n END) FROM wm`, true},
+		{`SELECT total(a) FROM wt WHERE g = 1`, true},
+		{`SELECT sum(k), count(*) FROM (SELECT * FROM wv WHERE g = 1)`, true},
+		{`SELECT sum(k) FROM wv WHERE g = 1 OR k = 2`, true},
+		{`SELECT sum(r) FROM tn`, true},
+		{`SELECT sum(r) FROM wo`, false},
+		{`SELECT sum(r) FROM wo WHERE g = 1 OR k = 2`, false},
+		{`SELECT sum(q) FROM wm`, false},
+		{`SELECT sum(r * 3) FROM wm`, false},
+		{`SELECT sum(r * r) FROM wm`, false},
+		{`SELECT sum(CASE WHEN g = 1 THEN r ELSE q END) FROM wm`, false},
+		{`SELECT sum(CASE WHEN k = 1 THEN a WHEN k = 3 THEN -5 ELSE 1 END) FROM wv`, false},
+		{`SELECT sum(a) FROM wv WHERE g = 1 OR k = 2`, false},
+		{`SELECT sum(r + a) FROM tx WHERE r > 0`, false},
+	} {
+		free, gathered := segOrderFreeRuns.Load(), segKeyOrderRuns.Load()
+		if _, err := query(tc.q); err != nil && !errors.Is(err, errSumOverflow) {
+			t.Fatalf("%s: %v", tc.q, err)
+		}
+		free, gathered = segOrderFreeRuns.Load()-free, segKeyOrderRuns.Load()-gathered
+		if tc.stored && (free == 0 || gathered != 0) || !tc.stored && (free != 0 || gathered == 0) {
+			t.Errorf("%s: %d runs as stored, %d gathered", tc.q, free, gathered)
+		}
+	}
+}
+
 // TestSumScanOrderRows holds the same over tables of a few hundred rows, a
 // few of them near int64's ends or a double's, to the answers of the row
 // loop: under WHERE clauses, with several aggregates in a statement, with

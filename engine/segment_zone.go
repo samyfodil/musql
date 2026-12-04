@@ -210,3 +210,38 @@ func segFilterSumZoned(s *segment, preds []segPred, col int) (sum int64, matched
 	flush(s.nRows)
 	return sum, matched, true
 }
+
+// realWholeMag is the greatest magnitude in REAL column col when every value
+// in it is a whole number a double holds exactly (segWholeMag), its NULLs
+// aside: what a sum over the column adds without rounding. Kept with the
+// segment, as the zones are.
+func (s *segment) realWholeMag(col int) (uint64, bool) {
+	s.zoneMu.Lock()
+	mag, ok := s.wholeMags[col]
+	s.zoneMu.Unlock()
+	if ok {
+		return mag, mag != math.MaxUint64
+	}
+	mag = math.MaxUint64
+	if vals, ok := s.realNullNaN(col); ok && len(vals) >= s.nRows {
+		mag = 0
+		for _, f := range vals[:s.nRows] {
+			if f != f {
+				continue
+			}
+			m := segWholeMag(f)
+			if m == math.MaxUint64 {
+				mag = m
+				break
+			}
+			mag = max(mag, m)
+		}
+	}
+	s.zoneMu.Lock()
+	if s.wholeMags == nil {
+		s.wholeMags = map[int]uint64{}
+	}
+	s.wholeMags[col] = mag
+	s.zoneMu.Unlock()
+	return mag, mag != math.MaxUint64
+}

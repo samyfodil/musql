@@ -320,19 +320,17 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	// C reads a WITHOUT ROWID table in PRIMARY KEY order, and a table it
 	// scans by an index in the index's (order): the order a sum overflows
 	// and rounds in. The segments hold the rows as written. They run as they
-	// lie where that is C's order, or where no order carries a sum out of
-	// int64 (sumsBounded), and gathered into C's order otherwise (keyOrd).
+	// lie where that is C's order, or where no order changes a sum
+	// (sumsBounded), and gathered into C's order otherwise (keyOrd).
 	var keyOrd *segPKOrder
-	if (order != nil || tbl.withoutRowid) && (seeded || low.fAcc || low.distinctReal()) &&
-		!(seeded && low.sumsBounded(segs, split, regs)) {
-		if split != nil {
+	if (order != nil || tbl.withoutRowid) && (seeded || low.fAcc || low.distinctReal()) {
+		if low.sumsBounded(segs, split, regs) {
+			segOrderFreeRuns.Add(1)
+		} else if split != nil {
 			return false, nil
-		}
-		o, ok := p.segKeyOrder(tbl, order, segs, low)
-		if !ok {
+		} else if o, ok := p.segKeyOrder(tbl, order, segs, low); !ok {
 			return false, nil
-		}
-		if o != nil && !o.sorted {
+		} else if o != nil && !o.sorted {
 			keyOrd = o
 		}
 	}
@@ -1089,6 +1087,10 @@ func (p *ReadOnlyPager) segKeyOrder(tbl *resolvedTable, order *autoIndexKey, seg
 // tests.
 var segKeyOrderRuns atomic.Int64
 
+// segOrderFreeRuns counts the runs segRun left as the segments hold them
+// because no order changes their sums (sumsBounded), for tests.
+var segOrderFreeRuns atomic.Int64
+
 // segGatherPool holds the blocks gather filled, for the next to reuse.
 var segGatherPool sync.Pool // *[]int64
 
@@ -1124,14 +1126,19 @@ func segGatherRelease(blocks [][]int64) {
 	}
 }
 
-// sumsBounded reports whether no order of the rows can carry one of low's
-// integer sums out of int64, so that any order adds them to C's answer: the
-// magnitude each sum's argument can reach, by the segments' zone maps, the
-// delta's rows and the parameters in regs, times the rows there are, is
-// within int64. Every running sum, in any order, lies between the sum of the
-// negative values and that of the positive ones.
+// sumsBounded reports whether no order of the rows changes one of low's
+// sums, so that any order adds them to C's answer. An integer sum's argument,
+// at the magnitude it can reach by the segments' zone maps, the delta's rows
+// and the parameters in regs, times the rows there are, is within int64:
+// every running sum, in any order, lies between the sum of the negative
+// values and that of the positive ones. A REAL sum's is a whole number, and
+// that product within 2^53: every running sum is one a double holds exactly,
+// and the compensation C keeps beside it (kahanBabuskaNeumaierStep) stays 0.
 func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []int64) bool {
 	const unknown = math.MaxUint64
+	if l.distinct {
+		return false
+	}
 	rows := uint64(0)
 	for _, s := range segs {
 		rows += uint64(s.nRows)
@@ -1139,10 +1146,24 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 	if split != nil {
 		rows += uint64(split.n)
 	}
-	// colMag is the greatest magnitude in column slot c.
+	// colMag is the greatest magnitude in column slot c, of whole numbers.
 	colMag := func(c int) uint64 {
-		if c < 0 || c >= len(l.cols) || l.nullCol[c] || c < len(l.realCol) && l.realCol[c] || c < len(l.textCol) && l.textCol[c] {
+		if c < 0 || c >= len(l.cols) || l.nullCol[c] || c < len(l.textCol) && l.textCol[c] {
 			return unknown
+		}
+		if c < len(l.realCol) && l.realCol[c] {
+			if split != nil {
+				return unknown
+			}
+			var mag uint64
+			for _, s := range segs {
+				m, ok := s.realWholeMag(l.cols[c])
+				if !ok {
+					return unknown
+				}
+				mag = max(mag, m)
+			}
+			return mag
 		}
 		var mag uint64
 		for _, s := range segs {
@@ -1162,6 +1183,13 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 		}
 		return mag
 	}
+	// constMag is the magnitude of the constant v in register r.
+	constMag := func(r int, v int64) uint64 {
+		if l.real[r] {
+			return segWholeMag(math.Float64frombits(uint64(v)))
+		}
+		return segMagnitude(v)
+	}
 	var buf [32]uint64
 	mags := buf[:0] // the greatest magnitude each register can hold
 	if len(regs) > len(buf) {
@@ -1171,8 +1199,8 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 		mags = append(mags, unknown)
 	}
 	for _, reg := range l.consts {
-		if reg < len(mags) && !l.real[reg] {
-			mags[reg] = segMagnitude(regs[reg])
+		if reg < len(mags) {
+			mags[reg] = constMag(reg, regs[reg])
 		}
 	}
 	reg := func(r int) uint64 {
@@ -1188,18 +1216,49 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 		mags[r] = mag
 		return true
 	}
-	for _, in := range l.insns {
-		ok, arg := true, -1
+	// A jump carries its registers to its target, further down, where a
+	// register holds the greater of what either way in left there.
+	var joins map[int][]uint64
+	jump := func(at, to int) bool {
+		if to == jit.ProgNextRow {
+			return true
+		}
+		if to <= at {
+			return false
+		}
+		if have := joins[to]; have != nil {
+			for r, mag := range mags {
+				have[r] = max(have[r], mag)
+			}
+			return true
+		}
+		if joins == nil {
+			joins = map[int][]uint64{}
+		}
+		joins[to] = slices.Clone(mags)
+		return true
+	}
+	for i, in := range l.insns {
+		for r, mag := range joins[i] {
+			mags[r] = max(mags[r], mag)
+		}
+		ok, arg, limit := true, -1, uint64(math.MaxInt64)
 		switch in.Op {
 		case jit.POpLoadCol:
 			ok = set(in.A, colMag(in.B))
-		case jit.POpLoadReg, jit.POpAbs:
+		case jit.POpLoadReg, jit.POpAbs, jit.POpFAbs:
 			ok = set(in.A, reg(in.B))
 		case jit.POpSetConst:
-			ok = set(in.A, segMagnitude(int64(in.B)))
-		case jit.POpCmp, jit.POpAnd, jit.POpOr, jit.POpNot:
+			ok = set(in.A, constMag(in.A, int64(in.B)))
+		case jit.POpCmp, jit.POpAnd, jit.POpOr, jit.POpNot, jit.POpFCmp, jit.POpFIsNull:
 			ok = set(in.A, 1)
-		case jit.POpAdd, jit.POpSub, jit.POpMul:
+		case jit.POpRem, jit.POpRemK:
+			if in.BCol {
+				ok = set(in.A, colMag(in.B))
+			} else {
+				ok = set(in.A, reg(in.B))
+			}
+		case jit.POpAdd, jit.POpSub, jit.POpMul, jit.POpFAdd, jit.POpFSub, jit.POpFMul:
 			b, c := reg(in.B), reg(in.C)
 			if in.BCol {
 				b = colMag(in.B)
@@ -1209,21 +1268,34 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 			} else if in.CImm {
 				c = segMagnitude(in.Imm)
 			}
+			real := in.Op == jit.POpFAdd || in.Op == jit.POpFSub || in.Op == jit.POpFMul
 			hi, mag := bits.Mul64(b, c)
-			if in.Op != jit.POpMul {
+			if in.Op != jit.POpMul && in.Op != jit.POpFMul {
 				mag, hi = bits.Add64(b, c, 0)
 			}
-			if hi != 0 || b == unknown || c == unknown {
+			// A double holds a whole number up to 2^53, and the step
+			// between two of them, exactly.
+			if hi != 0 || b == unknown || c == unknown || real && (mag > 1<<53 || in.CImm) {
 				mag = unknown
 			}
 			ok = set(in.A, mag)
-		case jit.POpSkipIfZero, jit.POpCmpSkip, jit.POpAccCount:
+		case jit.POpI2F, jit.POpF2I:
+			mag := reg(in.B)
+			if mag > 1<<53 {
+				mag = unknown
+			}
+			ok = set(in.A, mag)
+		case jit.POpJump, jit.POpCmpJump, jit.POpJumpIfZero, jit.POpJumpIfNotZero:
+			ok = jump(i, in.A)
+		case jit.POpSkipIfZero, jit.POpCmpSkip, jit.POpAccCount, jit.POpFAccCount:
 		case jit.POpRAccCount, jit.POpRAccMin, jit.POpRAccMax:
 			ok = set(in.A, unknown)
 		case jit.POpAccMin, jit.POpAccMax:
 			ok = set(in.B, unknown)
 		case jit.POpAccSum:
 			arg, ok = in.A, set(in.B, unknown)
+		case jit.POpFAccSum, jit.POpFAccSumInt:
+			arg, limit, ok = in.A, 1<<53, set(in.B, unknown)
 		case jit.POpRAccSum:
 			arg = in.B
 		default:
@@ -1235,7 +1307,7 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 		if arg < 0 {
 			continue
 		}
-		if hi, total := bits.Mul64(rows, reg(arg)); hi != 0 || total > math.MaxInt64 || reg(arg) == unknown {
+		if hi, total := bits.Mul64(rows, reg(arg)); hi != 0 || total > limit || reg(arg) == unknown {
 			return false
 		}
 		if in.Op == jit.POpRAccSum && !set(in.A, unknown) {
@@ -1243,6 +1315,15 @@ func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []i
 		}
 	}
 	return true
+}
+
+// segWholeMag is |f| for a whole number a double holds exactly, and
+// MaxUint64 for any other value.
+func segWholeMag(f float64) uint64 {
+	if f != math.Trunc(f) || math.Abs(f) > 1<<53 {
+		return math.MaxUint64
+	}
+	return uint64(math.Abs(f))
 }
 
 // segMagnitude is |v|.
