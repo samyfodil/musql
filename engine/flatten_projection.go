@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -89,6 +90,9 @@ func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
 // columns the statement names, which is the plan windowFollowJoinPlan
 // follows; left a subquery, the join would run by a plan of its own.
 func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
+	if p != nil && len(stmt.From) > 1 {
+		return p.windowFlattenItems(stmt)
+	}
 	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
 		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
 		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
@@ -183,6 +187,106 @@ func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *Sel
 	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
 	p.r41WinParent = true
 	return p.r41FlattenItem(stmt, i, true)
+}
+
+// windowFlattenItems is windowFlattenJoin for a window query over several
+// FROM items: each subquery, view or CTE among them that C flattens into the
+// sub-select is taken into the query, after the LEFT JOINs the WHERE reduces
+// became inner joins (tag-select-0220), so the join where.c plans is the one
+// planned here. The statement is left as written unless every such item is
+// taken: C's FROM clause would hold tables this one does not.
+func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
+	if len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 || len(stmt.GroupBy) != 0 ||
+		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff ||
+		!p.r41HoldsSubquery(stmt) {
+		return stmt
+	}
+	// Reducing the joins resolves every item's columns; it is asked only
+	// where some body could be taken once every LEFT JOIN is reduced.
+	hopeful := *stmt
+	hopeful.Columns, hopeful.OrderBy = nil, nil
+	hopeful.Distinct, hopeful.winSubSelect = false, true
+	hopeful.Limit, hopeful.LimitParam, hopeful.Offset, hopeful.OffsetParam = nil, nil, nil, nil
+	hopeful.From = append([]FromItem(nil), stmt.From...)
+	for i := range hopeful.From {
+		if hopeful.From[i].Join == JoinLeft {
+			hopeful.From[i].Join = JoinInner
+		}
+	}
+	if !slices.ContainsFunc(hopeful.From, func(it FromItem) bool {
+		body, _, _, ok := p.cSubqueryBody(it)
+		return ok && body != nil && len(body.OrderBy) == 0 && len(body.Compound) == 0
+	}) {
+		return stmt
+	}
+	any := false
+	for i := range hopeful.From {
+		if flat, certain := p.cFlattens(&hopeful, hopeful.From, i); flat || !certain {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return stmt
+	}
+	cur := *p.r41ReducedJoins(stmt)
+	if !r41ParentOKOpt(&cur, true) {
+		return stmt
+	}
+	cur.winSubSelect = true
+	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
+	p.r41WinParent = true
+	defer func(was bool) { p.r41Written = was }(p.r41Written)
+	p.r41Written = true
+	mark := len(p.r41Counted)
+	intReal := p.mayHoldIntReal()
+	out, took := &cur, false
+	for range 4 * len(stmt.From) {
+		asked := *out
+		asked.Columns, asked.OrderBy = nil, nil
+		asked.Distinct = false
+		asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
+		at := -1
+		for i := range out.From {
+			// Whether an ordered or compound body is flattened turns on the
+			// window's keys, which order the sub-select: left in place, and
+			// the sub-select's plan is asked about it once they are known
+			// (windowFollowSubqueryPlan).
+			if body, _, _, ok := p.cSubqueryBody(out.From[i]); !ok || body == nil || len(body.OrderBy) != 0 || len(body.Compound) != 0 {
+				continue
+			}
+			flat, certain := p.cFlattens(&asked, asked.From, i)
+			if !certain {
+				p.r41Uncount(mark)
+				return stmt
+			}
+			if flat {
+				at = i
+				break
+			}
+		}
+		if at >= 0 && intReal && !p.windowBareBody(out.From[at], 0) {
+			break
+		}
+		if at < 0 {
+			if !took {
+				break
+			}
+			cp := *out
+			cp.winSubSelect = stmt.winSubSelect
+			return &cp
+		}
+		f, ok := p.r41FlattenItem(out, at, true)
+		if !ok {
+			f, ok = p.r41FlattenMultiItem(out, at, true)
+		}
+		if !ok || len(f.Compound) != 0 || len(f.OrderBy) != len(stmt.OrderBy) || f.Limit != stmt.Limit {
+			break
+		}
+		out, took = f, true
+	}
+	p.r41Uncount(mark)
+	return stmt
 }
 
 // r41CountView counts a view the flattener expands, as resolving it would
@@ -466,9 +570,18 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		p.r41Written = true
 	}
 	out := stmt
-	for range len(stmt.From) {
+	// A pass-through leaves its subquery to be looked at again, as many
+	// times as bodies are nested.
+	passes := 0
+	for n := 0; n < len(stmt.From); n++ {
 		merged := false
 		for i := range out.From {
+			if f, ok := p.r41PassThrough(out, i); ok && passes < 16 {
+				out, merged = f, true
+				passes++
+				n--
+				break
+			}
 			if left && out.From[i].Join != JoinLeft {
 				// Beside a LEFT JOIN only that join's own right operand is
 				// flattened here, and only the one r41FlattenItem's outer arm
@@ -491,6 +604,168 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 	}
 	return out
+}
+
+// r41PassThrough flattens FROM item i of stmt where its body does nothing but
+// hand out columns of its one subquery or view: C's flattener leaves that
+// subquery where the body stood (flattenSubquery, select.c:4549-4590), an item
+// of stmt like any other, so it is coded, placed and read as stmt's own. Where
+// the body renames, reorders or drops columns, the subquery's result list is
+// rewritten to the body's, which reads the same rows: a column C no longer
+// reads is one it computes as NULL (tag-select-0440).
+func (p *ReadOnlyPager) r41PassThrough(stmt *SelectStmt, i int) (*SelectStmt, bool) {
+	it := stmt.From[i]
+	body := it.Subquery
+	if body == nil || len(stmt.Compound) != 0 || len(body.From) != 1 {
+		return nil, false
+	}
+	if flat, certain := p.cFlattens(stmt, stmt.From, i); !flat || !certain {
+		return nil, false
+	}
+	if cDeletesOrderBy(stmt, body) {
+		cp := *body
+		cp.OrderBy = nil
+		body = &cp
+	}
+	if in, ok := cPassThroughItem(body); ok && !slices.ContainsFunc(body.Columns, func(c SelectColumn) bool {
+		return c.HasAlias && !equalFoldName(c.Alias, c.Expr.(ColumnExpr).Name)
+	}) {
+		cp := *stmt
+		cp.From = append([]FromItem(nil), stmt.From...)
+		cp.From[i].Subquery = in.Subquery
+		return &cp, true
+	}
+	if body.From[0].Subquery == nil && p.r41Written && len(body.CTEs) == 0 {
+		// A view the body reads is the subquery C expanded it to.
+		mark := len(p.r41Counted)
+		if ex, isView := p.r37cExpandViewRef(body.From[0]); isView && p.r41CountView(body.From[0].Table) {
+			cp := *body
+			cp.From = []FromItem{ex}
+			if in, ok := r41ComposedPassThrough(p, &cp); ok {
+				out := *stmt
+				out.From = append([]FromItem(nil), stmt.From...)
+				out.From[i].Subquery = in
+				return &out, true
+			}
+		}
+		p.r41Uncount(mark)
+		return nil, false
+	}
+	in, ok := r41ComposedPassThrough(p, body)
+	if !ok {
+		return nil, false
+	}
+	cp := *stmt
+	cp.From = append([]FromItem(nil), stmt.From...)
+	cp.From[i].Subquery = in
+	return &cp, true
+}
+
+// r41ComposedPassThrough is the one subquery of body, a select of nothing
+// but that subquery's columns, with its result list rewritten to body's:
+// each column under the name body gives it. Refused wherever a name of the
+// subquery could come to mean something else under the new list: an ordinal,
+// a name that is no column of its FROM clause, a compound, a DISTINCT, an
+// aggregate or a window.
+func r41ComposedPassThrough(p *ReadOnlyPager, body *SelectStmt) (*SelectStmt, bool) {
+	if len(body.Compound) != 0 || len(body.CTEs) != 0 || len(body.From) != 1 || body.Where != nil ||
+		len(body.GroupBy) != 0 || body.Having != nil || len(body.OrderBy) != 0 || body.Distinct ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
+		body.ValuesArms != 0 || cHasWindow(body) || cSelectIsAggregate(body) {
+		return nil, false
+	}
+	it := body.From[0]
+	in := it.Subquery
+	if in == nil || it.On != nil || len(it.Using) != 0 || it.Natural || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 ||
+		len(in.Compound) != 0 || in.Distinct || in.ValuesArms != 0 || len(in.GroupBy) != 0 || in.Having != nil ||
+		cHasWindow(in) || cSelectIsAggregate(in) || len(in.From) == 0 {
+		return nil, false
+	}
+	names, ok := cResultNames(in)
+	if !ok {
+		return nil, false
+	}
+	inName := it.Alias
+	if inName == "" {
+		inName = it.Table
+	}
+	cols := make([]SelectColumn, len(body.Columns))
+	for k, c := range body.Columns {
+		ce, isCol := c.Expr.(ColumnExpr)
+		if c.Star || !isCol || ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, inName) {
+			return nil, false
+		}
+		j := slices.IndexFunc(names, func(n string) bool { return equalFoldName(n, ce.Name) })
+		if j < 0 {
+			return nil, false
+		}
+		name := ce.Name
+		if c.HasAlias {
+			name = c.Alias
+		}
+		cols[k] = in.Columns[j]
+		cols[k].HasAlias, cols[k].Alias = true, name
+	}
+	// Every name the subquery's clauses spell must be a column of its FROM
+	// clause, which neither list's aliases then stand in for (lookupName).
+	from := map[string]bool{}
+	for _, o := range in.From {
+		_, fc, ok := p.r41ItemNames(o)
+		if !ok {
+			return nil, false
+		}
+		for _, n := range fc {
+			from[r33sFoldIdent(n)] = true
+		}
+	}
+	fromOnly := func(e Expr) bool {
+		ok := true
+		return r41Walk(e, func(x Expr) {
+			if ce, isCol := x.(ColumnExpr); isCol && ce.Qualifier == "" && !from[r33sFoldIdent(ce.Name)] {
+				ok = false
+			}
+		}) && ok
+	}
+	order := make([]OrderTerm, len(in.OrderBy))
+	for k, ot := range in.OrderBy {
+		bare := stripOrderCollate(ot.Expr)
+		if _, isLit := bare.(LiteralExpr); isLit {
+			return nil, false
+		}
+		// A term that is a result column's alias, or a name the new list
+		// gives another column, is matched to a result column before the
+		// FROM clause is asked (resolveOrderGroupBy).
+		// That column must be the one the FROM clause has under the name.
+		if ce, isCol := bare.(ColumnExpr); isCol && ce.Qualifier == "" {
+			other := func(c SelectColumn) bool {
+				src, same := c.Expr.(ColumnExpr)
+				return c.HasAlias && equalFoldName(c.Alias, ce.Name) && !(same && src.Qualifier == "" && equalFoldName(src.Name, ce.Name))
+			}
+			if slices.ContainsFunc(in.Columns, other) || slices.ContainsFunc(cols, other) {
+				return nil, false
+			}
+		}
+		if !fromOnly(ot.Expr) {
+			return nil, false
+		}
+		order[k] = ot
+	}
+	for _, o := range in.From {
+		if o.On != nil && !fromOnly(o.On) {
+			return nil, false
+		}
+	}
+	if in.Where != nil && !fromOnly(in.Where) {
+		return nil, false
+	}
+	for _, c := range cols {
+		if !fromOnly(c.Expr) {
+			return nil, false
+		}
+	}
+	cp := *in
+	cp.Columns, cp.OrderBy = cols, order
+	return &cp, true
 }
 
 // r41HoldsSubquery is whether a FROM item of stmt is a subquery, or names a

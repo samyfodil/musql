@@ -555,6 +555,9 @@ func cDistinctOrderDiffers(body *SelectStmt) bool {
 				term = body.Columns[j].Expr
 			}
 		}
+		if exprTopDiffers(term, body.Columns[i].Expr) {
+			return true
+		}
 		tc, tk := isCol(term)
 		rc, rk := isCol(body.Columns[i].Expr)
 		if tk && rk && tc != rc {
@@ -570,6 +573,45 @@ func cDistinctOrderDiffers(body *SelectStmt) bool {
 		}
 	}
 	return false
+}
+
+// exprTopDiffers is whether sqlite3ExprCompare certainly tells a from b by
+// their top nodes alone: two arithmetic operators that are not the same one,
+// two functions of different names, or an arithmetic operator against a
+// function or a literal. Nothing the resolver puts in place of a name is a
+// top node here, so it holds before and after an alias is resolved.
+func exprTopDiffers(a, b Expr) bool {
+	arith := func(e Expr) (string, bool) {
+		be, ok := e.(BinaryExpr)
+		if !ok {
+			return "", false
+		}
+		switch be.Op {
+		case "+", "-", "*", "/", "%":
+			return be.Op, true
+		}
+		return "", false
+	}
+	fn := func(e Expr) (string, bool) {
+		fe, ok := e.(FuncExpr)
+		if !ok || fe.Over != nil {
+			return "", false
+		}
+		return r33sFoldIdent(fe.Name), true
+	}
+	_, aLit := a.(LiteralExpr)
+	_, bLit := b.(LiteralExpr)
+	aOp, aArith := arith(a)
+	bOp, bArith := arith(b)
+	aName, aFn := fn(a)
+	bName, bFn := fn(b)
+	switch {
+	case aArith && bArith:
+		return aOp != bOp
+	case aFn && bFn:
+		return aName != bName
+	}
+	return aArith && (bFn || bLit) || bArith && (aFn || aLit)
 }
 
 // cSeriesScanEst is the one loop a body with no WHERE term makes over
@@ -839,6 +881,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	// C's plan is still taken when it is followed, so the order rows arrive
 	// in is C's too (cPlanDecided); where it is not, nothing is declined.
 	optional := len(rerun) == 0 && !anyTail
+	passedAny := len(passed) != 0
 	giveUp := func(why string) error {
 		if optional {
 			return nil
@@ -940,6 +983,11 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	// follow hands the executor C's plan of s, this statement or the
 	// sub-select a window query's FROM clause moves into. It reports whether
 	// the plan was taken.
+	var install func(s *SelectStmt, order []int, keys []*autoIndexKey, auto []bool, planNRow logEst) (bool, error)
+	// subAuto is which sources the sub-select's plan, once taken, reads
+	// through an automatic index, and subOrder the ORDER BY it was made under.
+	var subAuto []bool
+	var subOrder []OrderTerm
 	follow := func(s *SelectStmt, der map[int]wherePlanDerivedItem) (bool, error) {
 		var auto []bool
 		order, keys, planNRow, ok := wherePlanMultiTableOrderWith(p, c, srcs, s, der, &auto)
@@ -961,6 +1009,9 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		if !ok || len(auto) != len(order) {
 			return false, giveUp("in a join whose loop order is not followed")
 		}
+		return install(s, order, keys, auto, planNRow)
+	}
+	install = func(s *SelectStmt, order []int, keys []*autoIndexKey, auto []bool, planNRow logEst) (bool, error) {
 		for level, iTab := range order {
 			srcs[iTab].cAutoIndex = triNo
 			if auto[level] {
@@ -1019,6 +1070,11 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	}
 	if cHasWindow(stmt) {
 		c.winSubPlan = func(sub *SelectStmt) ([]bool, bool) {
+			if subAuto != nil && slices.EqualFunc(sub.OrderBy, subOrder, func(a, b OrderTerm) bool {
+				return a.Desc == b.Desc && a.Nulls == b.Nulls && exprEqual(a.Expr, b.Expr)
+			}) {
+				return subAuto, true
+			}
 			d, ok := derUnder(sub)
 			if !ok {
 				return nil, false
@@ -1041,22 +1097,138 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 				}
 				// The FROM clause is the sub-select's in C, which flattens
 				// into it what the window keeps out of the statement (25).
+				nFlat := 0
 				for i := range subs {
-					if flat, certain := p.cFlattens(sub, items, i); flat || !certain {
+					flat, certain := p.cFlattens(sub, items, i)
+					if !certain {
 						return false
 					}
+					if flat {
+						nFlat++
+					}
+				}
+				if nFlat != 0 {
+					if nFlat != len(subs) || passedAny {
+						return false
+					}
+					bodies := make(map[int]*cteBinding, len(subs))
+					for i, sq := range subs {
+						bodies[i] = sq.cte
+					}
+					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, bodies)
+					if !ok {
+						return false
+					}
+					taken, _ := install(sub, order, keys, auto, planNRow)
+					return taken
 				}
 				d, ok := derUnder(sub)
 				if !ok {
 					return false
 				}
 				taken, _ := follow(sub, d)
+				if taken {
+					subAuto, subOrder = make([]bool, len(srcs)), sub.OrderBy
+					for i := range srcs {
+						subAuto[i] = srcs[i].cAutoIndex == triYes
+					}
+				}
 				return taken
 			}
 		}
 	}
+	if selectHasWindow(stmt) || orderByHasWindow(stmt) {
+		// The planner is asked about the sub-select, never the statement
+		// (wherePlanSortCtlForOpt).
+		return giveUp("in a join whose loop order is not followed")
+	}
 	_, err := follow(stmt, der)
 	return err
+}
+
+// windowFlatPlan is C's plan of sub, the sub-select a window query's FROM
+// clause moves into, where C flattens every subquery, view and CTE of items
+// into it and this engine keeps each as a source of its own. The flattener
+// builds C's statement, each body's one table standing where the body stood,
+// and the ported planner plans it. The plan is one this engine's sources can
+// follow where each such table is read by rowid, forward: a kept body scanned
+// that way hands over the same rows in the same order, whichever of them a
+// term then picks. cte[i] is item i's CTE, nil for a subquery or a view.
+func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []FromItem, sub *SelectStmt,
+	cte map[int]*cteBinding) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
+	fail := func() ([]int, []*autoIndexKey, []bool, logEst, bool) { return nil, nil, nil, 0, false }
+	if len(items) != len(srcs) || p.fullColumnNames || p.shortColumnNamesOff {
+		return fail()
+	}
+	tmp := func() *compiler {
+		return &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
+	}
+	// Each kept body reads its table by rowid.
+	for i := range cte {
+		body, tbl := p.windowItemPlainBody(items[i])
+		if body == nil || tbl == nil || len(body.OrderBy) != 0 || body.Distinct || body.Limit != nil || body.Offset != nil {
+			return fail()
+		}
+		rowid := false
+		func() {
+			if cte[i] != nil {
+				defer p.enterCTEBodyScope(items[i].Table, cte[i])()
+			}
+			one, err := resolveJoinSources(p, tmp(), body.From)
+			if err != nil || len(one) != 1 {
+				return
+			}
+			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
+			rowid = planned && key == nil
+		}()
+		if !rowid {
+			return fail()
+		}
+	}
+	defer func(was bool) { p.r41Written = was }(p.r41Written)
+	p.r41Written = true
+	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
+	p.r41Counting = false
+	flat := *sub
+	flat.From = items
+	cur := &flat
+	for i := range items {
+		if _, isSub := cte[i]; !isSub {
+			continue
+		}
+		f, took := p.r41FlattenItem(cur, i, true)
+		if !took || len(f.From) != len(items) || len(f.Compound) != 0 || len(f.OrderBy) != len(sub.OrderBy) || f.Limit != sub.Limit {
+			return fail()
+		}
+		cur = f
+	}
+	psrcs, err := resolveJoinSources(p, tmp(), cur.From)
+	if err != nil || len(psrcs) != len(srcs) {
+		return fail()
+	}
+	for i := range psrcs {
+		if psrcs[i].derived != nil || psrcs[i].cteItem != nil || psrcs[i].vtabItem != nil || psrcs[i].tbl == nil {
+			return fail()
+		}
+		if _, isSub := cte[i]; !isSub && (srcs[i].tbl == nil || srcs[i].derived != nil || srcs[i].cteItem != nil ||
+			!equalFoldName(psrcs[i].tbl.name, srcs[i].tbl.name) || psrcs[i].dbIdx != srcs[i].dbIdx) {
+			return fail()
+		}
+	}
+	order, keys, planNRow, ok = wherePlanMultiTableOrderWith(p, tmp(), psrcs, cur, nil, &auto)
+	if !ok || len(auto) != len(order) || len(order) != len(srcs) {
+		return fail()
+	}
+	for level, iTab := range order {
+		if _, isSub := cte[iTab]; !isSub {
+			continue
+		}
+		if k := keys[level]; auto[level] || k != nil && (len(k.cols) != 0 || k.index != "" || k.root != 0 || k.multiOr != nil || k.scanOrder) {
+			return fail()
+		}
+		keys[level] = nil
+	}
+	return order, keys, auto, planNRow, true
 }
 
 // cteBodyProgram compiles a CTE's body, in the scope it was defined in, for
@@ -1179,10 +1351,15 @@ func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectS
 	if body == nil || len(body.OrderBy) == 0 {
 		return nil, true
 	}
+	m10d := cte != nil && cte.m10d == cteM10dYes
 	if len(body.Compound) != 0 {
+		if !m10d && len(items) == len(parent.From) && cDeletesOrderBy(parent, body) {
+			cp := *body
+			cp.OrderBy = nil
+			return cSubqueryOrderBy(parent, items, i, &cp, cte)
+		}
 		return nil, false
 	}
-	m10d := cte != nil && cte.m10d == cteM10dYes
 	if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1 || parent.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(parent) && !parent.hasUpdateTarget() &&
 		!parent.winSubSelect {
