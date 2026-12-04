@@ -193,6 +193,10 @@ func TestDistinctSurvivorNeedsNoLoop(t *testing.T) {
 		`INSERT INTO jr VALUES (1,2,'p'),(2,1,'P'),(3,1,'q'),(4,7,'Q'),(5,NULL,'p'),(6,8,'q'),(7,3,'P'),(8,7,'r'),(9,8,'R')`,
 		`CREATE TABLE jw(k TEXT COLLATE NOCASE, j INT, x INT, PRIMARY KEY(k, j)) WITHOUT ROWID`,
 		`INSERT INTO jw VALUES ('m',1,1),('M',2,2),('n',3,7),('N',4,NULL),('m',5,8)`,
+		`CREATE TABLE h(id INTEGER PRIMARY KEY, a INTEGER, b NUMERIC, c)`,
+		`INSERT INTO h VALUES (1,-9223372036854775808,-9223372036854775808.0,1),(2,-9223372036854775808.0,-9223372036854775808,2),(3,5,5,3),(4,-9223372036854775808,-9223372036854775808.0,0)`,
+		`CREATE INDEX h_ac ON h(a, c DESC)`,
+		`CREATE INDEX h_bc ON h(b, c DESC)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -237,6 +241,16 @@ func TestDistinctSurvivorNeedsNoLoop(t *testing.T) {
 		{`SELECT DISTINCT jr.c, jw.k FROM jw FULL JOIN jr ON jr.a=jw.x ORDER BY 1 DESC, 2 DESC`, `r|n R|m Q|n q|m P|m p|NULL NULL|N`},
 		{`SELECT DISTINCT jr.c FROM jl RIGHT JOIN jr ON jr.a=jl.x LEFT JOIN jw ON jw.x=jr.a ORDER BY 1 DESC`, `r q P`},
 		{`SELECT DISTINCT jw.k, jr.c FROM jl RIGHT JOIN jr ON jr.a=jl.x LEFT JOIN jw ON jw.x=jr.a ORDER BY 1 DESC, 2 DESC`, `n|r n|Q m|R m|q m|P NULL|P`},
+		// An INTEGER or NUMERIC column keeps the REAL -2^63 beside the
+		// integer it equals.
+		{`SELECT DISTINCT a FROM h ORDER BY a`, `-9223372036854775808.0 5`},
+		{`SELECT DISTINCT a FROM h ORDER BY a DESC`, `5 -9223372036854775808`},
+		{`SELECT DISTINCT b FROM h ORDER BY b`, `-9223372036854775808 5`},
+		{`SELECT DISTINCT b FROM h ORDER BY b DESC`, `5 -9223372036854775808.0`},
+		{`SELECT DISTINCT a, b FROM h ORDER BY 1, 2`, `-9223372036854775808.0|-9223372036854775808 5|5`},
+		{`SELECT DISTINCT a FROM h WHERE c>0 ORDER BY a`, `-9223372036854775808.0 5`},
+		{`SELECT DISTINCT a FROM h ORDER BY a LIMIT 1`, `-9223372036854775808.0`},
+		{`SELECT DISTINCT x.a FROM h x JOIN h y ON y.id=x.id ORDER BY x.a DESC`, `5 -9223372036854775808`},
 	} {
 		rows, err := db.Query(tc.q)
 		if err != nil {
