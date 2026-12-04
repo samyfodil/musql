@@ -712,7 +712,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// is one item of a join -- is DELETED before flattening is even tried,
 	// unless a LIMIT needs it or the parent aggregates with something other
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
-	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1) &&
+	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
 		cp := *body
 		cp.OrderBy = nil
@@ -762,6 +762,15 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// only where the subquery was written here (r41Written).
 	if p.r41Written && len(body.CTEs) == 0 && len(body.From) == 1 && body.From[0].Subquery == nil {
 		if ex, ok := p.r37cExpandViewRef(body.From[0]); ok && p.r41CountView(body.From[0].Table) {
+			// The view is the parent's own item once the subquery is
+			// flattened, and loses its ORDER BY there (tag-select-0230).
+			if vb := ex.Subquery; vb != nil && len(vb.OrderBy) != 0 && len(vb.Compound) == 0 && !cSelectIsAggregate(vb) &&
+				(len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
+				vb.Limit == nil && vb.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+				vcp := *vb
+				vcp.OrderBy = nil
+				ex.Subquery = &vcp
+			}
 			cp := *body
 			cp.From = []FromItem{ex}
 			body = &cp

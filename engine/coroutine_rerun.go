@@ -107,7 +107,7 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 	subOrderBy := len(sub.OrderBy) != 0
 	subLimit := sub.Limit != nil || sub.LimitParam != nil
 	// tag-select-0230: an ORDER BY that accomplishes nothing is dropped.
-	if subOrderBy && (len(parent.OrderBy) != 0 || len(items) > 1) && !subLimit &&
+	if subOrderBy && (len(parent.OrderBy) != 0 || len(items) > 1 || parent.flatOrderless) && !subLimit &&
 		!r41OrderAgg(parent) && !parent.hasUpdateTarget() && !parent.winSubSelect {
 		subOrderBy = false
 	}
@@ -855,16 +855,103 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		}
 		der[i] = wherePlanDerivedItem{nRow: est, correlated: prog != nil && prog.Correlated, subOB: subOB, coroutine: sq.co}
 	}
+	derUnder := func(sub *SelectStmt) (map[int]wherePlanDerivedItem, bool) {
+		d := make(map[int]wherePlanDerivedItem, len(der))
+		for i, item := range der {
+			ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
+			if !ok {
+				return nil, false
+			}
+			item.subOB = ob
+			d[i] = item
+		}
+		return d, true
+	}
+	// follow hands the executor C's plan of s, this statement or the
+	// sub-select a window query's FROM clause moves into. It reports whether
+	// the plan was taken.
+	follow := func(s *SelectStmt, der map[int]wherePlanDerivedItem) (bool, error) {
+		var auto []bool
+		order, keys, planNRow, ok := wherePlanMultiTableOrderWith(p, c, srcs, s, der, &auto)
+		if !ok && s.Distinct && len(s.OrderBy) != 0 && len(s.GroupBy) == 0 && !s.distinctAsGroup {
+			// The plan of the GROUP BY C rewrites this DISTINCT into
+			// (tag-select-0500), for its automatic indexes alone.
+			cp := *s
+			cp.distinctAsGroup = true
+			var gAuto []bool
+			if gOrder, _, _, gok := wherePlanMultiTableOrderWith(p, c, srcs, &cp, der, &gAuto); gok && len(gAuto) == len(gOrder) {
+				for level, iTab := range gOrder {
+					srcs[iTab].cAutoIndex = triNo
+					if gAuto[level] {
+						srcs[iTab].cAutoIndex = triYes
+					}
+				}
+			}
+		}
+		if !ok || len(auto) != len(order) {
+			return false, giveUp("in a join whose loop order is not followed")
+		}
+		for level, iTab := range order {
+			srcs[iTab].cAutoIndex = triNo
+			if auto[level] {
+				srcs[iTab].cAutoIndex = triYes
+			}
+		}
+		for level, iTab := range order {
+			if optional && auto[level] && (keys[level] == nil || len(keys[level].cols) == 0) {
+				// The scan would keep its own order where C's automatic index
+				// orders the rows by its key.
+				return false, nil
+			}
+			if rerun[iTab] && level > 0 && !auto[level] {
+				srcs[iTab].coroutineRerun = true
+			}
+			if srcs[iTab].nthTail && level > 0 && auto[level] {
+				// An automatic index is built from every row; this one reads them
+				// whole, without meeting the error at their end.
+				return false, decline("a window select read through an automatic index, up to an nth_value error")
+			}
+		}
+		// The loops outside each re-run co-routine must be C's, so the whole plan
+		// is: the same hand-off markWherePlanEligibility makes. It is taken even
+		// where nothing re-runs (outermost, or filled once into an automatic
+		// index), since it is C's plan either way, and an aggregate reading the
+		// arrival order can rely on it (cPlanDecided).
+		c.planNRow, c.planNRowOK = planNRow, c.outer == nil || c.nQueryLoopKnown
+		// The plan was made under outer join strength reduction; the sources
+		// take it now, as markWherePlanEligibility's do.
+		jts := make([]joinedTable, len(srcs))
+		for i := range srcs {
+			jts[i] = joinedTable{tbl: srcs[i].tbl}
+		}
+		wherePlanReduceOuterJoins(jts, tableScopesOf(srcs), srcs, s.Where)
+		noAutoIdx := !p.AutomaticIndex()
+		for level, iTab := range order {
+			k := keys[level]
+			if k == nil {
+				k = &autoIndexKey{}
+			}
+			k.level = level
+			srcs[iTab].idxOrderKey = k
+			srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
+			srcs[iTab].groupOrderSat, srcs[iTab].groupSorter = k.groupOrderSat, k.groupSorter
+			srcs[iTab].pathOrderSat = k.pathOrderSat
+		}
+		for i := range srcs {
+			srcs[i].wherePlanOK = true
+			srcs[i].cPlanDecided = true
+			srcs[i].noAutoIndex = noAutoIdx
+			if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
+				srcs[i].onToWhere = true
+			}
+		}
+		return true, nil
+	}
 	if cHasWindow(stmt) {
 		c.winSubPlan = func(sub *SelectStmt) ([]bool, bool) {
-			d := make(map[int]wherePlanDerivedItem, len(der))
-			for i, item := range der {
-				ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
-				if !ok {
-					return nil, false
-				}
-				item.subOB = ob
-				d[i] = item
+			d, ok := derUnder(sub)
+			if !ok {
+				return nil, false
 			}
 			var auto []bool
 			order, _, _, ok := wherePlanMultiTableOrderWith(p, c, srcs, sub, d, &auto)
@@ -877,82 +964,29 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			}
 			return out, true
 		}
-	}
-	var auto []bool
-	order, keys, planNRow, ok := wherePlanMultiTableOrderWith(p, c, srcs, stmt, der, &auto)
-	if !ok && stmt.Distinct && len(stmt.OrderBy) != 0 && len(stmt.GroupBy) == 0 && !stmt.distinctAsGroup {
-		// The plan of the GROUP BY C rewrites this DISTINCT into
-		// (tag-select-0500), for its automatic indexes alone.
-		cp := *stmt
-		cp.distinctAsGroup = true
-		var gAuto []bool
-		if gOrder, _, _, gok := wherePlanMultiTableOrderWith(p, c, srcs, &cp, der, &gAuto); gok && len(gAuto) == len(gOrder) {
-			for level, iTab := range gOrder {
-				srcs[iTab].cAutoIndex = triNo
-				if gAuto[level] {
-					srcs[iTab].cAutoIndex = triYes
+		if optional {
+			c.winSubFollow = func(cur []joinSource, sub *SelectStmt) bool {
+				if len(cur) != len(srcs) || &cur[0] != &srcs[0] {
+					return false
 				}
+				// The FROM clause is the sub-select's in C, which flattens
+				// into it what the window keeps out of the statement (25).
+				for i := range subs {
+					if flat, certain := p.cFlattens(sub, items, i); flat || !certain {
+						return false
+					}
+				}
+				d, ok := derUnder(sub)
+				if !ok {
+					return false
+				}
+				taken, _ := follow(sub, d)
+				return taken
 			}
 		}
 	}
-	if !ok || len(auto) != len(order) {
-		return giveUp("in a join whose loop order is not followed")
-	}
-	for level, iTab := range order {
-		srcs[iTab].cAutoIndex = triNo
-		if auto[level] {
-			srcs[iTab].cAutoIndex = triYes
-		}
-	}
-	for level, iTab := range order {
-		if optional && auto[level] && (keys[level] == nil || len(keys[level].cols) == 0) {
-			// The scan would keep its own order where C's automatic index
-			// orders the rows by its key.
-			return nil
-		}
-		if rerun[iTab] && level > 0 && !auto[level] {
-			srcs[iTab].coroutineRerun = true
-		}
-		if srcs[iTab].nthTail && level > 0 && auto[level] {
-			// An automatic index is built from every row; this one reads them
-			// whole, without meeting the error at their end.
-			return decline("a window select read through an automatic index, up to an nth_value error")
-		}
-	}
-	// The loops outside each re-run co-routine must be C's, so the whole plan
-	// is: the same hand-off markWherePlanEligibility makes. It is taken even
-	// where nothing re-runs (outermost, or filled once into an automatic
-	// index), since it is C's plan either way, and an aggregate reading the
-	// arrival order can rely on it (cPlanDecided).
-	c.planNRow, c.planNRowOK = planNRow, c.outer == nil || c.nQueryLoopKnown
-	// The plan was made under outer join strength reduction; the sources
-	// take it now, as markWherePlanEligibility's do.
-	jts := make([]joinedTable, len(srcs))
-	for i := range srcs {
-		jts[i] = joinedTable{tbl: srcs[i].tbl}
-	}
-	wherePlanReduceOuterJoins(jts, tableScopesOf(srcs), srcs, stmt.Where)
-	noAutoIdx := !p.AutomaticIndex()
-	for level, iTab := range order {
-		k := keys[level]
-		if k == nil {
-			k = &autoIndexKey{}
-		}
-		k.level = level
-		srcs[iTab].idxOrderKey = k
-		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
-		srcs[iTab].groupOrderSat, srcs[iTab].groupSorter = k.groupOrderSat, k.groupSorter
-		srcs[iTab].pathOrderSat = k.pathOrderSat
-	}
-	for i := range srcs {
-		srcs[i].wherePlanOK = true
-		srcs[i].cPlanDecided = true
-		srcs[i].noAutoIndex = noAutoIdx
-		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
-			srcs[i].onToWhere = true
-		}
-	}
-	return nil
+	_, err := follow(stmt, der)
+	return err
 }
 
 // cteBodyProgram compiles a CTE's body, in the scope it was defined in, for
@@ -1079,7 +1113,7 @@ func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectS
 		return nil, false
 	}
 	m10d := cte != nil && cte.m10d == cteM10dYes
-	if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1) &&
+	if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1 || parent.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(parent) && !parent.hasUpdateTarget() &&
 		!parent.winSubSelect {
 		return nil, true
@@ -1908,9 +1942,76 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 // stores the body's rows. A window's sub-select keeps every one
 // (SF_OrderByReqd).
 func cOmitsOrderBy(parent, body *SelectStmt) bool {
-	return (len(parent.OrderBy) != 0 || len(parent.From) > 1) && !parent.hasUpdateTarget() && !r41OrderAgg(parent) &&
+	return (len(parent.OrderBy) != 0 || len(parent.From) > 1 || parent.flatOrderless) && !parent.hasUpdateTarget() && !r41OrderAgg(parent) &&
 		!cHasWindow(parent) && len(body.Compound) == 0 && len(body.OrderBy) != 0 &&
 		body.Limit == nil && body.LimitParam == nil && !cSelectIsAggregate(body)
+}
+
+// cDeletesOrderBy is tag-select-0230 (select.c:7811-7848) for body, a
+// FROM-clause subquery, view or CTE of parent that is no MATERIALIZED CTE: the
+// ORDER BY C deletes before it flattens or codes the body, so the body's rows
+// leave in the order of its own loops. A compound's ORDER BY goes the same
+// way; SF_Aggregate is read off its last arm.
+func cDeletesOrderBy(parent, body *SelectStmt) bool {
+	if parent == nil || body == nil || len(body.OrderBy) == 0 || body.Limit != nil || body.LimitParam != nil {
+		return false
+	}
+	last := body
+	if n := len(body.Compound); n != 0 {
+		if last = body.Compound[n-1].Stmt; last == nil {
+			return false
+		}
+	}
+	return cOrderBySuperfluous(parent) && !cSelectIsAggregate(last)
+}
+
+// cOrderBySuperfluous is tag-select-0230's conditions on the parent: it
+// orders its rows itself or joins them, and none of its aggregates reads
+// their order. So does a body C flattens into such a parent
+// (flatOrderless), whose FROM items become that parent's.
+func cOrderBySuperfluous(parent *SelectStmt) bool {
+	if parent.flatOrderless {
+		return true
+	}
+	return (len(parent.OrderBy) != 0 && len(parent.Compound) == 0 || len(parent.From) > 1) &&
+		!parent.hasUpdateTarget() && !r41OrderAgg(parent) && !cHasWindow(parent) && !parent.winSubSelect
+}
+
+// flatOrderlessBody marks body, item i of parent, where C flattens it into
+// a parent that deletes its subqueries' ORDER BYs: the ones in the body's
+// own FROM clause go too.
+func (p *ReadOnlyPager) flatOrderlessBody(parent *SelectStmt, i int, it FromItem, body *SelectStmt) *SelectStmt {
+	if parent == nil || i >= len(parent.From) || parent.From[i].Subquery != it.Subquery || parent.From[i].Table != it.Table ||
+		parent.From[i].Alias != it.Alias || len(body.Compound) != 0 ||
+		!cOrderBySuperfluous(parent) || !p.windowOrderedBelow(body.From, 0) {
+		return body
+	}
+	if flat, certain := p.cFlattens(parent, parent.From, i); !flat || !certain {
+		return body
+	}
+	cp := *body
+	cp.flatOrderless = true
+	return &cp
+}
+
+// omitOrderBy is body as tag-select-0230 leaves it under parent
+// (cDeletesOrderBy). The ORDER BY is compiled once first, for the errors C
+// raises resolving it before it is deleted; that compile leaves no count.
+func (p *ReadOnlyPager) omitOrderBy(parent, body *SelectStmt, outer *compiler) (*SelectStmt, error) {
+	if !cDeletesOrderBy(parent, body) {
+		return body, nil
+	}
+	restore := p.nfSnapshotCounts()
+	armed := p.sortDeferArmed
+	_, err := compileSubProgram(p, body, outer)
+	p.sortDeferArmed = armed
+	restore()
+	if err != nil {
+		return nil, err
+	}
+	cp := *body
+	cp.OrderBy = nil
+	return &cp, nil
 }
 
 // cReducedFrom is stmt's FROM clause after outer join strength reduction

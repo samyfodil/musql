@@ -4408,7 +4408,7 @@ func anchorLoopOrderProvable(srcs []joinSource, scopes []tableScope, where Expr)
 	// item 0 (where.c:4968, 4990), so the nesting is fixed regardless of cost. Same
 	// as computeExecOrder's fallback for this shape. Does not generalize to three
 	// items.
-	if len(jts) == 2 && !jts[0].left && jts[1].left {
+	if leftJoinPinsOrder(srcs, scopes, where) {
 		return true
 	}
 	// Two items where one is an fts vtab whose MATCH correlates to the other:

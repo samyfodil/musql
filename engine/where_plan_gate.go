@@ -2160,6 +2160,17 @@ func wherePlanOuterJoinsReduced(jts []joinedTable, scopes []tableScope, srcs []j
 	return reduced
 }
 
+// leftJoinPinsOrder is whether the second of two FROM items is a LEFT JOIN
+// where.c nests inside the first whatever the cost (whereLoopAddAll's
+// mPrereq). Not one a WHERE term turns into an inner join before the plan
+// (tag-select-0220): that one is nested by cost like any other.
+func leftJoinPinsOrder(srcs []joinSource, scopes []tableScope, where Expr) bool {
+	if len(srcs) != 2 || srcs[0].left || !srcs[1].left || srcs[0].rightOuter || srcs[1].rightOuter {
+		return false
+	}
+	return !wherePlanOuterJoinsReduced(joinedTablesFor(srcs), scopes, srcs, where)[1]
+}
+
 // wherePlanImpliesNonNullRow ports sqlite3ExprImpliesNonNullRow (expr.c) for one
 // top-level WHERE conjunct: e can be true only if some column of FROM item w.iTab
 // is non-NULL. At the top, "A AND B" qualifies if either side does; inside the

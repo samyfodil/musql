@@ -2192,7 +2192,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// decides at run time whether the rows actually tied.
 	moved, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
-	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan))
+	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan))
 	calls, heads := plan.calls, plan.levelHeads
 	if moved != nil {
 		// The sub-select is ordered by the moved terms, as by a window's keys.

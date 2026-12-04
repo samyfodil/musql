@@ -231,6 +231,33 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	return markWherePlanJoin(p, c, srcs, sub)
 }
 
+// windowFollowSubqueryPlan is windowFollowJoinPlan for a join holding a
+// subquery, view or CTE that C flattens into neither the statement nor the
+// sub-select: placed by its row estimate, as a co-routine or a table of its
+// own (markCoroutineReruns).
+func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
+	p := c.pager
+	if p == nil || c.winSubFollow == nil || len(srcs) < 2 || len(stmt.From) != len(srcs) || !plan.levelsKnown ||
+		len(plan.levelHeads) == 0 || stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 ||
+		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		return false
+	}
+	for i := range srcs {
+		if srcs[i].wherePlanOK || srcs[i].vtabItem != nil {
+			return false
+		}
+	}
+	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
+		return false
+	}
+	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	if !ok {
+		return false
+	}
+	sub.Limit = stmt.winSubLimit
+	return c.winSubFollow(srcs, sub)
+}
+
 // windowAutoIndexPossible is anchorAutoIndexPossible for a window query's
 // FROM clause, asked of the items an automatic index would reorder. The left
 // operand of a two-item LEFT JOIN is the outer loop (whereLoopAddAll), which
@@ -241,7 +268,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 // left (windowItemPinned) has no rows to reorder.
 func windowAutoIndexPossible(c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
 	inner := append([]joinSource(nil), srcs...)
-	if len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
+	if leftJoinPinsOrder(srcs, scopes, stmt.Where) {
 		inner[0].tbl = nil
 		if s := &inner[1]; s.tbl != nil && s.vtabItem == nil && len(stmt.From) == 2 &&
 			(len(s.tbl.cols) == 1 && c.pager.windowItemOneColumn(stmt.From[1]) || windowItemPinned(c.pager, srcs, scopes, stmt, 1)) {
@@ -361,7 +388,7 @@ func joinArrivesPlanned(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *
 	if wherePlanIndexOrderDecided(p, c, srcs, stmt) {
 		return true
 	}
-	return len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter &&
+	return leftJoinPinsOrder(srcs, scopes, stmt.Where) &&
 		!anchorMultiOrInPlay(p, srcs, scopes, stmt) && anchorNoIndexInPlay(p, srcs, scopes, stmt)
 }
 
@@ -453,6 +480,9 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 	asked.Distinct = false
 	asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
 	asked.winSubSelect = true
+	// A LEFT JOIN the WHERE turns into an inner join is one before the
+	// flattener looks at it (tag-select-0220).
+	asked.From = cReducedFrom(srcs, stmt)
 	for i, it := range stmt.From {
 		if !p.windowItemOrdered(it) {
 			continue
@@ -464,7 +494,7 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 		if !flat {
 			continue
 		}
-		if i == 0 && len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
+		if i == 0 && leftJoinPinsOrder(srcs, tableScopesOf(srcs), stmt.Where) {
 			return nil, false
 		}
 		// Past two items the loops C nests under the moved ORDER BY are not
