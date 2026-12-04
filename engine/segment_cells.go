@@ -10,7 +10,9 @@ import (
 // only INTEGERs or only non-NULL REALs, given as each column's cells (an
 // int64, or a double's bits), with the rowids first, first+1, ...: the same
 // bytes, without a Value per cell. real[c] says which columns are REAL.
-func buildSegmentCells(cols []columnInfo, first uint64, cells [][]uint64, real []bool) ([]byte, error) {
+// Without indexed the columns get no index: a segment only walked whole, and
+// then dropped, never reads one.
+func buildSegmentCells(cols []columnInfo, first uint64, cells [][]uint64, real []bool, indexed bool) ([]byte, error) {
 	nCols := len(cols)
 	if nCols == 0 || len(cells) != nCols || len(real) != nCols {
 		return nil, fmt.Errorf("segment: %d column blocks for %d columns", len(cells), nCols)
@@ -43,7 +45,7 @@ func buildSegmentCells(cols []columnInfo, first uint64, cells [][]uint64, real [
 	blockEnd := off
 	idx := make([][]byte, nCols)
 	size := blockEnd + 4 // the empty exception list
-	for c := range idx {
+	for c := 0; indexed && c < nCols; c++ {
 		vals := unsafe.Slice((*int64)(unsafe.Pointer(unsafe.SliceData(cells[c]))), nRows)
 		var ok bool
 		if real[c] {

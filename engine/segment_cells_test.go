@@ -44,7 +44,7 @@ func TestSegmentCellsMatchRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := buildSegmentCells(cols, 41, cells, real)
+			got, err := buildSegmentCells(cols, 41, cells, real, true)
 			if err != nil {
 				t.Fatal(err)
 			}

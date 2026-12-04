@@ -5,9 +5,10 @@ package engine
 // walk answers over them as it does over a table's (segGroupBulk). Only the
 // bulk shape is taken: anything it declines runs the loop.
 
-// segGroupSeriesMaxRows bounds the series a walk writes out, a block of eight
-// bytes a row per column it reads.
-const segGroupSeriesMaxRows = 1 << 24
+// segGroupSeriesWindow is how many rows of the series are written out at a
+// time, eight bytes a row per column read. A longer series is walked a window
+// at a time, its groups carried from one window to the next (segGroupCarry).
+const segGroupSeriesWindow = 1 << 22
 
 // segHashAggSeries is segHashAggTable for a plan over the series cur streams.
 func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
@@ -22,7 +23,7 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 		return false
 	}
 	n, ok := sr.rows()
-	if !ok || n > segGroupSeriesMaxRows {
+	if !ok {
 		return false
 	}
 	width := 0
@@ -39,34 +40,48 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 	if width == 0 {
 		return false
 	}
-	segs, ok := seriesSegments(seriesRows{srs: []*seriesCursor{sr}, n: n}, width)
-	if !ok {
-		return false
+	rows := seriesRows{srs: []*seriesCursor{sr}, n: n}
+	var carry *segGroupCarry
+	if n > segGroupSeriesWindow {
+		carry = &segGroupCarry{groups: newSegGroupTable(false, 0, 0)}
 	}
 	saved := m.hashAgg
 	m.hashAgg = nil
 	row := growValues(&m.aggRowBuf, plan.agg.nCols)
 	rowids := growValues(&m.aggRowidBuf, len(plan.agg.scopes))
 	keyVals := make([]Value, len(plan.keyRegs))
-	if m.segGroupBulk(segs, plan, -1, row, rowids, keyVals, segWhere{}, make([][]int, len(segs)), nil, make([]segColPlan, width), nil, false) == bulkAnswered {
-		return true
+	for r0 := uint64(0); r0 < n; r0 += segGroupSeriesWindow {
+		segs, ok := seriesSegments(rows, r0, min(n, r0+segGroupSeriesWindow), width)
+		if !ok {
+			break
+		}
+		if carry != nil {
+			carry.last = r0+segGroupSeriesWindow >= n
+		}
+		switch m.segGroupBulk(segs, plan, -1, row, rowids, keyVals, segWhere{}, make([][]int, len(segs)), nil, make([]segColPlan, width), nil, false, carry) {
+		case bulkAnswered:
+			return true
+		case bulkCarried:
+			continue
+		}
+		break
 	}
 	m.hashAgg = saved
 	return false
 }
 
-// seriesSegments writes rows' first width columns into segments of
-// seriesBlockRows rows, rowids from 1.
-func seriesSegments(rows seriesRows, width int) ([]*segment, bool) {
+// seriesSegments writes the first width columns of rows from up to to into
+// segments of seriesBlockRows rows, each row's rowid its place from 1.
+func seriesSegments(rows seriesRows, from, to uint64, width int) ([]*segment, bool) {
 	cols := make([]columnInfo, width)
 	for c := range cols {
 		cols[c] = columnInfo{DeclType: "INTEGER", Aff: affInteger}
 	}
 	real := make([]bool, width)
-	vals := make([]int64, min(rows.n, seriesBlockRows))
+	vals := make([]int64, min(to-from, seriesBlockRows))
 	var segs []*segment
-	for r0 := uint64(0); r0 < rows.n; r0 += seriesBlockRows {
-		n := min(rows.n-r0, seriesBlockRows)
+	for r0 := from; r0 < to; r0 += seriesBlockRows {
+		n := min(to-r0, seriesBlockRows)
 		cells := make([][]uint64, width)
 		for c := range cells {
 			rows.fill(vals[:n], r0, c)
@@ -75,7 +90,7 @@ func seriesSegments(rows seriesRows, width int) ([]*segment, bool) {
 				cells[c][i] = uint64(v)
 			}
 		}
-		raw, err := buildSegmentCells(cols, r0+1, cells, real)
+		raw, err := buildSegmentCells(cols, r0+1, cells, real, false)
 		if err != nil {
 			return nil, false
 		}
