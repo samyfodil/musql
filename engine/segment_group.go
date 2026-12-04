@@ -131,6 +131,11 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	if plan.keyProg != nil || plan.bare {
 		return false // the row walk reads neither a computed key nor a whole row
 	}
+	// The walk steps the segments' rows and then the log's, which is C's
+	// rowid order only where each comes after the last.
+	if !tbl.withoutRowid && !segRowsInRowidOrder(segs, deltaLive) && !segGroupOrderFree(segs, plan, deltaLive) {
+		return false
+	}
 	if pk != nil && !sumsFree {
 		return len(deltaLive) == 0 && !segAnySkips(skips) && m.segHashAggWalkPK(segs, plan, w, pk, row, rowids, keyVals)
 	}
@@ -338,6 +343,60 @@ func segIntSumsOrderFree(segs []*segment, cols []int) bool {
 				return false
 			}
 			bound = max(bound, -z.min, z.max)
+		}
+	}
+	return n == 0 || bound < math.MaxInt64/n
+}
+
+// segRowsInRowidOrder reports whether segs' rows and then the log's live
+// ones, by rowid, are a rowid table's rows in rowid order.
+func segRowsInRowidOrder(segs []*segment, deltaLive map[int64][]Value) bool {
+	if !segsInRowidOrder(segs) {
+		return false
+	}
+	last := segsLastRowid(segs)
+	for rid := range deltaLive {
+		if rid <= last {
+			return false
+		}
+	}
+	return true
+}
+
+// segGroupOrderFree reports whether no order of the rows changes one of
+// plan's aggregates: each is a count, or a sum, minimum or maximum of
+// integers -- two that compare equal are identical -- whose magnitudes add
+// up within int64 in any order (segIntSumsOrderFree), the log's rows among
+// them.
+func segGroupOrderFree(segs []*segment, plan *segGroupPlan, deltaLive map[int64][]Value) bool {
+	for _, it := range aggPlanTemplates(plan.agg) {
+		switch it.kind {
+		case aggCount, aggCountStar, aggSum, aggTotal, aggAvg, aggMin, aggMax:
+		default:
+			return false
+		}
+	}
+	n := int64(len(deltaLive))
+	var bound int64
+	for _, s := range segs {
+		n += int64(s.nRows)
+		for _, c := range plan.argCols {
+			if c < 0 {
+				return false
+			}
+			z, ok := s.intZones(c)
+			if !ok || z.min == math.MinInt64 {
+				return false
+			}
+			bound = max(bound, -z.min, z.max)
+		}
+	}
+	for _, vals := range deltaLive {
+		for _, c := range plan.argCols {
+			if c >= len(vals) || vals[c].Typ != Int || vals[c].I == math.MinInt64 {
+				return false
+			}
+			bound = max(bound, -vals[c].I, vals[c].I)
 		}
 	}
 	return n == 0 || bound < math.MaxInt64/n

@@ -577,7 +577,9 @@ func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n 
 
 // segPicked is the rows a seek of a WITHOUT ROWID table's PRIMARY KEY lists,
 // for a columnar program to read in place of the whole table: o's order from
-// lo up to hi.
+// lo up to hi. With no order it lists nothing: the seek is as narrow, and
+// its table's order not yet sorted, so the program reads the table, and
+// leaves the loop a sum it would have to gather the table for.
 type segPicked struct {
 	o      *segPKOrder
 	lo, hi int
@@ -597,15 +599,33 @@ func (p *ReadOnlyPager) segPKPick(cur *vdbeCursor) *segPicked {
 	}
 	// A seek this narrow saves most of a walk of the table each time, so
 	// sixteen of them are let sort the order.
+	narrow := false
 	weigh := func(n int) (int, bool) {
 		est, ok := cur.seekEstimate()
-		return n/256 + 1, ok && est < n/(4*segPickNarrow)
+		narrow = ok && est < n/(4*segPickNarrow)
+		return n/256 + 1, narrow
 	}
 	o, lo, hi, ok := p.segPKSeekSpan(cur, true, weigh)
-	if !ok || hi-lo >= o.n/segPickNarrow {
+	if !ok {
+		if narrow {
+			return segPickUnsorted
+		}
+		return nil
+	}
+	if hi-lo >= o.n/segPickNarrow {
 		return nil
 	}
 	return &segPicked{o: o, lo: lo, hi: hi}
+}
+
+var segPickUnsorted = &segPicked{}
+
+// unlisted is p for the run that follows one p's list did not serve.
+func (p *segPicked) unlisted() *segPicked {
+	if p == nil {
+		return nil
+	}
+	return segPickUnsorted
 }
 
 // segPKPickAhead is segPKPick for a guard that runs before its loop's seek

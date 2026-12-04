@@ -251,6 +251,9 @@ func segPeephole(prog *Program) bool {
 	if len(semis) == 0 && len(insubs) == 0 && len(likes) == 0 {
 		fallback = segProgPlanFor(in[rewindAt+1:aggAt], rewindAt+1, in[rewindAt].P1, aggAt, plan, 1, nil)
 	}
+	if fallback != nil {
+		fallback.order = segScanOrder(in[3:rewindAt], plan)
+	}
 	out := make([]Instruction, 0, len(in)+4+len(results))
 	out = append(out, in[0], in[1], in[2])
 	guardTarget := len(in) + 1 // the duplicated tail, after every shifted insn

@@ -85,15 +85,24 @@ func TestWithoutRowidPKPrefixServed(t *testing.T) {
 		return
 	}
 	// A table no row seek sorted is sorted for its aggregates, after more of
-	// them.
+	// them. Until then a sum whose order matters is the loop's, whose seek
+	// counts as well, and the table is never gathered for it.
 	p2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p2.Close()
 	p = p2
-	for range 15 {
+	gathered := segKeyOrderRuns.Load()
+	for range 6 {
 		served("columnar read of a seek's rows", &segPKPicksServed, `SELECT sum(a), count(*) FROM wp WHERE p = 9`, false)
+	}
+	if n := segPKOrdersBuilt.Load(); n != 1 {
+		t.Errorf("the PRIMARY KEY order was sorted %d times for six narrow sums", n-1)
+	}
+	served("columnar read of a seek's rows", &segPKPicksServed, `SELECT sum(a), count(*) FROM wp WHERE p = 9`, false)
+	if n := segKeyOrderRuns.Load() - gathered; n != 0 {
+		t.Errorf("%d narrow sums gathered the table", n)
 	}
 	served("columnar read of a seek's rows", &segPKPicksServed, `SELECT sum(a), count(*) FROM wp WHERE p = 9`, true)
 	// A bound key, and one after it that selects other rows.
