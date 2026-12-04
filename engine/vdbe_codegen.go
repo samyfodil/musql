@@ -463,6 +463,11 @@ type compiler struct {
 	planNRow   logEst
 	planNRowOK bool
 
+	// winSubPlan is which of a window query's FROM items C's plan of the
+	// innermost window sub-select reads through an automatic index
+	// (markCoroutineReruns). ok is false where that plan is not followed.
+	winSubPlan func(sub *SelectStmt) (auto []bool, ok bool)
+
 	// groupSpanRecursion is true only for the throwaway compiler
 	// resolveGroupSource builds to resolve a parenthesized join group's span with
 	// its outward connector neutralized. checkOneRebuiltGroup's front-move decline

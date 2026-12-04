@@ -2166,7 +2166,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	annotateJoinSeeks(c, srcs, jplan)
 	deferredWhere := andConjuncts(jplan.deferred)
 
-	intReals := windowIntRealPlan(c.pager, stmt, plan, srcs)
+	intReals := windowIntRealPlan(c, stmt, plan, srcs)
 	if intReals.runs != nil && c.pager.mayHoldIntReal() {
 		// With its ORDER BY dropped the statement's rows leave as its first
 		// window left them, which sorted them by keys computed one

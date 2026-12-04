@@ -317,6 +317,16 @@ func (p *ReadOnlyPager) cArmAffinities(core *SelectStmt, funcs bool) ([]r37cRawA
 			if !funcs || x.Over != nil || isAggregateCall(x) {
 				return nil, false
 			}
+		case SubqueryExpr:
+			// sqlite3ExprAffinity's TK_SELECT arm: the first result column's.
+			if !funcs || x.Stmt == nil || len(x.Stmt.Compound) != 0 || len(x.Stmt.CTEs) != 0 {
+				return nil, false
+			}
+			sub, ok := p.cArmAffinities(x.Stmt, funcs)
+			if !ok || len(sub) == 0 {
+				return nil, false
+			}
+			out[i] = sub[0]
 		case LiteralExpr, ParamExpr, UnaryExpr, BinaryExpr, IsNullExpr,
 			InExpr, BetweenExpr, LikeExpr, GlobExpr, MatchExpr, CaseExpr, ExistsExpr:
 			out[i] = r37cRawAffinity{} // sqlite3ExprAffinity returns affExpr == 0

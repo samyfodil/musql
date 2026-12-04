@@ -876,7 +876,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		}
 		ce, isCol := c.Expr.(ColumnExpr)
 		if !isCol {
-			if names != nil || containsAggregate(c.Expr) || exprHasWindow(c.Expr) ||
+			if names != nil && !p.mayHoldIntReal() || containsAggregate(c.Expr) || exprHasWindow(c.Expr) ||
 				!nondet && r41MaySubtype(c.Expr) {
 				return nil, false
 			}
@@ -2037,12 +2037,13 @@ func (p *ReadOnlyPager) r41FlattenCompound(stmt *SelectStmt, i int, it FromItem,
 		arms = append(arms, c.Stmt)
 	}
 	// (17h), compoundHasDifferentAffinities (select.c:4092).
-	aff0, ok := p.r37cArmAffinities(arms[0])
+	funcs := p.mayHoldIntReal()
+	aff0, ok := p.cArmAffinities(arms[0], funcs)
 	if !ok {
 		return nil, false
 	}
 	for _, arm := range arms[1:] {
-		affs, aok := p.r37cArmAffinities(arm)
+		affs, aok := p.cArmAffinities(arm, funcs)
 		if !aok || len(affs) != len(aff0) {
 			return nil, false
 		}
@@ -2068,11 +2069,26 @@ func (p *ReadOnlyPager) r41FlattenCompound(stmt *SelectStmt, i int, it FromItem,
 			return nil, false
 		}
 		for k := range colls {
-			if colls[k] != colls0[k] {
+			// A copy that is no column takes an explicit COLLATE of the
+			// leftmost arm's sequence, which for BINARY is the one every
+			// flattened expression is given (wrapComparedLeft).
+			if colls[k] != colls0[k] && !(funcs && r41BinaryOrNone(colls[k]) && r41BinaryOrNone(colls0[k])) {
 				return nil, false
 			}
 		}
 	}
+	if out, ok := p.r41SubstCompound(stmt, i, it, arms); ok {
+		return out, true
+	}
+	if !funcs || stmt.From[i].Subquery != body {
+		return nil, false
+	}
+	return p.r41SplitCompound(stmt, i, body, arms)
+}
+
+// r41SubstCompound is r41FlattenCompound once C is known to flatten: each
+// arm's copy of the parent with the arm substituted into it.
+func (p *ReadOnlyPager) r41SubstCompound(stmt *SelectStmt, i int, it FromItem, arms []*SelectStmt) (*SelectStmt, bool) {
 	a0, ok := p.r41Arm(stmt, i, it, arms[0], nil)
 	if !ok {
 		return nil, false
@@ -2100,6 +2116,74 @@ func (p *ReadOnlyPager) r41FlattenCompound(stmt *SelectStmt, i int, it FromItem,
 	}
 	return out, true
 }
+
+// r41SplitCompound is the first half alone of the compound-subquery
+// flattening (select.c:4470-4538), for arms r41SubstCompound does not
+// substitute: one copy of the parent per arm, each reading its arm as the
+// subquery it was. C goes on to flatten each copy as it would any subquery,
+// which is how each copy is then compiled here, so a value an arm reads its
+// own way is read that way. Only where C certainly flattens the compound.
+func (p *ReadOnlyPager) r41SplitCompound(stmt *SelectStmt, i int, body *SelectStmt, arms []*SelectStmt) (*SelectStmt, bool) {
+	if len(stmt.Compound) != 0 {
+		return nil, false
+	}
+	if flat, certain := p.cFlattensBody(stmt, stmt.From, i, body, nil); flat || certain {
+		return nil, false
+	}
+	if same, known := p.cArmsSameAffinities(arms); !same || !known {
+		return nil, false
+	}
+	var names []string
+	for _, c := range arms[0].Columns {
+		ce, bare := c.Expr.(ColumnExpr)
+		switch {
+		case c.Star:
+			return nil, false
+		case c.HasAlias:
+			names = append(names, c.Alias)
+		case c.cName != "":
+			names = append(names, c.cName)
+		case bare:
+			names = append(names, ce.Name)
+		case c.Text != "":
+			names = append(names, c.Text)
+		default:
+			return nil, false
+		}
+	}
+	var out *SelectStmt
+	for k, arm := range arms {
+		if len(arm.Columns) != len(names) || len(arm.CTEs) != 0 || arm.ValuesArms != 0 {
+			return nil, false
+		}
+		a := *arm
+		a.Compound = nil
+		a.Columns = make([]SelectColumn, len(arm.Columns))
+		for j, c := range arm.Columns {
+			if c.Star {
+				return nil, false
+			}
+			if k > 0 {
+				c.Alias, c.HasAlias = names[j], true
+			}
+			a.Columns[j] = c
+		}
+		ck := *stmt
+		ck.From = append([]FromItem(nil), stmt.From...)
+		ck.From[i].Subquery = &a
+		if out == nil {
+			out = &ck
+			out.Compound = nil
+			continue
+		}
+		ck.CTEs, ck.OrderBy, ck.Compound = nil, nil, nil
+		ck.Limit, ck.LimitParam, ck.Offset, ck.OffsetParam = nil, nil, nil, nil
+		out.Compound = append(out.Compound, CompoundArm{Op: "UNION ALL", Stmt: &ck})
+	}
+	return out, true
+}
+
+func r41BinaryOrNone(coll string) bool { return coll == "" || coll == "binary" }
 
 // r41ItemNames is a FROM item's scope name and the column names it exposes to
 // an unqualified reference: an ordinary table's columns, or the result names of
