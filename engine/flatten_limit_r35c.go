@@ -793,18 +793,36 @@ func (p *ReadOnlyPager) r37cViewBody(it FromItem, fresh bool) (*parsedCreateView
 	// An inlined body is no longer a view being expanded, so a reference back
 	// to it from anywhere inside would be inlined again without end. The
 	// guarded path keeps the view on its stack and reports the cycle.
-	if p.viewReachesCycle(it.Table, pcv, nil, map[*parsedCreateView]bool{}) {
+	if p.viewReachesCycle(fromItemScope(it), it.Table, pcv, nil) {
 		return nil, false
 	}
 	return pcv, true
 }
 
+// viewCyclicKey is a view as a FROM item names it.
+type viewCyclicKey struct {
+	scope schemaScope
+	name  string
+}
+
 // viewReachesCycle reports whether the view, or any view its body reads at any
 // depth, reads itself. A name a CTE shadows counts as the view it shadows,
-// which only costs a flatten.
-func (p *ReadOnlyPager) viewReachesCycle(name string, pcv *parsedCreateView, stack []string, done map[*parsedCreateView]bool) bool {
-	if done[pcv] {
-		return false
+// which only costs a flatten. The answer is kept with the schema rows it was
+// read from, or with the pager where those are not a session's.
+func (p *ReadOnlyPager) viewReachesCycle(scope schemaScope, name string, pcv *parsedCreateView, stack []string) bool {
+	var memo map[viewCyclicKey]bool
+	if p.schemaMemo != nil {
+		memo = p.schemaMemo.viewCyclicFor(p.schemaRows, p.localSchema)
+	}
+	if memo == nil {
+		if p.viewCyclic == nil {
+			p.viewCyclic = make(map[viewCyclicKey]bool)
+		}
+		memo = p.viewCyclic
+	}
+	key := viewCyclicKey{scope, r33sFoldIdent(name)}
+	if cyclic, ok := memo[key]; ok {
+		return cyclic
 	}
 	for _, seen := range stack {
 		if equalFoldName(seen, name) {
@@ -824,13 +842,11 @@ func (p *ReadOnlyPager) viewReachesCycle(name string, pcv *parsedCreateView, sta
 			if err != nil || !ok || sub.selectStmt == nil {
 				continue
 			}
-			cyclic = p.viewReachesCycle(it.Table, sub, stack, done)
+			cyclic = p.viewReachesCycle(fromItemScope(it), it.Table, sub, stack)
 		}
 	}
 	nfWalkSelects(pcv.selectStmt, func(s *SelectStmt) { from(s.From) })
-	if !cyclic {
-		done[pcv] = true
-	}
+	memo[key] = cyclic
 	return cyclic
 }
 
