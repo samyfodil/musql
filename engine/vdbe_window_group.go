@@ -59,6 +59,7 @@ package engine
 import (
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // compileScanGroupedWindow compiles an AGGREGATE SELECT (GROUP BY, or a
@@ -207,6 +208,8 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 		}
 		groupBy[i] = resolved
 	}
+	census := windowQueryMinMaxCensus(stmt)
+	h.orderSites(census)
 	inner := &SelectStmt{
 		Columns: make([]SelectColumn, len(h.exprs)),
 		From:    stmt.From,
@@ -233,21 +236,12 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 		return nil, fmt.Errorf("%w: aggregate query with a window function whose WHERE/GROUP BY/HAVING names a generated derived column", errVDBEUnsupported)
 	}
 
-	// minMaxCensus (sql_group.go) is the ORDERED list of min()/max() call sites
-	// a bare column's anchor row is decided by. The rewrite folds the outer
-	// ORDER BY's call sites into the derived query's SELECT LIST, ahead of the
-	// select list's own later items -- a reordering that is invisible unless a
-	// statement has distinct min/max sites in more than one clause, and wrong
-	// when it does. That the anchor is observable THROUGH a window at all was
-	// verified directly: over (1,50,'z'),(1,10,'a'),(2,1,'m'),(2,20,'b'),
-	// (3,30,'k'), "SELECT a, sum(b) OVER () FROM t GROUP BY a ORDER BY max(b)"
-	// is 100 (the max rows' b: 50+20+30) where the same query without that
-	// ORDER BY is 81 (the first rows': 50+1+30).
-	//
-	// windowQueryMinMaxCensus, not minMaxCensus, is the left-hand side: a
-	// min/max written in a WINDOW'S OWN spec is a call site too, and one that
-	// comes LAST. See its doc comment.
-	if !sameMinMaxCensus(windowQueryMinMaxCensus(stmt), minMaxCensus(inner)) {
+	// A bare column's anchor row follows the last min()/max() of the census,
+	// and shows through a window: over (1,50,'z'),(1,10,'a'),(2,1,'m'),
+	// (2,20,'b'),(3,30,'k'), "SELECT a, sum(b) OVER () FROM t GROUP BY a ORDER
+	// BY max(b)" is 100 where the same query without that ORDER BY is 81. A
+	// site orderSites could not place (one inside a term lifted whole) declines.
+	if !sameMinMaxCensus(census, minMaxCensus(inner)) {
 		return nil, fmt.Errorf("%w: aggregate query with a window function whose min()/max() call sites the derived-table rewrite reorders", errVDBEUnsupported)
 	}
 
@@ -382,84 +376,109 @@ func scopeColumnDerived(tables []tableScope, idx int) bool {
 	return true
 }
 
-// windowQueryMinMaxCensus is minMaxCensus for an aggregate query that ALSO has
-// window functions: the query's own call sites over the select list, ORDER BY
-// and HAVING -- and then, after all of those, every WINDOW SPECIFICATION's own
-// PARTITION BY / ORDER BY.
+// windowQueryMinMaxCensus is minMaxCensus for an aggregate query that also has
+// window functions: the order sqlite3WindowRewrite (window.c) lists the
+// aggregates of the sub-select it generates in. selectWindowRewriteEList lifts
+// the select list's and the ORDER BY's, pruning at each window function; the
+// window's PARTITION BY and ORDER BY follow, then each window's arguments and
+// FILTER. The windows of one class are linked newest first (sqlite3WindowLink),
+// and every later class is a sub-select below, so its terms follow. HAVING is
+// analysed after the result list (sqlite3Select).
 //
-// Both halves are SQLite's own construction order. sqlite3WindowRewrite
-// (window.c) runs selectWindowRewriteEList over p->pEList and p->pOrderBy
-// first, which lifts each TK_AGG_FUNCTION it meets into the generated
-// sub-select's expression list, and only then appends pMWin->pPartition and
-// pMWin->pOrderBy to that same list. So a min/max in a spec IS one of the
-// query's call sites (minMaxCensus cannot see it: collectMinMaxCalls stops at
-// an OVER clause, like containsAggregate and walkExprShallow), and it sits
-// after every select-list one. Verified over t(g,a,c)=(1,50,'z'),(1,10,'a'),
-// (2,1,'m'),(2,20,'b'),(3,30,'k'), GROUP BY g, reading the bare c:
+// Over t(g,a,c)=(1,50,'z'),(1,10,'a'),(2,1,'m'),(2,20,'b'),(3,30,'k'), GROUP BY
+// g, reading the bare c:
 //
-//	count(*) OVER ()                            ->  z, m, k  (first rows)
-//	count(*) OVER (ORDER BY max(a))             ->  z, b, k  (max's rows)
-//	count(*) OVER (ORDER BY min(a))             ->  a, m, k  (min's rows)
-//	count(*) OVER (ORDER BY min(a)), max(a)     ->  a, m, k  (min's -- the SPEC
-//	                                                site wins over the later
-//	                                                select-list one)
-//
-// That last row is why this exists: with the plain census on the left the
-// guard compared max(a) against the rewrite's max(a), agreed, and answered
-// z, b, k -- a wrong answer, and one no window test had. It now disagrees with
-// the rewrite's own order (which lifts each item's spec inline rather than
-// last) and declines instead.
+//	count(*) OVER (ORDER BY min(a)), max(a)     ->  a, m, k
+//	count(max(a)) OVER (ORDER BY min(a))        ->  z, b, k
+//	count(max(a)) OVER (), count(min(a)) OVER () -> z, b, k
 func windowQueryMinMaxCensus(stmt *SelectStmt) []FuncExpr {
 	var found []FuncExpr
+	var calls []windowCall
+	outside := func(e Expr) {
+		inWindow := 0
+		walkExprShallow(e, func(fc FuncExpr) bool {
+			switch {
+			case fc.Over != nil:
+				var in []FuncExpr
+				for _, a := range fc.walkArgs() {
+					collectMinMaxCalls(a, &in)
+				}
+				inWindow = len(in)
+				spec := fc.Over
+				if r, err := resolveWindowSpec(spec, stmt.Windows, 0); err == nil {
+					spec = r
+				}
+				calls = append(calls, windowCall{name: r33sFoldIdent(fc.Name), args: fc.walkArgs(), filter: fc.Filter, spec: spec})
+			case !isMinMaxSite(fc):
+			case inWindow > 0:
+				inWindow--
+			default:
+				found = append(found, fc)
+			}
+			return true
+		})
+	}
 	for _, c := range stmt.Columns {
 		if !c.Star {
-			collectMinMaxCalls(c.Expr, &found)
+			outside(c.Expr)
 		}
 	}
 	for _, ot := range stmt.OrderBy {
-		collectMinMaxCalls(ot.Expr, &found)
+		outside(ot.Expr)
+	}
+	levels, of := windowExecLevels(calls)
+	for k, li := range levels {
+		if spec := calls[li].spec; spec != nil {
+			for _, pe := range spec.PartitionBy {
+				collectMinMaxCalls(pe, &found)
+			}
+			for _, ot := range spec.OrderBy {
+				collectMinMaxCalls(ot.Expr, &found)
+			}
+		}
+		for ci := len(calls) - 1; ci >= 0; ci-- {
+			if of[ci] != k {
+				continue
+			}
+			for _, a := range calls[ci].args {
+				collectMinMaxCalls(a, &found)
+			}
+			collectMinMaxCalls(calls[ci].filter, &found)
+		}
 	}
 	collectMinMaxCalls(stmt.Having, &found)
-	for _, c := range stmt.Columns {
-		if !c.Star {
-			collectSpecMinMaxCalls(c.Expr, stmt.Windows, &found)
-		}
-	}
-	for _, ot := range stmt.OrderBy {
-		collectSpecMinMaxCalls(ot.Expr, stmt.Windows, &found)
-	}
 	return dedupMinMaxCalls(found)
 }
 
-// collectSpecMinMaxCalls appends the min()/max() call sites written in the
-// PARTITION BY / ORDER BY of every window call reachable from e -- the ones
-// collectMinMaxCalls deliberately walks past. A base-window REFERENCE is
-// resolved against windows first, so "OVER w" contributes w's own sites; a
-// reference that does not resolve contributes nothing and is left to
-// compileScanWindow's resolve to report.
-func collectSpecMinMaxCalls(e Expr, windows []NamedWindow, out *[]FuncExpr) {
-	walkExprShallow(e, func(fc FuncExpr) bool {
-		if fc.Over == nil {
-			return true
+// isMinMaxSite is whether fc is a call collectMinMaxCalls collects.
+func isMinMaxSite(fc FuncExpr) bool {
+	if !isAggregateCall(fc) {
+		return false
+	}
+	name := r33sFoldIdent(fc.Name)
+	return name == "min" || name == "max"
+}
+
+// orderSites puts the lifted min()/max() calls in census order, within the
+// slots they hold: the derived query's own census is its select list's order.
+func (h *groupWindowHoist) orderSites(census []FuncExpr) {
+	var slots []int
+	for i, e := range h.exprs {
+		if fc, ok := e.(FuncExpr); ok && isMinMaxSite(fc) {
+			slots = append(slots, i)
 		}
-		spec := fc.Over
-		if spec.Ref != "" {
-			r, err := resolveWindowSpec(spec, windows, 0)
-			if err != nil {
-				return true
-			}
-			spec = r
-		}
-		for _, pe := range spec.PartitionBy {
-			collectMinMaxCalls(pe, out)
-			collectSpecMinMaxCalls(pe, windows, out)
-		}
-		for _, ot := range spec.OrderBy {
-			collectMinMaxCalls(ot.Expr, out)
-			collectSpecMinMaxCalls(ot.Expr, windows, out)
-		}
-		return true
-	})
+	}
+	rank := func(i int) int {
+		fc := h.exprs[i].(FuncExpr)
+		return slices.IndexFunc(census, func(c FuncExpr) bool { return sameAggCall(c, fc) })
+	}
+	order := slices.Clone(slots)
+	slices.SortStableFunc(order, func(a, b int) int { return rank(a) - rank(b) })
+	exprs, names := slices.Clone(h.exprs), slices.Clone(h.names)
+	for k, s := range slots {
+		exprs[s], names[s] = h.exprs[order[k]], h.names[order[k]]
+	}
+	h.exprs, h.names = exprs, names
 }
 
 // groupWindowHoist accumulates the DERIVED query's select list: every
