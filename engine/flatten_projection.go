@@ -451,6 +451,16 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if !ok {
 		return stmt
 	}
+	if left && p.r41HoldsSubquery(stmt) {
+		// tag-select-0220 comes first (select.c:7742): a LEFT JOIN whose NULL
+		// row the WHERE rejects is flattened as the inner join it becomes.
+		if r := p.r41ReducedJoins(stmt); r != stmt {
+			if out := p.r41Flatten(r, expand); out != r {
+				return out
+			}
+			return stmt
+		}
+	}
 	if expand {
 		defer func(was bool) { p.r41Written = was }(p.r41Written)
 		p.r41Written = true
@@ -481,6 +491,24 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 	}
 	return out
+}
+
+// r41HoldsSubquery is whether a FROM item of stmt is a subquery, or names a
+// view or a CTE.
+func (p *ReadOnlyPager) r41HoldsSubquery(stmt *SelectStmt) bool {
+	for _, it := range stmt.From {
+		if it.Subquery != nil {
+			return true
+		}
+		if it.TableFunc || len(it.TableFuncArgs) != 0 {
+			continue
+		}
+		it.On = nil
+		if _, base := p.r37cOrdinaryBase(it); !base {
+			return true
+		}
+	}
+	return false
 }
 
 // r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
@@ -867,7 +895,20 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 	// A body that reads a subquery of its own flattens that one first -- the
 	// same end state C reaches by flattening outermost-first and restarting.
 	if len(body.From) == 1 && body.From[0].Subquery != nil {
+		ordered := len(body.OrderBy) != 0
 		body = p.r41Flatten(body, false)
+		if !ordered && len(body.OrderBy) != 0 {
+			// The ORDER BY came up from that subquery, which C meets as an
+			// item of stmt: deleted there (tag-select-0230), or keeping the
+			// subquery out of stmt as r41FlattenItem keeps a body.
+			if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+				cp := *body
+				cp.OrderBy = nil
+				body = &cp
+			} else if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
+				return nil, false
+			}
+		}
 	}
 	if body.Distinct || len(body.GroupBy) != 0 || body.Having != nil || len(body.Compound) != 0 ||
 		body.Limit != nil || body.LimitParam != nil ||
