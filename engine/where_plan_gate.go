@@ -138,7 +138,7 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 		// loop's.
 		if gOrder, gKeys, _, gok := wherePlanMultiTableOrder(p, c, srcs, g); gok {
 			srcs[0].distinctBest = distinctJoinRank(p, srcs, g, gOrder, gKeys)
-			srcs[0].distinctUndecided = srcs[0].distinctBest == nil
+			srcs[0].distinctUndecided = srcs[0].distinctBest == nil && !g.distinctNearAlike
 		}
 	}
 	if !ok {
@@ -652,7 +652,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 				srcs[0].distinctBest = best
 			default:
 				srcs[0].distinctBest = distinctJoinRank(p, srcs, g, []int{0}, []*autoIndexKey{gKey})
-				srcs[0].distinctUndecided = srcs[0].distinctBest == nil
+				srcs[0].distinctUndecided = srcs[0].distinctBest == nil && !g.distinctNearAlike
 			}
 		}
 	}
@@ -767,7 +767,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		if inner {
 			srcs[0].distinctBest = distinctJoinRank(p, srcs, stmt, order, lkeys)
 		}
-		srcs[0].distinctUndecided = srcs[0].distinctBest == nil
+		srcs[0].distinctUndecided = srcs[0].distinctBest == nil && !ej.distinctNear
 		return
 	}
 	c.existsJoinPlan = ej
@@ -3365,11 +3365,15 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 // answers alike.
 func distinctGroupStmt(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) *SelectStmt {
 	if !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup ||
-		selectIsAggregateQuery(stmt) || distinctDuplicatesAlike(p, srcs, stmt) || distinctLoopUnmodeled(p, srcs, stmt) {
+		selectIsAggregateQuery(stmt) {
+		return nil
+	}
+	alike, near := distinctDuplicatesAlike(p, srcs, stmt)
+	if alike || distinctLoopUnmodeled(p, srcs, stmt) {
 		return nil
 	}
 	cp := *stmt
-	cp.distinctAsGroup = true
+	cp.distinctAsGroup, cp.distinctNearAlike = true, near
 	return &cp
 }
 
@@ -3421,8 +3425,10 @@ func distinctLoopUnmodeled(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt
 
 // distinctDuplicatesAlike reports a result set whose equal rows are the same
 // values, or which holds no two equal rows at all: either way the row a
-// DISTINCT keeps shows nowhere in the answer.
-func distinctDuplicatesAlike(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) bool {
+// DISTINCT keeps shows nowhere in the answer. near is one whose equal rows
+// differ only where a column holds both the integer -2^63 and the REAL equal
+// to it.
+func distinctDuplicatesAlike(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) (alike, near bool) {
 	scopes := tableScopesOf(srcs)
 	jts := make([]joinedTable, len(srcs))
 	for i := range srcs {
@@ -3430,17 +3436,20 @@ func distinctDuplicatesAlike(p *ReadOnlyPager, srcs []joinSource, stmt *SelectSt
 	}
 	outExprs, _, ok := wherePlanSelectListExprs(stmt, jts, scopes)
 	if !ok {
-		return false
+		return false, false
 	}
-	alike := true
+	alike = true
 	for _, e := range outExprs {
 		// A COLLATE anywhere may be what the term compares by.
-		if exprHasCollate(e) || !distinctTermAlike(srcs, jts, scopes, e) {
+		if exprHasCollate(e) || !distinctTermAlike(srcs, jts, scopes, e, &near) {
 			alike = false
 			break
 		}
 	}
-	return alike || distinctRowsUnique(p, srcs, stmt, jts, scopes, outExprs)
+	if alike && !near || distinctRowsUnique(p, srcs, stmt, jts, scopes, outExprs) {
+		return true, false
+	}
+	return false, alike
 }
 
 // distinctTermAlike reports an expression whose equal values are the same
@@ -3448,11 +3457,13 @@ func distinctDuplicatesAlike(p *ReadOnlyPager, srcs []joinSource, stmt *SelectSt
 // nor both zeros of a REAL. A base table's column is one under an affinity
 // that stores equal values one way (a REAL column holds 0.0 and -0.0, a
 // typeless one 1 and 1.0); so is anything that answers only integers, text,
-// blobs and NULL.
-func distinctTermAlike(srcs []joinSource, jts []joinedTable, scopes []tableScope, e Expr) bool {
+// blobs and NULL. An INTEGER or NUMERIC column keeps one REAL that equals an
+// integer, -2^63 (sqlite3VdbeIntegerAffinity converts only what lies strictly
+// inside the int64 range): *near is set where the expression reads one.
+func distinctTermAlike(srcs []joinSource, jts []joinedTable, scopes []tableScope, e Expr, near *bool) bool {
 	all := func(es ...Expr) bool {
 		for _, x := range es {
-			if x != nil && !distinctTermAlike(srcs, jts, scopes, x) {
+			if x != nil && !distinctTermAlike(srcs, jts, scopes, x, near) {
 				return false
 			}
 		}
@@ -3477,6 +3488,9 @@ func distinctTermAlike(srcs []joinSource, jts []joinedTable, scopes []tableScope
 		ci := &s.tbl.cols[col]
 		if ci.Collation != "" && !equalFoldName(ci.Collation, "BINARY") || ci.GeneratedExpr != "" {
 			return false
+		}
+		if (ci.Aff == affNumeric || ci.Aff == affInteger) && col != s.tbl.ipkIndex {
+			*near = true
 		}
 		return ci.Aff == affText || ci.Aff == affNumeric || ci.Aff == affInteger
 	case LiteralExpr:
