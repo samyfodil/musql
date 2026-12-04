@@ -384,18 +384,21 @@ func segGroupPKOrder(tbl *resolvedTable, order *autoIndexKey, groupCols []int) (
 	if order.multiOr != nil || order.exprs != nil || len(order.colls) < len(order.cols) || len(order.desc) < len(order.cols) {
 		return 0, false
 	}
-	coll := func(c int) string { return effectiveCollation(tbl.cols[c].Collation) }
 	type term struct {
 		col  int
 		desc bool
+		coll string
 	}
 	var rest []term
 	for k, c := range order.cols {
-		if c < 0 || c >= len(tbl.cols) || !equalFoldName(effectiveCollation(order.colls[k]), coll(c)) {
+		if c < 0 || c >= len(tbl.cols) {
 			return 0, false
 		}
+		coll := effectiveCollation(order.colls[k])
 		if !slices.Contains(groupCols, c) {
-			rest = append(rest, term{c, order.desc[k]})
+			rest = append(rest, term{c, order.desc[k], coll})
+		} else if !equalFoldName(coll, effectiveCollation(tbl.cols[c].Collation)) {
+			return 0, false
 		}
 	}
 	at := 0
@@ -403,7 +406,7 @@ func segGroupPKOrder(tbl *resolvedTable, order *autoIndexKey, groupCols []int) (
 		if slices.Contains(groupCols, c) {
 			continue
 		}
-		if at >= len(rest) || rest[at].col != c {
+		if at >= len(rest) || rest[at].col != c || !equalFoldName(rest[at].coll, effectiveCollation(pk.colls[k])) {
 			return 0, false
 		}
 		d := 1

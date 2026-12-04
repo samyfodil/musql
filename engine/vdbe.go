@@ -4942,9 +4942,9 @@ func (m *vdbe) orderCursor(cur *vdbeCursor, key *autoIndexKey, built bool) error
 		cur.idxSeekOrder, cur.idxListOnce = key, true
 	}
 	// A WITHOUT ROWID table's rows are sorted once, by the key, which holds
-	// its PRIMARY KEY columns and so leaves no tie for their order to break.
-	cur.keyOrders = key.multiOr == nil && key.exprs == nil && cur.tbl != nil && cur.tbl.withoutRowid && len(cur.tbl.pkColIdx) > 0 &&
-		!slices.ContainsFunc(cur.tbl.pkColIdx, func(c int) bool { return !slices.Contains(key.cols, c) })
+	// its PRIMARY KEY columns under the PRIMARY KEY's collations and so
+	// leaves no tie for their order to break.
+	cur.keyOrders = key.multiOr == nil && key.exprs == nil && cur.tbl != nil && cur.tbl.keyHoldsPK(key.cols, key.colls)
 	cur.ordering = true
 	rerr := cur.rewind()
 	cur.keyOrders, cur.ordering = false, false

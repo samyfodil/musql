@@ -40,11 +40,39 @@ func (t *resolvedTable) pkOrderKey() *autoIndexKey {
 			return nil
 		}
 		key.cols = append(key.cols, c)
-		key.colls = append(key.colls, t.cols[c].Collation)
+		coll := t.cols[c].Collation
+		if i < len(t.pkColl) && t.pkColl[i] != "" {
+			coll = t.pkColl[i]
+		}
+		key.colls = append(key.colls, coll)
 		key.desc = append(key.desc, i < len(t.pkDesc) && t.pkDesc[i])
 	}
 	t.pkKey.Store(key)
 	return key
+}
+
+// keyHoldsPK reports whether a sort key over cols under colls leaves no two
+// rows of t, a WITHOUT ROWID table, tied: it holds every PRIMARY KEY column
+// under the collation the PRIMARY KEY orders it by.
+func (t *resolvedTable) keyHoldsPK(cols []int, colls []string) bool {
+	pk := t.pkOrderKey()
+	if pk == nil {
+		return false
+	}
+	for i, c := range pk.cols {
+		coll := effectiveCollation(pk.colls[i])
+		held := false
+		for k, kc := range cols {
+			if kc == c && k < len(colls) && equalFoldName(effectiveCollation(colls[k]), coll) {
+				held = true
+				break
+			}
+		}
+		if !held {
+			return false
+		}
+	}
+	return true
 }
 
 // segPKOrder is a table's rows in a key's order: ord lists them, each the

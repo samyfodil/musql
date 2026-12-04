@@ -31,6 +31,61 @@ type segOrderPlan struct {
 	limit   int // rows the heap keeps: the LIMIT plus the OFFSET
 	offset  int // leading rows of those the statement skips
 	nOut    int
+
+	// tieTbl is the WITHOUT ROWID table read, where two rows can tie on the
+	// key: its scan order, which breaks the tie, is its PRIMARY KEY's and
+	// not the segments'. tie is that order for one run.
+	tieTbl *resolvedTable
+	tie    *segOrderTie
+}
+
+// segOrderAt is where a candidate row is: a segment's row, or a row of the log.
+type segOrderAt struct {
+	seg  *segment
+	row  int
+	vals []Value
+}
+
+// segOrderTie orders rows tied on the sort key as the scan of a WITHOUT
+// ROWID table meets them, by its PRIMARY KEY, read only for such rows.
+type segOrderTie struct {
+	key   *autoIndexKey
+	plans []segColPlan
+	enc   TextEncoding
+}
+
+// withTie is plan with its tie order for a run over p.
+func (plan *segOrderPlan) withTie(p *ReadOnlyPager) *segOrderPlan {
+	if plan.tieTbl == nil {
+		return plan
+	}
+	cp := *plan
+	cp.tie = &segOrderTie{key: plan.tieTbl.pkOrderKey(), plans: segColPlansFor(plan.tieTbl), enc: p.encoding()}
+	return &cp
+}
+
+func (t *segOrderTie) value(a segOrderAt, c int) Value {
+	if a.seg == nil {
+		if c >= len(a.vals) {
+			return Value{Typ: Null}
+		}
+		return a.vals[c]
+	}
+	return segColumnValue(t.plans, a.seg, a.row, min(a.seg.Width(a.row), len(t.plans)), a.seg.Rowid(a.row), c)
+}
+
+// before reports whether the scan meets a before b: in PRIMARY KEY order, or
+// with no such order in the order they were offered.
+func (t *segOrderTie) before(a, b segOrderAt, aseq, bseq int) bool {
+	if t == nil {
+		return aseq < bseq
+	}
+	for k, c := range t.key.cols {
+		if d := compareValuesCollatedEnc(t.value(a, c), t.value(b, c), t.key.colls[k], t.enc); d != 0 {
+			return (d < 0) != t.key.desc[k]
+		}
+	}
+	return aseq < bseq
 }
 
 // segOrderEntry is one candidate row: its key values, its output values, and
@@ -45,6 +100,7 @@ type segOrderEntry struct {
 	key []int64
 	out []int64
 	seq int
+	at  segOrderAt
 }
 
 // segOrderBefore is vdbeSorter.entryBefore over integer keys: each key column
@@ -59,7 +115,7 @@ func segOrderBefore(p *segOrderPlan, a, b segOrderEntry) bool {
 		}
 		return a.key[i] < b.key[i]
 	}
-	return a.seq < b.seq
+	return p.tie.before(a.at, b.at, a.seq, b.seq)
 }
 
 // segOrderLimitTable answers the whole statement, or reports false to decline.
@@ -94,6 +150,7 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 	if !ok {
 		return nil, false
 	}
+	plan = plan.withTie(p)
 	// The log is MERGED rather than declined for: the positions it invalidated are
 	// skipped as the blocks are walked, and its own live rows are offered to the
 	// same heap afterwards. Same shape as the count and group paths -- see
@@ -178,7 +235,7 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 				sk++
 				continue
 			}
-			cand := segOrderEntry{seq: seq, key: scratchKey}
+			cand := segOrderEntry{seq: seq, key: scratchKey, at: segOrderAt{seg: s, row: r}}
 			seq++
 			// Build the key first, in a reused buffer, and test it before
 			// touching the output columns, which is loses()'s saving: a row
@@ -236,7 +293,7 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 		slices.Sort(rids)
 		for _, rid := range rids {
 			vals := deltaLive[rid]
-			cand := segOrderEntry{seq: seq}
+			cand := segOrderEntry{seq: seq, at: segOrderAt{vals: vals}}
 			seq++
 			var bad bool
 			cand.key, bad = segOrderRowCells(vals, plan.keyCols, ipkCol, rid)
@@ -385,6 +442,7 @@ type segOrderEntryVal struct {
 	key []Value
 	out []Value
 	seq int
+	at  segOrderAt
 }
 
 // segOrderBeforeVal is segOrderBefore's delegating twin. Same tie-break: a full
@@ -413,7 +471,7 @@ func segOrderBeforeVal(p *segOrderPlan, enc TextEncoding, plainBinary []bool, a,
 		}
 		return c < 0
 	}
-	return a.seq < b.seq
+	return p.tie.before(a.at, b.at, a.seq, b.seq)
 }
 
 // segOrderPlainBinaryKeys reports, per key column, whether compareValues answers
@@ -513,6 +571,7 @@ func (p *ReadOnlyPager) segOrderLimitValues(rootPage uint32, plan *segOrderPlan,
 	if !ok {
 		return nil, false
 	}
+	plan = plan.withTie(p)
 	enc := p.encoding()
 	pbin := segOrderPlainBinaryKeys(plan, enc)
 	if rows, ok := segOrderLimitBytes(plan, pbin, segs, ipkCol); ok {
@@ -543,7 +602,7 @@ func (p *ReadOnlyPager) segOrderLimitValues(rootPage uint32, plan *segOrderPlan,
 			return v
 		}
 		for r := 0; r < s.nRows; r++ {
-			cand := segOrderEntryVal{seq: seq, key: keyBuf}
+			cand := segOrderEntryVal{seq: seq, key: keyBuf, at: segOrderAt{seg: s, row: r}}
 			seq++
 			// The key goes into a reused buffer and is tested before anything is
 			// allocated, saving allocations for rows that don't make the cut.
@@ -574,7 +633,7 @@ func (p *ReadOnlyPager) segOrderLimitValues(rootPage uint32, plan *segOrderPlan,
 			for i := range plan.outCols {
 				victim.out[i] = read(&outReaders[i], r)
 			}
-			victim.seq = cand.seq
+			victim.seq, victim.at = cand.seq, cand.at
 			heap[0] = victim
 			segOrderSiftDownVal(plan, enc, pbin, heap, 0)
 		}
@@ -620,7 +679,7 @@ type segOrderEntryBytes struct {
 // decides unless it ties, then the bytes, then scan order. bytes.Compare is
 // compareValues' own order for two TEXT or two BLOB values, which is all this
 // path is ever handed (segOrderLimitBytes checks the class).
-func segOrderBeforeBytes(desc bool, a, b *segOrderEntryBytes) bool {
+func segOrderBeforeBytes(tie *segOrderTie, desc bool, a, b *segOrderEntryBytes) bool {
 	c := 0
 	switch {
 	case a.pre < b.pre:
@@ -631,12 +690,20 @@ func segOrderBeforeBytes(desc bool, a, b *segOrderEntryBytes) bool {
 		c = bytes.Compare(a.key, b.key)
 	}
 	if c == 0 {
-		return a.seq < b.seq
+		return tie.beforeRows(a.seg, a.row, a.seq, b.seg, b.row, b.seq)
 	}
 	if desc {
 		return c > 0
 	}
 	return c < 0
+}
+
+// beforeRows is before for two rows of segments.
+func (t *segOrderTie) beforeRows(aseg *segment, arow, aseq int, bseg *segment, brow, bseq int) bool {
+	if t == nil {
+		return aseq < bseq
+	}
+	return t.before(segOrderAt{seg: aseg, row: arow}, segOrderAt{seg: bseg, row: brow}, aseq, bseq)
 }
 
 // segOrderLimitBytes is ORDER BY ... LIMIT for one key column with no NULL
@@ -696,9 +763,9 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 			return nil, false
 		}
 	}
-	desc := plan.keyDesc[0]
+	desc, tie := plan.keyDesc[0], plan.tie
 	h := make([]segOrderEntryBytes, 0, plan.limit)
-	before := func(i, j int) bool { return segOrderBeforeBytes(desc, &h[i], &h[j]) }
+	before := func(i, j int) bool { return segOrderBeforeBytes(tie, desc, &h[i], &h[j]) }
 	siftDown := func(i int) {
 		for {
 			l, r, worst := 2*i+1, 2*i+2, i
@@ -736,22 +803,26 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 			cells, heapBytes, _ = s.BytesColumn(col)
 		}
 		for r := 0; r < s.nRows; r++ {
-			cand := segOrderEntryBytes{seg: s, row: r, seq: seq}
-			seq++
+			// The key stays in registers: an entry is built only for a row
+			// that enters the heap.
+			var kpre uint64
+			var key []byte
 			switch {
 			case isRowid:
-				cand.pre = s.Rowid(r) ^ signBit
+				kpre = s.Rowid(r) ^ signBit
 			case ints != nil:
-				cand.pre = uint64(ints[r]) ^ signBit
+				kpre = uint64(ints[r]) ^ signBit
 			case floats != nil:
-				cand.pre = floatOrderKey(floats[r])
+				kpre = floatOrderKey(floats[r])
 			default:
 				raw := cells[r]
 				o, n := uint32(raw), uint32(raw>>32)
-				cand.pre, cand.key = pre[r], heapBytes[o:o+n]
+				kpre, key = pre[r], heapBytes[o:o+n]
 			}
+			at := seq
+			seq++
 			if len(h) < plan.limit {
-				h = append(h, cand)
+				h = append(h, segOrderEntryBytes{pre: kpre, key: key, seg: s, row: r, seq: at})
 				for i := len(h) - 1; i > 0; {
 					parent := (i - 1) / 2
 					if !before(parent, i) {
@@ -762,14 +833,26 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 				}
 				continue
 			}
-			if !segOrderBeforeBytes(desc, &cand, &h[0]) {
+			root := &h[0]
+			c := 0
+			switch {
+			case kpre < root.pre:
+				c = -1
+			case kpre > root.pre:
+				c = 1
+			default:
+				c = bytes.Compare(key, root.key)
+			}
+			// A row tied with the root came after it in the segments, and
+			// enters only where the PRIMARY KEY puts it first.
+			if c == 0 && (tie == nil || !tie.beforeRows(s, r, at, root.seg, root.row, root.seq)) || c != 0 && (c < 0) == desc {
 				continue
 			}
-			h[0] = cand
+			h[0] = segOrderEntryBytes{pre: kpre, key: key, seg: s, row: r, seq: at}
 			siftDown(0)
 		}
 	}
-	sort.SliceStable(h, func(i, j int) bool { return segOrderBeforeBytes(desc, &h[i], &h[j]) })
+	sort.SliceStable(h, func(i, j int) bool { return segOrderBeforeBytes(tie, desc, &h[i], &h[j]) })
 	segOrderBytesServed.Add(1)
 	rows := make([][]Value, len(h))
 	readers := map[*segment][]segColReader{}

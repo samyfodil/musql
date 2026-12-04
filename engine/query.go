@@ -45,6 +45,9 @@ type resolvedTable struct {
 	// vdbeCursor.orderByWithoutRowidPK (vdbe_cursor.go), which is where a
 	// segment-backed one gets that order rather than the order rows were written.
 	pkDesc []bool
+	// pkColl is parallel to pkColIdx: the collation the PRIMARY KEY named for
+	// that column, or "" where it named none and the column's governs.
+	pkColl []string
 
 	// segPlans caches segColPlansFor: the per-column read rules a lazy segment
 	// read applies, which are properties of the table alone.
@@ -239,6 +242,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 	}
 	var pkColIdx []int
 	var pkDesc []bool
+	var pkColl []string
 	if withoutRowid {
 		for _, s := range specs {
 			if s.kind != "pk" {
@@ -246,9 +250,13 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 			}
 			pkColIdx = make([]int, len(s.cols))
 			pkDesc = make([]bool, len(s.cols))
+			pkColl = make([]string, len(s.cols))
 			for i, cname := range s.cols {
 				if i < len(s.desc) {
 					pkDesc[i] = s.desc[i]
+				}
+				if i < len(s.colls) {
+					pkColl[i] = s.colls[i]
 				}
 				for j, c := range cols {
 					if equalFoldName(c.Name, cname) {
@@ -260,7 +268,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 			break
 		}
 	}
-	rt := &resolvedTable{name: name, root: found.RootPage, cols: cols, ipkIndex: ipk, withoutRowid: withoutRowid, pkColIdx: pkColIdx, pkDesc: pkDesc}
+	rt := &resolvedTable{name: name, root: found.RootPage, cols: cols, ipkIndex: ipk, withoutRowid: withoutRowid, pkColIdx: pkColIdx, pkDesc: pkDesc, pkColl: pkColl}
 	if p != nil {
 		if p.resolvedTables == nil {
 			p.resolvedTables = make(map[string]*resolvedTable)
