@@ -51,29 +51,31 @@ import (
 	"slices"
 )
 
-// windowGroupSortFlipped is whether C sorts the groups under a window by
-// another direction than the GROUP BY's own: the aggregate query is the
-// innermost window sub-select, ordered by that window's keys, and
-// sqlite3Select copies the DESC bit of each ORDER BY term onto the GROUP BY
-// term at its position where the two lists are as long ("if( sSort.pOrderBy
-// && pGroupBy->nExpr==sSort.pOrderBy->nExpr )"), the same terms or not.
-// Groups the window's keys leave tied then reach it in that order, which is
-// not the one they are made in here. A GROUP BY term that is one of the
-// window's keys is the same in every row of a tie, whichever way it sorts.
-func windowGroupSortFlipped(stmt *SelectStmt, plan *windowPlan) bool {
+// windowGroupSortDesc is the direction C sorts each GROUP BY term under a
+// window by: the aggregate query is the innermost window sub-select, ordered
+// by that window's keys, and sqlite3Select copies the DESC bit of each ORDER
+// BY term onto the GROUP BY term at its position where the two lists are as
+// long ("if( sSort.pOrderBy && pGroupBy->nExpr==sSort.pOrderBy->nExpr )"),
+// the same terms or not. nil is all ascending.
+//
+// flipped is whether that shows: groups the window's keys leave tied reach it
+// in that order. A GROUP BY term that is one of the window's keys is the same
+// in every row of a tie, whichever way it sorts. Where the innermost window
+// is not known the directions are not either, and flipped is true.
+func windowGroupSortDesc(stmt *SelectStmt, plan *windowPlan) (desc []bool, flipped bool) {
 	if !stmt.winOverGroups || len(stmt.From) != 1 || stmt.From[0].Subquery == nil {
-		return false
+		return nil, false
 	}
 	inner := stmt.From[0].Subquery
 	if len(inner.GroupBy) == 0 {
-		return false
+		return nil, false
 	}
 	if !plan.levelsKnown || len(plan.levelHeads) == 0 {
-		return true
+		return nil, true
 	}
 	spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec
 	if spec == nil || len(spec.PartitionBy)+len(spec.OrderBy) != len(inner.GroupBy) {
-		return false
+		return nil, false
 	}
 	// A key as the aggregate query computes it, its columns being that
 	// query's result columns.
@@ -95,17 +97,25 @@ func windowGroupSortFlipped(stmt *SelectStmt, plan *windowPlan) bool {
 		keys = append(keys, lifted(ot.Expr))
 	}
 	for k, ot := range spec.OrderBy {
-		term := inner.GroupBy[len(spec.PartitionBy)+k]
-		if ot.Desc && !slices.ContainsFunc(keys, func(key Expr) bool { return exprEqual(key, term) }) {
-			return true
+		if !ot.Desc {
+			continue
+		}
+		at := len(spec.PartitionBy) + k
+		if desc == nil {
+			desc = make([]bool, len(inner.GroupBy))
+		}
+		desc[at] = true
+		term := inner.GroupBy[at]
+		if !slices.ContainsFunc(keys, func(key Expr) bool { return exprEqual(key, term) }) {
+			flipped = true
 		}
 	}
-	return false
+	return desc, flipped
 }
 
 // windowGroupsArriveAsC is whether the groups of a GROUP BY reach the windows
 // over them in C's order: no access path delivers the grouping, so C sorts
-// the groups ascending by its terms (Program.groupsSortedAsC), and the
+// the groups by its terms (Program.groupsSortedAsC), and the
 // sub-select's ORDER BY, the innermost window's keys, sorts them again and
 // leaves the tied ones in that order. It answers for the statement's LIMIT
 // alone, whose rows are then the ones C shows.

@@ -2136,7 +2136,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		return nil, fmt.Errorf("%w: a GROUP BY with no ORDER BY, over a table carrying an index that could deliver the grouping, in a statement the ported planner declined -- so WHICH ORDER THE GROUPS come out in (select.c's groupBySort==0 arm) is not reproducible", errVDBEUnsupported)
 	}
 	scanOrderGroups := !hasOrder && groupsArriveOutOfKeyOrder(srcs, scopes, gp)
-	sortedAsC := !hasOrder && !scanOrderGroups && !groupingCouldArriveOrdered(p, srcs, scopes, gp, stmt)
+	sortedAsC := !hasOrder && !scanOrderGroups && (cGroupBySorts(srcs) || !groupingCouldArriveOrdered(p, srcs, scopes, gp, stmt))
 	cStreams := len(srcs) == 1 && srcs[0].tbl != nil && srcs[0].idxOrderKey != nil && srcs[0].idxOrderKey.groupsSorted
 	plan := &aggPlan{
 		scopes:     scopes,
@@ -2218,6 +2218,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		prog, err := compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree)
 		if prog != nil {
 			prog.groupsSortedAsC = sortedAsC
+			prog.groupsUnsorted = !hasOrder && cGroupsDelivered(srcs)
 		}
 		return prog, err
 	}
@@ -2769,6 +2770,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 
 		groupsDelivered: scanOrderGroups && srcs[0].groupsKnown && srcs[0].groupsSorted,
 		groupsSortedAsC: sortedAsC,
+		groupsUnsorted:  !hasOrder && cGroupsDelivered(srcs),
 	}, nil
 }
 
@@ -5034,6 +5036,12 @@ func (plan *aggPlan) converts() bool {
 // sorter. Where the planner did not decide, it is false.
 func cGroupBySorts(srcs []joinSource) bool {
 	return len(srcs) > 0 && srcs[0].groupsKnown && !srcs[0].groupsSorted
+}
+
+// cGroupsDelivered is the other verdict: the loop the planner decided delivers
+// the groups, and C opens no sorter for them.
+func cGroupsDelivered(srcs []joinSource) bool {
+	return len(srcs) > 0 && srcs[0].groupsKnown && srcs[0].groupsSorted
 }
 
 // Where a GROUP BY key can take a MEM_IntReal from, on a GROUP BY C reads back

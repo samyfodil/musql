@@ -57,6 +57,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -264,16 +265,33 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 		winStmt.Columns[i] = SelectColumn{Expr: oc.expr, Alias: oc.name, HasAlias: true, Text: oc.name}
 	}
 
-	c := &compiler{pager: p, outer: enclosing}
-	c.nQueryLoop, c.nQueryLoopKnown = inheritedNQueryLoop(enclosing)
-	srcs, serr := resolveJoinSources(p, c, winStmt.From)
-	if serr != nil {
-		return nil, serr
+	compile := func(winStmt *SelectStmt) (*Program, error) {
+		c := &compiler{pager: p, outer: enclosing}
+		c.nQueryLoop, c.nQueryLoopKnown = inheritedNQueryLoop(enclosing)
+		srcs, serr := resolveJoinSources(p, c, winStmt.From)
+		if serr != nil {
+			return nil, serr
+		}
+		hoistedOuterLifts(p, enclosing, scopes, h.exprs, srcs)
+		c.scopes = joinScopes(srcs)
+		return compileScanWindow(c, winStmt, srcs, tableScopesOf(srcs), winCols)
 	}
-	hoistedOuterLifts(p, enclosing, scopes, h.exprs, srcs)
-	c.scopes = joinScopes(srcs)
-	return compileScanWindow(c, winStmt, srcs, tableScopesOf(srcs), winCols)
+	first := *winStmt
+	prog, err := compile(&first)
+	if errors.Is(err, errWindowGroupResort) {
+		// The innermost window is known only once the windows are planned,
+		// and its keys' directions are the ones C sorts the groups by.
+		sorted := *inner
+		sorted.groupSortDesc = first.winGroupDesc
+		winStmt.From = []FromItem{{Subquery: &sorted}}
+		return compile(winStmt)
+	}
+	return prog, err
 }
+
+// errWindowGroupResort is compileScanWindow asking for the aggregate query
+// under it to be compiled again, its groups sorted by SelectStmt.winGroupDesc.
+var errWindowGroupResort = fmt.Errorf("%w: window over groups C sorts by its keys' directions", errVDBEUnsupported)
 
 // hoistedOuterLifts marks each hoisted reference to an enclosing query's
 // column by how C's window buffer gives it back (columnInfo.liftsReal): it is
