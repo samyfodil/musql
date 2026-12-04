@@ -1,5 +1,7 @@
 package engine
 
+import "slices"
+
 // This file implements WHERE-clause push-down: copying parent WHERE conditions
 // into subqueries to guide their plans and decide materialization order.
 // duplicates are removed, and C's answer is the one that reflects that.
@@ -41,6 +43,8 @@ func (p *ReadOnlyPager) r41PushDown(stmt *SelectStmt) *SelectStmt {
 	var conj []Expr
 	leftOn := false
 	conj = append(conj, splitTopLevelAnd(stmt.Where)...)
+	written := stmt
+	stmt = p.r41ReduceOuterJoins(stmt)
 	for _, it := range stmt.From {
 		if it.Join == JoinRight || it.Join == JoinFull || len(it.Using) != 0 || it.Natural ||
 			it.GroupLen != 0 || it.GroupAlias != "" || it.HasGroupAlias || len(it.NestedGroupSpan) != 0 ||
@@ -56,20 +60,64 @@ func (p *ReadOnlyPager) r41PushDown(stmt *SelectStmt) *SelectStmt {
 	if len(conj) == 0 && !leftOn {
 		return stmt
 	}
-	out := stmt
+	out := written
 	for i := range stmt.From {
 		it, ok := p.r41PushInto(stmt, i, conj)
 		if !ok {
 			continue
 		}
-		if out == stmt {
-			cp := *stmt
-			cp.From = append([]FromItem(nil), stmt.From...)
+		if out == written {
+			cp := *written
+			cp.From = append([]FromItem(nil), written.From...)
 			out = &cp
 		}
+		it.Join = written.From[i].Join
 		out.From[i] = it
 	}
 	return out
+}
+
+// r41ReduceOuterJoins is stmt under outer join strength reduction
+// (tag-select-0220), which C runs ahead of the push-down: a LEFT JOIN whose
+// NULL row the WHERE rejects is an inner join, whose right operand takes the
+// WHERE's terms. Only what is pushed depends on it, so it is asked only where
+// a pushed term can change a row (r41PushesCopy), and the statement compiled
+// keeps its joins as written.
+func (p *ReadOnlyPager) r41ReduceOuterJoins(stmt *SelectStmt) *SelectStmt {
+	if stmt.Where == nil || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) ||
+		!p.mayHoldIntReal() {
+		return stmt
+	}
+	for _, it := range stmt.From {
+		if it.Join == JoinRight || it.Join == JoinFull || len(it.Using) != 0 || it.Natural || it.GroupLen != 0 ||
+			len(it.NestedGroupSpan) != 0 || it.NestFromWrapDepth != 0 || it.NestedNonLeading || it.UpdateTarget {
+			return stmt
+		}
+	}
+	jts, err := p.resolveFromColumns(stmt.From)
+	if err != nil || len(jts) != len(stmt.From) {
+		return stmt
+	}
+	srcs := make([]joinSource, len(stmt.From))
+	for i, it := range stmt.From {
+		srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
+	}
+	var cp *SelectStmt
+	for i, r := range wherePlanOuterJoinsReduced(jts, buildScopes(jts), srcs, stmt.Where) {
+		if !r {
+			continue
+		}
+		if cp == nil {
+			c := *stmt
+			c.From = append([]FromItem(nil), stmt.From...)
+			cp = &c
+		}
+		cp.From[i].Join = JoinInner
+	}
+	if cp == nil {
+		return stmt
+	}
+	return cp
 }
 
 // r41PushInto is pushDownWhereTerms for FROM item i: the item with its
@@ -219,6 +267,9 @@ func (p *ReadOnlyPager) r41PushInto(stmt *SelectStmt, i int, conj []Expr) (FromI
 		for a, arm := range arms {
 			for k := range refs {
 				ce, isCol := arm.Columns[k].Expr.(ColumnExpr)
+				if !isCol && !agg && len(arms) == 1 && p.r41PushesCopy(arm, refs, k) {
+					continue
+				}
 				if !isCol || ce.UsingRepr || ce.UsingPinned {
 					return FromItem{}, false
 				}
@@ -263,6 +314,53 @@ func (p *ReadOnlyPager) r41PushInto(stmt *SelectStmt, i int, conj []Expr) (FromI
 	}
 	it.Subquery = &nb
 	return it, true
+}
+
+// r41PushesCopy is whether a term reading the result columns refs of arm is
+// pushed although column k is not a bare column. The copy of k's expression
+// reads a REAL generated column's integer value (MEM_IntReal) as the body
+// made it, where the parent reads what a sorter's or a table's record gave
+// back: a row must pass both, so the term is pushed where the database can
+// hold one. The copy must have no collating sequence for substExpr's
+// implicit COLLATE to name (BINARY, as it has here), every column beside it
+// being BINARY too, and nothing a second evaluation changes.
+func (p *ReadOnlyPager) r41PushesCopy(arm *SelectStmt, refs map[int]bool, k int) bool {
+	switch arm.Columns[k].Expr.(type) {
+	case FuncExpr, BinaryExpr, CaseExpr:
+	default:
+		return false
+	}
+	plain := true
+	var walk func(Expr)
+	walk = func(e Expr) {
+		switch x := e.(type) {
+		case nil, LiteralExpr, ColumnExpr:
+		case FuncExpr:
+			name := r33sFoldIdent(x.Name)
+			if x.Over != nil || isAggregateCall(x) || nonConstantFuncs[name] || udfNonDeterministic(name) {
+				plain = false
+			}
+			wherePlanWalkChildren(e, walk)
+		case UnaryExpr, BinaryExpr, IsNullExpr, CastExpr, BetweenExpr, CaseExpr:
+			wherePlanWalkChildren(e, walk)
+		default:
+			plain = false
+		}
+	}
+	walk(arm.Columns[k].Expr)
+	if !plain || !p.mayHoldIntReal() {
+		return false
+	}
+	colls, ok := p.r41ArmCollations(arm)
+	if !ok {
+		return false
+	}
+	for r := range refs {
+		if colls[r] != "" && colls[r] != "binary" {
+			return false
+		}
+	}
+	return true
 }
 
 // r41PlainBodyNotFlattened reports that flattenSubquery certainly refuses the

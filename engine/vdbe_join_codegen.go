@@ -2316,11 +2316,12 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 // cteFlatBody is b's body as a window query reads it where C flattens the
 // reference into the innermost window sub-select (windowInnerReads): the
 // operands are evaluated ahead of the ORDER BY the body brings along, so its
-// sorter leaves each MEM_IntReal to the reader. The compile leaves no count
-// behind, the reference having been counted already.
+// sorter leaves each MEM_IntReal to the reader. So does the sorter of an
+// ORDER BY C deletes (cOmitsOrderBy), which stores nothing there. The compile
+// leaves no count behind, the reference having been counted already.
 func (p *ReadOnlyPager) cteFlatBody(c *compiler, name string, b *cteBinding) *Program {
 	outer, body := c.flatOuter, b.core
-	if outer == nil || body == nil || b.recursive != nil || b.selfRef != nil || !cHasWindow(outer) ||
+	if outer == nil || body == nil || b.recursive != nil || b.selfRef != nil || !cHasWindow(outer) && !cOmitsOrderBy(outer, body) ||
 		len(body.Compound) != 0 || len(body.CTEs) != 0 || cSelectIsAggregate(body) || cHasWindow(body) ||
 		!p.mayHoldIntReal() {
 		return nil

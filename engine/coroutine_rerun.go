@@ -675,10 +675,10 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		}
 		return fmt.Errorf("%w: a FROM-clause subquery that is not deterministic, %s", errVDBEUnsupported, why)
 	}
-	items := stmt.From
-	if len(items) != len(srcs) {
+	if len(stmt.From) != len(srcs) {
 		return decline("in a FROM clause whose items do not line up with the compiled sources")
 	}
+	items := cReducedFrom(srcs, stmt)
 	for _, it := range items {
 		if it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 {
 			return decline("beside a parenthesized join")
@@ -1059,9 +1059,9 @@ func cOrderByAllResultCols(parent *SelectStmt) tri {
 // cSubqueryOrderBy is the ORDER BY a subquery's loop carries into the
 // enclosing plan (where.c:4180): the body's own, unless tag-select-0230
 // deleted it (select.c:7811-7848: not an aggregate, not a MATERIALIZED CTE, no
-// LIMIT, and the parent orders or joins). Each term's iOrderByCol is the result
-// column resolveOrderGroupBy matched it to. ok is false for a term whose match
-// is not followed.
+// LIMIT, and the parent orders or joins and is no window's sub-select). Each
+// term's iOrderByCol is the result column resolveOrderGroupBy matched it to.
+// ok is false for a term whose match is not followed.
 func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectStmt, cte *cteBinding) ([]whereSubOB, bool) {
 	if body != nil && len(body.OrderBy) == 0 && len(body.Compound) != 0 && body.Compound[len(body.Compound)-1].Op != "UNION ALL" {
 		// The ORDER BY multiSelect invents for multiSelectByMerge stays on the
@@ -1080,7 +1080,8 @@ func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectS
 	}
 	m10d := cte != nil && cte.m10d == cteM10dYes
 	if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1) &&
-		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(parent) && !parent.hasUpdateTarget() {
+		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(parent) && !parent.hasUpdateTarget() &&
+		!parent.winSubSelect {
 		return nil, true
 	}
 	out := make([]whereSubOB, len(body.OrderBy))
@@ -1329,10 +1330,14 @@ func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntr
 			}
 			body := cur[i].sub
 			inline := false
-			if deep != nil && !cur[i].group {
-				if len(body.OrderBy) != 0 {
+			if !cur[i].group && (deep != nil || p.mayHoldIntReal()) {
+				omitted := deep == nil && (len(state.OrderBy) != 0 || len(items) > 1) &&
+					!r41OrderAgg(&state) && !state.hasUpdateTarget()
+				if len(body.OrderBy) != 0 && !omitted {
 					state.OrderBy = body.OrderBy
-					deep.ordered[cur[i].root] = deep.ordered[cur[i].root] || cur[i].depth > 0
+					if deep != nil {
+						deep.ordered[cur[i].root] = deep.ordered[cur[i].root] || cur[i].depth > 0
+					}
 				}
 				if body.Limit != nil || body.LimitParam != nil {
 					state.Limit, state.LimitParam = body.Limit, body.LimitParam
@@ -1820,24 +1825,33 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 	if len(stmt.From) != len(srcs) {
 		return
 	}
-	// tag-select-0230: C deletes a body's ORDER BY that accomplishes nothing,
-	// so no sorter stores its rows.
-	if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1) && !stmt.hasUpdateTarget() && !r41OrderAgg(stmt) {
-		for i := range srcs {
-			if srcs[i].derived == nil {
-				continue
-			}
-			body, cte, _, ok := p.cSubqueryBody(stmt.From[i])
-			srcs[i].orderOmitted = ok && cte == nil && len(body.Compound) == 0 && len(body.OrderBy) != 0 &&
-				body.Limit == nil && body.LimitParam == nil && !cSelectIsAggregate(body)
+	windowed := cHasWindow(stmt)
+	for i := range srcs {
+		body, cte, _, ok := p.cSubqueryBody(stmt.From[i])
+		if !ok || !cOmitsOrderBy(stmt, body) {
+			continue
+		}
+		switch s := &srcs[i]; {
+		case s.derived != nil:
+			s.orderOmitted = cte == nil
+		case cte != nil && s.cteItem != nil && s.cteItem.flatBody != nil && !p.cVolatile(body):
+			// The body is read with its sorter deferred, unless the rows
+			// are certainly a record's (derivedFromRecord), stored alike.
+			defer func() {
+				if s.record != derivedFromRecord {
+					s.derived, s.cteItem, s.orderOmitted = s.cteItem.flatBody, nil, true
+				}
+			}()
 		}
 	}
-	entries, ok := p.cEntries(stmt.From)
+	entries, ok := p.cEntries(cReducedFrom(srcs, stmt))
 	if !ok || len(entries) != len(srcs) {
 		return
 	}
 	post, ok := p.cPostFlatten(stmt, entries)
-	if !ok {
+	// A subquery of a flattened body's own FROM clause is coded by C in this
+	// statement, and by the body's program on its own.
+	if !ok || slices.ContainsFunc(post, func(e cFromEntry) bool { return e.orig < 0 && e.sub != nil && !e.group }) {
 		// A lone item that would be a co-routine reaches the query as the
 		// body made it whether it is flattened or not.
 		if len(entries) == 1 && entries[0].sub != nil && sub(srcs[0]) {
@@ -1866,7 +1880,6 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 	// A window query reads its subqueries where C's sub-select does
 	// (windowInnerReads), from the values as the body made them. One nested
 	// in this query reads a column of it as this query does.
-	windowed := cHasWindow(stmt)
 	parent := *stmt
 	parent.From = cEntryItems(post)
 	for k, e := range post {
@@ -1888,6 +1901,38 @@ func markRecordRows(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) {
 			srcs[e.orig].record = derivedCoroutine
 		}
 	}
+}
+
+// cOmitsOrderBy is tag-select-0230 for body, a FROM-clause subquery of
+// parent: C deletes an ORDER BY that accomplishes nothing, so no sorter
+// stores the body's rows. A window's sub-select keeps every one
+// (SF_OrderByReqd).
+func cOmitsOrderBy(parent, body *SelectStmt) bool {
+	return (len(parent.OrderBy) != 0 || len(parent.From) > 1) && !parent.hasUpdateTarget() && !r41OrderAgg(parent) &&
+		!cHasWindow(parent) && len(body.Compound) == 0 && len(body.OrderBy) != 0 &&
+		body.Limit == nil && body.LimitParam == nil && !cSelectIsAggregate(body)
+}
+
+// cReducedFrom is stmt's FROM clause after outer join strength reduction
+// (tag-select-0220), which C runs ahead of flattening and of the co-routine
+// choice: a LEFT JOIN whose NULL row the WHERE rejects is an inner join.
+func cReducedFrom(srcs []joinSource, stmt *SelectStmt) []FromItem {
+	from := stmt.From
+	if len(from) != len(srcs) {
+		return from
+	}
+	reduced := wherePlanOuterJoinsReduced(joinedTablesFor(srcs), tableScopesOf(srcs), srcs, stmt.Where)
+	copied := false
+	for i := range srcs {
+		if from[i].Join != JoinLeft || srcs[i].rightOuter || srcs[i].left && !reduced[i] {
+			continue
+		}
+		if !copied {
+			from, copied = append([]FromItem(nil), from...), true
+		}
+		from[i].Join = JoinInner
+	}
+	return from
 }
 
 // sortedRecord is s.record for a body whose ORDER BY sorter left its

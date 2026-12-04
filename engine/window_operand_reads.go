@@ -155,6 +155,7 @@ func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []j
 			}
 		}
 	}
+	windowFilterRecords(stmt, plan, srcs, srcReads, func(k int) bool { return derived[k] && !real[k] })
 	leavesOf := func(want func(k int) bool) func(int, int) bool {
 		return func(cursor, colIdx int) bool {
 			k, found := at[[2]int{cursor, colIdx}]
@@ -302,6 +303,78 @@ func windowIntRealPlan(c *compiler, stmt *SelectStmt, plan *windowPlan, srcs []j
 		}
 	}
 	return ir
+}
+
+// windowFilterRecords sets how the WHERE and ON clauses read each subquery
+// the innermost sub-select keeps, which is where C evaluates them: out of a
+// record where it fills a table or an automatic index with the subquery's
+// rows, as the body made them where it runs a co-routine in place. Where
+// that is not known, a subquery one of them reads a column of beyond
+// comparing it, or its sum, difference or product, which are the same
+// number either way, declines a MEM_IntReal (derivedRecordUnknown), and any
+// other leaves it to the operands' guards; open is the columns that can hold
+// one.
+func windowFilterRecords(stmt *SelectStmt, plan *windowPlan, srcs []joinSource, reads []windowSourceReads, open func(k int) bool) {
+	if stmt == nil || stmt.winOverGroups {
+		return
+	}
+	var named []bool
+	names := func(si int) bool {
+		if named == nil {
+			named = make([]bool, plan.nCols)
+			var mark func(e Expr)
+			mark = func(e Expr) {
+				if be, ok := e.(BinaryExpr); ok {
+					switch be.Op {
+					case "AND", "OR", "=", "==", "<>", "!=", "<", "<=", ">", ">=", "IS", "IS NOT", "+", "-", "*":
+						mark(be.L)
+						mark(be.R)
+						return
+					}
+				}
+				if _, bare := e.(ColumnExpr); bare || e == nil {
+					return
+				}
+				sh := windowOperandShapeOf(e, plan)
+				if sh.any {
+					for k := range named {
+						named[k] = true
+					}
+				}
+				for _, k := range sh.cols {
+					named[k] = true
+				}
+			}
+			mark(stmt.Where)
+			for i := range srcs {
+				mark(srcs[i].on)
+			}
+		}
+		s := srcs[si]
+		for j := range s.tbl.cols {
+			if k := s.scope.offset + j; k < plan.nCols && named[k] && open(k) {
+				return true
+			}
+		}
+		return false
+	}
+	for si := range srcs {
+		s := &srcs[si]
+		if reads[si].flat || s.derived == nil && (s.cteItem == nil || s.cteItem.queue != nil || s.cteItem.recSelf != nil) {
+			continue
+		}
+		switch reads[si].other {
+		case winInnerBuffered:
+			s.record = derivedFromRecord
+		case winInnerRaw:
+			s.record = derivedRaw
+		case winInnerUnknown:
+			s.record = derivedRaw
+			if names(si) {
+				s.record = derivedRecordUnknown
+			}
+		}
+	}
 }
 
 // windowBodyOmitsRefs is whether body, the one FROM item of parent, is a
@@ -824,7 +897,7 @@ func windowInnerReads(c *compiler, stmt *SelectStmt, srcs []joinSource, spec *Wi
 	if p == nil || stmt == nil || !known || len(stmt.From) != len(srcs) {
 		return out
 	}
-	entries, ok := p.cEntries(stmt.From)
+	entries, ok := p.cEntries(cReducedFrom(srcs, stmt))
 	if !ok || len(entries) != len(srcs) {
 		return out
 	}
@@ -892,7 +965,9 @@ func windowInnerReads(c *compiler, stmt *SelectStmt, srcs []joinSource, spec *Wi
 		case !certain:
 		case !coroutine:
 			out[i].other = winInnerBuffered
-		case len(post) == 1:
+		case len(post) == 1, len(post) == 2 && at == 0 && post[1].it.Join == JoinLeft:
+			// Alone, or the outer loop of a LEFT JOIN: nothing drives an
+			// automatic index.
 			out[i].other = winInnerRaw
 		default:
 			// Beside another FROM item the plan of the sub-select says
