@@ -437,7 +437,7 @@ func (g *segGroupPK) get() *segPKOrder {
 		if s.nRows == 0 {
 			continue
 		}
-		if n >= len(rows) || rows[n] != s {
+		if n >= len(rows) || !rows[n].sameBytes(s) {
 			return nil
 		}
 		at[i] = n
@@ -450,6 +450,12 @@ func (g *segGroupPK) get() *segPKOrder {
 		g.at = at
 	}
 	return g.order
+}
+
+// sameBytes reports whether s and o read the same mapped bytes: a write
+// session and the file it reads open each segment once each.
+func (s *segment) sameBytes(o *segment) bool {
+	return s == o || len(s.buf) > 0 && len(s.buf) == len(o.buf) && &s.buf[0] == &o.buf[0]
 }
 
 // ranks is each row of segs' place in the order the walk reads, by segment:
