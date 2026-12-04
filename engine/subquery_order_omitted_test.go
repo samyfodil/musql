@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -163,6 +164,18 @@ func TestSubqueryOrderOmitted(t *testing.T) {
 		{`SELECT x.k, lag(x.v+0,1,0) OVER ()+0, typeof(lag(y.v*1) OVER (PARTITION BY y.v/2)) FROM (SELECT k, p v FROM h ORDER BY k DESC) x LEFT JOIN (SELECT k, max(b,0) v FROM g WHERE v IS NOT NULL ORDER BY v) y ON x.k = y.k ORDER BY y.v/2, y.k`, `7|0|null 4||null 1|1|null 2|2|integer 3|2|null 5|1|null 6|3|null`},
 		{`WITH c_x AS (SELECT k, b v FROM g ORDER BY k DESC), c_y AS (SELECT DISTINCT a k, a v FROM t WHERE a>1 ORDER BY v LIMIT 10) SELECT x.k, y.k, lag(y.k) OVER (PARTITION BY x.k>2) FROM c_x x LEFT JOIN c_y y ON x.k = y.k+0 LEFT JOIN t z ON z.a = x.k`, `2|2| 1||2 6|| 5|5| 4|4|5 3|3|4`},
 		{`SELECT x.k, lag(x.v+0,1,0) OVER ()+0, typeof(lag(y.v*1) OVER (PARTITION BY y.v/2)) FROM (SELECT k, p v FROM h ORDER BY k DESC) x LEFT JOIN (SELECT a k, a*2 v FROM t WHERE a>1 ORDER BY k DESC) y ON y.v = x.k`, `7|0|null 5||null 3|3|null 2|2|null 1|1|null 4|2|null 6|1|null`},
+		{`WITH c_y AS NOT MATERIALIZED (SELECT DISTINCT k, b v FROM g NOT INDEXED ORDER BY k%2, k LIMIT 10) SELECT x.k, y.k, lag(y.k) OVER () FROM (SELECT k, p v FROM g WHERE k>1 ORDER BY k%2, k LIMIT 3 OFFSET 1) x LEFT JOIN c_y y ON x.k = y.k WHERE y.k > 1 ORDER BY x.k`, `3|3|6 4|4| 6|6|4`},
+		{`SELECT x.k, y.k, lag(y.k) OVER (PARTITION BY x.k>2) FROM (SELECT k, p v FROM g ORDER BY 2 DESC LIMIT 4) x LEFT JOIN (SELECT DISTINCT k, p v FROM g WHERE v IS NOT NULL ORDER BY v, k DESC LIMIT 10) y ON x.v = y.k WHERE y.v/2 = 0.5 OR y.k > 1`, `6|3| 3|2|3 4|2|2 5|2|2`},
+		{`SELECT x.k, count(y.k), group_concat(y.v) FROM (SELECT k, a v FROM g) x LEFT JOIN (SELECT a k, p v FROM h ORDER BY v, k DESC) y ON x.k >= y.k WHERE y.v/2 = 0.5 OR y.k > 1 GROUP BY x.k LIMIT 3`, `2|1|1 3|3|1,2 4|4|1,1,2`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT k, v FROM (SELECT k, p v FROM g WHERE k>1 ORDER BY k DESC) LIMIT 5) x LEFT JOIN (SELECT k, a v FROM g) y ON 1 WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY y.v/2, y.k`, `6,6,6,6,6,5,5,5,5,5,4,4,4,4,4,3,3,3,3,3,2,2,2,2,2|2,3,4,5,6,2,3,4,5,6,2,3,4,5,6,2,3,4,5,6,2,3,4,5,6`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT a k, a v FROM t) x LEFT JOIN (SELECT k, a v FROM h ORDER BY v, k DESC) y ON x.v = y.k WHERE y.k > 1 LIMIT 3`, `2,3,4,5|2,3,4,5`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT k, a v FROM h WHERE k>1 ORDER BY k%2, k) x LEFT JOIN (SELECT k, a v FROM h) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1`, `2,4,6,3,5,7|2,4,6,3,5,7`},
+		{`WITH c_x AS (SELECT DISTINCT k, p v FROM g WHERE v IS NOT NULL ORDER BY k%2, k LIMIT 3 OFFSET 1) SELECT x.k, y.k, count(*) FROM c_x x LEFT JOIN (SELECT DISTINCT k, p v FROM g ORDER BY k%2, k LIMIT 3 OFFSET 1) y ON x.k >= y.k WHERE y.v IS NOT NULL LIMIT 3`, `4|4|6`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT DISTINCT a k, p v FROM h ORDER BY v, k DESC LIMIT 4), c_y AS (SELECT DISTINCT k, p v FROM g ORDER BY k DESC) SELECT group_concat(x.k), group_concat(y.k) FROM c_x x LEFT JOIN c_y y ON x.k = y.k WHERE y.k > 1`, `3,4,2|3,4,2`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT a k, a v FROM t) x LEFT JOIN (SELECT k, a v FROM h) y ON x.k = y.k WHERE y.v IS NOT NULL`, `1,2,3,4,5|1,2,3,4,5`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT k, a v FROM h WHERE k>1) x LEFT JOIN (SELECT a k, a*2 v FROM t ORDER BY v, k DESC) y ON x.k = y.k+0 WHERE y.v/2 = 0.5 OR y.k > 1 LIMIT 3`, `2,3,4,5|2,3,4,5`},
+		{`SELECT c.k, t.a FROM (SELECT k FROM g ORDER BY g.k%2, -k) c LEFT JOIN t ON t.a=c.k LIMIT 2`, `1|1 2|2`},
+		{`SELECT c.v, t.a FROM (SELECT k v FROM g ORDER BY v DESC, 1) c LEFT JOIN t ON t.a=c.v LIMIT 2`, `1|1 2|2`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if err != nil {
@@ -187,9 +200,32 @@ func TestSubqueryOrderOmitted(t *testing.T) {
 		`SELECT c.k, t.a FROM (SELECT k FROM g ORDER BY 5) c LEFT JOIN t ON 1`,
 		`WITH c AS (SELECT k FROM g ORDER BY nosuch) SELECT c.k, t.a FROM c LEFT JOIN t ON 1`,
 		`SELECT c.k, t.a FROM (SELECT k FROM g UNION SELECT a FROM t ORDER BY 3) c LEFT JOIN t ON 1`,
+		`SELECT c.k, t.a FROM (SELECT k FROM g ORDER BY nosuch+1) c LEFT JOIN t ON 1`,
+		`SELECT c.k, t.a FROM (SELECT k FROM g ORDER BY k+nosuch) c LEFT JOIN t ON 1`,
+		`SELECT c.k, t.a FROM (SELECT k v FROM g ORDER BY 0) c LEFT JOIN t ON 1`,
+		`SELECT c.k, t.a FROM (SELECT k FROM g ORDER BY nosuchfn(k)) c LEFT JOIN t ON 1`,
+		`SELECT c.k, t.a FROM (SELECT k, a FROM g ORDER BY x.k) c LEFT JOIN t ON 1`,
 	} {
 		if _, rows, err := p.Query(q); err == nil {
 			t.Errorf("%s: got %v, want an error", q, rows)
+		}
+	}
+	// An ORDER BY C keeps holds its subquery out of an aggregate: C's rows, or
+	// a decline.
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT x.k, group_concat(y.v) FROM (SELECT k, a v FROM (SELECT k, a, p FROM h ORDER BY p, k DESC)) x JOIN (SELECT k, p v FROM h LIMIT 4) y ON x.k = y.k+0 GROUP BY x.k`, `2|1 4|1 6|1 7|`},
+		{`SELECT x.k, group_concat(y.v) FROM (SELECT k, a v FROM vh) x LEFT JOIN (SELECT k, p v FROM h LIMIT 4) y ON x.k = y.k+0 WHERE y.k > 0 GROUP BY x.k`, `2|1 4|1 6|1 7|`},
+	} {
+		_, rows, err := p.Query(tc.q)
+		if errors.Is(err, errVDBEUnsupported) {
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.q, err)
+			continue
+		}
+		if got := renderShell(rows); got != tc.want {
+			t.Errorf("%s:\n got  %s\n want %s", tc.q, got, tc.want)
 		}
 	}
 }
