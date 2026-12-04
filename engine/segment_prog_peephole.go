@@ -24,6 +24,34 @@ type segProgPlan struct {
 	// parameters a run has met: segKinds.key() -> segLowSet, empty when the
 	// loop does not lower for it.
 	variants sync.Map
+	// order is the key of the OpAutoIndexOrder ahead of the loop, the order
+	// C reads the rows in; nil when the loop reads them in the table's own.
+	order *autoIndexKey
+}
+
+// segOrderUnknown stands for an order of the rows that no key names.
+var segOrderUnknown = &autoIndexKey{multiOr: &multiOrOrder{}}
+
+// segScanOrder is the order C reads the rows of a scan in, where it is not
+// the table's own: the key of the OpAutoIndexOrder among prologue, the
+// instructions between the scan's open and its rewind, or segOrderUnknown
+// for an aggregate the compiler could not prove the order of (orderStrict).
+func segScanOrder(prologue []Instruction, plan *aggPlan) *autoIndexKey {
+	for _, it := range aggPlanTemplates(plan) {
+		if it.orderStrict {
+			return segOrderUnknown
+		}
+	}
+	for _, in := range prologue {
+		if in.Op != OpAutoIndexOrder {
+			continue
+		}
+		if key, ok := in.P4.(*autoIndexKey); ok && key != nil {
+			return key
+		}
+		return segOrderUnknown
+	}
+	return nil
 }
 
 // segLowSet is a loop's programs for one combination of kinds.
@@ -502,6 +530,7 @@ func segProgPeephole(prog *Program) bool {
 	if pplan == nil {
 		return false
 	}
+	pplan.order = segScanOrder(in[3:rewindAt], plan)
 	if guard < 0 {
 		guard = dstBase
 	} else {

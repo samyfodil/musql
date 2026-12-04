@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -116,7 +117,7 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 	if one != nil {
 		// The one pass latches only a sum() whose every other aggregate
 		// raises no error (sumSlot): the overflow is the statement's.
-		served, err := m.segRun(p, tbl, rootPage, one, ipkCol, out)
+		served, err := m.segRun(p, tbl, rootPage, one, ipkCol, plan.order, out)
 		if err != nil {
 			segOnePassLatched.Add(1)
 			return nil, false, err
@@ -131,7 +132,7 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 	// own error at an earlier row.
 	var latched error
 	for i, low := range lows {
-		served, err := m.segRun(p, tbl, rootPage, low, ipkCol, out[i:i+1])
+		served, err := m.segRun(p, tbl, rootPage, low, ipkCol, plan.order, out[i:i+1])
 		if err != nil {
 			latched = err
 			continue
@@ -268,7 +269,7 @@ func (m *vdbe) segProgRegs(low *segLowered) ([]int64, bool) {
 // segRun answers low's aggregate into out[0], or each of a program's that
 // computes several into out, over the table's segments. Its error is the
 // "integer overflow" C's sum() raises, latched in row order.
-func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low *segLowered, ipkCol int, out []Value) (bool, error) {
+func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low *segLowered, ipkCol int, order *autoIndexKey, out []Value) (bool, error) {
 	if p == nil || p.segs == nil || low == nil {
 		return false, nil
 	}
@@ -283,7 +284,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	// integer one, so the split cannot move an answer -- but for where a sum
 	// overflows, which is row order's (carriesSums).
 	seeded := low.carriesSums()
-	if seeded && !segsInRowidOrder(segs) {
+	if (seeded || !tbl.withoutRowid && (low.fAcc || low.distinctReal())) && !segsInRowidOrder(segs) {
 		return false, nil
 	}
 	var split *segDeltaSplit
@@ -315,6 +316,25 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	regs, ok := m.segProgRegs(low)
 	if !ok {
 		return false, nil
+	}
+	// C reads a WITHOUT ROWID table in PRIMARY KEY order, and a table it
+	// scans by an index in the index's (order): the order a sum overflows
+	// and rounds in. The segments hold the rows as written. They run as they
+	// lie where that is C's order, or where no order carries a sum out of
+	// int64 (sumsBounded), and gathered into C's order otherwise (keyOrd).
+	var keyOrd *segPKOrder
+	if (order != nil || tbl.withoutRowid) && (seeded || low.fAcc || low.distinctReal()) &&
+		!(seeded && low.sumsBounded(segs, split, regs)) {
+		if split != nil {
+			return false, nil
+		}
+		o, ok := p.segKeyOrder(tbl, order, segs, low)
+		if !ok {
+			return false, nil
+		}
+		if o != nil && !o.sorted {
+			keyOrd = o
+		}
 	}
 	low.seedExtremes(regs)
 
@@ -379,9 +399,10 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	// approx is set once an avg()'s or total()'s sum has gone on in floating
 	// point (sumApprox): facc holds it, arows the rows it counted.
 	approx, arows := false, int64(0)
+	var gathered [][][]int64 // each segment's blocks, for keyOrd
 	ok = each(nSlots, func(si int) bool {
 		res := &results[si]
-		if seeded {
+		if seeded || keyOrd != nil {
 			res = &results[0]
 		}
 		if si == len(segs) {
@@ -479,6 +500,21 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 			res.empty = res.empty || !seeded
 			return true
 		}
+		nRows := s.nRows
+		if keyOrd != nil {
+			for _, b := range blocks {
+				if len(b) < s.nRows {
+					return false
+				}
+			}
+			gathered = append(gathered, blocks)
+			if len(gathered) < len(keyOrd.segs) {
+				return true
+			}
+			blocks, nRows = keyOrd.gather(gathered), keyOrd.n
+			defer segGatherRelease(blocks)
+			segKeyOrderRuns.Add(1)
+		}
 		var skip []int // positions of the rows the delta names, ascending
 		if split != nil {
 			skip = split.skipIn(s)
@@ -493,7 +529,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 			}
 		}
 		for _, b := range blocks {
-			if len(b) < s.nRows {
+			if len(b) < nRows {
 				return false
 			}
 		}
@@ -502,7 +538,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		// are (segCombine).
 		start := 0
 		for k := 0; k <= len(skip); k++ {
-			end := s.nRows
+			end := nRows
 			if k < len(skip) {
 				end = skip[k]
 			}
@@ -610,7 +646,7 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 			}
 			start = end + 1
 		}
-		if len(skip) == s.nRows {
+		if len(skip) == nRows {
 			res.empty = res.empty || !seeded
 		}
 		return true
@@ -986,6 +1022,235 @@ func segRunFlags(kern *jit.Code, regs []int64, cols [][]int64, from, to int) boo
 	}
 	kern.Call2(args)
 	return ovf != 0 || args.PC != 0
+}
+
+// segKeyOrder is segs' rows in the order C reads tbl's: order's, the key of
+// the OpAutoIndexOrder ahead of the scan, and a WITHOUT ROWID table's
+// PRIMARY KEY within it. nil where that is the order the segments hold them
+// in, and false where it is not known, or low cannot be run over rows
+// gathered out of the segments: its service blocks read a segment's own rows,
+// and a text slot's cells one segment's heap.
+func (p *ReadOnlyPager) segKeyOrder(tbl *resolvedTable, order *autoIndexKey, segs []*segment, low *segLowered) (*segPKOrder, bool) {
+	key := tbl.pkOrderKey()
+	if order == nil || order.scanOrder {
+		if key == nil {
+			return nil, !tbl.withoutRowid
+		}
+	} else {
+		n := len(order.cols)
+		if order.multiOr != nil || order.exprs != nil || len(order.colls) != n || len(order.desc) != n {
+			return nil, false
+		}
+		// The rowid closes a rowid table's key: rows equal on the rest keep
+		// the segments' order, which is the rowid's.
+		if n > 0 && order.cols[n-1] == xnRowid && !order.desc[n-1] && !tbl.withoutRowid {
+			n--
+		}
+		for _, c := range order.cols[:n] {
+			if c < 0 || c >= len(tbl.cols) {
+				return nil, false
+			}
+		}
+		pk := key
+		if pk == nil && tbl.withoutRowid {
+			return nil, false
+		}
+		key = &autoIndexKey{cols: slices.Clone(order.cols[:n]), colls: slices.Clone(order.colls[:n]), desc: slices.Clone(order.desc[:n])}
+		if pk != nil {
+			key.cols, key.colls, key.desc = append(key.cols, pk.cols...), append(key.colls, pk.colls...), append(key.desc, pk.desc...)
+		}
+	}
+	if hasGeneratedCols(tbl.cols) {
+		return nil, false
+	}
+	var with []*segment
+	for _, s := range segs {
+		if s == nil || len(s.cols) != len(tbl.cols) {
+			return nil, false
+		}
+		if s.nRows > 0 {
+			with = append(with, s)
+		}
+	}
+	if len(with) == 0 || len(key.cols) == 0 {
+		return nil, true
+	}
+	o := segPKOrderOf(with, key, segColPlansFor(tbl), p.encoding())
+	if o == nil {
+		return nil, false
+	}
+	if !o.sorted && (len(low.blocks) > 0 || len(with) > 1 && (low.textVar != nil || slices.Contains(low.textCol, true))) {
+		return nil, false
+	}
+	return o, true
+}
+
+// segKeyOrderRuns counts the runs segRun gathered into a key's order, for
+// tests.
+var segKeyOrderRuns atomic.Int64
+
+// segGatherPool holds the blocks gather filled, for the next to reuse.
+var segGatherPool sync.Pool // *[]int64
+
+// gather is the rows' blocks in the key's order: blocks holds each
+// segment's, a block per column slot. release hands them back.
+func (o *segPKOrder) gather(blocks [][][]int64) [][]int64 {
+	out := make([][]int64, len(blocks[0]))
+	for c := range out {
+		var col []int64
+		if b, _ := segGatherPool.Get().(*[]int64); b != nil && cap(*b) >= len(o.ord) {
+			col = (*b)[:len(o.ord)]
+		} else {
+			col = make([]int64, len(o.ord))
+		}
+		if len(blocks) == 1 {
+			from := blocks[0][c]
+			for i, e := range o.ord {
+				col[i] = from[uint32(e)]
+			}
+		} else {
+			for i, e := range o.ord {
+				col[i] = blocks[e>>32][c][uint32(e)]
+			}
+		}
+		out[c] = col
+	}
+	return out
+}
+
+func segGatherRelease(blocks [][]int64) {
+	for i := range blocks {
+		segGatherPool.Put(&blocks[i])
+	}
+}
+
+// sumsBounded reports whether no order of the rows can carry one of low's
+// integer sums out of int64, so that any order adds them to C's answer: the
+// magnitude each sum's argument can reach, by the segments' zone maps, the
+// delta's rows and the parameters in regs, times the rows there are, is
+// within int64. Every running sum, in any order, lies between the sum of the
+// negative values and that of the positive ones.
+func (l *segLowered) sumsBounded(segs []*segment, split *segDeltaSplit, regs []int64) bool {
+	const unknown = math.MaxUint64
+	rows := uint64(0)
+	for _, s := range segs {
+		rows += uint64(s.nRows)
+	}
+	if split != nil {
+		rows += uint64(split.n)
+	}
+	// colMag is the greatest magnitude in column slot c.
+	colMag := func(c int) uint64 {
+		if c < 0 || c >= len(l.cols) || l.nullCol[c] || c < len(l.realCol) && l.realCol[c] || c < len(l.textCol) && l.textCol[c] {
+			return unknown
+		}
+		var mag uint64
+		for _, s := range segs {
+			if s.nRows == 0 {
+				continue
+			}
+			z, ok := s.intZones(l.cols[c])
+			if !ok {
+				return unknown
+			}
+			mag = max(mag, segMagnitude(z.min), segMagnitude(z.max))
+		}
+		if split != nil {
+			for _, v := range split.blocks[c][:split.n] {
+				mag = max(mag, segMagnitude(v))
+			}
+		}
+		return mag
+	}
+	var buf [32]uint64
+	mags := buf[:0] // the greatest magnitude each register can hold
+	if len(regs) > len(buf) {
+		mags = make([]uint64, 0, len(regs))
+	}
+	for range regs {
+		mags = append(mags, unknown)
+	}
+	for _, reg := range l.consts {
+		if reg < len(mags) && !l.real[reg] {
+			mags[reg] = segMagnitude(regs[reg])
+		}
+	}
+	reg := func(r int) uint64 {
+		if r < 0 || r >= len(mags) {
+			return unknown
+		}
+		return mags[r]
+	}
+	set := func(r int, mag uint64) bool {
+		if r < 0 || r >= len(mags) {
+			return false
+		}
+		mags[r] = mag
+		return true
+	}
+	for _, in := range l.insns {
+		ok, arg := true, -1
+		switch in.Op {
+		case jit.POpLoadCol:
+			ok = set(in.A, colMag(in.B))
+		case jit.POpLoadReg, jit.POpAbs:
+			ok = set(in.A, reg(in.B))
+		case jit.POpSetConst:
+			ok = set(in.A, segMagnitude(int64(in.B)))
+		case jit.POpCmp, jit.POpAnd, jit.POpOr, jit.POpNot:
+			ok = set(in.A, 1)
+		case jit.POpAdd, jit.POpSub, jit.POpMul:
+			b, c := reg(in.B), reg(in.C)
+			if in.BCol {
+				b = colMag(in.B)
+			}
+			if in.CCol {
+				c = colMag(in.C)
+			} else if in.CImm {
+				c = segMagnitude(in.Imm)
+			}
+			hi, mag := bits.Mul64(b, c)
+			if in.Op != jit.POpMul {
+				mag, hi = bits.Add64(b, c, 0)
+			}
+			if hi != 0 || b == unknown || c == unknown {
+				mag = unknown
+			}
+			ok = set(in.A, mag)
+		case jit.POpSkipIfZero, jit.POpCmpSkip, jit.POpAccCount:
+		case jit.POpRAccCount, jit.POpRAccMin, jit.POpRAccMax:
+			ok = set(in.A, unknown)
+		case jit.POpAccMin, jit.POpAccMax:
+			ok = set(in.B, unknown)
+		case jit.POpAccSum:
+			arg, ok = in.A, set(in.B, unknown)
+		case jit.POpRAccSum:
+			arg = in.B
+		default:
+			return false
+		}
+		if !ok {
+			return false
+		}
+		if arg < 0 {
+			continue
+		}
+		if hi, total := bits.Mul64(rows, reg(arg)); hi != 0 || total > math.MaxInt64 || reg(arg) == unknown {
+			return false
+		}
+		if in.Op == jit.POpRAccSum && !set(in.A, unknown) {
+			return false
+		}
+	}
+	return true
+}
+
+// segMagnitude is |v|.
+func segMagnitude(v int64) uint64 {
+	if v < 0 {
+		return -uint64(v)
+	}
+	return uint64(v)
 }
 
 // errSumOverflow is sum()'s error once its running sum has left int64
