@@ -20,8 +20,9 @@ import "testing"
 // row_number() columns gives it the same rows whichever order the tie has
 // (windowReadByPosition).
 //
-// S: with sqlite_stat1 the plan C makes of the sub-select is not followed
-// (windowStatsInPlay).
+// S: sqlite_stat1 changes nothing of it. The answers are those of a C SQLite
+// built without SQLITE_ENABLE_STAT4, as the compat harness's is: it walks the
+// covering index where a STAT4 build prices the table scan lower.
 func TestWindowTiedRowsKnownOrder(t *testing.T) {
 	t.Run("R", func(t *testing.T) {
 		intRealAnswers(t, []string{
@@ -86,11 +87,10 @@ func TestWindowTiedRowsKnownOrder(t *testing.T) {
 			`CREATE INDEX ta ON t(a)`,
 			`CREATE INDEX tcb ON t(c,b)`,
 			`ANALYZE`,
-		}, nil, []string{
-			// C scans the table: 3|w|1 2|X|2 6|X|3 9|y|4 ...
-			`SELECT b AS c1, c AS c2, row_number() OVER () AS c3 FROM t`,
-			// C: |9|1|68 X|2|1|68 X|6|2|68 X|1|2|68 X|2|2|68 w|3|1|68 ...
-			`SELECT c, b, count(*) OVER (PARTITION BY c ROWS 1 PRECEDING), sum(b) OVER () FROM t`,
-		})
+		}, []intRealCase{
+			{`SELECT b AS c1, c AS c2, row_number() OVER () AS c3 FROM t`, `9||1 1|X|2 2|X|3 2|X|4 6|X|5 2|w|6 3|w|7 5|w|8 9|w|9 7|x|10 9|x|11 2|y|12 2|y|13 9|y|14`},
+			{`SELECT c, b, count(*) OVER (PARTITION BY c ROWS 1 PRECEDING), sum(b) OVER () FROM t`, `|9|1|68 X|1|1|68 X|2|2|68 X|2|2|68 X|6|2|68 w|2|1|68 w|3|2|68 w|5|2|68 w|9|2|68 x|7|1|68 x|9|2|68 y|2|1|68 y|2|2|68 y|9|2|68`},
+			{`SELECT a, id, row_number() OVER () FROM t`, `1|2|1 1|3|2 1|4|3 1|5|4 1|7|5 1|8|6 1|9|7 2|10|8 2|11|9 2|12|10 2|14|11 3|1|12 3|13|13 4|6|14`},
+		}, nil)
 	})
 }
