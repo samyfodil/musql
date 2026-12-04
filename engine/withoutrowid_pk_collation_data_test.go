@@ -4,8 +4,8 @@ package engine
 // each query with C SQLite's answer before and after them: WITHOUT ROWID
 // tables whose PRIMARY KEY orders a column under a collation of its own,
 // BINARY over NOCASE, NOCASE DESC over BINARY, RTRIM, on a second key column,
-// one naming the column's own, and partitions whose sum() overflows in one
-// order and not in the other.
+// one naming the column's own, partitions whose sum() overflows in one order
+// and not in the other, and ORDER BY ... LIMIT reads whose sort key ties.
 
 var wrPKCollSetup = []string{
 	`CREATE TABLE wb(c TEXT COLLATE NOCASE, a INT, PRIMARY KEY(c COLLATE BINARY, a)) WITHOUT ROWID`,
@@ -175,4 +175,16 @@ var wrPKCollShapes = []struct{ q, clean, written string }{
 	{`SELECT c, a FROM wy`, "A|2\na|3\na|7\nA|8\nb|1\nB|4\nc|5\nC|6", "A|2\na|3\na|7\nA|8\nb|1\nB|4\nc|5\nC|6"},
 	{`SELECT DISTINCT c FROM wy`, "A\nb\nc", "A\nb\nc"},
 	{`SELECT c, a FROM wy ORDER BY a % 2 LIMIT 5`, "A|2\nA|8\nB|4\nC|6\na|3", "A|2\nA|8\nB|4\nC|6\na|3"},
+	{`SELECT name, k FROM wl ORDER BY name DESC LIMIT 10`, "N49|17\nN49|301\nN49|306\nN49|590\nN49|874\nN49|879\nN49|1163\nN49|1447\nN49|1452\nN49|1736", "zzz|1\nN49|17\nN49|301\nN49|306\nN49|590\nN49|874\nN49|879\nN49|1163\nN49|1447\nN49|1452"},
+	{`SELECT name, k, a FROM wl ORDER BY name COLLATE NOCASE DESC LIMIT 7 OFFSET 15`, "n49|1092|699\nn49|1376|1299\nn49|1660|1899\nn49|1665|499\nn49|1949|1099\nN48|110|1248\nN48|394|1848", "n49|808|99\nn49|1092|699\nn49|1376|1299\nn49|1660|1899\nn49|1665|499\nn49|1949|1099\nN48|110|1248"},
+	{`SELECT name, k FROM wl ORDER BY name COLLATE RTRIM LIMIT 10`, "M00|137\nM00|142\nM00|426\nM00|710\nM00|715\nM00|999\nM00|1283\nM00|1567\nM00|1572\nM00|1856", "M00|-7\nM00|137\nM00|142\nM00|426\nM00|710\nM00|715\nM00|999\nM00|1283\nM00|1567\nM00|1572"},
+	{`SELECT name, k FROM wx ORDER BY name COLLATE NOCASE DESC LIMIT 12`, "n49|230\nn49|235\nn49|519\nn49|803\nn49|808\nn49|1092\nn49|1376\nn49|1660\nn49|1665\nn49|1949\nN49|17\nN49|301", "n49|230\nn49|235\nn49|519\nn49|803\nn49|808\nn49|1092\nn49|1376\nn49|1660\nn49|1665\nn49|1949\nN49|17\nN49|301"},
+	{`SELECT name, k FROM wr ORDER BY name LIMIT 6 OFFSET 8`, "M00|1572\nM00|1856\nM01|44\nM01|49\nM01|333\nM01|617", "M00|1572\nM00|1856\nM01|44\nM01|49\nM01|333\nM01|617"},
+	{`SELECT a, k FROM wo ORDER BY k LIMIT 4`, "-5|0\n9223372036854775807|1\n9223372036854775807|1\n1|2", "-1|0\n-5|0\n9223372036854775807|1\n9223372036854775807|1"},
+	{`SELECT a, k FROM wo ORDER BY k DESC LIMIT 4`, "-5|3\n1|2\n1|2\n9223372036854775807|1", "1|9\n-5|3\n1|2\n9223372036854775807|1"},
+	{`SELECT p, a FROM w2 ORDER BY p LIMIT 10`, "0|6\n0|12\n0|18\n0|24\n0|30\n0|36\n0|42\n0|48\n0|54\n0|60", "0|6\n0|12\n0|18\n0|24\n0|30\n0|36\n0|42\n0|48\n0|54\n0|60"},
+	{`SELECT a % 1, p FROM w2 ORDER BY p LIMIT 3 OFFSET 199`, "0|0\n0|1\n0|1", "0|0\n0|1\n0|1"},
+	{`SELECT k, a FROM ws ORDER BY k % 2, a LIMIT 4`, "1910|1\n1724|3\n1538|5\n1352|7", "-1|1\n-7|5\n1910|1\n1724|3"},
+	{`SELECT name || '|', k FROM wt ORDER BY k > 2 LIMIT 5`, "a  ||2\nb ||1\nc||0\nB||6\na ||4", "A||1\na  ||2\nb  ||0\nb ||1\nc||0"},
+	{`SELECT name || '|', k FROM wt ORDER BY name COLLATE NOCASE DESC LIMIT 5`, "c||0\nb ||1\nB||6\nb||3\na  ||2", "c||0\nb  ||0\nb ||1\nB||6\na  ||2"},
 }

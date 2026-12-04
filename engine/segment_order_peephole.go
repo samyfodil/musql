@@ -129,10 +129,12 @@ bodyDone:
 		plan.outCols = append(plan.outCols, cols[ki.nKey+i])
 	}
 	// Rows the key ties come out in scan order, which for a WITHOUT ROWID
-	// table is its PRIMARY KEY's and not the segments': only a key no two
-	// rows tie on is read from them.
+	// table is its PRIMARY KEY's and not the segments'.
 	if t, _ := in[2].P4.(*resolvedTable); t != nil && t.withoutRowid && !t.keyHoldsPK(plan.keyCols, plan.keyColl) {
-		return false
+		if t.pkOrderKey() == nil || hasGeneratedCols(t.cols) {
+			return false
+		}
+		plan.tieTbl = t
 	}
 
 	// Rewrite: insert guard at index 3, shift subsequent addresses, append emit loop.
