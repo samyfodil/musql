@@ -342,6 +342,9 @@ func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *w
 		return nil, nil, 0, false
 	}
 	order, all, nRow, ok := wherePlanMultiTableOrder(p, c, ej.srcs, ej.stmt)
+	if g := distinctGroupStmt(ej.srcs, ej.stmt); !ok && g != nil {
+		order, all, nRow, ok = wherePlanMultiTableOrder(p, c, ej.srcs, g)
+	}
 	if !ok {
 		return nil, nil, 0, false
 	}

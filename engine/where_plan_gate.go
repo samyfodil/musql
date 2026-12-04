@@ -129,6 +129,9 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 	}
 
 	order, keys, planNRow, ok := wherePlanMultiTableOrder(p, c, srcs, stmt)
+	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
+		order, keys, planNRow, ok = wherePlanMultiTableOrder(p, c, srcs, g)
+	}
 	if !ok {
 		return false
 	}
@@ -624,6 +627,9 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
+	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
+		key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, g)
+	}
 	if !ok {
 		s := &srcs[0]
 		w := wherePlanWinner{flagsOnly: true}
@@ -3307,13 +3313,72 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 	return true, true
 }
 
+// distinctGroupStmt is stmt as the GROUP BY select.c rewrites a DISTINCT into
+// when its ORDER BY is the result set (tag-select-0500), or nil for any other
+// statement. The row that GROUP BY's loop meets first is the one a DISTINCT
+// keeps, so where the statement is not planned as written its loop is this
+// one's. The planner declines a statement C does not rewrite, an aggregate
+// is never one, and where the duplicates cannot be told apart any loop
+// answers alike.
+func distinctGroupStmt(srcs []joinSource, stmt *SelectStmt) *SelectStmt {
+	if !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup ||
+		selectIsAggregateQuery(stmt) || distinctDuplicatesAlike(srcs, stmt) {
+		return nil
+	}
+	cp := *stmt
+	cp.distinctAsGroup = true
+	return &cp
+}
+
+// distinctDuplicatesAlike reports a result set whose equal rows are the same
+// values: each a base table's column compared BINARY, of an affinity that
+// stores equal values one way. A REAL column holds 0.0 and -0.0, a typeless
+// one 1 and 1.0.
+func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
+	scopes := tableScopesOf(srcs)
+	jts := make([]joinedTable, len(srcs))
+	for i := range srcs {
+		jts[i] = joinedTable{tbl: srcs[i].tbl}
+	}
+	outExprs, _, ok := wherePlanSelectListExprs(stmt, jts, scopes)
+	if !ok {
+		return false
+	}
+	for _, e := range outExprs {
+		tab, col, ok := wherePlanColumnRef(jts, scopes, e)
+		if !ok {
+			return false
+		}
+		s := &srcs[tab]
+		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil {
+			return false
+		}
+		if col < 0 {
+			continue
+		}
+		if col >= len(s.tbl.cols) {
+			return false
+		}
+		ci := &s.tbl.cols[col]
+		if ci.Collation != "" && !equalFoldName(ci.Collation, "BINARY") || ci.GeneratedExpr != "" {
+			return false
+		}
+		switch ci.Aff {
+		case affText, affNumeric, affInteger:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // wherePlanDistinctGroup is the planner's verdict on a DISTINCT whose ORDER BY
 // is its result set, which select.c rewrites into a GROUP BY
 // (tag-select-0500): sat where the loop delivers the groups in that order, so
 // C codes no sorter at all, and sorter where it reads the rows back from the
 // GROUP BY sorter and drops the ORDER BY. Neither where the ORDER BY keeps
 // its own sorter, or the planner does not decide. Only the verdict is taken;
-// the statement is planned as before.
+// the loop is taken where distinctGroupStmt asks for it.
 func wherePlanDistinctGroup(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) (sat, sorter bool) {
 	if stmt == nil || c == nil || !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup {
 		return false, false
