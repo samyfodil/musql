@@ -95,8 +95,7 @@ var r33qDeclined = map[string]bool{}
 
 // r33qOpen tracks known-open divergences where the pragma is on.
 var r33qOpen = map[string]bool{
-	"limit without rowid": true,
-	"cte materialized":    true,
+	"cte materialized": true,
 }
 
 // TestR33QReverseUnorderedReadouts measures readouts with and without the pragma.
