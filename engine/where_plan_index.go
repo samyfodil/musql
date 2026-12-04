@@ -2020,7 +2020,10 @@ func (b *wherePlanIdxBuild) wherePathSatisfiesOrderBy(
 				// (wherePathMatchSubqueryOB): what that satisfies is marked off,
 				// and the loop is then neither matched by column nor
 				// order-distinct.
-				if b.wherePathMatchSubqueryOB(l, iLoop, ob, groupBy, &revMask, &obSat) {
+				// The direction test reads pWInfo->wctrlFlags, not the
+				// call's: the pass that finds a GROUP BY's loop sorted for
+				// its ORDER BY (where.c:6239) skips it too.
+				if b.wherePathMatchSubqueryOB(l, iLoop, ob, groupBy || b.sort != nil && b.sort.groupBy, &revMask, &obSat) {
 					nColumn = 0
 					isOrderDistinct = false
 				}

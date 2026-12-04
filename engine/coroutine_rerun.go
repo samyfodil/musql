@@ -515,17 +515,27 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 		}
 		prog = compile(&SelectStmt{Columns: []SelectColumn{{Expr: LiteralExpr{Val: Value{Typ: Int, I: 1}}, Text: "1"}}, From: body.From})
 	}
-	if (prog == nil || !prog.planNRowOK) && compile != nil && seedOK && body.Where == nil && len(body.From) == 1 &&
+	if (prog == nil || !prog.planNRowOK) && compile != nil && seedOK && len(body.From) == 1 &&
 		body.From[0].Subquery != nil && body.From[0].On == nil && len(body.From[0].Using) == 0 {
-		// One loop over a subquery with no term on it: its full scan outputs
-		// the item's nRowLogEst, the subquery's own estimate (where.c:4142),
-		// on the seed path's MIN(nQueryLoop, 48) (where.c:5921, :6250).
+		// One loop over a subquery: its full scan outputs the item's
+		// nRowLogEst, the subquery's own estimate (where.c:4142), on the
+		// seed path's MIN(nQueryLoop, 48) (where.c:5921, :6250). Each OR
+		// term on it takes one off (whereLoopOutputAdjust, where.c:3086: no
+		// operator of its own, no likelihood); any other term is not
+		// modelled.
+		terms := logEst(0)
+		for _, cj := range splitTopLevelAnd(body.Where) {
+			if be, isOr := cj.(BinaryExpr); !isOr || be.Op != "OR" || prog == nil || prog.Correlated || body.Distinct {
+				return 0, false
+			}
+			terms++
+		}
 		sub := body.From[0].Subquery
 		est, ok := cSelectRowEst(sub, compile(sub), compile, seed, seedOK)
 		if !ok {
 			return 0, false
 		}
-		return min(n, min(seed, 48)+est), true
+		return min(n, min(seed, 48)+est-terms), true
 	}
 	if prog == nil || !prog.planNRowOK {
 		est, ok := cSeriesScanEst(body, limit != nil, seed, seedOK)
@@ -1095,7 +1105,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		return true, nil
 	}
 	if flatPlan {
-		order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, stmt, flatKept, der)
+		order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, stmt, flatKept, der, -1)
 		if !ok {
 			return nil
 		}
@@ -1125,15 +1135,30 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			return out, true
 		}
 		if optional {
-			c.winSubFollow = func(cur []joinSource, sub *SelectStmt) bool {
+			c.winSubFollow = func(cur []joinSource, sub *SelectStmt, moved int) bool {
 				if len(cur) != len(srcs) || &cur[0] != &srcs[0] {
 					return false
+				}
+				// Once the flattener has handed the sub-select item moved's
+				// ORDER BY, the items after it meet a parent that has one.
+				asked := sub
+				if moved >= 0 {
+					sq, isSub := subs[moved]
+					if !isSub || len(sub.OrderBy) != 0 || len(sq.body.OrderBy) == 0 {
+						return false
+					}
+					cp := *sub
+					cp.OrderBy = sq.body.OrderBy
+					asked = &cp
 				}
 				// The FROM clause is the sub-select's in C, which flattens
 				// into it what the window keeps out of the statement (25).
 				flatIn := map[int]*cteBinding{}
 				for i, sq := range subs {
-					flat, certain := p.cFlattens(sub, items, i)
+					flat, certain := i == moved, true
+					if !flat {
+						flat, certain = p.cFlattens(asked, items, i)
+					}
 					if !certain {
 						return false
 					}
@@ -1150,14 +1175,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 						if _, flat := flatIn[i]; flat {
 							continue
 						}
-						ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
+						ob, ok := cSubqueryOrderBy(asked, items, i, subs[i].body, subs[i].cte)
 						if !ok {
 							return false
 						}
 						item.subOB = ob
 						kept[i] = item
 					}
-					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept)
+					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept, moved)
 					if !ok {
 						return false
 					}
@@ -1197,7 +1222,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 // that way hands over the same rows in the same order, whichever of them a
 // term then picks. cte[i] is item i's CTE, nil for a subquery or a view.
 func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []FromItem, sub *SelectStmt,
-	cte map[int]*cteBinding, kept map[int]wherePlanDerivedItem) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
+	cte map[int]*cteBinding, kept map[int]wherePlanDerivedItem, moved int) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
 	fail := func() ([]int, []*autoIndexKey, []bool, logEst, bool) { return nil, nil, nil, 0, false }
 	if len(items) != len(srcs) || p.fullColumnNames || p.shortColumnNamesOff {
 		return fail()
@@ -1208,7 +1233,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// Each kept body reads its table by rowid.
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
-		if body != nil && cDeletesOrderBy(sub, body) {
+		if body != nil && (i == moved || cDeletesOrderBy(sub, body)) {
 			cp := *body
 			cp.OrderBy = nil
 			body = &cp
@@ -1246,7 +1271,8 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			continue
 		}
 		f, took := p.r41FlattenItem(cur, i, true)
-		if !took || len(f.From) != len(items) || len(f.Compound) != 0 || len(f.OrderBy) != len(sub.OrderBy) || f.Limit != sub.Limit {
+		if !took || len(f.From) != len(items) || len(f.Compound) != 0 || f.Limit != sub.Limit ||
+			i != moved && len(f.OrderBy) != len(cur.OrderBy) || i == moved && (len(cur.OrderBy) != 0 || len(f.OrderBy) == 0) {
 			return fail()
 		}
 		cur = f

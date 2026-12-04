@@ -265,9 +265,6 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 				break
 			}
 		}
-		if at >= 0 && intReal && !p.windowBareBody(out.From[at], 0) {
-			break
-		}
 		if at < 0 {
 			if !took {
 				break
@@ -276,7 +273,14 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 			cp.winSubSelect = stmt.winSubSelect
 			return &cp
 		}
-		f, ok := p.r41FlattenItem(out, at, true)
+		// A pass-through copies no expression: its subquery stays one.
+		f, ok := p.r41PassThroughUnder(out, &asked, at, true)
+		if !ok && intReal && !p.windowBareBody(out.From[at], 0) {
+			break
+		}
+		if !ok {
+			f, ok = p.r41FlattenItem(out, at, true)
+		}
 		if !ok {
 			f, ok = p.r41FlattenMultiItem(out, at, true)
 		}
@@ -577,7 +581,7 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	for n := 0; n < len(stmt.From); n++ {
 		merged := false
 		for i := range out.From {
-			if f, ok := p.r41PassThrough(out, i); ok && passes < 16 {
+			if f, ok := p.r41PassThrough(out, i, expand); ok && passes < 16 {
 				out, merged = f, true
 				passes++
 				n--
@@ -612,16 +616,41 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 // the body renames, reorders or drops columns, the subquery's result list is
 // rewritten to the body's, which reads the same rows: a column C no longer
 // reads is one it computes as NULL (tag-select-0440).
-func (p *ReadOnlyPager) r41PassThrough(stmt *SelectStmt, i int) (*SelectStmt, bool) {
+func (p *ReadOnlyPager) r41PassThrough(stmt *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
+	return p.r41PassThroughUnder(stmt, stmt, i, expand)
+}
+
+// r41PassThroughUnder is r41PassThrough where C flattens into parent, the
+// sub-select a window query's FROM clause moves into, rather than stmt.
+// expand takes a CTE reference too, as the subquery its body is.
+func (p *ReadOnlyPager) r41PassThroughUnder(stmt, parent *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
 	it := stmt.From[i]
+	if it.Subquery == nil && expand && len(stmt.Compound) == 0 {
+		ex, ok := p.r38cExpandCTERef(it)
+		if !ok || len(ex.Subquery.From) != 1 || ex.Subquery.From[0].Subquery == nil {
+			return nil, false
+		}
+		if flat, certain := p.cFlattens(parent, stmt.From, i); !flat || !certain {
+			return nil, false
+		}
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = false
+		cp := *stmt
+		cp.From = append([]FromItem(nil), stmt.From...)
+		cp.From[i] = ex
+		if parent == stmt {
+			parent = &cp
+		}
+		stmt, it = &cp, ex
+	}
 	body := it.Subquery
 	if body == nil || len(stmt.Compound) != 0 || len(body.From) != 1 {
 		return nil, false
 	}
-	if flat, certain := p.cFlattens(stmt, stmt.From, i); !flat || !certain {
+	if flat, certain := p.cFlattens(parent, stmt.From, i); !flat || !certain {
 		return nil, false
 	}
-	if cDeletesOrderBy(stmt, body) {
+	if cDeletesOrderBy(parent, body) {
 		cp := *body
 		cp.OrderBy = nil
 		body = &cp
@@ -1037,7 +1066,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// rejects every NULL row, and the compiler reduces the flattened join
 		// itself (wherePlanReduceOuterJoins). An expression column's copy
 		// reads its value on every row that is not a NULL row either way.
-		if !p.cVolatile(body) && !p.r41PlanOnly || len(body.Compound) != 0 || stmt.Distinct ||
+		if len(body.Compound) != 0 || stmt.Distinct ||
 			len(it.Using) != 0 || it.Natural {
 			return nil, false
 		}
@@ -1051,7 +1080,8 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// being flattened at all when the parent's result set is "complex"
 		// (select.c:7869-7876: SF_ComplexResult, a function or subquery anywhere
 		// in the result list, select.c:6342).
-		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
+		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 && !(p.r41PlanOnly && stmt.winSubSelect) ||
+			!stmt.winSubSelect && r41ComplexResult(stmt) {
 			return nil, false
 		}
 	}
@@ -1426,7 +1456,27 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if containsAggregate(body.Where) {
 			return nil, false
 		}
-		w, ok := r41RewriteS(body.Where, inBody, f.bodySub(bName))
+		// A name no column of the table has and a result column's alias
+		// gives is a copy of that result expression (lookupName under
+		// NC_UEList, resolve.c), made before the flattener sees the WHERE.
+		inWhere := func(ce ColumnExpr) (Expr, bool) {
+			if e, ok := inBody(ce); ok || ce.Qualifier != "" || ce.Schema != "" || ce.UsingRepr || ce.UsingPinned ||
+				isRowidName(r33sFoldIdent(ce.Name)) {
+				return e, ok
+			}
+			j := slices.IndexFunc(body.Columns, func(sc SelectColumn) bool {
+				return !sc.Star && sc.HasAlias && equalFoldName(sc.Alias, ce.Name)
+			})
+			if j < 0 {
+				return nil, false
+			}
+			e := body.Columns[j].Expr
+			if containsAggregate(e) || exprHasWindow(e) || exprContainsSubquery(e) {
+				return nil, false
+			}
+			return r41Rewrite(e, inBody)
+		}
+		w, ok := r41RewriteS(body.Where, inWhere, f.bodySub(bName))
 		if !ok {
 			return nil, false
 		}

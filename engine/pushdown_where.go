@@ -182,11 +182,13 @@ func (p *ReadOnlyPager) r41PushInto(stmt *SelectStmt, i int, conj []Expr) (FromI
 			return FromItem{}, false
 		}
 	case len(arms) > 1:
-		if len(body.OrderBy) != 0 || len(body.CTEs) != 0 {
+		if len(body.CTEs) != 0 {
 			return FromItem{}, false
 		}
-		// (17f): a compound is never flattened into an outer join.
-		if !left && !p.r41CompoundNotFlattened(stmt, arms) {
+		// (17f): a compound is never flattened into an outer join, and (20)
+		// none that keeps an ORDER BY is flattened at all.
+		ordered := len(body.OrderBy) != 0 && !cDeletesOrderBy(stmt, body)
+		if !left && !ordered && !p.r41CompoundNotFlattened(stmt, arms) {
 			return FromItem{}, false
 		}
 	case body.Distinct:
