@@ -8,11 +8,11 @@ import "testing"
 // indexes alone, so C reads such a subquery as it would with no index
 // anywhere. Measured against C SQLite 3.53.2.
 //
-// A subquery that does reach an indexed table still declines, and so does a
-// subquery over one that this statement reads only in part or under the
-// window's keys: C flattens it and plans what is left, which an index can
-// cover where it could not cover the subquery (t's index on b gives C
-// "1 2 3 7 8" for the first of them, the scan "9 8 1 7 2").
+// A subquery that reaches an indexed table answers where the plan of the
+// sub-select C builds is followed (TestWindowSubSelectPlan), and declines
+// otherwise: C flattens it and plans what is left, which an index can cover
+// where it could not cover the subquery (t's index on b gives C "1 2 3 7 8"
+// for "lag(z) OVER ()" over "SELECT b z, c FROM t", the scan "9 8 1 7 2").
 func TestWindowPeerOrderIndexFree(t *testing.T) {
 	setup := []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
@@ -42,14 +42,13 @@ func TestWindowPeerOrderIndexFree(t *testing.T) {
 		{`SELECT lag(z) OVER (), c FROM (SELECT b z, c FROM t)`, `|x 9|y 8|x 1|z 7|y 2|x`},
 		{`SELECT lag(z) OVER (), * FROM (SELECT b z, c FROM t)`, `|9|x 9|8|y 8|1|x 1|7|z 7|2|y 2|3|x`},
 		{`SELECT lag(z+length(c)) OVER () FROM (SELECT b z, c FROM t)`, ` 10 9 2 8 3`},
+		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM h ORDER BY k+10))`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
+		{`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, y, x z FROM vh ORDER BY k+10)`, `NULL 0.5 1.0 1.5 0 1.25`},
+		{`SELECT lag(z) OVER (ORDER BY c), c FROM (SELECT b z, c FROM t)`, `|x 9|x 1|x 3|y 8|y 2|z`},
+		{`SELECT lag(z) OVER (PARTITION BY c) FROM (SELECT b z, c FROM t)`, ` 9 1  8 `},
 	}, []string{
-		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM h ORDER BY k+10))`,
-		`SELECT quote(lag(y/2) OVER ()) FROM (SELECT k, y, x z FROM vh ORDER BY k+10)`,
 		`SELECT quote(lag(z) OVER ()) FROM (SELECT k, (SELECT max(b) FROM h WHERE h.k <= g.k) z FROM g ORDER BY p DESC)`,
 		`SELECT quote(lag(z) OVER ()) FROM (SELECT k, b z FROM g UNION ALL SELECT k, a FROM h)`,
 		`SELECT lag(z) OVER () FROM (SELECT b z, c FROM t)`,
-		`SELECT lag(z) OVER () FROM (SELECT b z, c FROM t)`,
-		`SELECT lag(z) OVER (ORDER BY c), c FROM (SELECT b z, c FROM t)`,
-		`SELECT lag(z) OVER (PARTITION BY c) FROM (SELECT b z, c FROM t)`,
 	})
 }
