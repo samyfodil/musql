@@ -1485,6 +1485,11 @@ func (cur *vdbeCursor) rewind() error {
 				return nil
 			}
 			cur.idxListReady = false
+			// A prefix of the PRIMARY KEY is sought in the key's own order,
+			// which needs no sort after it.
+			if cur.pkList && !cur.keyOrders && !cur.ordering && cur.pager.segPKSeek(cur, true) {
+				return nil
+			}
 			if cur.seekReseek || cur.idxListOnce || cur.idxList {
 				if src, served := cur.pager.segListSeekIndex(cur, &cur.pointSrc); served && cur.sortSeekList(src) {
 					cur.billScanAround(len(src.listRows))
@@ -1570,7 +1575,7 @@ func (cur *vdbeCursor) rewind() error {
 			}
 		}
 		// A key no column index answers, sought in the PRIMARY KEY order.
-		if cur.idxSeekConfigured && cur.pkList && !cur.keyOrders && !cur.ordering && cur.pager.segPKSeek(cur) {
+		if cur.idxSeekConfigured && cur.pkList && !cur.keyOrders && !cur.ordering && cur.pager.segPKSeek(cur, false) {
 			return nil
 		}
 		// A seek the segments cannot serve is a scan -- the lazy one where this
