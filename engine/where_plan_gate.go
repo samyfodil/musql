@@ -307,6 +307,7 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 	if !wherePlanMultiTableSourcesWith(p, c, srcs, stmt, der) {
 		return nil, nil, 0, false
 	}
+	stmt = wherePlanAliasWhere(stmt, tableScopesOf(srcs))
 	// The IN shapes sqlite3FindInIndex resolves to something other than an
 	// ephemeral sorted set -- see wherePlanHasRangeRewrite.
 	conjuncts := splitTopLevelAnd(stmt.Where)
@@ -855,13 +856,14 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if len(stmt.Compound) > 0 {
 		return nil, 0, false
 	}
+	scopes := tableScopesOf(srcs)
+	stmt = wherePlanAliasWhere(stmt, scopes)
 	for _, cj := range splitTopLevelAnd(stmt.Where) {
 		if wherePlanHasRangeRewrite(cj) {
 			return nil, 0, false
 		}
 	}
 
-	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	jts := []joinedTable{{tbl: s.tbl}}
 	where := stmt.Where
@@ -945,6 +947,37 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		in.nQueryLoop = c.nQueryLoop
 	}
 	return wherePlanSingleTableSolve(in, stmt, idxs, terms, sortCtl, reverseOrder)
+}
+
+// wherePlanAliasWhere is stmt as the resolver leaves its WHERE: a name there
+// that no FROM item has and a result column's alias gives is a copy of that
+// result expression (lookupName under NC_UEList, resolve.c), which is the
+// term the planner then prices and may drive an index by.
+func wherePlanAliasWhere(stmt *SelectStmt, scopes []tableScope) *SelectStmt {
+	if stmt.Where == nil || !slices.ContainsFunc(stmt.Columns, func(sc SelectColumn) bool { return sc.HasAlias }) {
+		return stmt
+	}
+	aliased := false
+	where, ok := r41Rewrite(stmt.Where, func(ce ColumnExpr) (Expr, bool) {
+		if ce.Qualifier != "" || ce.Schema != "" || isRowidName(r33sFoldIdent(ce.Name)) || anyScopeHasColumn(scopes, ce.Name) {
+			return ce, true
+		}
+		j := slices.IndexFunc(stmt.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) })
+		if j < 0 {
+			return ce, true
+		}
+		if e := stmt.Columns[j].Expr; containsAggregate(e) || exprHasWindow(e) || exprContainsSubquery(e) {
+			return nil, false
+		}
+		aliased = true
+		return stmt.Columns[j].Expr, true
+	})
+	if !ok || !aliased {
+		return stmt
+	}
+	cp := *stmt
+	cp.Where = where
+	return &cp
 }
 
 // wherePlanSeedInvariant runs solve for every seed-path row count C could plan
@@ -1460,6 +1493,10 @@ func wherePlanDistinctKeepsOrderBy(jts []joinedTable, scopes []tableScope, stmt 
 		oc, oIsCol := o.(ColumnExpr)
 		ec, eIsCol := outExprs[i].(ColumnExpr)
 		switch {
+		case exprTopDiffers(o, outExprs[i]):
+			differs = true
+		case exprTopDiffers(o, outExprs[i]):
+			differs = true
 		case oIsCol && eIsCol:
 			ot, ocol, ok1 := wherePlanColumnRef(jts, scopes, oc)
 			et, ecol, ok2 := wherePlanColumnRef(jts, scopes, ec)
@@ -1648,6 +1685,28 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 		if _, _, found := wherePlanColumnRef(jts, scopes, ce); !found {
 			return nil, false
 		}
+		return e, true
+	}
+	// Inside a term a name is a column of the FROM clause first, and a
+	// result column's alias where no FROM item has it (lookupName,
+	// resolve.c): resolveAlias puts a copy of that result expression there.
+	aliased := false
+	out, ok := r41Rewrite(e, func(ce ColumnExpr) (Expr, bool) {
+		if ce.Qualifier != "" || ce.Schema != "" || isRowidName(r33sFoldIdent(ce.Name)) || anyScopeHasColumn(scopes, ce.Name) {
+			return ce, true
+		}
+		j := wherePlanAliasIndex(ce.Name, outAlias)
+		if j < 0 {
+			return ce, true
+		}
+		if containsAggregate(outExprs[j]) || exprHasWindow(outExprs[j]) || exprContainsSubquery(outExprs[j]) {
+			return nil, false
+		}
+		aliased = true
+		return outExprs[j], true
+	})
+	if ok && aliased {
+		return out, true
 	}
 	return e, true
 }
