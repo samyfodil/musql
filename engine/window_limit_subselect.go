@@ -32,9 +32,16 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 	}
 	var keys []OrderTerm
 	agg, intKey, ok := false, false, true
+	inKey := false
 	var walk func(e Expr)
 	walk = func(e Expr) {
 		if x, isFunc := e.(FuncExpr); isFunc {
+			if x.Over != nil && inKey {
+				// C refuses a window function in a window's keys ("misuse
+				// of window function"), and a named window may name itself.
+				ok = false
+				return
+			}
 			if x.Over == nil {
 				agg = agg || isAggregateCall(x)
 			} else {
@@ -47,10 +54,12 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 				for _, pe := range spec.PartitionBy {
 					terms = append(terms, OrderTerm{Expr: pe})
 				}
+				inKey = true
 				for _, ot := range terms {
 					intKey = intKey || windowKeyIsInteger(ot.Expr)
 					walk(ot.Expr)
 				}
+				inKey = false
 				if keys == nil {
 					keys = terms
 				}

@@ -1,6 +1,11 @@
 package engine
 
-import "testing"
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // TestWindowSubSelectLimit holds a window over a subquery with a LIMIT to C's
 // answers (windowSubSelectLimit): C flattens the subquery into the sub-select
@@ -81,4 +86,26 @@ func TestWindowSubSelectLimit(t *testing.T) {
 		`SELECT group_concat(k) FROM vw WHERE k=2 AND k IS NOT NULL`,
 		`SELECT k, row_number() OVER (ORDER BY w), count(*) OVER (ORDER BY 1) FROM (SELECT id k, a w FROM t UNION ALL SELECT id, a FROM t LIMIT 5)`,
 	})
+}
+
+// TestWindowSubSelectLimitWindowInKey: C SQLite 3.53.2 refuses a window
+// function in a window's keys, which may name its own window. These error or
+// decline, and must not recurse through the named window.
+func TestWindowSubSelectLimitWindowInKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.musq")
+	buildDB(t, path, `CREATE TABLE t1(a, b, c, d)`, `INSERT INTO t1 VALUES (1,2,3,4)`)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, q := range []string{
+		`SELECT a, rank() OVER w1 FROM t1 WINDOW w1 AS (PARTITION BY b, percent_rank() OVER w1)`,
+		`SELECT a, rank() OVER w1 FROM (SELECT * FROM t1 LIMIT 3) WINDOW w1 AS (PARTITION BY b, percent_rank() OVER w1 ORDER BY d)`,
+		`SELECT a, rank() OVER (ORDER BY b, percent_rank() OVER (ORDER BY c)) FROM (SELECT * FROM t1 LIMIT 3)`,
+	} {
+		if _, _, err := p.Query(q); err == nil || !errors.Is(err, errVDBEUnsupported) && !strings.Contains(err.Error(), "misuse of window function percent_rank()") {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
 }
