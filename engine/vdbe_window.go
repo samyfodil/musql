@@ -2190,9 +2190,10 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// rows ARRIVE in the batch provably the order C SQLite feeds its own
 	// window sorter? Arming here costs nothing on its own -- windowPeerAmbiguous
 	// decides at run time whether the rows actually tied.
-	moved, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
+	moved, movedItem, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
-	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan) || windowFollowScanPlan(c, stmt, srcs, plan))
+	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan, -1) || windowFollowScanPlan(c, stmt, srcs, plan))
+	movedFollowed := moved != nil && windowFollowSubqueryPlan(c, stmt, srcs, plan, movedItem)
 	calls, heads := plan.calls, plan.levelHeads
 	if moved != nil {
 		// The sub-select is ordered by the moved terms, as by a window's keys.
@@ -2213,7 +2214,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 			flipped = false
 		}
 	}
-	pathProvable := !movedOpen && !flipped && (followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
+	pathProvable := !movedOpen && !flipped && (followed || movedFollowed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
 		!windowAutoIndexPossible(c, srcs, scopes, stmt) &&
 		(!windowJoinBelow(c.pager, stmt) || windowJoinBodyPlanned(c, stmt, srcs, plan)))
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))

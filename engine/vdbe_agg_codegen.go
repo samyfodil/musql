@@ -5375,12 +5375,13 @@ func groupKeyReadsFlattened(plan *aggPlan, srcs []joinSource, ge Expr) bool {
 // there (wherePathSatisfiesOrderBy under WHERE_GROUPBY). That order is
 // ascending for a table, whose descending or permuted walks
 // groupsArriveOutOfKeyOrder answers, and a subquery's own ORDER BY, term for
-// term (where.c:5098). The loop is reversed only for an ORDER BY it
+// term (where.c:5098). A table's loop is reversed only for an ORDER BY it
 // satisfies too (groupOrderSat).
 func groupDescOf(gp *groupByPlan, srcs []joinSource) []bool {
-	if len(srcs) == 0 || !srcs[0].groupsKnown || !srcs[0].groupsSorted || srcs[0].groupOrderSat {
+	if len(srcs) == 0 || !srcs[0].groupsKnown || !srcs[0].groupsSorted {
 		return gp.groupDesc
 	}
+	sat := srcs[0].groupOrderSat
 	outer := &srcs[0]
 	if len(srcs) > 1 {
 		outer = nil
@@ -5398,8 +5399,14 @@ func groupDescOf(gp *groupByPlan, srcs []joinSource) []bool {
 	}
 	switch {
 	case outer.derived == nil && outer.cteItem == nil:
+		if sat {
+			return gp.groupDesc
+		}
 		return nil
 	case outer.subOrdered && len(outer.subDesc) >= len(gp.groupExprs):
+		// The ORDER BY's direction is not read here either: the pass that
+		// finds the loop sorted (where.c:6239) runs under the same
+		// WHERE_GROUPBY (wherePathMatchSubqueryOB, where.c:5103).
 		return outer.subDesc[:len(gp.groupExprs)]
 	}
 	return gp.groupDesc
