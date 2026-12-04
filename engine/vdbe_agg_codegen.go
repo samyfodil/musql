@@ -3476,8 +3476,13 @@ func groupEmissionOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource
 	// declines for one of its OTHER reasons -- a correlated compile context,
 	// sqlite_stat1 present, a generated column -- has the same hazard and is
 	// still served ascending; no wrong answer has been MEASURED for one, so it is
-	// reported rather than declined blind.
-	if !wherePlanHasDistinctAgg(stmt) {
+	// reported rather than declined blind. One has for a LIMIT or OFFSET, which
+	// keeps the groups that come out first: over a WITHOUT ROWID table whose
+	// probe chain the port does not build, indexed on (a DESC), C keeps the
+	// last ones.
+	limited := stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil
+	distinctAgg := wherePlanHasDistinctAgg(stmt)
+	if !distinctAgg && !(limited && len(srcs) == 1 && !srcs[0].groupsKnown) {
 		return true
 	}
 	if anchorPlanOrderProvable(p, c, srcs, scopes, stmt) {
@@ -3489,7 +3494,58 @@ func groupEmissionOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource
 	if c != nil && c.outer == nil && groupEmissionAscendingEverywhere(p, srcs, len(gp.groupExprs)) {
 		return true
 	}
+	if !distinctAgg && !groupKeyMayWalkDescending(p, srcs, scopes, gp) {
+		return true
+	}
 	return !groupingCouldArriveOrdered(p, srcs, scopes, gp, stmt)
+}
+
+// groupKeyMayWalkDescending is groupEmissionAscendingEverywhere's question
+// asked of one table's own indexes: could a loop deliver the single GROUP BY
+// column in descending order? Only a DESC key on that column does (the table's
+// own text is searched for the word, for a PRIMARY KEY or UNIQUE constraint's
+// index); anything this cannot read answers true.
+func groupKeyMayWalkDescending(p *ReadOnlyPager, srcs []joinSource, scopes []tableScope, gp *groupByPlan) bool {
+	if p == nil || len(srcs) != 1 || srcs[0].tbl == nil || len(gp.groupExprs) != 1 || p.ReverseUnorderedSelects() {
+		return true
+	}
+	tbl := srcs[0].tbl
+	ce, ok := gp.groupExprs[0].(ColumnExpr)
+	if !ok {
+		return true
+	}
+	idx, ok := resolveColumnIndex(scopes, ce)
+	if !ok || idx < 0 || idx >= len(tbl.cols) {
+		return true
+	}
+	owner := p.forDB(srcs[0].dbIdx)
+	if owner == nil {
+		return true
+	}
+	rows, err := owner.Schema()
+	if err != nil {
+		return true
+	}
+	for i := range rows {
+		r := &rows[i]
+		switch {
+		case r.Type == "table" && equalFoldName(r.Name, tbl.name):
+			if groupEmissionOrderWordRe().MatchString(r.SQL) {
+				return true
+			}
+		case r.Type == "index" && equalFoldName(r.TblName, tbl.name) && r.SQL != "":
+			ix, err := parseCreateIndexStmt(r.SQL)
+			if err != nil || len(ix.desc) != len(ix.cols) {
+				return true
+			}
+			for k := range ix.cols {
+				if ix.desc[k] && equalFoldName(ix.cols[k], tbl.cols[idx].Name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // groupingCouldArriveOrdered: could any access path deliver the grouping without

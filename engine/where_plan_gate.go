@@ -835,9 +835,10 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	// A WITHOUT ROWID table has no index this engine walks: following a loop
 	// means sorting every row the scan reads. An aggregate does, since its
 	// values can depend on the loop's order (and the PRIMARY KEY walked
-	// forward is the scan's own order, sorted for nothing). Any other
-	// statement is planned for its verdicts alone, at the cost of the order
-	// of rows no ORDER BY tells apart.
+	// forward is the scan's own order, sorted for nothing), and so does a
+	// statement that keeps rows by the order they arrive in
+	// (selectKeepsArrivalOrder). Any other statement is planned for its
+	// verdicts alone, at the cost of the order of rows no ORDER BY tells apart.
 	//
 	// An UPDATE's or DELETE's loop over one is not followed: its index is
 	// covering by its columns only in a SELECT (where.c, "HasRowid(pTab) ||
@@ -846,7 +847,7 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
 		s.left || s.rightOuter || s.tbl == nil ||
-		s.tbl.withoutRowid && (c.onePassPlan || !verdicts && !selectIsAggregateQuery(stmt)) ||
+		s.tbl.withoutRowid && (c.onePassPlan || !verdicts && !selectIsAggregateQuery(stmt) && !selectKeepsArrivalOrder(c, stmt)) ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}
@@ -2616,6 +2617,7 @@ func wherePlanBoundOuter(scopes []tableScope, ce ColumnExpr) (aff affinity, hasA
 func wherePlanBindOuter(c *compiler, scopes []tableScope) {
 	if len(scopes) > 0 && c != nil {
 		scopes[0].planOuter = c.enclosingAffCtx()
+		scopes[0].planSelectWhere = c.outer == nil && c.rowOuter == nil && !c.onePassPlan
 		if c.pager != nil {
 			scopes[0].planCaseSensitiveLike = c.pager.caseSensitiveLike
 			scopes[0].planUTF16LE = c.pager.encoding() == UTF16LE
@@ -3340,4 +3342,13 @@ func wherePlanDistinctGroup(p *ReadOnlyPager, c *compiler, srcs []joinSource, st
 		return false, false
 	}
 	return keys[0].groupOrderSat, keys[0].groupSorter
+}
+
+// selectKeepsArrivalOrder reports a statement whose answer shows the order its
+// rows arrive in though no ORDER BY names one: a LIMIT or OFFSET keeps the
+// first of them, as does a subquery read for its first row, and a DISTINCT
+// keeps the first of the rows its collations call equal.
+func selectKeepsArrivalOrder(c *compiler, stmt *SelectStmt) bool {
+	return stmt.Distinct || len(stmt.OrderBy) == 0 && (stmt.Limit != nil || stmt.Offset != nil ||
+		stmt.LimitParam != nil || stmt.OffsetParam != nil || c.outer != nil)
 }
