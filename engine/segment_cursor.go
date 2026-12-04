@@ -359,7 +359,8 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 		return nil, false
 	}
 	probe, root := cur.idxSeekProbe, cur.tbl.root
-	if probe.Typ == Text && !equalFoldName(effectiveCollation(cur.idxSeekColl), "BINARY") {
+	fold, ok := seekFoldColl(cur.idxSeekColl)
+	if probe.Typ == Text && (!ok || fold != "" && isUTF16(p.encoding())) {
 		return nil, false
 	}
 	table := p.segs.byRoot[root]
@@ -378,7 +379,7 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 			return nil, false
 		}
 		var have bool
-		if hits, have = sg.seekRows(cur.idxSeekCol, probe, cur.idxSeekStrict, hits[:0]); !have {
+		if hits, have = sg.seekRows(cur.idxSeekCol, probe, fold, cur.idxSeekStrict, hits[:0]); !have {
 			return nil, false
 		}
 		for _, i := range hits {

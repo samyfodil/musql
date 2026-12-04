@@ -172,7 +172,8 @@ func (p *ReadOnlyPager) SeekRowidSegmentsCols(rootPage uint32, rid int64, cols c
 // so overestimating is slow but safe. Results are ascending rowid. textExact
 // says a TEXT probe's bytes decide its equality, which a UTF-16 database's
 // malformed text does not promise (two byte strings may translate alike).
-func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, textExact, strict bool) (rowids []int64, served bool) {
+// fold is a TEXT probe's sequence when it is not BINARY (seekFoldColl).
+func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, fold string, textExact, strict bool) (rowids []int64, served bool) {
 	// A table the session holds live is answered from ITS rows, never from the
 	// committed segments in byRoot: the live store is this session's view --
 	// a transaction's snapshot, its own writes -- and byRoot may be a newer
@@ -191,7 +192,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 		if !ok {
 			return nil, false
 		}
-		out, ok := segIndexRowids(segs, col, probe, strict)
+		out, ok := segIndexRowids(segs, col, probe, fold, strict)
 		if !ok {
 			return nil, false
 		}
@@ -211,8 +212,14 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 	// store holds to every seek, and a join seeking once per outer row read the
 	// whole table each time.
 	listed := probe.Typ == Int || probe.Typ == Blob || probe.Typ == Text && textExact
+	eqRowids := func() ([]uint64, bool) {
+		if probe.Typ == Text && fold != "" {
+			return rows.eqRowidsFold(col, probe, fold)
+		}
+		return rows.eqRowidsOf(col, probe)
+	}
 	if listed && rows.prefersEqIndex(col) {
-		if hits, ok := rows.eqRowidsOf(col, probe); ok {
+		if hits, ok := eqRowids(); ok {
 			out := make([]int64, len(hits))
 			for i, r := range hits {
 				out[i] = int64(r)
@@ -224,13 +231,13 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 			return out, true
 		}
 	}
-	if out, ok := rows.snapshotIndexRowids(col, probe, strict); ok {
+	if out, ok := rows.snapshotIndexRowids(col, probe, fold, strict); ok {
 		return out, true
 	}
 	if !listed {
 		return nil, false
 	}
-	hits, ok := rows.eqRowidsOf(col, probe)
+	hits, ok := eqRowids()
 	if !ok {
 		return nil, false
 	}
@@ -245,7 +252,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, tex
 // col = probe: its base segments' index hits, the base's delta rows, and every
 // rowid written over them. false when the store is not over segments, has
 // spilled, or a segment cannot index col.
-func (s *rowStore) snapshotIndexRowids(col int, probe Value, strict bool) ([]int64, bool) {
+func (s *rowStore) snapshotIndexRowids(col int, probe Value, fold string, strict bool) ([]int64, bool) {
 	if s == nil || s.seg == nil || s.spill != nil || s.seg.rp == nil || s.seg.rp.segs == nil {
 		return nil, false
 	}
@@ -254,7 +261,7 @@ func (s *rowStore) snapshotIndexRowids(col int, probe Value, strict bool) ([]int
 	if !ok {
 		return nil, false
 	}
-	out, ok := segIndexRowids(segs, col, probe, strict)
+	out, ok := segIndexRowids(segs, col, probe, fold, strict)
 	if !ok {
 		return nil, false
 	}
@@ -335,13 +342,13 @@ var idxSeekRowsBuilt atomic.Int64
 
 // segIndexRowids finds rowids holding probe across a table's segments from each
 // segment's equality index. Returns false when any segment cannot answer.
-func segIndexRowids(segs []*segment, col int, probe Value, strict bool) ([]int64, bool) {
+func segIndexRowids(segs []*segment, col int, probe Value, fold string, strict bool) ([]int64, bool) {
 	var out []int64
 	for _, sg := range segs {
 		if col < 0 || col >= len(sg.cols) {
 			return nil, false
 		}
-		pos, have := sg.seekRows(col, probe, strict, nil)
+		pos, have := sg.seekRows(col, probe, fold, strict, nil)
 		if !have {
 			return nil, false // this column is not indexable; scan instead
 		}
@@ -418,9 +425,10 @@ func strictlyAscending[T int64 | uint64](rowids []T) bool {
 // exact bytes, which is equality only under BINARY -- C compares an index key's
 // text under the column's own sequence (sqlite3VdbeRecordCompareWithSkip,
 // vdbeaux.c:4855-4861, pKeyInfo->aColl[i]) -- so a TEXT probe under NOCASE or
-// RTRIM is refused, and the scan's own comparison decides. Measured over
-// "s TEXT COLLATE NOCASE" holding 'b','B','c','b': "WHERE s='B'" answered one
-// row here, the exact 'B', where C answers three.
+// RTRIM asks the index's values in that sequence's order (seekFoldColl), and
+// one under any other sequence, or in a UTF-16 database, whose bytes are not
+// its letters, is refused: the scan's own comparison decides. Over
+// "s TEXT COLLATE NOCASE" holding 'b','B','c','b', "WHERE s='B'" is three rows.
 //
 // strict is a comparison that converts neither side (BLOB affinity): only a
 // value of the probe's own class can equal it.
@@ -428,10 +436,11 @@ func (p *ReadOnlyPager) SeekIndexRowidsSegments(rootPage uint32, col int, probe 
 	if p == nil || p.segs == nil {
 		return nil, false
 	}
-	if probe.Typ == Text && !equalFoldName(effectiveCollation(coll), "BINARY") {
+	fold, ok := seekFoldColl(coll)
+	if probe.Typ == Text && (!ok || fold != "" && isUTF16(p.encoding())) {
 		return nil, false
 	}
-	return p.segs.seekIndexRowids(rootPage, col, probe, !isUTF16(p.encoding()), strict)
+	return p.segs.seekIndexRowids(rootPage, col, probe, fold, !isUTF16(p.encoding()), strict)
 }
 
 // idxSeekKey is one equality an index seek can be answered from: the table

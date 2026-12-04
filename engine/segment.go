@@ -119,6 +119,9 @@ type segment struct {
 	// partIdx is the index of each column diskIdx has none for because some
 	// of its rows are NULL or of another storage class (partIndexFor).
 	partIdx map[int]*segPartIndex
+	// foldIdx is a TEXT column's distinct values in a non-BINARY sequence's
+	// order (foldOrderFor).
+	foldIdx map[segFoldKey][]int32
 
 	// Lazily built NULL indicators, one per column: a 0/1 int64 block the JIT
 	// can read where the bitmap cannot. See segment_nullidx.go.
