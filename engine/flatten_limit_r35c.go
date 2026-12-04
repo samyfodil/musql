@@ -790,7 +790,48 @@ func (p *ReadOnlyPager) r37cViewBody(it FromItem, fresh bool) (*parsedCreateView
 	if firstUnknownViewCollation(pcv.selectStmt) != "" {
 		return nil, false
 	}
+	// An inlined body is no longer a view being expanded, so a reference back
+	// to it from anywhere inside would be inlined again without end. The
+	// guarded path keeps the view on its stack and reports the cycle.
+	if p.viewReachesCycle(it.Table, pcv, nil, map[*parsedCreateView]bool{}) {
+		return nil, false
+	}
 	return pcv, true
+}
+
+// viewReachesCycle reports whether the view, or any view its body reads at any
+// depth, reads itself. A name a CTE shadows counts as the view it shadows,
+// which only costs a flatten.
+func (p *ReadOnlyPager) viewReachesCycle(name string, pcv *parsedCreateView, stack []string, done map[*parsedCreateView]bool) bool {
+	if done[pcv] {
+		return false
+	}
+	for _, seen := range stack {
+		if equalFoldName(seen, name) {
+			return true
+		}
+	}
+	stack = append(stack, name)
+	cyclic := false
+	var from func(items []FromItem)
+	from = func(items []FromItem) {
+		for _, it := range items {
+			from(it.NestedGroupSpan)
+			if cyclic || it.Subquery != nil || it.TableFunc || it.Table == "" {
+				continue
+			}
+			sub, ok, err := p.sharedViewDefIn(fromItemScope(it), it.Table)
+			if err != nil || !ok || sub.selectStmt == nil {
+				continue
+			}
+			cyclic = p.viewReachesCycle(it.Table, sub, stack, done)
+		}
+	}
+	nfWalkSelects(pcv.selectStmt, func(s *SelectStmt) { from(s.From) })
+	if !cyclic {
+		done[pcv] = true
+	}
+	return cyclic
 }
 
 // r37cViewItem is the derived-table FROM item that stands in for a view

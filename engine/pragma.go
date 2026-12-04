@@ -3579,6 +3579,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	if err := p.checkTrustedSchemaSelect(vr.Temp, sel); err != nil {
 		return nil, nil, err
 	}
+	defer p.expandingView(vr.Name)()
 	// The view's own WITH clause is in scope for naming its columns, as it is
 	// for sqlite3SelectPrep in sqlite3ViewGetColumnNames.
 	defer p.pushSubqueryCTEs(sel)()

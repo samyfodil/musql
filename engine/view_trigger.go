@@ -92,6 +92,18 @@ import (
 	"fmt"
 )
 
+// expandingView marks viewName as being expanded, for a caller that resolves a
+// view's body without having met the view in a FROM clause, so a body that
+// leads back to it reports this view as the circular one, as C does (nCol<0
+// in sqlite3ViewGetColumnNames). It returns the undo.
+func (p *ReadOnlyPager) expandingView(viewName string) func() {
+	if n := len(p.viewExpansion); n != 0 && equalFoldName(p.viewExpansion[n-1], viewName) {
+		return func() {}
+	}
+	p.viewExpansion = append(p.viewExpansion, viewName)
+	return func() { p.viewExpansion = p.viewExpansion[:len(p.viewExpansion)-1] }
+}
+
 // viewColumnInfos resolves a view's output column layout (names + affinities)
 // WITHOUT executing its SELECT's per-row projection -- the schema-only analysis
 // INSTEAD OF INSERT needs (SQLite maps NEW.<col> onto these, and materializes
@@ -113,6 +125,7 @@ func (p *ReadOnlyPager) viewColumnInfos(viewName string, pcv *parsedCreateView) 
 	if name := firstUnknownViewCollation(core); name != "" {
 		return nil, errUnknownViewCollation(name)
 	}
+	defer p.expandingView(viewName)()
 	// The same DDL-origin check viewOutputRows makes, for the column-only path
 	// an INSTEAD OF trigger takes: naming a view's columns still means resolving
 	// its body, so with trusted_schema=OFF an INSERT into a view whose body uses
