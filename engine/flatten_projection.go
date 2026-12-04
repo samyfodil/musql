@@ -555,7 +555,8 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if !ok {
 		return stmt
 	}
-	if left && p.r41HoldsSubquery(stmt) {
+	holds := left && p.r41HoldsSubquery(stmt)
+	if holds {
 		// tag-select-0220 comes first (select.c:7742): a LEFT JOIN whose NULL
 		// row the WHERE rejects is flattened as the inner join it becomes.
 		if r := p.r41ReducedJoins(stmt); r != stmt {
@@ -581,6 +582,10 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 				passes++
 				n--
 				break
+			}
+			if left && !holds && out.From[i].Join != JoinLeft {
+				// Tables alone beside the LEFT JOIN: nothing to flatten.
+				continue
 			}
 			mark := len(p.r41Counted)
 			if f, ok := p.r41FlattenItem(out, i, expand); ok {
@@ -1004,7 +1009,6 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		return nil, false
 	}
 	body := it.Subquery
-	_, left := r41ParentOKLeft(stmt)
 	// tag-select-0230 (select.c:7811-7848): a body's ORDER BY that cannot
 	// accomplish anything -- the parent has an ORDER BY of its own, or the body
 	// is one item of a join -- is DELETED before flattening is even tried,
@@ -1012,7 +1016,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
 	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
-		if left && !orderByResolves(body) {
+		if _, left := r41ParentOKLeft(stmt); left && !orderByResolves(body) {
 			// C resolves the ORDER BY before deleting it: a body that does
 			// not compile with it is left to raise what its terms raise
 			// (omitOrderBy).
