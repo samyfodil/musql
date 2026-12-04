@@ -288,7 +288,8 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		return false, nil
 	}
 	var split *segDeltaSplit
-	if pick := m.segPick; pick != nil {
+	pick := m.segPick
+	if pick != nil && pick.o != nil {
 		// The rows a seek lists stand for the table, run as a delta's are.
 		if split, ok = pick.blocksFor(low, ipkCol); !ok {
 			return false, nil
@@ -326,7 +327,9 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 	if (order != nil || tbl.withoutRowid) && (seeded || low.fAcc || low.distinctReal()) {
 		if low.sumsBounded(segs, split, regs) {
 			segOrderFreeRuns.Add(1)
-		} else if split != nil {
+		} else if pick != nil && pick.o != nil && order == nil {
+			// The seek's rows are laid out in the key's order already.
+		} else if split != nil || pick != nil {
 			return false, nil
 		} else if o, ok := p.segKeyOrder(tbl, order, segs, low); !ok {
 			return false, nil

@@ -3476,8 +3476,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			// The rows a seek of the PRIMARY KEY lists, where they are few,
 			// before any walk of the table. A count under one comparison is
 			// left to the column's index, which reads no row.
+			var narrow *segPicked
 			if plan.prog != nil && (plan.isSum || len(plan.preds)+len(plan.semis)+len(plan.ins)+len(plan.likes) > 1) {
-				if m.segPick = m.segPKPickAhead(insns, pc+1, cur, op.P2); m.segPick != nil {
+				if narrow = m.segPKPickAhead(insns, pc+1, cur, op.P2); narrow != nil && narrow.o != nil {
+					m.segPick = narrow
 					vs, served, err := m.segRunProgramAll(cur.pager, cur.tbl, plan.prog)
 					m.segPick = nil
 					if err != nil {
@@ -3495,7 +3497,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			progFirst := plan.prog != nil && cur.pager.segReadsReal(cur.tbl.root, plan.preds)
 			if progFirst {
+				m.segPick = narrow.unlisted()
 				vs, served, err := m.segRunProgramAll(cur.pager, cur.tbl, plan.prog)
+				m.segPick = nil
 				if err != nil {
 					return nil, err
 				}
@@ -3546,7 +3550,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				}
 			}
 			if plan.prog != nil && !progFirst {
+				m.segPick = narrow.unlisted()
 				vs, served, err := m.segRunProgramAll(cur.pager, cur.tbl, plan.prog)
+				m.segPick = nil
 				if err != nil {
 					return nil, err
 				}
@@ -3644,16 +3650,19 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				// The rows a seek of the PRIMARY KEY lists, where they are
 				// few; the table's otherwise, or where the program cannot
 				// read a list.
-				if m.segPick = cur.pager.segPKPick(cur); m.segPick != nil {
+				pick := cur.pager.segPKPick(cur)
+				if pick != nil && pick.o != nil {
+					m.segPick = pick
 					vs, served, err = m.segRunProgramAll(cur.pager, cur.tbl, pplan)
-					m.segPick = nil
 					if served {
 						segPKPicksServed.Add(1)
 					}
 				}
 				if !served && err == nil {
+					m.segPick = pick.unlisted()
 					vs, served, err = m.segRunProgramAll(cur.pager, cur.tbl, pplan)
 				}
+				m.segPick = nil
 			}
 			if err != nil {
 				return nil, err
