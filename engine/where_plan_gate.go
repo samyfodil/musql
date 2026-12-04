@@ -307,7 +307,8 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 	if !wherePlanMultiTableSourcesWith(p, c, srcs, stmt, der) {
 		return nil, nil, 0, false
 	}
-	stmt = wherePlanAliasWhere(stmt, tableScopesOf(srcs))
+	scopes := tableScopesOf(srcs)
+	stmt = wherePlanAliasWhere(stmt, scopes)
 	// The IN shapes sqlite3FindInIndex resolves to something other than an
 	// ephemeral sorted set -- see wherePlanHasRangeRewrite.
 	conjuncts := splitTopLevelAnd(stmt.Where)
@@ -320,7 +321,6 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 		}
 	}
 
-	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	// An ON naming a later FROM item is rejected by C (selectCheckOnClausesExpr,
 	// select.c:7409-7455) only when that ON is an outer join's, or an inner join's

@@ -850,10 +850,11 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 
 // r41ParentOKLeft is r41ParentOK, except that a LEFT JOIN is let through
 // (left reports one): a subquery that is the right operand of a LEFT JOIN is
-// flattened by C too (flattenSubquery's isOuterJoin, select.c:4371), and
-// r41FlattenItem takes that one shape where its body is not deterministic and
-// keeping it unflattened would therefore be a wrong answer.
+// flattened by C too (flattenSubquery's isOuterJoin, select.c:4371).
 func r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
+	if !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) {
+		return r41ParentOK(stmt), false
+	}
 	cp := *stmt
 	cp.From = append([]FromItem(nil), stmt.From...)
 	for k := range cp.From {
