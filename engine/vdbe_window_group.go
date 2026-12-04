@@ -93,6 +93,11 @@ import (
 // join group likewise never reaches here (compileSelectScan declines both
 // GROUP BY and aggregates over one before dispatching).
 func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joinSource, scopes []tableScope, enclosing *compiler) (*Program, error) {
+	if stmt.winSubLimit != nil {
+		// The rewrite below builds its own sub-select, which the LIMIT is not
+		// carried into.
+		return nil, fmt.Errorf("%w: aggregate in a window query over a subquery whose LIMIT moves", errVDBEUnsupported)
+	}
 	// A window function in WHERE/GROUP BY/HAVING is "misuse of window function
 	// sum()" in C SQLite -- verified directly for both "SELECT a,
 	// sum(sum(b) OVER ()) FROM t GROUP BY a" and "SELECT a, count(*) FROM t

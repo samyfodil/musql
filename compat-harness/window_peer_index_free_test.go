@@ -93,3 +93,61 @@ func TestWindowSubSelectPlanParity(t *testing.T) {
 		driverParity(t, "window-sub-select-plan-"+idx.name, stmts)
 	}
 }
+
+// TestWindowSubSelectLimitParity holds a window over a subquery with a LIMIT
+// to C's answers: the LIMIT counts the rows as the innermost window sorted
+// them wherever C flattens the subquery (engine.TestWindowSubSelectLimit).
+func TestWindowSubSelectLimitParity(t *testing.T) {
+	driverParity(t, "window-sub-select-limit", []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t VALUES (1,3,9,'x'),(2,1,8,'y'),(3,3,1,'x'),(4,2,7,'z'),(5,1,2,'y'),(6,2,3,'x'),(7,5,4,'w'),(8,4,6,'v'),(9,6,5,'u')`,
+		`CREATE TABLE h(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`CREATE INDEX hcb ON h(c, b)`,
+		`INSERT INTO h SELECT * FROM t`,
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, r REAL GENERATED ALWAYS AS (a) VIRTUAL)`,
+		`INSERT INTO g(k, a) VALUES (1,3),(2,1),(3,3),(4,2),(5,1),(6,2)`,
+		`CREATE VIEW vl AS SELECT id k, a w FROM t LIMIT 5`,
+		`CREATE VIEW vw AS SELECT k, w, sum(k) OVER (PARTITION BY w ORDER BY k DESC) r FROM (SELECT id k, a w FROM t LIMIT 4)`,
+		`SELECT quote(lag(y) OVER (ORDER BY z DESC)), z FROM (SELECT id k, c y, c||'!' z, a w FROM t LIMIT 3)`,
+		`SELECT sum(w) OVER (ORDER BY z), z FROM (SELECT id k, c y, c||'!' z, a w FROM t LIMIT 4)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER (PARTITION BY w) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT DISTINCT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5) ORDER BY k`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5) ORDER BY k DESC LIMIT 2`,
+		`SELECT k, row_number() OVER (ORDER BY w), sum(k) OVER (ORDER BY k DESC) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, sum(k) OVER (ORDER BY k DESC), row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w), count(*) OVER () FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER win FROM (SELECT id k, a w FROM t LIMIT 5) WINDOW win AS (ORDER BY w DESC)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT * FROM (SELECT id k, a w FROM t LIMIT 5))`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT k, w FROM (SELECT id k, a w FROM t) LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT * FROM (SELECT id k, a w FROM t ORDER BY b) LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM vl`,
+		`SELECT x.k, row_number() OVER (ORDER BY x.w) FROM vl x`,
+		`WITH x AS (SELECT id k, a w FROM t LIMIT 5) SELECT k, row_number() OVER (ORDER BY w) FROM x`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t UNION ALL SELECT id, a FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5) UNION ALL SELECT 1, 2`,
+		`SELECT (SELECT group_concat(k||':'||r) FROM (SELECT k, row_number() OVER (ORDER BY w) r FROM (SELECT id k, a w FROM t LIMIT 5)))`,
+		`SELECT k, rank() OVER (ORDER BY r) FROM (SELECT k, r FROM g LIMIT 3)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 0)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT -1)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5 OFFSET 1)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 5) WHERE k>0`,
+		`SELECT k, row_number() OVER (ORDER BY w), u.id FROM (SELECT id k, a w FROM t LIMIT 5), t u WHERE u.id=1`,
+		`SELECT count(*), row_number() OVER (ORDER BY max(w)) FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t ORDER BY b LIMIT 5)`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT DISTINCT id k, a w FROM t LIMIT 5)`,
+		`WITH x AS MATERIALIZED (SELECT id k, a w FROM t LIMIT 5) SELECT k, row_number() OVER (ORDER BY w) FROM x`,
+		`SELECT k, row_number() OVER (), count(*) OVER () FROM (SELECT id k, a w FROM t LIMIT 5)`,
+		`SELECT group_concat(k) FROM vw`,
+		`SELECT group_concat(k) FROM vw WHERE w=1`,
+		`SELECT group_concat(k) FROM vw WHERE k>0`,
+		`SELECT group_concat(k) FROM vw WHERE r>0`,
+		`SELECT group_concat(k) FROM vw WHERE 1`,
+		`SELECT group_concat(k) FROM (SELECT k, w, sum(k) OVER (PARTITION BY w ORDER BY k DESC) r FROM (SELECT id k, a w FROM t LIMIT 4)) x JOIN t u ON x.w=1 AND u.id=1`,
+		`SELECT group_concat(k) FROM (SELECT k, w, sum(k) OVER (ORDER BY w, k DESC) r FROM (SELECT id k, a w FROM t LIMIT 4)) WHERE w=1`,
+		`SELECT group_concat(k) FROM (SELECT k, w, sum(k) OVER (PARTITION BY w ORDER BY k DESC) r, count(*) OVER (PARTITION BY k) FROM (SELECT id k, a w FROM t LIMIT 4)) WHERE w=1`,
+		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM h LIMIT 5)`,
+		`WITH x(q, w) AS (SELECT id, a FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`,
+	})
+}

@@ -1263,6 +1263,12 @@ type SelectStmt struct {
 	// SF_Expanded, never SF_ComplexResult; it is no arm of a compound, and
 	// its ORDER BY terms are all in its result set.
 	winSubSelect bool
+	// winSubLimit is the LIMIT of a window query's subquery, counted after
+	// the innermost window's sort (windowSubSelectLimit).
+	winSubLimit *int64
+	// winLimitStays marks a window query a term of the enclosing WHERE is
+	// pushed into, whose subquery keeps its LIMIT (windowWherePushDown).
+	winLimitStays bool
 	// rowsOut marks the statement whose rows are the caller's result
 	// (QueryArgs), which C codes with SRT_Output. windowLayoutOf.
 	rowsOut bool

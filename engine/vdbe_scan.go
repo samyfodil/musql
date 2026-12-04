@@ -200,6 +200,18 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	// FIRST, so every dispatch below plans the already-transferred shape. It is
 	// a no-op outside that one rewritable shape -- see flatten_limit_r35c.go.
 	stmt = r35cFlattenSubqueryLimit(stmt)
+	if len(hoisted) == 0 {
+		lifted, lerr := p.windowSubSelectLimit(stmt)
+		if lerr != nil {
+			return nil, lerr
+		}
+		stmt = lifted
+	}
+	pushed, perr := p.windowWherePushDown(stmt)
+	if perr != nil {
+		return nil, perr
+	}
+	stmt = pushed
 	// "HAVING clause on a non-aggregate query" -- checked here, before any
 	// path that would otherwise IGNORE a GROUP-BY-less HAVING outright (the
 	// plain/sorted/window row-mode compilers below never look at it). See
