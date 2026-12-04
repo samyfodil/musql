@@ -468,6 +468,11 @@ type compiler struct {
 	// (markCoroutineReruns). ok is false where that plan is not followed.
 	winSubPlan func(sub *SelectStmt) (auto []bool, ok bool)
 
+	// winSubFollow hands a window query's sources C's plan of the innermost
+	// window sub-select, where the FROM clause holds a subquery, view or CTE
+	// C leaves in it (markCoroutineReruns). It reports whether it did.
+	winSubFollow func(srcs []joinSource, sub *SelectStmt) bool
+
 	// groupSpanRecursion is true only for the throwaway compiler
 	// resolveGroupSource builds to resolve a parenthesized join group's span with
 	// its outward connector neutralized. checkOneRebuiltGroup's front-move decline
