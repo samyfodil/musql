@@ -44,6 +44,16 @@ func TestDistinctKeepsFirstRowOfCLoop(t *testing.T) {
 		`CREATE TABLE wb(c TEXT COLLATE NOCASE, a INT, PRIMARY KEY(c COLLATE BINARY, a)) WITHOUT ROWID`,
 		`INSERT INTO wb VALUES ('b',1),('A',2),('a',3),('B',4),('c',5),('C',6),('a',7),('A',8)`,
 		`CREATE INDEX wbc ON wb(c)`,
+		`CREATE TABLE j(id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE, d INT, e, f TEXT COLLATE NOCASE)`,
+		`INSERT INTO j VALUES (1,'b',3,1,'x'),(2,'A',1,1.0,'X'),(3,'a',2,'1','y'),(4,'B',5,2.0,'Y'),(5,'c',4,2,'x'),(6,'C',6,NULL,'X'),(7,'a',7,1,'z'),(8,NULL,8,1.0,NULL),(9,NULL,9,2,'Z')`,
+		`CREATE INDEX jc ON j(c)`,
+		`CREATE INDEX je ON j(e)`,
+		`CREATE INDEX jcf ON j(c DESC, f)`,
+		`CREATE INDEX jfd ON j(f, d DESC)`,
+		`CREATE TABLE xe(id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE, d INT, e, f TEXT COLLATE NOCASE, g TEXT)`,
+		`INSERT INTO xe VALUES (1,'b',3,1,'x','Q'),(2,'A',1,1.0,'X','p'),(3,'a',2,'1','y','B'),(4,'B',5,2.0,'Y','a'),(5,'c',4,2,'x','A'),(6,'C',6,NULL,'X','z'),(7,'a',7,1,'z','m'),(8,NULL,8,1.0,NULL,'k'),(9,NULL,9,2,'Z','M'),(10,'b',1,1,'X','P'),(11,'B',1,1,'x','a')`,
+		`CREATE INDEX xefg ON xe(f, lower(g))`,
+		`CREATE INDEX xecd ON xe(c, d+1 DESC, upper(g))`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -92,6 +102,22 @@ func TestDistinctKeepsFirstRowOfCLoop(t *testing.T) {
 		{`SELECT DISTINCT c, b FROM w2 ORDER BY c DESC, b DESC`, "C|z C|r c|P B|q b|p b|a a|s A|Q a|p"},
 		{`SELECT DISTINCT c FROM wb ORDER BY c DESC`, "c b a"},
 		{`SELECT DISTINCT c FROM wb ORDER BY c`, "A B C"},
+		// A join: the first row of C's nested loops, whichever loops run here.
+		{`SELECT DISTINCT a.c FROM j a, j b WHERE a.id=b.id ORDER BY a.c DESC`, "C B a NULL"},
+		{`SELECT DISTINCT a.c FROM j a JOIN j b ON a.c=b.c ORDER BY a.c DESC`, "C B a"},
+		{`SELECT DISTINCT b.c FROM j a JOIN j b ON a.c=b.c ORDER BY b.c DESC`, "C B a"},
+		{`SELECT DISTINCT a.c, b.f FROM j a JOIN j b ON a.id=b.id+1 ORDER BY a.c DESC, b.f DESC`, "c|Y C|x B|y a|X NULL|z NULL|NULL"},
+		{`SELECT DISTINCT a.f FROM j a LEFT JOIN j b ON a.c=b.f ORDER BY a.f DESC`, "z y X NULL"},
+		{`SELECT DISTINCT u.c FROM j LEFT JOIN u ON u.k=j.d ORDER BY u.c DESC`, "x C B A NULL"},
+		{`SELECT DISTINCT w.c FROM w JOIN u ON u.c=w.c ORDER BY w.c DESC`, "C B a"},
+		{`SELECT DISTINCT u.c FROM w JOIN u ON u.c=w.c ORDER BY u.c`, "A b C"},
+		{`SELECT DISTINCT c FROM j WHERE EXISTS (SELECT 1 FROM u WHERE u.k=j.d) ORDER BY c DESC`, "C B a"},
+		// The index orders a group by an expression.
+		{`SELECT DISTINCT f FROM xe ORDER BY f`, "NULL x Y z"},
+		{`SELECT DISTINCT f FROM xe ORDER BY f DESC`, "Z y X NULL"},
+		{`SELECT DISTINCT c FROM xe ORDER BY c`, "NULL a B C"},
+		{`SELECT DISTINCT c FROM xe ORDER BY c DESC`, "c b A NULL"},
+		{`SELECT DISTINCT c FROM xe WHERE d>1 ORDER BY c DESC`, "c b a NULL"},
 	} {
 		rows, err := db.Query(tc.q)
 		if err != nil {

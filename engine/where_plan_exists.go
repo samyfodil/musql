@@ -48,6 +48,9 @@ type wherePlanExistsJoin struct {
 	exists []*SelectStmt
 	order  []int
 	keys   []*autoIndexKey // per level of order
+	// distinctGroup marks a plan of the GROUP BY a DISTINCT is rewritten
+	// into (distinctGroupStmt), which only says which duplicate is kept.
+	distinctGroup bool
 }
 
 // wherePlanExistsToJoin reports applies == false when existsToJoin would
@@ -344,6 +347,7 @@ func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *w
 	order, all, nRow, ok := wherePlanMultiTableOrder(p, c, ej.srcs, ej.stmt)
 	if g := distinctGroupStmt(ej.srcs, ej.stmt); !ok && g != nil {
 		order, all, nRow, ok = wherePlanMultiTableOrder(p, c, ej.srcs, g)
+		ej.distinctGroup = ok
 	}
 	if !ok {
 		return nil, nil, 0, false

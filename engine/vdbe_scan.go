@@ -308,6 +308,9 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	// same time; every dispatch below reaches the planner through these same
 	// srcs. See markWherePlanEligibility for what it rules out and why.
 	markWherePlanEligibility(p, c, srcs, stmt)
+	if len(srcs) != 0 && srcs[0].distinctUndecided {
+		return nil, fmt.Errorf("%w: DISTINCT keeps a duplicate only C's loop order tells apart", errVDBEUnsupported)
+	}
 	shareSelfJoinViews(p, c, srcs, stmt)
 	if err := markCoroutineReruns(p, c, srcs, stmt); err != nil {
 		return nil, err

@@ -321,10 +321,10 @@ const (
 	OpDistinctOpen // P1: distinct-set number. Opens distinctSets[P1] empty.
 	OpDistinct     // P1: distinct-set number. P2: jump target. P3: record register (rr[P3]) holding the row's dedup key (its already-evaluated select-list output columns, packed by OpMakeRecord). If rr[P3] has been seen before (keysEqual against every key in distinctSets[P1]), jump to P2 (skip this row -- a duplicate); otherwise remember it and fall through (a new, distinct row).
 
-	// With a *distinctBestPlan in P4 the dedup key is the first P5 values of
-	// rr[P3], and a duplicate that comes before the row remembered, by the
-	// plan over the values past them, replaces it. OpDistinctBest reads back
-	// the one that stayed.
+	// With a *distinctBestPlan in P4, P3 is instead the first of P5 registers
+	// holding the dedup key, the registers after them holding what the plan
+	// orders duplicates by: one that comes before the row remembered replaces
+	// it. OpDistinctBest reads back the one that stayed.
 	OpDistinctBest // P1: distinct-set number. P2: record register. P3: key length. rr[P2] = the row distinctSets[P1] remembers for the key rr[P2][:P3].
 
 	// Aggregate / GROUP BY opcodes, after OP_AggStep0/OP_AggStep1/OP_AggFinal.

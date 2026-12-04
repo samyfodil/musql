@@ -437,7 +437,7 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 		return fmt.Sprintf("distinct(%d)=open", in.P1)
 	case OpDistinct:
 		if _, ok := in.P4.(*distinctBestPlan); ok {
-			return fmt.Sprintf("if distinct(%d).seen(rr[%d][:%d]) keep the first, goto %d else remember", in.P1, in.P3, in.P5, in.P2)
+			return fmt.Sprintf("if distinct(%d).seen(r[%d..+%d]) keep the first, goto %d else remember", in.P1, in.P3, in.P5, in.P2)
 		}
 		return fmt.Sprintf("if distinct(%d).seen(rr[%d]) goto %d else remember", in.P1, in.P3, in.P2)
 	case OpDistinctBest:

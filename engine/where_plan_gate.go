@@ -130,7 +130,12 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 
 	order, keys, planNRow, ok := wherePlanMultiTableOrder(p, c, srcs, stmt)
 	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
-		order, keys, planNRow, ok = wherePlanMultiTableOrder(p, c, srcs, g)
+		// The join runs as it would unplanned; only the survivor is the
+		// loop's.
+		if gOrder, gKeys, _, gok := wherePlanMultiTableOrder(p, c, srcs, g); gok {
+			srcs[0].distinctBest = distinctJoinRank(p, srcs, g, gOrder, gKeys)
+			srcs[0].distinctUndecided = srcs[0].distinctBest == nil
+		}
 	}
 	if !ok {
 		return false
@@ -630,7 +635,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
 		into, w := c.planWinner, wherePlanWinner{}
 		c.planWinner = &w
-		gKey, gRow, gok := wherePlanSingleTableIndexOrder(p, c, srcs, g)
+		gKey, _, gok := wherePlanSingleTableIndexOrder(p, c, srcs, g)
 		c.planWinner = into
 		if gok {
 			switch best, sv := distinctSurvivorOf(p, srcs, g, gKey); sv {
@@ -638,8 +643,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 			case distinctSurvivorBest:
 				srcs[0].distinctBest = best
 			default:
-				*into = w
-				key, nRow, ok = gKey, gRow, true
+				srcs[0].distinctBest = distinctJoinRank(p, srcs, g, []int{0}, []*autoIndexKey{gKey})
+				srcs[0].distinctUndecided = srcs[0].distinctBest == nil
 			}
 		}
 	}
@@ -741,6 +746,22 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if !ok {
 		return
 	}
+	if ej.distinctGroup {
+		// As a join's: run unplanned, the survivor the loop's. An EXISTS
+		// item nested outside a source orders that source's rows by a row
+		// this statement never reads.
+		order, lkeys := make([]int, len(srcs)), make([]*autoIndexKey, len(srcs))
+		inner := true
+		for i := range srcs {
+			order[levels[i]], lkeys[levels[i]] = i, keys[i]
+			inner = inner && ej.order[i] < ej.nOrig
+		}
+		if inner {
+			srcs[0].distinctBest = distinctJoinRank(p, srcs, stmt, order, lkeys)
+		}
+		srcs[0].distinctUndecided = srcs[0].distinctBest == nil
+		return
+	}
 	c.existsJoinPlan = ej
 	c.planNRow, c.planNRowOK = nRow, c.outer == nil || c.nQueryLoopKnown
 	if len(srcs) == 1 {
@@ -792,7 +813,7 @@ func wherePlanIndexOrderDecided(p *ReadOnlyPager, c *compiler, srcs []joinSource
 			return false
 		}
 		_, _, _, ok = wherePlanExistsOrder(p, c, stmt, ej)
-		return ok
+		return ok && !ej.distinctGroup
 	}
 	if len(srcs) == 1 {
 		if srcs[0].singlePlanOK && !srcs[0].cPlanDecided {
@@ -3329,8 +3350,9 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 // distinctGroupStmt is stmt as the GROUP BY select.c rewrites a DISTINCT into
 // when its ORDER BY is the result set (tag-select-0500), or nil for any other
 // statement. The row that GROUP BY's loop meets first is the one a DISTINCT
-// keeps, so where the statement is not planned as written its loop is this
-// one's. The planner declines a statement C does not rewrite, an aggregate
+// keeps, so where the statement is not planned as written this one's plan
+// says which duplicate that is; the statement still runs unplanned. The
+// planner declines a statement C does not rewrite, an aggregate
 // is never one, and where the duplicates cannot be told apart any loop
 // answers alike.
 func distinctGroupStmt(srcs []joinSource, stmt *SelectStmt) *SelectStmt {
@@ -3391,19 +3413,24 @@ func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
 type distinctSurvivor int
 
 const (
-	distinctSurvivorByLoop distinctSurvivor = iota // only by following the loop
+	distinctSurvivorByLoop distinctSurvivor = iota // not by the scan's order: distinctJoinRank
 	distinctSurvivorFirst                          // the scan's first
 	distinctSurvivorBest                           // the first by a distinctBestPlan
 )
 
 // distinctBestPlan orders the duplicates of one group as the loop meets them:
-// by the columns cols, each under colls and desc, and then as the scan reads
-// them, or backward with last.
+// by the columns cols (xnRowid for a rowid, xnExpr for the index expression
+// in exprs) of the FROM items src, each under colls and desc, and then as the
+// scan reads them, or backward with last. keepReal is the sorter record's
+// p5KeepReal, set where the plan is coded.
 type distinctBestPlan struct {
-	cols  []int
-	colls []string
-	desc  []bool
-	last  bool
+	src      []int
+	cols     []int
+	exprs    []Expr
+	colls    []string
+	desc     []bool
+	last     bool
+	keepReal bool
 }
 
 type distinctOrderCol struct {
@@ -3508,10 +3535,12 @@ func distinctSurvivorOf(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, k
 		best := &distinctBestPlan{last: !same}
 		for _, w := range walk[:at] {
 			// Read as a column of the row a rowid table's scan is on.
-			if s.tbl.withoutRowid || w.col < 0 || w.col >= len(s.tbl.cols) || w.col == s.tbl.ipkIndex || s.tbl.cols[w.col].IsGenerated() {
+			if w.col < 0 || w.col >= len(s.tbl.cols) || !s.tbl.withoutRowid && w.col == s.tbl.ipkIndex || s.tbl.cols[w.col].IsGenerated() {
 				return nil, distinctSurvivorByLoop
 			}
+			best.src = append(best.src, 0)
 			best.cols = append(best.cols, w.col)
+			best.exprs = append(best.exprs, nil)
 			best.colls = append(best.colls, w.coll)
 			best.desc = append(best.desc, w.desc)
 		}
@@ -3520,13 +3549,168 @@ func distinctSurvivorOf(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, k
 	return nil, distinctSurvivorByLoop
 }
 
+// distinctJoinRank is the order a join's loop meets rows in, as a
+// distinctBestPlan: each level's key in nesting order, a table's own key
+// ending its level since no two of its rows share one. The rank is total
+// over the joined rows, so it finds the first whatever loop reads them. nil
+// where a level's order is not columns of its row.
+func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, order []int, keys []*autoIndexKey) *distinctBestPlan {
+	if len(order) != len(srcs) || len(keys) != len(order) {
+		return nil
+	}
+	scopes := tableScopesOf(srcs)
+	jts := make([]joinedTable, len(srcs))
+	for i := range srcs {
+		s := &srcs[i]
+		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil || s.rightOuter {
+			return nil
+		}
+		jts[i] = joinedTable{tbl: s.tbl}
+	}
+	outExprs, _, ok := wherePlanSelectListExprs(stmt, jts, scopes)
+	if !ok {
+		return nil
+	}
+	// A column the DISTINCT compares, under the collation it compares by,
+	// is equal across a group and orders nothing.
+	type term struct {
+		tab, col int
+		coll     string
+	}
+	var terms []term
+	for _, e := range outExprs {
+		if tab, col, ok := wherePlanColumnRef(jts, scopes, e); ok {
+			t := srcs[tab].tbl
+			coll := "BINARY"
+			if col >= 0 && col < len(t.cols) {
+				coll = effectiveCollation(t.cols[col].Collation)
+			}
+			if !t.withoutRowid && col == t.ipkIndex {
+				col = xnRowid
+			}
+			terms = append(terms, term{tab, col, coll})
+		}
+	}
+	levelOf := make([]int, len(srcs))
+	for level, iTab := range order {
+		levelOf[iTab] = level
+	}
+	// A rowid an outer level's column pins holds one value for each row of
+	// the levels outside it.
+	rowidOf := func(e Expr) (int, bool) {
+		tab, col, ok := wherePlanColumnRef(jts, scopes, e)
+		return tab, ok && !srcs[tab].tbl.withoutRowid && (col < 0 || col == srcs[tab].tbl.ipkIndex)
+	}
+	pinned := make([]bool, len(srcs))
+	pin := func(conjuncts []Expr, only int) {
+		for _, cj := range conjuncts {
+			b, ok := cj.(BinaryExpr)
+			if !ok || b.Op != "=" && b.Op != "==" {
+				continue
+			}
+			for _, side := range [2][2]Expr{{b.L, b.R}, {b.R, b.L}} {
+				tab, ok := rowidOf(side[0])
+				other, _, isCol := wherePlanColumnRef(jts, scopes, side[1])
+				if ok && isCol && (only < 0 || tab == only) && levelOf[other] < levelOf[tab] {
+					pinned[tab] = true
+				}
+			}
+		}
+	}
+	pin(splitTopLevelAnd(stmt.Where), -1)
+	for i := range srcs {
+		if srcs[i].left {
+			pin(splitTopLevelAnd(srcs[i].on), i)
+		} else {
+			pin(splitTopLevelAnd(srcs[i].on), -1)
+		}
+	}
+	best := &distinctBestPlan{}
+	for level, iTab := range order {
+		s := &srcs[iTab]
+		if pinned[iTab] {
+			continue
+		}
+		// The table's own key: no two rows share it, so it ends the level.
+		own, pkColls, pkDesc := []int{xnRowid}, []string{"BINARY"}, []bool{false}
+		if s.tbl.withoutRowid {
+			idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
+			if !ok || len(idxs) == 0 {
+				return nil
+			}
+			pk := &idxs[len(idxs)-1]
+			if !pk.primaryKey || pk.nKeyCol > len(pk.aiColumn) {
+				return nil
+			}
+			own, pkColls, pkDesc = pk.aiColumn[:pk.nKeyCol], pk.azColl[:pk.nKeyCol], pk.aSortOrder[:pk.nKeyCol]
+		}
+		cols, colls, desc := own, pkColls, pkDesc
+		var exprs []*selfRowExpr
+		if k := keys[level]; k != nil && (len(k.cols) != 0 || k.multiOr != nil) {
+			if k.multiOr != nil || k.noNulls != nil || k.rjSweep != nil || len(k.colls) != len(k.cols) {
+				return nil
+			}
+			cols, colls, desc, exprs = k.cols, k.colls, k.desc, k.exprs
+			if len(desc) == 0 {
+				// An automatic index, ascending.
+				desc = make([]bool, len(cols))
+			}
+			if len(desc) != len(cols) {
+				return nil
+			}
+			if at := slices.Index(cols, xnRowid); at >= 0 && s.tbl.withoutRowid {
+				// An automatic index ends in the table's own key.
+				cols = append(slices.Clone(cols[:at]), own...)
+				colls = append(slices.Clone(colls[:at]), pkColls...)
+				desc = append(slices.Clone(desc[:at]), pkDesc...)
+			}
+		}
+		left := len(own)
+		for j, col := range cols {
+			if !s.tbl.withoutRowid && col == s.tbl.ipkIndex && col >= 0 {
+				col = xnRowid
+			}
+			var expr Expr
+			if col == xnExpr {
+				// An index's expression names its table's columns bare,
+				// which only a lone table's scope is sure to bind.
+				if len(srcs) != 1 || j >= len(exprs) || exprs[j] == nil || exprs[j].expr == nil {
+					return nil
+				}
+				expr = exprs[j].expr
+			} else if col != xnRowid && (col < 0 || col >= len(s.tbl.cols) || s.tbl.cols[col].IsGenerated()) {
+				return nil
+			}
+			if expr != nil || !slices.ContainsFunc(terms, func(t term) bool {
+				return t.tab == iTab && t.col == col && equalFoldName(t.coll, colls[j])
+			}) {
+				best.src = append(best.src, iTab)
+				best.cols = append(best.cols, col)
+				best.exprs = append(best.exprs, expr)
+				best.colls = append(best.colls, colls[j])
+				best.desc = append(best.desc, desc[j])
+			}
+			if slices.Contains(own, col) && !slices.Contains(cols[:j], cols[j]) {
+				left--
+			}
+			if left == 0 {
+				break
+			}
+		}
+		if left != 0 {
+			return nil
+		}
+	}
+	return best
+}
+
 // wherePlanDistinctGroup is the planner's verdict on a DISTINCT whose ORDER BY
 // is its result set, which select.c rewrites into a GROUP BY
 // (tag-select-0500): sat where the loop delivers the groups in that order, so
 // C codes no sorter at all, and sorter where it reads the rows back from the
 // GROUP BY sorter and drops the ORDER BY. Neither where the ORDER BY keeps
 // its own sorter, or the planner does not decide. Only the verdict is taken;
-// the loop is taken where distinctGroupStmt asks for it.
+// the statement is planned as before.
 func wherePlanDistinctGroup(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) (sat, sorter bool) {
 	if stmt == nil || c == nil || !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup {
 		return false, false

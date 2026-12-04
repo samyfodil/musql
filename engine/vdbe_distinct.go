@@ -58,17 +58,18 @@ func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 	return false
 }
 
-// checkAndKeepBest is checkAndAdd over the first n values of row, the rest
-// being what best orders duplicates by: one that comes before the row
-// remembered takes its place.
-func (d *vdbeDistinctSet) checkAndKeepBest(row []Value, n int, best *distinctBestPlan) (found bool) {
-	h := d.hash(row[:n])
+// probeBest looks up the first n values of row, the rest being what best
+// orders duplicates by. at is where the group's row is remembered, or -1 for
+// a new group, which add takes with h; replace reports that row comes before
+// the one remembered.
+func (d *vdbeDistinctSet) probeBest(row []Value, n int, best *distinctBestPlan) (at int, replace bool, h uint64) {
+	h = d.hash(row[:n])
 	for _, i := range d.buckets[h] {
 		old := d.seen[i]
 		if !keysEqualGrouping(old[:n], row[:n], d.colls, d.enc) {
 			continue
 		}
-		replace := best.last
+		replace = best.last
 		for k := range best.cols {
 			// autoIndexOrderCursor's comparison, whose order the loop walks.
 			c := compareValuesCollatedEnc(row[n+k], old[n+k], best.colls[k], d.enc)
@@ -78,17 +79,18 @@ func (d *vdbeDistinctSet) checkAndKeepBest(row []Value, n int, best *distinctBes
 			replace = (c < 0) != best.desc[k]
 			break
 		}
-		if replace {
-			d.seen[i] = row
-		}
-		return true
+		return int(i), replace, h
 	}
+	return -1, false, h
+}
+
+// add remembers row, which probeBest hashed to h and did not find.
+func (d *vdbeDistinctSet) add(row []Value, h uint64) {
 	if d.buckets == nil {
 		d.buckets = make(map[uint64][]int32)
 	}
 	d.buckets[h] = append(d.buckets[h], int32(len(d.seen)))
 	d.seen = append(d.seen, row)
-	return false
 }
 
 // remembered returns the row checkAndKeepBest holds for key's first n values,

@@ -260,12 +260,12 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	recReg := c.allocRec()
 
 	var best *distinctBestPlan
-	if stmt.Distinct && len(srcs) == 1 {
+	if stmt.Distinct {
 		best = srcs[0].distinctBest
 	}
 	var bestBase int
 	if best != nil {
-		// Right after the output registers, in one record with them.
+		// Right after the output registers: OpDistinct reads both as one row.
 		bestBase = c.allocN(len(best.cols))
 	}
 	var distinctNum, distinctRecReg int
@@ -336,11 +336,22 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		distinctJump := -1
 		if best != nil {
 			recorded()
+			best.keepReal = keep != 0
 			for i, col := range best.cols {
-				c.emit(Instruction{Op: OpSCopy, P1: c.emitColumnRead(srcs[0].scope.cursor, col, false, 0), P2: bestBase + i})
+				// Only compared, so read as stored.
+				if cur := srcs[best.src[i]].scope.cursor; col == xnExpr {
+					reg, cerr := c.compileExpr(best.exprs[i])
+					if cerr != nil {
+						return cerr
+					}
+					c.emit(Instruction{Op: OpSCopy, P1: reg, P2: bestBase + i})
+				} else if col == xnRowid {
+					c.emit(Instruction{Op: OpRowid, P1: cur, P2: bestBase + i})
+				} else {
+					c.emit(Instruction{Op: OpColumn, P1: cur, P2: col, P3: bestBase + i})
+				}
 			}
-			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols) + len(best.cols), P3: distinctRecReg, P5: keep})
-			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg, P4: best, P5: uint16(len(outCols))})
+			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: resultBase, P4: best, P5: uint16(len(outCols))})
 		} else if stmt.Distinct {
 			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})

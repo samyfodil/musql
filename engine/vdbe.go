@@ -3426,11 +3426,22 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 
 		case OpDistinct:
 			if best, ok := op.P4.(*distinctBestPlan); ok {
-				if m.distinctSets[op.P1].checkAndKeepBest(m.recRegs[op.P3], int(op.P5), best) {
-					pc = op.P2
-					continue
+				// The registers are probed as they are; a row is copied only
+				// when it is the one remembered.
+				d, n := m.distinctSets[op.P1], int(op.P5)
+				row := m.regs[op.P3 : op.P3+n+len(best.cols)]
+				at, replace, h := d.probeBest(row, n, best)
+				if at < 0 {
+					rec := m.recAlloc(len(row))
+					recordRow(rec, row, best.keepReal)
+					d.add(rec, h)
+					break
 				}
-				break
+				if replace {
+					recordRow(d.seen[at], row, best.keepReal)
+				}
+				pc = op.P2
+				continue
 			}
 			if m.distinctSets[op.P1].checkAndAdd(m.recRegs[op.P3]) {
 				pc = op.P2
@@ -4578,6 +4589,28 @@ func (m *vdbe) recordOf(v Value, borrowed, owned bool) Value {
 		return v
 	}
 	return recordValue(copyValue(v))
+}
+
+// recordRow fills rec with row as an OpMakeRecord stores it, every value a
+// copy of its own. rec's buffers are reused where they fit: it is nil-valued
+// or a row this function filled, which nothing else reads until the scan
+// ends.
+func recordRow(rec, row []Value, keepReal bool) {
+	for i, v := range row {
+		if !keepReal || !v.intReal {
+			v = recordValue(v)
+		}
+		if v.S != nil {
+			buf := rec[i].S
+			if buf == nil || cap(buf) < len(v.S) {
+				buf = make([]byte, len(v.S))
+			}
+			buf = buf[:len(v.S)]
+			copy(buf, v.S)
+			v.S = buf
+		}
+		rec[i] = v
+	}
 }
 
 // recBorrow is an OpMakeRecord's P4 when the OpUpdateRow right after it
