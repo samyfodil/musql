@@ -66,10 +66,13 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		// never resolve: C detaches the target before resolving (update.c:222-230). So it
 		// keeps the narrow position-scoped compileOn path, which cannot see the target
 		// (TestOnClauseUpdateFromTargetRefStaysDeclined).
-		scopes := tableScopesOf(srcs)
+		var scopes []tableScope
 		for i := range srcs {
 			if srcs[i].on == nil || srcs[i].left || srcs[i].rightOuter {
 				continue
+			}
+			if scopes == nil {
+				scopes = tableScopesOf(srcs)
 			}
 			refs := map[int]bool{}
 			collectTableRefs(srcs[i].on, scopes, refs)
@@ -352,6 +355,9 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 		}
 	}
 	for i := range srcs {
+		if srcs[i].on == nil {
+			continue
+		}
 		refs := map[int]bool{}
 		collectTableRefs(srcs[i].on, scopes, refs)
 		for r := range refs {
@@ -476,8 +482,8 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 				cols: srcs[i].tbl.cols, tabName: "\x00subquery" + itoaSmall(i),
 				colUsedOK: colUsedOK, ipkIndex: -1, szTabRow: 1,
 				idxs: []whereIndexInfo{{
-					name: "sqlite_rowid", aiColumn: []int{xnRowid}, azColl: []string{"BINARY"},
-					aSortOrder: []bool{false}, nKeyCol: 1, aiRowLogEst: []logEst{d.nRow, 0},
+					name: "sqlite_rowid", aiColumn: wherePkColumn, azColl: wherePkColl,
+					aSortOrder: wherePkSortOrder, nKeyCol: 1, aiRowLogEst: []logEst{d.nRow, 0},
 					szIdxRow: 3, onError: true, ipk: true,
 				}},
 				nRowLogEst: d.nRow, nRowLogEstSet: true,

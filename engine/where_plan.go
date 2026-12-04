@@ -853,8 +853,12 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 	}
 
 	subFailed := false
+	var set map[int]bool
 	maskOf := func(e Expr) whereMask {
-		set := map[int]bool{}
+		if set == nil {
+			set = map[int]bool{}
+		}
+		clear(set)
 		collectTableRefs(e, scopes, set)
 		var m whereMask
 		for i := range set {
@@ -1169,7 +1173,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		return t, virt
 	}
 
-	terms := make([]whereIdxTerm, len(raws))
+	terms := make([]whereIdxTerm, len(raws), 2*len(raws))
 	virt := make([]whereIdxTerm, 0, len(raws))
 	orInfos := make([]*whereOrInfo, len(raws))
 	// The BACKWARDS analysis walk. Each base term lands at its own clause

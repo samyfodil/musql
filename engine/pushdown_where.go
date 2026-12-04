@@ -82,9 +82,10 @@ func (p *ReadOnlyPager) r41PushDown(stmt *SelectStmt) *SelectStmt {
 // NULL row the WHERE rejects is an inner join, whose right operand takes the
 // WHERE's terms. Only what is pushed depends on it, so it is asked only where
 // a pushed term can change a row (r41PushesCopy), and the statement compiled
-// keeps its joins as written.
+// keeps its joins as written. Nothing is pushed into a FROM clause of tables.
 func (p *ReadOnlyPager) r41ReduceOuterJoins(stmt *SelectStmt) *SelectStmt {
-	if !p.mayHoldIntReal() {
+	if !p.mayHoldIntReal() || stmt.Where == nil ||
+		!slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) || !p.r41HoldsSubquery(stmt) {
 		return stmt
 	}
 	return p.r41ReducedJoins(stmt)

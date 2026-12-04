@@ -410,6 +410,14 @@ func (p *ReadOnlyPager) indexStmtOf(createSQL string) (*parsedCreateIndex, error
 	return ix, nil
 }
 
+// The rowid index's key, shared by every fake sPk: nothing writes an index's
+// key columns, collations or sort orders once built.
+var (
+	wherePkColumn    = []int{xnRowid}
+	wherePkColl      = []string{"BINARY"}
+	wherePkSortOrder = []bool{false}
+)
+
 func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexedBy string, notIndexed bool, stmt *SelectStmt, partialOK bool) ([]whereIndexInfo, logEst, bool) {
 	if p == nil || tbl == nil || tableName == "" {
 		return nil, 0, false
@@ -423,8 +431,8 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 	// so uniqNotNull/isCovering/colNotIdxed are all 0 and only the fields
 	// assigned below are set.
 	sPk := whereIndexInfo{
-		name: "sqlite_rowid", aiColumn: []int{xnRowid}, azColl: []string{"BINARY"},
-		aSortOrder: []bool{false}, nKeyCol: 1,
+		name: "sqlite_rowid", aiColumn: wherePkColumn, azColl: wherePkColl,
+		aSortOrder: wherePkSortOrder, nKeyCol: 1,
 		aiRowLogEst: []logEst{whereDefaultRowLogEst, 0},
 		szIdxRow:    3, // TUNING: interior rows of an IPK table are very small
 		onError:     true, ipk: true,
@@ -2870,6 +2878,9 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 			b.loops = slices.Clone(b.loops)
 		}
 	} else {
+		if b.loops == nil {
+			b.loops = make([]whereIdxLoop, 0, 4*len(b.items))
+		}
 		b.addAll()
 		if b.cache != nil {
 			*b.cache = whereLoopCache{loops: slices.Clone(b.loops), limitHit: b.planLimitHit,

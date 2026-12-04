@@ -486,6 +486,14 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 	// flattener looks at it (tag-select-0220).
 	asked.From = cReducedFrom(srcs, stmt)
 	for i, it := range stmt.From {
+		if body, _, _, isSub := p.cSubqueryBody(it); isSub && body != nil && len(body.Compound) != 0 {
+			// A compound C flattens makes the sub-select one (select.c:4490),
+			// and a later item's ORDER BY moves onto each arm, not onto the
+			// join. Not followed.
+			if flat, certain := p.cFlattens(&asked, asked.From, i); flat || !certain {
+				return nil, -1, true
+			}
+		}
 		if !p.windowItemOrdered(it) {
 			continue
 		}
