@@ -10,8 +10,12 @@ import (
 // its table, a LEFT JOIN's right operand C flattens and this engine keeps, a
 // window's sub-select holding both kept and flattened subqueries, a compound
 // that keeps its ORDER BY, groups the loop delivers under an ORDER BY of the
-// GROUP BY's length, and a subquery's WHERE naming a result alias nothing
-// else reads. Every answer is C SQLite 3.53.3's.
+// GROUP BY's length, a subquery's WHERE naming a result alias nothing
+// else reads, a LEFT JOIN's right operand walked by the index C picks, a
+// pass-through CTE or view inside a window's sub-select, a subquery's
+// ORDER BY the sub-select takes, groups a descending subquery delivers under
+// an ascending ORDER BY, and a term pushed into an ordered compound. Every
+// answer is C SQLite 3.53.3's.
 func TestLeftJoinFlatPlan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.musq")
 	buildDB(t, path,
@@ -115,6 +119,33 @@ func TestLeftJoinFlatPlan(t *testing.T) {
 		{`WITH c_x AS NOT MATERIALIZED (SELECT k, a v FROM h ORDER BY v) SELECT quote(coalesce(y.v,0)), quote(x.k) FROM c_x x LEFT JOIN (SELECT k, a v FROM g WHERE v IS NOT NULL ORDER BY k%2, k LIMIT 3 OFFSET 1) y ON 1`, `4|7 1|7 3|7 4|2 1|2 3|2 4|4 1|4 3|4 4|6 1|6 3|6 4|1 1|1 3|1 4|3 1|3 3|3 4|5 1|5 3|5`},
 		{`WITH c_y AS (SELECT p k, a v FROM h ORDER BY 2 DESC LIMIT 4) SELECT x.k, y.k, count(*) FROM (SELECT k, a v FROM h) x LEFT JOIN c_y y ON x.k = y.k`, `7||8`},
 		{`SELECT x.k, y.k FROM (SELECT k, a v FROM h ORDER BY k DESC) x LEFT JOIN (SELECT a k, a v FROM t) y ON x.k = y.k`, `7| 2|2 4|4 6| 1|1 3|3 5|5`},
+		{`SELECT quote(coalesce(y.v,0)), quote(x.k) FROM (SELECT DISTINCT a k, a*2 v FROM t ORDER BY 2 DESC LIMIT 3 OFFSET 1) x LEFT JOIN (SELECT p k, a v FROM h WHERE v IS NOT NULL ORDER BY k%2, k) y ON x.k >= y.k LIMIT 3`, `4|4 2|4 5|4`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT DISTINCT k, p v FROM g ORDER BY k%2, k) SELECT x.k, y.k, first_value(y.k) OVER (PARTITION BY x.v%2 ORDER BY y.k>2) FROM c_x x LEFT JOIN (SELECT a k, a v FROM vt) y ON x.k >= y.k WHERE y.v IS NOT NULL ORDER BY y.v/2, y.k`, `4|1|2 3|1|2 5|1|2 2|1|2 6|1|2 1|1|2 4|2|2 3|2|2 5|2|2 2|2|2 6|2|2 4|3|2 3|3|2 5|3|2 6|3|2 4|4|2 5|4|2 6|4|2 5|5|2 6|5|2`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN (SELECT k, a v FROM g) y ON 1 WHERE y.v IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`SELECT lag(z,1,0) OVER ()+0, quote(group_concat(y+0) OVER ()), abs(y), z, typeof(max(ifnull(y,z)) OVER (ORDER BY c.k DESC)) FROM t LEFT JOIN (SELECT k, b AS z, a AS y FROM g ORDER BY k) c ON c.k = t.a WHERE y/2 = 0.5 OR c.k > 1 ORDER BY 1`, `|'2.5,3,2'|2.5|2.5|real 0|'2.5,3,2'|2|2.0|integer 2|'2.5,3,2'|3|3.0|integer 3|'2.5,3,2'|||real`},
+		{`SELECT lag(z+0) OVER ()+0, y/2, y+0 FROM (SELECT a FROM t) t LEFT JOIN (SELECT k, b y, b z, p FROM g NOT INDEXED ORDER BY p) c ON t.a = c.k WHERE y/2 = 0.5 OR c.k > 1`, `|0.5|1.0 1.0|1.0|2.0 2.0|1.5|3.0 3.0|| |1.25|2.5`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g)) SELECT x.k, y.k FROM c_x x JOIN (SELECT k, a v FROM g) y ON 1 WHERE y.v IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN g y ON 1 WHERE y.a IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN (SELECT k, a v FROM g) y WHERE y.v IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`SELECT x.k, y.k FROM (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) x JOIN (SELECT k, a v FROM g) y ON 1 WHERE y.v IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN g y ORDER BY x.k`, `1|1 1|2 1|3 1|4 1|5 1|6 2|1 2|2 2|3 2|4 2|5 2|6 3|1 3|2 3|3 3|4 3|5 3|6 4|1 4|2 4|3 4|4 4|5 4|6 5|1 5|2 5|3 5|4 5|5 5|6 6|1 6|2 6|3 6|4 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN g y ON 1 ORDER BY x.k`, `1|1 1|2 1|3 1|4 1|5 1|6 2|1 2|2 2|3 2|4 2|5 2|6 3|1 3|2 3|3 3|4 3|5 3|6 4|1 4|2 4|3 4|4 4|5 4|6 5|1 5|2 5|3 5|4 5|5 5|6 6|1 6|2 6|3 6|4 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g ORDER BY v)) SELECT x.k, y.k FROM c_x x JOIN g y WHERE y.a IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`WITH c_x AS (SELECT k, v FROM (SELECT DISTINCT k, max(b,0) v FROM g)) SELECT x.k, y.k FROM c_x x JOIN g y ON 1 WHERE y.a IS NOT NULL ORDER BY x.k`, `1|1 1|2 1|3 1|5 1|6 2|1 2|2 2|3 2|5 2|6 3|1 3|2 3|3 3|5 3|6 4|1 4|2 4|3 4|5 4|6 5|1 5|2 5|3 5|5 5|6 6|1 6|2 6|3 6|5 6|6`},
+		{`SELECT x.k, y.k, row_number() OVER () FROM (SELECT a k, a v FROM t) x LEFT JOIN (SELECT k, v FROM (SELECT a+0 k, a v FROM t WHERE a>1 ORDER BY v, k DESC)) y ON x.k = y.v+0 WHERE y.k > 1 ORDER BY x.v LIMIT 4`, `2|2|1 3|3|2 4|4|3 5|5|4`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) SELECT x.k, count(y.k), group_concat(y.v) FROM c_x x, (SELECT k, v FROM (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10)) y WHERE 1 AND ( x.k > 1) GROUP BY x.k ORDER BY x.k`, `5|5|5,4,3,2,1 4|5|5,4,3,2,1 3|5|5,4,3,2,1 2|5|5,4,3,2,1`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10) x LEFT JOIN (SELECT k, v FROM (SELECT DISTINCT k, a v FROM h LIMIT 4) ORDER BY v DESC) y ON y.v = x.k WHERE y.v/2 = 0.5 OR y.k > 1 LIMIT 3`, `4,3,2|2,3,4`},
+		{`SELECT x.k, y.k, lag(y.k) OVER () FROM (SELECT k, a v FROM h) x LEFT JOIN (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t ORDER BY 2) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY x.k`, `1|1|4 2|2|1 2|2|2 3|3|5 3|3|3 4|4| 4|4|6 5|5|2 5|5|4 6|6|3`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) SELECT x.k, count(y.k), group_concat(y.v) FROM c_x x, (SELECT k, v FROM (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10)) y WHERE x.k > 1 GROUP BY x.k ORDER BY x.k`, `5|5|5,4,3,2,1 4|5|5,4,3,2,1 3|5|5,4,3,2,1 2|5|5,4,3,2,1`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) SELECT x.k, count(y.k), group_concat(y.v) FROM c_x x, (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10) y WHERE x.k > 1 GROUP BY x.k ORDER BY x.k`, `5|5|5,4,3,2,1 4|5|5,4,3,2,1 3|5|5,4,3,2,1 2|5|5,4,3,2,1`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) SELECT x.k, count(y.k), group_concat(y.v) FROM c_x x, (SELECT a k, a v FROM t) y WHERE x.k > 1 GROUP BY x.k ORDER BY x.k`, `5|5|1,2,3,4,5 4|5|1,2,3,4,5 3|5|1,2,3,4,5 2|5|1,2,3,4,5`},
+		{`SELECT x.k, count(y.k), group_concat(y.v) FROM (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) x, (SELECT k, v FROM (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10)) y WHERE x.k > 1 GROUP BY x.k ORDER BY x.k`, `5|5|5,4,3,2,1 4|5|5,4,3,2,1 3|5|5,4,3,2,1 2|5|5,4,3,2,1`},
+		{`WITH c_x AS NOT MATERIALIZED (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 10) SELECT x.k, count(y.k), group_concat(y.v) FROM c_x x, (SELECT k, v FROM (SELECT a+0 k, a v FROM t ORDER BY k DESC LIMIT 10)) y WHERE x.k > 1 GROUP BY x.k`, `5|5|5,4,3,2,1 4|5|5,4,3,2,1 3|5|5,4,3,2,1 2|5|5,4,3,2,1`},
+		{`SELECT x.k, y.k FROM (SELECT k, a v FROM h) x LEFT JOIN (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t ORDER BY 2) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY x.k`, `1|1 2|2 2|2 3|3 3|3 4|4 4|4 5|5 5|5 6|6`},
+		{`SELECT x.k, y.k, lag(y.k) OVER () FROM h x JOIN (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t ORDER BY 2) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY x.k`, `1|1|4 2|2|1 2|2|2 3|3|5 3|3|3 4|4| 4|4|6 5|5|2 5|5|4 6|6|3`},
+		{`SELECT y.k, lag(y.k) OVER () FROM (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t ORDER BY 2) y WHERE y.v/2 = 0.5 OR y.k > 1`, `4| 1|4 2|1 2|2 5|2 3|5 3|3 6|3 4|6 5|4`},
+		{`SELECT x.k, y.k, typeof(y.v), lag(y.k) OVER () FROM h x JOIN (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY x.k`, `1|1|real| 2|2|real|1 2|2|real|6 3|3|real|2 3|3|real|2 4|4|null|3 4|4|real|3 5|5|real|4 5|5|real|4 6|6|real|5`},
+		{`SELECT x.k, y.k, typeof(y.v) FROM h x JOIN (SELECT k, b v FROM g UNION ALL SELECT a, a FROM t ORDER BY 2) y ON x.k = y.k WHERE y.v/2 = 0.5 OR y.k > 1 ORDER BY x.k`, `1|1|real 2|2|real 2|2|real 3|3|real 3|3|real 4|4|null 4|4|real 5|5|real 5|5|real 6|6|real`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if err != nil {
