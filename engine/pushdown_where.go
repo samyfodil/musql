@@ -84,8 +84,16 @@ func (p *ReadOnlyPager) r41PushDown(stmt *SelectStmt) *SelectStmt {
 // a pushed term can change a row (r41PushesCopy), and the statement compiled
 // keeps its joins as written.
 func (p *ReadOnlyPager) r41ReduceOuterJoins(stmt *SelectStmt) *SelectStmt {
-	if stmt.Where == nil || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) ||
-		!p.mayHoldIntReal() {
+	if !p.mayHoldIntReal() {
+		return stmt
+	}
+	return p.r41ReducedJoins(stmt)
+}
+
+// r41ReducedJoins is stmt with each LEFT JOIN that tag-select-0220 reduces
+// spelled as the inner join it becomes, or stmt itself where there is none.
+func (p *ReadOnlyPager) r41ReducedJoins(stmt *SelectStmt) *SelectStmt {
+	if stmt.Where == nil || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) {
 		return stmt
 	}
 	for _, it := range stmt.From {

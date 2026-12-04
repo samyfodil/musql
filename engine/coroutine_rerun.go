@@ -454,9 +454,11 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 		}
 	}
 	if body.Distinct && len(body.OrderBy) != 0 {
-		// The DISTINCT-to-GROUP-BY rewrite (select.c ~8180) is not modelled.
-		// Lists of different lengths are never rewritten.
-		if len(body.OrderBy) == len(body.Columns) || slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.Star }) {
+		// The DISTINCT-to-GROUP-BY rewrite (tag-select-0500) is not modelled.
+		// Lists of different lengths are never rewritten, nor are lists
+		// that certainly differ somewhere (cDistinctOrderDiffers).
+		if slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.Star }) ||
+			len(body.OrderBy) == len(body.Columns) && !cDistinctOrderDiffers(body) {
 			return 0, false
 		}
 	}
@@ -522,6 +524,52 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 		n = prog.planNRow
 	}
 	return n, true
+}
+
+// cDistinctOrderDiffers is whether sqlite3ExprListCompare certainly tells
+// body's result list from its ORDER BY of the same length (tag-select-0500),
+// so the DISTINCT stays one. A pair differs for certain where one side is a
+// column and the other, once an ordinal or an alias has been replaced by the
+// result expression it names (resolveOrderGroupBy), is not.
+func cDistinctOrderDiffers(body *SelectStmt) bool {
+	isCol := func(e Expr) (col, known bool) {
+		switch x := e.(type) {
+		case ColumnExpr:
+			return true, !equalFoldName(x.Name, "true") && !equalFoldName(x.Name, "false")
+		case CollateExpr:
+			return false, false
+		}
+		return false, true
+	}
+	for i, ot := range body.OrderBy {
+		term := ot.Expr
+		if n, ok := orderByOrdinal(term); ok {
+			if n < 1 || int(n) > len(body.Columns) {
+				return false
+			}
+			term = body.Columns[n-1].Expr
+		} else if _, isLit := term.(LiteralExpr); isLit {
+			continue
+		} else if ce, bare := term.(ColumnExpr); bare && ce.Qualifier == "" && ce.Schema == "" {
+			if j := slices.IndexFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }); j >= 0 {
+				term = body.Columns[j].Expr
+			}
+		}
+		tc, tk := isCol(term)
+		rc, rk := isCol(body.Columns[i].Expr)
+		if tk && rk && tc != rc {
+			return true
+		}
+		if tk && rk && tc {
+			// Two columns of different names are two columns, but for the
+			// names a rowid goes by.
+			a, b := term.(ColumnExpr), body.Columns[i].Expr.(ColumnExpr)
+			if !equalFoldName(a.Name, b.Name) && !isRowidName(r33sFoldIdent(a.Name)) && !isRowidName(r33sFoldIdent(b.Name)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cSeriesScanEst is the one loop a body with no WHERE term makes over
@@ -718,7 +766,22 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		var scope *cteBinding
 		passThrough := false
 		for flat && !volatile && !anyTail && pushFree[i] {
-			in, ok := cPassThroughItem(body)
+			// Its ORDER BY is deleted first (tag-select-0230).
+			plain := body
+			if cDeletesOrderBy(stmt, body) {
+				cp := *body
+				cp.OrderBy = nil
+				plain = &cp
+			}
+			if len(plain.From) == 1 && plain.From[0].Subquery == nil && scope == nil && cte == nil {
+				// A view the body reads is the subquery C expanded it to.
+				if ex, isView := p.r37cExpandViewRef(plain.From[0]); isView {
+					cp := *plain
+					cp.From = []FromItem{ex}
+					plain = &cp
+				}
+			}
+			in, ok := cPassThroughItem(plain)
 			if !ok {
 				break
 			}
@@ -815,7 +878,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		case sq.cte != nil:
 			prog = p.cteBodyProgram(c, items[i].Table, sq.cte)
 		}
-		est, eok := cSelectRowEst(sq.body, prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
+		estBody := sq.body
+		if !passed[i] && srcs[i].derived != nil && cDeletesOrderBy(stmt, estBody) {
+			// Coded without the ORDER BY tag-select-0230 deleted.
+			cp := *estBody
+			cp.OrderBy = nil
+			estBody = &cp
+		}
+		est, eok := cSelectRowEst(estBody, prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
 		if sq.cte != nil && !sq.co {
 			// A reference that reuses an earlier materialization keeps the
 			// table's own default estimate, 200 (select.c:5752; the reuse at
@@ -1160,19 +1230,33 @@ func cSameView(a, b FromItem) bool {
 		a.Table != "" && equalFoldName(a.Table, b.Table) && equalFoldName(a.Schema, b.Schema)
 }
 
-// cPushDownFree reports, per FROM item, that no WHERE term can be pushed into
-// it (pushDownWhereTerms, which marks the body SF_PushDown): every conjunct
+// cPushDownFree reports, per FROM item, that no term can be pushed into it
+// (pushDownWhereTerms, which marks the body SF_PushDown): every candidate
 // names some other item, so none is a single-table constraint on this one
-// (sqlite3ExprIsSingleTableConstraint, which a constant term also is). An ON
-// clause, or a conjunct holding a subquery, leaves every item unknown (false).
+// (sqlite3ExprIsSingleTableConstraint, which a constant term also is). The
+// right operand of a LEFT JOIN takes only the terms of its own ON clause
+// (rule (4)); any other item takes the WHERE's and an inner join's ON terms
+// (rule (5)), under outer join strength reduction. A RIGHT or FULL JOIN, a
+// USING, or a term holding a subquery leaves every item unknown (false).
 func cPushDownFree(stmt *SelectStmt, srcs []joinSource) []bool {
 	out := make([]bool, len(srcs))
 	if len(stmt.From) != len(srcs) {
 		return out
 	}
-	for _, it := range stmt.From {
-		if it.On != nil || len(it.Using) != 0 || it.Natural {
+	// reducible is whether a LEFT JOIN could be reduced at all: there is one,
+	// and a term to reject its NULL row with.
+	anyOn, anyLeft, reducible := false, false, stmt.Where != nil
+	for i, it := range stmt.From {
+		if len(it.Using) != 0 || it.Natural || it.Join == JoinRight || it.Join == JoinFull || srcs[i].rightOuter {
 			return out
+		}
+		anyLeft = anyLeft || srcs[i].left
+		if srcs[i].on != nil {
+			if containsSubquery(srcs[i].on) {
+				return out
+			}
+			anyOn = true
+			reducible = reducible || !srcs[i].left
 		}
 	}
 	scopes := tableScopesOf(srcs)
@@ -1182,9 +1266,26 @@ func cPushDownFree(stmt *SelectStmt, srcs []joinSource) []bool {
 			return out
 		}
 	}
+	left := make([]bool, len(srcs))
+	if anyOn {
+		var reduced []bool
+		if anyLeft && reducible {
+			reduced = wherePlanOuterJoinsReduced(joinedTablesFor(srcs), scopes, srcs, stmt.Where)
+		}
+		for i := range srcs {
+			left[i] = srcs[i].left && (reduced == nil || !reduced[i])
+			if srcs[i].on != nil && !left[i] {
+				conj = append(conj, splitTopLevelAnd(srcs[i].on)...)
+			}
+		}
+	}
 	for k := range out {
+		terms := conj
+		if left[k] {
+			terms = splitTopLevelAnd(srcs[k].on)
+		}
 		free := true
-		for _, cj := range conj {
+		for _, cj := range terms {
 			refs := map[int]bool{}
 			collectTableRefs(cj, scopes, refs)
 			other := false
@@ -1213,17 +1314,23 @@ func shareSelfJoinViews(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *
 	if p == nil || stmt == nil || len(stmt.From) != len(srcs) || len(srcs) < 2 {
 		return
 	}
-	pushFree := cPushDownFree(stmt, srcs)
 	for _, it := range stmt.From {
 		if it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.Join == JoinRight || it.Join == JoinFull {
 			return
 		}
 	}
+	var pushFree []bool
 	for j := range srcs {
-		if srcs[j].derived == nil || srcs[j].derived.Correlated || !pushFree[j] {
+		if srcs[j].derived == nil || srcs[j].derived.Correlated {
 			continue
 		}
 		if _, cte, view, ok := p.cSubqueryBody(stmt.From[j]); !ok || !view || cte != nil {
+			continue
+		}
+		if pushFree == nil {
+			pushFree = cPushDownFree(stmt, srcs)
+		}
+		if !pushFree[j] {
 			continue
 		}
 		for k := 0; k < j; k++ {
@@ -1995,23 +2102,85 @@ func (p *ReadOnlyPager) flatOrderlessBody(parent *SelectStmt, i int, it FromItem
 }
 
 // omitOrderBy is body as tag-select-0230 leaves it under parent
-// (cDeletesOrderBy). The ORDER BY is compiled once first, for the errors C
-// raises resolving it before it is deleted; that compile leaves no count.
+// (cDeletesOrderBy). C resolves the ORDER BY before it deletes it, so its
+// errors are still raised: where the terms cannot be shown to resolve from
+// the result list alone (orderByResolves), the body is compiled once with
+// them, a compile that leaves no count.
 func (p *ReadOnlyPager) omitOrderBy(parent, body *SelectStmt, outer *compiler) (*SelectStmt, error) {
 	if !cDeletesOrderBy(parent, body) {
 		return body, nil
 	}
-	restore := p.nfSnapshotCounts()
-	armed := p.sortDeferArmed
-	_, err := compileSubProgram(p, body, outer)
-	p.sortDeferArmed = armed
-	restore()
-	if err != nil {
-		return nil, err
+	if !orderByResolves(body) {
+		restore := p.nfSnapshotCounts()
+		armed := p.sortDeferArmed
+		_, err := compileSubProgram(p, body, outer)
+		p.sortDeferArmed = armed
+		restore()
+		if err != nil {
+			return nil, err
+		}
 	}
 	cp := *body
 	cp.OrderBy = nil
 	return &cp, nil
+}
+
+// orderByResolves is whether every ORDER BY term of body resolves wherever
+// its result list does, so the body compiled without them reports every
+// error C would (resolveOrderGroupBy): an ordinal in range, the alias of a
+// result column, or operators over literals and columns the result list
+// names too. A column is looked up in the FROM clause first in both places;
+// one that is also an alias is left to the compile, as is a compound, whose
+// terms must match a result column.
+func orderByResolves(body *SelectStmt) bool {
+	if len(body.Compound) != 0 || len(body.OrderBy) > 64 {
+		return false
+	}
+	key := func(ce ColumnExpr) string {
+		return r33sFoldIdent(ce.Schema) + "." + r33sFoldIdent(ce.Qualifier) + "." + r33sFoldIdent(ce.Name)
+	}
+	named := map[string]bool{}
+	aliases := map[string]bool{}
+	for _, sc := range body.Columns {
+		if sc.HasAlias {
+			aliases[r33sFoldIdent(sc.Alias)] = true
+		}
+		if sc.Star {
+			continue
+		}
+		r41Walk(sc.Expr, func(e Expr) {
+			if ce, ok := e.(ColumnExpr); ok {
+				named[key(ce)] = true
+			}
+		})
+	}
+	for _, ot := range body.OrderBy {
+		if n, ok := orderByOrdinal(ot.Expr); ok {
+			if n < 1 || int(n) > len(body.Columns) {
+				return false
+			}
+			continue
+		}
+		if ce, ok := ot.Expr.(ColumnExpr); ok && ce.Qualifier == "" && ce.Schema == "" && aliases[r33sFoldIdent(ce.Name)] {
+			continue
+		}
+		plain := true
+		known := r41Walk(ot.Expr, func(e Expr) {
+			switch x := e.(type) {
+			case LiteralExpr, UnaryExpr:
+			case BinaryExpr:
+				plain = plain && x.row == nil
+			case ColumnExpr:
+				plain = plain && named[key(x)] && !(x.Qualifier == "" && aliases[r33sFoldIdent(x.Name)])
+			default:
+				plain = false
+			}
+		})
+		if !known || !plain {
+			return false
+		}
+	}
+	return true
 }
 
 // cReducedFrom is stmt's FROM clause after outer join strength reduction
