@@ -129,7 +129,11 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 	}
 
 	order, keys, planNRow, ok := wherePlanMultiTableOrder(p, c, srcs, stmt)
-	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
+	var g *SelectStmt
+	if !ok {
+		g = distinctGroupStmt(p, srcs, stmt)
+	}
+	if g != nil {
 		// The join runs as it would unplanned; only the survivor is the
 		// loop's.
 		if gOrder, gKeys, _, gok := wherePlanMultiTableOrder(p, c, srcs, g); gok {
@@ -632,7 +636,11 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
-	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
+	var g *SelectStmt
+	if !ok {
+		g = distinctGroupStmt(p, srcs, stmt)
+	}
+	if g != nil {
 		into, w := c.planWinner, wherePlanWinner{}
 		c.planWinner = &w
 		gKey, _, gok := wherePlanSingleTableIndexOrder(p, c, srcs, g)
@@ -3355,9 +3363,9 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 // planner declines a statement C does not rewrite, an aggregate
 // is never one, and where the duplicates cannot be told apart any loop
 // answers alike.
-func distinctGroupStmt(srcs []joinSource, stmt *SelectStmt) *SelectStmt {
+func distinctGroupStmt(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) *SelectStmt {
 	if !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup ||
-		selectIsAggregateQuery(stmt) || distinctDuplicatesAlike(srcs, stmt) {
+		selectIsAggregateQuery(stmt) || distinctDuplicatesAlike(p, srcs, stmt) || distinctLoopUnmodeled(p, srcs, stmt) {
 		return nil
 	}
 	cp := *stmt
@@ -3365,11 +3373,56 @@ func distinctGroupStmt(srcs []joinSource, stmt *SelectStmt) *SelectStmt {
 	return &cp
 }
 
+// distinctLoopUnmodeled reports a join that reads an expression one of its
+// tables has an index on. C may then walk that index, for its order
+// (indexMightHelpWithOrderBy) or as covering (whereIsCoveringIndex); neither
+// is modeled past a lone table, so the loop planned here need not be C's.
+func distinctLoopUnmodeled(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) bool {
+	if len(srcs) < 2 {
+		return false
+	}
+	roots := []Expr{stmt.Where}
+	for i := range srcs {
+		roots = append(roots, srcs[i].on)
+	}
+	for _, sc := range stmt.Columns {
+		roots = append(roots, sc.Expr)
+	}
+	for _, ot := range stmt.OrderBy {
+		roots = append(roots, ot.Expr)
+	}
+	for i := range srcs {
+		s := &srcs[i]
+		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil {
+			continue
+		}
+		idxs, _, ok := wherePlanIndexList(p, s.tbl, s.scope.tableName, "", false, stmt)
+		if !ok {
+			return true
+		}
+		for _, ix := range idxs {
+			if !slices.ContainsFunc(ix.exprs, func(e Expr) bool { return e != nil }) {
+				continue
+			}
+			for _, root := range roots {
+				read := false
+				if root != nil && !r41Walk(root, func(n Expr) {
+					if _, isCol := n.(ColumnExpr); !isCol && exprCoveredByIndexExprs(n, ix.exprs) {
+						read = true
+					}
+				}) || read {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // distinctDuplicatesAlike reports a result set whose equal rows are the same
-// values: each a base table's column compared BINARY, of an affinity that
-// stores equal values one way. A REAL column holds 0.0 and -0.0, a typeless
-// one 1 and 1.0.
-func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
+// values, or which holds no two equal rows at all: either way the row a
+// DISTINCT keeps shows nowhere in the answer.
+func distinctDuplicatesAlike(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) bool {
 	scopes := tableScopesOf(srcs)
 	jts := make([]joinedTable, len(srcs))
 	for i := range srcs {
@@ -3379,7 +3432,34 @@ func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
 	if !ok {
 		return false
 	}
+	alike := true
 	for _, e := range outExprs {
+		// A COLLATE anywhere may be what the term compares by.
+		if exprHasCollate(e) || !distinctTermAlike(srcs, jts, scopes, e) {
+			alike = false
+			break
+		}
+	}
+	return alike || distinctRowsUnique(p, srcs, stmt, jts, scopes, outExprs)
+}
+
+// distinctTermAlike reports an expression whose equal values are the same
+// value: compared BINARY, and never both an integer and the REAL equal to it,
+// nor both zeros of a REAL. A base table's column is one under an affinity
+// that stores equal values one way (a REAL column holds 0.0 and -0.0, a
+// typeless one 1 and 1.0); so is anything that answers only integers, text,
+// blobs and NULL.
+func distinctTermAlike(srcs []joinSource, jts []joinedTable, scopes []tableScope, e Expr) bool {
+	all := func(es ...Expr) bool {
+		for _, x := range es {
+			if x != nil && !distinctTermAlike(srcs, jts, scopes, x) {
+				return false
+			}
+		}
+		return true
+	}
+	switch e := e.(type) {
+	case ColumnExpr, whereFixedCol:
 		tab, col, ok := wherePlanColumnRef(jts, scopes, e)
 		if !ok {
 			return false
@@ -3389,7 +3469,7 @@ func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
 			return false
 		}
 		if col < 0 {
-			continue
+			return true
 		}
 		if col >= len(s.tbl.cols) {
 			return false
@@ -3398,9 +3478,127 @@ func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
 		if ci.Collation != "" && !equalFoldName(ci.Collation, "BINARY") || ci.GeneratedExpr != "" {
 			return false
 		}
-		switch ci.Aff {
-		case affText, affNumeric, affInteger:
-		default:
+		return ci.Aff == affText || ci.Aff == affNumeric || ci.Aff == affInteger
+	case LiteralExpr:
+		return e.Val.Typ != Float && (e.coll == "" || equalFoldName(e.coll, "BINARY"))
+	case IsNullExpr, InExpr, BetweenExpr, ExistsExpr:
+		return true
+	case UnaryExpr:
+		switch e.Op {
+		case "NOT":
+			return true
+		case "+":
+			return all(e.X)
+		}
+	case BinaryExpr:
+		switch e.Op {
+		case "=", "==", "!=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT", "AND", "OR", "||":
+			return true
+		}
+	case CastExpr:
+		// A CAST, like a unary plus, compares by its operand's collation.
+		x := e.X
+		for {
+			if c, ok := x.(CastExpr); ok {
+				x = c.X
+			} else if u, ok := x.(UnaryExpr); ok && u.Op == "+" {
+				x = u.X
+			} else {
+				break
+			}
+		}
+		if tab, col, ok := wherePlanColumnRef(jts, scopes, x); ok {
+			t := srcs[tab].tbl
+			if t == nil || col >= len(t.cols) || col >= 0 && !equalFoldName(effectiveCollation(t.cols[col].Collation), "BINARY") {
+				return false
+			}
+		} else if _, isCol := x.(ColumnExpr); isCol {
+			return false
+		}
+		aff := typeAffinity(e.Type)
+		return aff == affText || aff == affInteger || aff == affNone
+	case CaseExpr:
+		for _, w := range e.Whens {
+			if !all(w.Then) {
+				return false
+			}
+		}
+		return all(e.Else)
+	case FuncExpr:
+		if e.Over != nil || e.Star || e.Distinct {
+			return false
+		}
+		// Built-ins only: a registered function cannot take their names.
+		switch r33sFoldIdent(e.Name) {
+		case "ifnull", "coalesce":
+			return all(e.Args...)
+		case "nullif":
+			return len(e.Args) == 2 && all(e.Args[0])
+		case "typeof", "length", "octet_length", "instr", "unicode", "lower", "upper", "hex", "quote",
+			"trim", "ltrim", "rtrim", "replace", "substr", "substring":
+			return true
+		}
+	}
+	return false
+}
+
+// distinctRowsUnique reports a result set no two rows of which are equal:
+// every source is a base table with its rowid, or each column of a key no two
+// of its rows share, among the terms under the key's collation. An outer
+// join's NULL row comes once for each row of the other side.
+func distinctRowsUnique(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, jts []joinedTable, scopes []tableScope, outExprs []Expr) bool {
+	type term struct {
+		col  int
+		coll string
+	}
+	terms := make([][]term, len(srcs))
+	for _, e := range outExprs {
+		tab, col, ok := wherePlanColumnRef(jts, scopes, e)
+		if !ok || srcs[tab].tbl == nil {
+			continue
+		}
+		t := srcs[tab].tbl
+		coll := "BINARY"
+		if col >= 0 && col < len(t.cols) {
+			coll = effectiveCollation(t.cols[col].Collation)
+		}
+		if col < 0 || !t.withoutRowid && col == t.ipkIndex {
+			col = xnRowid
+		}
+		terms[tab] = append(terms[tab], term{col, coll})
+	}
+	for i := range srcs {
+		s := &srcs[i]
+		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil || len(terms[i]) == 0 {
+			return false
+		}
+		has := func(col int, coll string) bool {
+			if !s.tbl.withoutRowid && col == s.tbl.ipkIndex && col >= 0 {
+				col = xnRowid
+			}
+			return slices.ContainsFunc(terms[i], func(t term) bool {
+				return t.col == col && (col == xnRowid || equalFoldName(t.coll, effectiveCollation(coll)))
+			})
+		}
+		if !s.tbl.withoutRowid && has(xnRowid, "") {
+			continue
+		}
+		idxs, _, ok := wherePlanIndexList(p, s.tbl, s.scope.tableName, "", false, stmt)
+		if !ok {
+			return false
+		}
+		if !slices.ContainsFunc(idxs, func(ix whereIndexInfo) bool {
+			if !ix.uniqNotNull && !ix.primaryKey || ix.partial != nil || ix.nKeyCol == 0 ||
+				ix.nKeyCol > len(ix.aiColumn) || ix.nKeyCol > len(ix.azColl) {
+				return false
+			}
+			for j, col := range ix.aiColumn[:ix.nKeyCol] {
+				if col == xnExpr || !has(col, ix.azColl[j]) {
+					return false
+				}
+			}
+			return true
+		}) {
 			return false
 		}
 	}
@@ -3431,6 +3629,12 @@ type distinctBestPlan struct {
 	desc     []bool
 	last     bool
 	keepReal bool
+	// sweep marks a RIGHT/FULL join's rank: its first value is NULL on the
+	// rows the unmatched sweep reads, which the loop meets after every
+	// other, and only says which of the two each later value orders (+1 the
+	// sweep's rows, -1 the others, 0 both).
+	sweep bool
+	only  []int8
 }
 
 type distinctOrderCol struct {
@@ -3562,10 +3766,22 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 	jts := make([]joinedTable, len(srcs))
 	for i := range srcs {
 		s := &srcs[i]
-		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil || s.rightOuter {
+		if s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil {
 			return nil
 		}
 		jts[i] = joinedTable{tbl: s.tbl}
+	}
+	rj := -1
+	for i := range srcs {
+		if !srcs[i].rightOuter {
+			continue
+		}
+		// The planner keeps FROM order across the one RIGHT/FULL join it
+		// plans, and says how its sweep walks the operand.
+		if rj >= 0 || i == 0 || !slices.Equal(order, identityOrder(len(order))) || keys[i] == nil || keys[i].rjSweep == nil {
+			return nil
+		}
+		rj = i
 	}
 	outExprs, _, ok := wherePlanSelectListExprs(stmt, jts, scopes)
 	if !ok {
@@ -3626,29 +3842,43 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 		}
 	}
 	best := &distinctBestPlan{}
-	for level, iTab := range order {
-		s := &srcs[iTab]
-		if pinned[iTab] {
-			continue
+	ownKey := func(s *joinSource) (own []int, colls []string, desc []bool, ok bool) {
+		if !s.tbl.withoutRowid {
+			return []int{xnRowid}, []string{"BINARY"}, []bool{false}, true
 		}
+		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
+		if !ok || len(idxs) == 0 {
+			return nil, nil, nil, false
+		}
+		pk := &idxs[len(idxs)-1]
+		if !pk.primaryKey || pk.nKeyCol > len(pk.aiColumn) || pk.nKeyCol == 0 {
+			return nil, nil, nil, false
+		}
+		return pk.aiColumn[:pk.nKeyCol], pk.azColl[:pk.nKeyCol], pk.aSortOrder[:pk.nKeyCol], true
+	}
+	if rj >= 0 {
+		// The first table's key is NULL on the sweep's rows alone.
+		own, colls, desc, ok := ownKey(&srcs[0])
+		if !ok {
+			return nil
+		}
+		best.sweep = true
+		best.src, best.cols, best.exprs = []int{0}, []int{own[0]}, []Expr{nil}
+		best.colls, best.desc, best.only = []string{colls[0]}, []bool{desc[0]}, []int8{0}
+	}
+	// level adds the order key walks iTab's rows in, nil for its own.
+	level := func(iTab int, k *autoIndexKey, only int8) bool {
+		s := &srcs[iTab]
 		// The table's own key: no two rows share it, so it ends the level.
-		own, pkColls, pkDesc := []int{xnRowid}, []string{"BINARY"}, []bool{false}
-		if s.tbl.withoutRowid {
-			idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
-			if !ok || len(idxs) == 0 {
-				return nil
-			}
-			pk := &idxs[len(idxs)-1]
-			if !pk.primaryKey || pk.nKeyCol > len(pk.aiColumn) {
-				return nil
-			}
-			own, pkColls, pkDesc = pk.aiColumn[:pk.nKeyCol], pk.azColl[:pk.nKeyCol], pk.aSortOrder[:pk.nKeyCol]
+		own, pkColls, pkDesc, ok := ownKey(s)
+		if !ok {
+			return false
 		}
 		cols, colls, desc := own, pkColls, pkDesc
 		var exprs []*selfRowExpr
-		if k := keys[level]; k != nil && (len(k.cols) != 0 || k.multiOr != nil) {
-			if k.multiOr != nil || k.noNulls != nil || k.rjSweep != nil || len(k.colls) != len(k.cols) {
-				return nil
+		if k != nil && (len(k.cols) != 0 || k.multiOr != nil) {
+			if k.multiOr != nil || k.noNulls != nil || len(k.colls) != len(k.cols) {
+				return false
 			}
 			cols, colls, desc, exprs = k.cols, k.colls, k.desc, k.exprs
 			if len(desc) == 0 {
@@ -3656,7 +3886,7 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 				desc = make([]bool, len(cols))
 			}
 			if len(desc) != len(cols) {
-				return nil
+				return false
 			}
 			if at := slices.Index(cols, xnRowid); at >= 0 && s.tbl.withoutRowid {
 				// An automatic index ends in the table's own key.
@@ -3672,14 +3902,12 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 			}
 			var expr Expr
 			if col == xnExpr {
-				// An index's expression names its table's columns bare,
-				// which only a lone table's scope is sure to bind.
-				if len(srcs) != 1 || j >= len(exprs) || exprs[j] == nil || exprs[j].expr == nil {
-					return nil
+				if j >= len(exprs) || exprs[j] == nil || exprs[j].expr == nil {
+					return false
 				}
 				expr = exprs[j].expr
 			} else if col != xnRowid && (col < 0 || col >= len(s.tbl.cols) || s.tbl.cols[col].IsGenerated()) {
-				return nil
+				return false
 			}
 			if expr != nil || !slices.ContainsFunc(terms, func(t term) bool {
 				return t.tab == iTab && t.col == col && equalFoldName(t.coll, colls[j])
@@ -3689,6 +3917,9 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 				best.exprs = append(best.exprs, expr)
 				best.colls = append(best.colls, colls[j])
 				best.desc = append(best.desc, desc[j])
+				if best.sweep {
+					best.only = append(best.only, only)
+				}
 			}
 			if slices.Contains(own, col) && !slices.Contains(cols[:j], cols[j]) {
 				left--
@@ -3697,7 +3928,17 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 				break
 			}
 		}
-		if left != 0 {
+		return left == 0
+	}
+	for lv, iTab := range order {
+		only := int8(0)
+		if iTab == rj {
+			if !level(iTab, keys[lv].rjSweep, 1) {
+				return nil
+			}
+			only = -1
+		}
+		if !pinned[iTab] && !level(iTab, keys[lv], only) {
 			return nil
 		}
 	}

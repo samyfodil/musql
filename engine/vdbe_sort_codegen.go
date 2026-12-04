@@ -340,7 +340,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			for i, col := range best.cols {
 				// Only compared, so read as stored.
 				if cur := srcs[best.src[i]].scope.cursor; col == xnExpr {
+					// An index's expression names its own table's columns bare.
+					saved := c.scopes
+					c.scopes = []compileScope{srcs[best.src[i]].scope}
 					reg, cerr := c.compileExpr(best.exprs[i])
+					c.scopes = saved
 					if cerr != nil {
 						return cerr
 					}

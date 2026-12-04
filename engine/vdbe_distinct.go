@@ -70,7 +70,17 @@ func (d *vdbeDistinctSet) probeBest(row []Value, n int, best *distinctBestPlan) 
 			continue
 		}
 		replace = best.last
+		swept := false
+		if best.sweep {
+			swept = row[n].Typ == Null
+			if swept != (old[n].Typ == Null) {
+				return int(i), !swept, h
+			}
+		}
 		for k := range best.cols {
+			if best.sweep && (k == 0 || best.only[k] > 0 && !swept || best.only[k] < 0 && swept) {
+				continue
+			}
 			// autoIndexOrderCursor's comparison, whose order the loop walks.
 			c := compareValuesCollatedEnc(row[n+k], old[n+k], best.colls[k], d.enc)
 			if c == 0 {
