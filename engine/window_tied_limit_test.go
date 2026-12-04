@@ -14,7 +14,11 @@ import "testing"
 // in C as here (windowGroupsArriveAsC), so the statement's LIMIT shows C's
 // rows of a tie. Where the innermost window's keys are as many as the GROUP
 // BY's terms, C sorts a term by the direction of the key at its position
-// (windowGroupSortFlipped), and tied groups that term tells apart decline.
+// (windowGroupSortDesc), and so do the groups here (#553).
+//
+// D: the same over more shapes: several windows, of which the innermost
+// gives the directions, with HAVING and LIMIT, over an index that could
+// deliver the grouping and over a rowid the scan delivers it by.
 //
 // P: a window query in a FROM clause of which the enclosing query reads only
 // row_number() columns gives it the same rows whichever order the tie has
@@ -51,16 +55,42 @@ func TestWindowTiedRowsKnownOrder(t *testing.T) {
 			{`SELECT a, b, count(*) OVER () FROM g GROUP BY a, b LIMIT 3`, `1|1|7 1|2|7 2|1|7`},
 			{`SELECT a, b, row_number() OVER (ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b`, `1|1|1 1|2|2 2|1|3 2|3|4 3|1|5 3|2|6 4|1|7`},
 			{`SELECT a, b, row_number() OVER (ORDER BY b, max(x)>0 DESC) FROM g GROUP BY a, b`, `1|1|1 2|1|2 3|1|3 4|1|4 1|2|5 3|2|6 2|3|7`},
-		}, []string{
-			// C: 4|1 3|2 2|3 1|4
-			`SELECT a, row_number() OVER (ORDER BY max(x)>0 DESC) FROM g GROUP BY a`,
-			// C: 1|2|1 1|1|2 2|3|3 2|1|4 3|2|5 3|1|6 4|1|7
-			`SELECT a, b, row_number() OVER (PARTITION BY 1 ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b`,
-			// C: 4|4 3|4
-			`SELECT a, count(*) OVER (ORDER BY max(x)>0 DESC) FROM g GROUP BY a LIMIT 2`,
-			// C: 1|2|7 1|1|7 2|3|7
-			`SELECT a, b, count(*) OVER (PARTITION BY 1 ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b LIMIT 3`,
-		})
+			{`SELECT a, row_number() OVER (ORDER BY max(x)>0 DESC) FROM g GROUP BY a`, `4|1 3|2 2|3 1|4`},
+			{`SELECT a, b, row_number() OVER (PARTITION BY 1 ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b`, `1|2|1 1|1|2 2|3|3 2|1|4 3|2|5 3|1|6 4|1|7`},
+			{`SELECT a, count(*) OVER (ORDER BY max(x)>0 DESC) FROM g GROUP BY a LIMIT 2`, `4|4 3|4`},
+			{`SELECT a, b, count(*) OVER (PARTITION BY 1 ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b LIMIT 3`, `1|2|7 1|1|7 2|3|7`},
+		}, nil)
+	})
+	t.Run("D", func(t *testing.T) {
+		intRealAnswers(t, []string{
+			`CREATE TABLE g(a,b,x)`,
+			`INSERT INTO g VALUES(1,1,5),(2,1,5),(3,2,5),(1,2,6),(2,3,7),(4,1,5),(3,1,2),(5,NULL,1),(NULL,2,3),(4,3,-1),(2,1,9)`,
+			`CREATE TABLE h(a,b,x)`,
+			`CREATE INDEX ha ON h(a)`,
+			`CREATE INDEX hab ON h(a,b)`,
+			`INSERT INTO h SELECT * FROM g`,
+			`CREATE TABLE k(a INTEGER PRIMARY KEY, b TEXT, x REAL)`,
+			`INSERT INTO k VALUES(1,'p',5),(2,'q',5),(3,'p',2.5),(4,'r',5),(5,'q',1),(6,'p',7),(7,NULL,5)`,
+		}, []intRealCase{
+			{`SELECT a%2, b, sum(max(x)) OVER (PARTITION BY a%2 ORDER BY b IS NULL ASC), sum(max(x)) OVER (PARTITION BY 1 ORDER BY a%2) FROM h GROUP BY a%2, b LIMIT 3`, `|2|3|3 0|1|16|19 0|3|16|19`},
+			{`SELECT a, b, dense_rank() OVER (ORDER BY b IS NULL DESC, a%2 ASC, min(x) DESC), min(count(*)) OVER (PARTITION BY 1), lead(b) OVER (ORDER BY 1 DESC, count(*)>5) FROM g GROUP BY a, b HAVING a IS NOT NULL`, `5||1|1|1 2|3|2|1|1 4|1|3|1|3 2|1|3|1|3 4|3|4|1|1 1|2|5|1| 3|2|6|1|1 1|1|6|1|2 3|1|7|1|2`},
+			{`SELECT a, b, last_value(b) OVER (ORDER BY count(*)>5 DESC, count(*)>5 DESC, count(*) DESC), last_value(b) OVER (ORDER BY max(x)>0 DESC, b IS NULL DESC) FROM k GROUP BY a, b LIMIT 3 OFFSET 1`, `1|p|p|p 2|q|p|p 3|p|p|p`},
+			{`SELECT a, b, last_value(b) OVER (ORDER BY count(*) DESC, count(*) DESC) FROM g GROUP BY a, b ORDER BY max(x) LIMIT 3 OFFSET 1`, `5||2 3|1|2 |2|2`},
+			{`SELECT a, b, lead(b) OVER (ORDER BY sum(x)%2), last_value(b) OVER (PARTITION BY a ORDER BY max(x)>0 DESC) FROM g GROUP BY a, b HAVING max(x)>2 LIMIT 5`, `1|2|1|1 2|1|2|1 |2|1|2 1|1|3|1 2|3|2|1`},
+			{`SELECT a, b, min(count(*)) OVER (PARTITION BY a%2 ORDER BY 1 ASC, min(x) DESC, b IS NULL DESC), dense_rank() OVER (PARTITION BY count(*)>1 ORDER BY sum(x)%2 DESC) FROM k GROUP BY a, b HAVING max(x)>2 LIMIT 5`, `6|p|1|1 2|q|1|1 4|r|1|1 7||1|1 1|p|1|1`},
+			{`SELECT a, b, row_number() OVER (PARTITION BY count(*)>1 ORDER BY 1 ASC, b ASC, 1 ASC), ntile(2) OVER (ORDER BY min(x) DESC), ntile(2) OVER (PARTITION BY count(*)>1 ORDER BY a%2 DESC) FROM k GROUP BY a, b ORDER BY max(x)`, `5|q|6|2|1 3|p|4|2|1 7||1|1|1 1|p|3|1|1 2|q|5|1|2 4|r|7|2|2 6|p|2|1|2`},
+			{`SELECT a, b, sum(max(x)) OVER (ORDER BY b), min(count(*)) OVER (ORDER BY a%2, count(*) DESC) FROM g GROUP BY a, b LIMIT 2`, `5||1|1 2|1|22|1`},
+			{`SELECT a, b, x, count(*) OVER (ORDER BY 1 DESC), lead(b) OVER (PARTITION BY a ORDER BY count(*), b IS NULL DESC), count(*) OVER (ORDER BY b IS NULL ASC, 1 DESC, a DESC) FROM g GROUP BY a, b, x HAVING max(x)>2 ORDER BY max(x) LIMIT 5`, `|2|3|8||8 1|1|5|8||7 2|1|5|8||5 3|2|5|8||2 4|1|5|8||1`},
+			{`SELECT a, b, x, min(count(*)) OVER (PARTITION BY count(*)>1 ORDER BY sum(x)%2 DESC, count(*)) FROM h GROUP BY a, b, x HAVING a IS NOT NULL LIMIT 2`, `1|1|5|1 2|3|7|1`},
+			{`SELECT a, b, x, row_number() OVER (ORDER BY b DESC, count(*)>5 DESC), group_concat(a) OVER (PARTITION BY 1 ORDER BY count(*) DESC), first_value(a) OVER (ORDER BY a, a ASC, b IS NULL DESC) FROM g GROUP BY a, b, x HAVING count(*)>0 LIMIT 3`, `2|3|7|1|1,1,2,2,2,3,3,4,4,5| 4|3|-1|2|1,1,2,2,2,3,3,4,4,5| |2|3|3|1,1,2,2,2,3,3,4,4,5|`},
+			{`SELECT a, lead(b) OVER (ORDER BY b DESC) FROM g GROUP BY a HAVING a IS NOT NULL`, `3|1 4|1 2|1 1| 5|`},
+			{`SELECT b, a, first_value(a) OVER (PARTITION BY 1 ORDER BY a DESC), count(*) OVER (PARTITION BY b ORDER BY b IS NULL DESC) FROM g GROUP BY b, a HAVING a IS NOT NULL ORDER BY max(x) LIMIT 3`, `3|4|5|2 |5|5|1 1|3|5|4`},
+			{`SELECT b, rank() OVER (ORDER BY max(x)>0 DESC, a) FROM h GROUP BY b HAVING a IS NOT NULL LIMIT 2`, `2|1 1|2`},
+			{`SELECT a%2, b, sum(max(x)) OVER (PARTITION BY 1 ORDER BY count(*)>5 DESC) FROM h GROUP BY a%2, b HAVING count(*)>0`, `|2|31 0|3|31 0|1|31 1|2|31 1|1|31 1||31`},
+			{`SELECT a, b, count(*) OVER (PARTITION BY a%2 ORDER BY 1 DESC) FROM g GROUP BY a, b ORDER BY a DESC`, `5||5 4|3|4 4|1|4 3|2|5 3|1|5 2|3|4 2|1|4 1|2|5 1|1|5 |2|1`},
+			{`SELECT a, b, x, sum(max(x)) OVER (PARTITION BY count(*)>1 ORDER BY count(*)>5 DESC, b DESC) FROM h GROUP BY a, b, x`, `2|3|7|6 4|3|-1|6 |2|3|20 1|2|6|20 3|2|5|20 1|1|5|46 2|1|9|46 2|1|5|46 3|1|2|46 4|1|5|46 5||1|47`},
+			{`SELECT b, a, count(*) OVER (PARTITION BY a ORDER BY a DESC, a%2 DESC), rank() OVER (ORDER BY 1 DESC, max(x)>0 DESC) FROM g GROUP BY b, a HAVING max(x)>2`, `2||1|1 2|1|2|1 1|1|2|1 3|2|2|1 1|2|2|1 2|3|1|1 1|4|1|1`},
+		}, nil)
 	})
 	nested := []string{
 		`CREATE TABLE t1(a INTEGER PRIMARY KEY, b INTEGER, g INTEGER, c)`,
