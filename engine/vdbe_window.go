@@ -189,6 +189,9 @@ type windowPlan struct {
 	// subSort orders the batch ahead of every window, by the ORDER BY C's
 	// flattener moved onto the innermost sub-select (windowMovedOrder).
 	subSort *windowCall
+	// tiesArriveAsC: rows the windows leave tied arrived in C's order, where
+	// only the statement's LIMIT asks (windowGroupsArriveAsC).
+	tiesArriveAsC bool
 	// orderDropped: sqlite3WindowRewrite dropped the statement's ORDER BY.
 	orderDropped bool
 	// projNQL/projNQLKnown are the nQueryLoop the projection compiles under:
@@ -533,7 +536,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 			} else if peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals); err != nil {
 				return nil, err
 			}
-			if peerAmbiguous && (plan.limit != nil || plan.offset != nil) {
+			if peerAmbiguous && (plan.limit != nil || plan.offset != nil) && !plan.tiesArriveAsC {
 				// Which rows of a tie the LIMIT shows is their order.
 				return nil, errWindowPeerOrder(lvl.name)
 			}
@@ -2196,7 +2199,8 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		calls = append(slices.Clone(calls), *moved)
 		heads = append(slices.Clone(heads), len(calls)-1)
 	}
-	pathProvable := !movedOpen && (followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
+	flipped := windowGroupSortFlipped(stmt, plan)
+	pathProvable := !movedOpen && !flipped && (followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
 		!windowAutoIndexPossible(c, srcs, scopes, stmt) &&
 		(!windowJoinBelow(c.pager, stmt) || windowJoinBodyPlanned(c, stmt, srcs, plan)))
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))
@@ -2211,6 +2215,12 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 			(body.Limit != nil || body.LimitParam != nil || c.pager.windowChainHasLimit(body, 0)) {
 			return nil, fmt.Errorf("%w: window with no keys over a subquery whose LIMIT counts rows in a scan order not known to be C SQLite's", errVDBEUnsupported)
 		}
+	}
+	plan.tiesArriveAsC = !flipped && windowGroupsArriveAsC(stmt, srcs, plan)
+	if stmt.winReadByPosition && plan.levelsKnown && len(plan.levelHeads) == 1 && moved == nil && !movedOpen && plan.subLimit == nil {
+		// One window numbers the rows as it delivers them: the numbers come
+		// out the same whichever rows of a tie take them.
+		plan.orderStrict = false
 	}
 	if plan.orderStrict && pathProvable && windowPlainInnerSources(srcs) {
 		plan.loopOnlyStrict = true

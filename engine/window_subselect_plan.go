@@ -187,6 +187,20 @@ func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*Sele
 	return &sub, true
 }
 
+// windowStatsInPlay is whether a database srcs read holds sqlite_stat1. C's
+// plan of a window's sub-select is not followed there: with "t(id INTEGER
+// PRIMARY KEY, a, b, c)" and an index on (c, b) analyzed at 14 rows, C scans
+// the table for "SELECT c, row_number() OVER () FROM t" and the ported
+// planner walks the index.
+func windowStatsInPlay(p *ReadOnlyPager, srcs []joinSource) bool {
+	for i := range srcs {
+		if owner := p.forDB(srcs[i].dbIdx); owner == nil || owner.planStats() != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // windowFollowJoinPlan hands the join of a window query to C's plan of the
 // sub-select its FROM clause moves into, ordered by the innermost window's
 // keys: the loop order and each level's index, automatic ones included, whose
@@ -196,7 +210,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	p := c.pager
 	if p == nil || len(srcs) < 2 || !plan.levelsKnown || len(plan.levelHeads) == 0 || stmt.winOverGroups ||
 		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
-		p.ReverseUnorderedSelects() {
+		p.ReverseUnorderedSelects() || windowStatsInPlay(p, srcs) {
 		return false
 	}
 	for i := range srcs {
@@ -565,16 +579,20 @@ func windowJoinBelow(p *ReadOnlyPager, stmt *SelectStmt) bool {
 	if p == nil {
 		return false
 	}
+	// A recursive CTE names itself in its own arms: that reference is the
+	// queue's rows, no body to walk again.
+	within := map[*SelectStmt]bool{}
 	var joins func(items []FromItem, depth int) bool
 	joins = func(items []FromItem, depth int) bool {
 		for _, it := range items {
-			body, _, _, ok := p.cSubqueryBody(it)
-			if !ok || body == nil {
+			body, cte, _, ok := p.cSubqueryBody(it)
+			if !ok || body == nil || cte != nil && cte.recursive != nil && within[body] {
 				continue
 			}
 			if depth > 8 {
 				return true
 			}
+			within[body] = true
 			arms := []*SelectStmt{body}
 			for _, a := range body.Compound {
 				if a.Stmt != nil {
@@ -598,7 +616,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	p := c.pager
 	if p == nil || len(srcs) != 1 || len(stmt.From) != 1 || !plan.levelsKnown || len(plan.levelHeads) == 0 ||
 		stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
-		selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() || windowStatsInPlay(p, srcs) {
 		return false
 	}
 	s := &srcs[0]

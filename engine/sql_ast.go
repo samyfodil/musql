@@ -1272,6 +1272,9 @@ type SelectStmt struct {
 	// rowsOut marks the statement whose rows are the caller's result
 	// (QueryArgs), which C codes with SRT_Output. windowLayoutOf.
 	rowsOut bool
+	// winReadByPosition marks a window query in a FROM clause of which the
+	// enclosing query reads only row_number() columns (windowReadByPosition).
+	winReadByPosition bool
 	// winOverGroups marks the window statement compileScanGroupedWindow
 	// builds, whose FROM is the aggregate query C runs as the innermost
 	// window sub-select itself.

@@ -46,7 +46,101 @@
 //     time would cost whole common shapes that cannot diverge.
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
+
+// windowGroupSortFlipped is whether C sorts the groups under a window by
+// another direction than the GROUP BY's own: the aggregate query is the
+// innermost window sub-select, ordered by that window's keys, and
+// sqlite3Select copies the DESC bit of each ORDER BY term onto the GROUP BY
+// term at its position where the two lists are as long ("if( sSort.pOrderBy
+// && pGroupBy->nExpr==sSort.pOrderBy->nExpr )"), the same terms or not.
+// Groups the window's keys leave tied then reach it in that order, which is
+// not the one they are made in here. A GROUP BY term that is one of the
+// window's keys is the same in every row of a tie, whichever way it sorts.
+func windowGroupSortFlipped(stmt *SelectStmt, plan *windowPlan) bool {
+	if !stmt.winOverGroups || len(stmt.From) != 1 || stmt.From[0].Subquery == nil {
+		return false
+	}
+	inner := stmt.From[0].Subquery
+	if len(inner.GroupBy) == 0 {
+		return false
+	}
+	if !plan.levelsKnown || len(plan.levelHeads) == 0 {
+		return true
+	}
+	spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec
+	if spec == nil || len(spec.PartitionBy)+len(spec.OrderBy) != len(inner.GroupBy) {
+		return false
+	}
+	// A key as the aggregate query computes it, its columns being that
+	// query's result columns.
+	lifted := func(e Expr) Expr {
+		return nfMapExpr(e, func(ce ColumnExpr) Expr {
+			for _, col := range inner.Columns {
+				if ce.Schema == "" && ce.Qualifier == "" && col.HasAlias && col.Alias == ce.Name {
+					return col.Expr
+				}
+			}
+			return ce
+		}, func(s *SelectStmt) *SelectStmt { return s })
+	}
+	keys := make([]Expr, 0, len(inner.GroupBy))
+	for _, e := range spec.PartitionBy {
+		keys = append(keys, lifted(e))
+	}
+	for _, ot := range spec.OrderBy {
+		keys = append(keys, lifted(ot.Expr))
+	}
+	for k, ot := range spec.OrderBy {
+		term := inner.GroupBy[len(spec.PartitionBy)+k]
+		if ot.Desc && !slices.ContainsFunc(keys, func(key Expr) bool { return exprEqual(key, term) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowGroupsArriveAsC is whether the groups of a GROUP BY reach the windows
+// over them in C's order: no access path delivers the grouping, so C sorts
+// the groups ascending by its terms (Program.groupsSortedAsC), and the
+// sub-select's ORDER BY, the innermost window's keys, sorts them again and
+// leaves the tied ones in that order. It answers for the statement's LIMIT
+// alone, whose rows are then the ones C shows.
+func windowGroupsArriveAsC(stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
+	return stmt.winOverGroups && plan.levelsKnown && len(srcs) == 1 && srcs[0].derived != nil && srcs[0].derived.groupsSortedAsC
+}
+
+// windowReadByPosition is whether body, the one FROM item of parent, is a
+// window query of which parent reads only row_number() columns. With one
+// window those number the rows as it delivers them, each partition from 1,
+// so what parent reads is the same whichever rows of a tie take which
+// number: the rest of each row, which does follow the order of the tie, is
+// read by nothing. A column counts as read where parent names it anywhere,
+// by name alone.
+func windowReadByPosition(parent, body *SelectStmt) bool {
+	if parent == nil || body == nil || len(parent.From) != 1 || parent.From[0].Subquery != body {
+		return false
+	}
+	if len(body.Compound) != 0 || body.Distinct || len(body.OrderBy) != 0 || len(body.GroupBy) != 0 || body.Having != nil ||
+		body.Limit != nil || body.Offset != nil || body.LimitParam != nil || body.OffsetParam != nil ||
+		selectIsAggregateQuery(body) {
+		return false
+	}
+	numbered := false
+	for _, col := range body.Columns {
+		if fc, ok := col.Expr.(FuncExpr); ok && !col.Star && fc.Over != nil && fc.Filter == nil && equalFoldName(fc.Name, "row_number") {
+			numbered = true
+			continue
+		}
+		if col.Star || !col.HasAlias || col.Alias == "" || selectTreeMentionsColumn(parent, col.Alias) {
+			return false
+		}
+	}
+	return numbered
+}
 
 // windowPeerAmbiguous reports whether this LEVEL's sorted partitions contain a
 // peer group whose internal order is not forced -- two rows the window's ORDER

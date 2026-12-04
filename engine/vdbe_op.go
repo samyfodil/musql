@@ -1296,6 +1296,9 @@ type Program struct {
 	// groupsDelivered: the loop delivers the GROUP BY's groups as C's does,
 	// which then opens no sorter, and they come out in its order.
 	groupsDelivered bool
+	// groupsSortedAsC: no access path delivers the grouping, so C sorts the
+	// groups as this program does, ascending by the GROUP BY's terms.
+	groupsSortedAsC bool
 
 	// memberRows: the program is an IN subquery's, whose rows only answer
 	// whether a value is among them, so a row identical to one it already

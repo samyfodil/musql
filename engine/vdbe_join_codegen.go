@@ -1512,6 +1512,11 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		co.rowsOut = true
 		body = &co
 	}
+	if windowReadByPosition(c.flatOuter, it.Subquery) {
+		co := *body
+		co.winReadByPosition = true
+		body = &co
+	}
 	prog, perr := compileSubProgram(p, body, derivedOuterBarrier(c))
 	leave()
 	if perr != nil {
