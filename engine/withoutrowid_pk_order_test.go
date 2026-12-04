@@ -62,16 +62,29 @@ func wrAnswer(query func(string) ([][]Value, error), q string) string {
 // writes over them, and in a session that wrote nothing. Each is checked
 // against the answer of the read that builds and sorts the rows as well.
 func TestWithoutRowidPKOrder(t *testing.T) {
+	wrCheckShapes(t, wrPKOrderSetup, wrPKOrderWrites, wrPKOrderShapes, func(t *testing.T, written bool) {
+		if lists := segPKListsServed.Load(); !written && lists == 0 {
+			t.Error("no scan was positioned on the PRIMARY KEY order")
+		}
+	})
+}
+
+// wrCheckShapes reads shapes over setup's tables: the segments alone, with
+// writes committed in the log beside them, with a session's own writes over
+// them, and in a session that wrote nothing. Each answer is checked against
+// C's, and against that of the read that builds and sorts the rows. served
+// is run after each mode's reads.
+func wrCheckShapes(t *testing.T, setup, writes []string, shapes []struct{ q, clean, written string }, served func(t *testing.T, written bool)) {
 	for _, mode := range []string{"segments", "log", "session", "idle session"} {
 		t.Run(mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "w.musq")
-			buildDB(t, path, wrPKOrderSetup...)
+			buildDB(t, path, setup...)
 			written := mode == "log" || mode == "session"
 			var query func(string) ([][]Value, error)
 			switch mode {
 			case "segments", "log":
 				if written {
-					execDB(t, path, wrPKOrderWrites...)
+					execDB(t, path, writes...)
 				}
 				p, err := Open(path)
 				if err != nil {
@@ -85,7 +98,7 @@ func TestWithoutRowidPKOrder(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer n.Discard()
-				for _, s := range wrPKOrderWrites {
+				for _, s := range writes {
 					if !written {
 						break
 					}
@@ -96,7 +109,9 @@ func TestWithoutRowidPKOrder(t *testing.T) {
 				query = func(q string) ([][]Value, error) { _, rows, err := n.Query(q, nil); return rows, err }
 			}
 			segPKListsServed.Store(0)
-			for _, sh := range wrPKOrderShapes {
+			segPKSeeksServed.Store(0)
+			segPKPicksServed.Store(0)
+			for _, sh := range shapes {
 				want := sh.clean
 				if written {
 					want = sh.written
@@ -115,9 +130,7 @@ func TestWithoutRowidPKOrder(t *testing.T) {
 					t.Errorf("%s (rows built and sorted)\n got: %q\nwant: %q", sh.q, got, want)
 				}
 			}
-			if lists := segPKListsServed.Load(); !written && lists == 0 {
-				t.Error("no scan was positioned on the PRIMARY KEY order")
-			}
+			served(t, written)
 		})
 	}
 }
@@ -199,15 +212,15 @@ func TestWithoutRowidPKOrderServed(t *testing.T) {
 		t.Errorf("the PRIMARY KEY order was sorted %d times for two tables", n)
 	}
 	// A seek reads the rows its key names and no scan.
-	served("index seek", &segIndexSeeksServed, `SELECT * FROM wa WHERE k = 1234`, true)
+	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT * FROM wa WHERE k = 1234`, true)
 	served("PRIMARY KEY order scan", &segPKListsServed, `SELECT * FROM wa WHERE k = 1234`, false)
 	served("index seek", &segIndexSeeksServed, `SELECT * FROM wb WHERE p = 7 AND a < 500`, true)
-	served("index seek", &segIndexSeeksServed, `SELECT k FROM wc WHERE p = 7 AND k > 2900`, true)
+	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT k FROM wc WHERE p = 7 AND k > 2900`, true)
 	// A NOCASE key, which no column index answers, is sought in the order.
 	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT * FROM wt WHERE name = 'n0007'`, true)
 	served("PRIMARY KEY order scan", &segPKListsServed, `SELECT * FROM wt WHERE name = 'n0007'`, false)
 	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT b FROM wm WHERE a = 'zz'`, false)
-	served("index seek", &segIndexSeeksServed, `SELECT k FROM wa WHERE k BETWEEN 10 AND 20`, true)
+	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT k FROM wa WHERE k BETWEEN 10 AND 20`, true)
 	served("PRIMARY KEY order scan", &segPKListsServed, `SELECT k FROM wa WHERE k BETWEEN 10 AND 20`, false)
 	if !columnarOn() {
 		return

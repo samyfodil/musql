@@ -148,6 +148,9 @@ type segment struct {
 	// pkOrder is a WITHOUT ROWID table's rows in PRIMARY KEY order, on its
 	// first segment with rows (segPKOrderOf).
 	pkOrder *segPKOrder
+	// pkSorted is the rows the seeks that came before pkOrder was built
+	// listed, each list sorted for itself (segPKOrderOnceWorth).
+	pkSorted int
 	// keyCovers is, per list of int64 columns, the table's rows in their
 	// order as the file holds them, on the table's first segment with rows
 	// (attachKeyOrders).

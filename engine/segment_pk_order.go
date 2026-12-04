@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 	"strconv"
@@ -56,6 +57,9 @@ type segPKOrder struct {
 	n      int
 	ord    []uint64
 	sorted bool
+	// ints is each key column's values by segment, where the key is
+	// INTEGERs throughout.
+	ints [][][]int64
 
 	rankOnce sync.Once
 	rank     [][]int32
@@ -93,6 +97,16 @@ func pkKeySig(sig []byte, key *autoIndexKey) []byte {
 // compared as autoIndexOrderCursor compares built rows. nil for more rows
 // than an int32 counts.
 func segPKOrderOf(segs []*segment, key *autoIndexKey, plans []segColPlan, enc TextEncoding) *segPKOrder {
+	return segPKOrderOnceWorth(segs, key, plans, enc, nil)
+}
+
+// segPKOrderOnceWorth is segPKOrderOf for a seek that has another way to
+// its rows until the order is sorted, where weigh is not nil: weigh is given
+// the table's rows and answers how many the seek counts for, or declines.
+// The order is sorted once such seeks have counted for a sixteenth of the
+// table's rows between them, and nil until then: a table sought once or
+// twice is not sorted whole for it.
+func segPKOrderOnceWorth(segs []*segment, key *autoIndexKey, plans []segColPlan, enc TextEncoding, weigh func(n int) (int, bool)) *segPKOrder {
 	var kb [96]byte
 	sig := pkKeySig(append(kb[:0], byte(enc)), key)
 	first := segs[0]
@@ -107,6 +121,15 @@ func segPKOrderOf(segs []*segment, key *autoIndexKey, plans []segColPlan, enc Te
 	}
 	if n > 1<<31-1 {
 		return nil
+	}
+	if weigh != nil {
+		listed, ok := weigh(n)
+		if !ok {
+			return nil
+		}
+		if first.pkSorted += min(listed, n-first.pkSorted); first.pkSorted < n/16 {
+			return nil
+		}
 	}
 	segPKOrdersBuilt.Add(1)
 	o := &segPKOrder{sig: string(sig), segs: slices.Clone(segs), n: n}
@@ -134,7 +157,7 @@ func segPKOrderOf(segs []*segment, key *autoIndexKey, plans []segColPlan, enc Te
 		}
 	}
 	if ints {
-		o.sorted = true
+		o.sorted, o.ints = true, blocks
 		for i := 1; i < n && o.sorted; i++ {
 			a, b := ord[i-1], ord[i]
 			for k := range nk {
@@ -353,53 +376,37 @@ func (m *segKeyMerge) fillPK(src *segRowSource) {
 	}
 }
 
-// segPKSeeksServed counts the seeks segPKSeek positioned, for tests.
-var segPKSeeksServed atomic.Int64
+// segPKSeeksServed counts the seeks segPKSeek positioned, and
+// segPKPicksServed the columnar programs answered from a seek's rows, for
+// tests.
+var segPKSeeksServed, segPKPicksServed atomic.Int64
 
-// segPKSeek positions cur on the rows of its WITHOUT ROWID table whose
-// leading PRIMARY KEY column equals a key of cur's index seek, in PRIMARY
+// segPKSeek positions cur on the rows of its WITHOUT ROWID table that the
+// keys of cur's index seek select by a prefix of the PRIMARY KEY, in PRIMARY
 // KEY order: the run a binary search of that order finds, as C's seek of the
-// table's b-tree does. It serves the keys the columns' own indexes do not, a
-// NOCASE or RTRIM one among them. false where no key is an equality on that
-// column under the collation the order was sorted by, or the segments are
-// not the whole answer (segPKSegments).
-func (p *ReadOnlyPager) segPKSeek(cur *vdbeCursor) bool {
-	key := cur.tbl.pkOrderKey()
-	if key == nil {
-		return false
-	}
-	lead := key.cols[0]
-	var probe *idxSeekKey
-	first := cur.firstSeekKey()
-	for _, k := range append([]idxSeekKey{first}, cur.idxSeekMore...) {
-		if k.col == lead && k.set == nil && k.rng == nil && k.probe.Typ != Null &&
-			equalFoldName(effectiveCollation(k.coll), effectiveCollation(key.colls[0])) {
-			probe = &k
-			break
+// table's b-tree does. A prefix is an equality on each of the key's leading
+// columns, then a range on the next, each under the collation the order was
+// sorted by. whole asks that every key be part of it, which is the seek C
+// codes; otherwise an equality on the leading column is enough, for the keys
+// the columns' own indexes do not answer, a NOCASE or RTRIM one among them.
+// false where no prefix is sought, or the segments are not the whole answer
+// (segPKSegments).
+func (p *ReadOnlyPager) segPKSeek(cur *vdbeCursor, whole bool) bool {
+	var weigh func(n int) (int, bool)
+	if whole {
+		// The columns' own indexes answer until the order is worth sorting.
+		weigh = func(n int) (int, bool) {
+			if listed, ok := cur.seekEstimate(); ok {
+				return listed, true
+			}
+			return n, true
 		}
 	}
-	segs, ok := p.segPKSegments(cur)
-	if probe == nil || !ok {
+	o, lo, hi, ok := p.segPKSeekSpan(cur, whole, weigh)
+	if !ok {
 		return false
 	}
 	plans, enc := segColPlansFor(cur.tbl), p.encoding()
-	o := segPKOrderOf(segs, key, plans, enc)
-	if o == nil {
-		return false
-	}
-	// at compares the i-th row's leading column with the probe, in the
-	// order's direction.
-	at := func(i int) int {
-		e := o.ord[i]
-		s, r := o.segs[e>>32], int(uint32(e))
-		c := compareValuesCollatedEnc(segColumnValue(plans, s, r, min(s.Width(r), len(plans)), s.Rowid(r), lead), probe.probe, key.colls[0], enc)
-		if key.desc[0] {
-			return -c
-		}
-		return c
-	}
-	lo := sort.Search(o.n, func(i int) bool { return at(i) >= 0 })
-	hi := lo + sort.Search(o.n-lo, func(i int) bool { return at(lo+i) > 0 })
 	into := &cur.pointSrc
 	lsegs, lrows := into.listSegs[:0], into.listRows[:0]
 	for _, e := range o.ord[lo:hi] {
@@ -418,4 +425,258 @@ func (p *ReadOnlyPager) segPKSeek(cur *vdbeCursor) bool {
 	cur.streamErrPending = nil
 	cur.pos, cur.rowidNull = -1, false
 	return true
+}
+
+// segPKSeekSpan is the run of o's order segPKSeek lists, lo up to hi. weigh
+// is segPKOrderOnceWorth's.
+func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n int) (int, bool)) (o *segPKOrder, lo, hi int, ok bool) {
+	key := cur.tbl.pkOrderKey()
+	if key == nil {
+		return nil, 0, 0, false
+	}
+	var kb [4]idxSeekKey
+	keys := append(append(kb[:0], cur.firstSeekKey()), cur.idxSeekMore...)
+	var pb [4]Value
+	probes := pb[:0]
+	var rng *idxSeekRange
+	used := 0
+	for _, c := range key.cols {
+		coll := effectiveCollation(key.colls[len(probes)])
+		at := func(isRange bool) *idxSeekKey {
+			for i := range keys {
+				k := &keys[i]
+				if k.col != c || k.set != nil || (k.rng != nil) != isRange {
+					continue
+				}
+				if isRange && k.rng.numeric() || equalFoldName(effectiveCollation(k.coll), coll) && (isRange || k.probe.Typ != Null) {
+					return k
+				}
+			}
+			return nil
+		}
+		if eq := at(false); eq != nil {
+			probes = append(probes, eq.probe)
+			used++
+			continue
+		}
+		if k := at(true); k != nil {
+			rng = k.rng
+			used++
+		}
+		break
+	}
+	if len(probes) == 0 && (rng == nil || !whole) || whole && used != len(keys) {
+		return nil, 0, 0, false
+	}
+	segs, ok := p.segPKSegments(cur)
+	if !ok {
+		return nil, 0, 0, false
+	}
+	plans, enc := segColPlansFor(cur.tbl), p.encoding()
+	if o = segPKOrderOnceWorth(segs, key, plans, enc, weigh); o == nil {
+		return nil, 0, 0, false
+	}
+	val := func(i, k int) Value {
+		e := o.ord[i]
+		s, r := o.segs[e>>32], int(uint32(e))
+		if o.ints != nil {
+			return Value{Typ: Int, I: o.ints[k][e>>32][r]}
+		}
+		return segColumnValue(plans, s, r, min(s.Width(r), len(plans)), s.Rowid(r), key.cols[k])
+	}
+	// at compares the i-th row's leading columns with the probes, in the
+	// order's direction.
+	at := func(i int) int {
+		for k, probe := range probes {
+			var c int
+			if o.ints != nil && probe.Typ == Int {
+				e := o.ord[i]
+				c = cmp.Compare(o.ints[k][e>>32][uint32(e)], probe.I)
+			} else {
+				c = compareValuesCollatedEnc(val(i, k), probe, key.colls[k], enc)
+			}
+			if c != 0 {
+				if key.desc[k] {
+					return -c
+				}
+				return c
+			}
+		}
+		return 0
+	}
+	lo, hi = 0, o.n
+	if len(probes) > 0 {
+		lo = sort.Search(o.n, func(i int) bool { return at(i) >= 0 })
+		// The whole key names one row at most; the run is searched for
+		// otherwise.
+		if hi = min(lo+1, o.n); len(probes) < len(key.cols) || hi < o.n && at(hi) == 0 {
+			hi = lo + sort.Search(o.n-lo, func(i int) bool { return at(lo+i) > 0 })
+		} else if lo < hi && at(lo) != 0 {
+			hi = lo
+		}
+	}
+	if rng != nil {
+		// The run's rows are in the next column's order: those below the
+		// range, NULLs among them, then those in it, then those above; the
+		// other way round for a DESC column.
+		k := len(probes)
+		below := func(i int) bool {
+			v := val(i, k)
+			if v.Typ == Null || rng.lo.Typ == Null {
+				return v.Typ == Null
+			}
+			c := compareValuesCollatedEnc(v, rng.lo, key.colls[k], enc)
+			return c < 0 || c == 0 && !rng.loIncl
+		}
+		above := func(i int) bool {
+			v := val(i, k)
+			if v.Typ == Null || rng.hi.Typ == Null {
+				return false
+			}
+			c := compareValuesCollatedEnc(v, rng.hi, key.colls[k], enc)
+			return c > 0 || c == 0 && !rng.hiIncl
+		}
+		before, after := below, above
+		if key.desc[k] {
+			before, after = above, below
+		}
+		from := lo + sort.Search(hi-lo, func(i int) bool { return !before(lo + i) })
+		hi = from + sort.Search(hi-from, func(i int) bool { return after(from + i) })
+		lo = from
+	}
+	return o, lo, hi, true
+}
+
+// segPicked is the rows a seek of a WITHOUT ROWID table's PRIMARY KEY lists,
+// for a columnar program to read in place of the whole table: o's order from
+// lo up to hi.
+type segPicked struct {
+	o      *segPKOrder
+	lo, hi int
+}
+
+// segPickNarrow is how many rows of the table there must be to each one a
+// seek lists for a columnar program to read the list: gathering a row costs
+// several times what reading one in place does.
+const segPickNarrow = 16
+
+// segPKPick is the rows cur's seek of a PRIMARY KEY prefix lists, where they
+// are few beside the table's: the rows the loop over cur would read, in its
+// order, any others failing the loop's own test of the keys.
+func (p *ReadOnlyPager) segPKPick(cur *vdbeCursor) *segPicked {
+	if p == nil || cur == nil || cur.tbl == nil || !cur.idxSeekConfigured || !cur.pkList || cur.keyOrders || cur.ordering || cur.idxSeekOrder != nil {
+		return nil
+	}
+	// A seek this narrow saves most of a walk of the table each time, so
+	// sixteen of them are let sort the order.
+	weigh := func(n int) (int, bool) {
+		est, ok := cur.seekEstimate()
+		return n/256 + 1, ok && est < n/(4*segPickNarrow)
+	}
+	o, lo, hi, ok := p.segPKSeekSpan(cur, true, weigh)
+	if !ok || hi-lo >= o.n/segPickNarrow {
+		return nil
+	}
+	return &segPicked{o: o, lo: lo, hi: hi}
+}
+
+// segPKPickAhead is segPKPick for a guard that runs before its loop's seek
+// hints, which start at pc and end at the loop's OpRewind: where they do no
+// more than load constants and parameters and plan cursor c's index seek,
+// they are run here, and the registers and the cursor left as they were for
+// the loop to run them again.
+func (m *vdbe) segPKPickAhead(insns []Instruction, pc int, cur *vdbeCursor, c int) *segPicked {
+	if cur.tbl == nil || !cur.tbl.withoutRowid || !cur.pkList {
+		return nil
+	}
+	end, hints := pc, false
+	for ; end < len(insns) && insns[end].Op != OpRewind; end++ {
+		switch in := &insns[end]; in.Op {
+		case OpInteger, OpInt64, OpReal, OpString8, OpVariable:
+		case OpSeekIndexHint:
+			if in.P1 != c {
+				return nil
+			}
+			hints = true
+		default:
+			return nil
+		}
+	}
+	if !hints || end == len(insns) || insns[end].P1 != c {
+		return nil
+	}
+	var kb [8]Value
+	kept := kb[:0]
+	configured, reseek := cur.idxSeekConfigured, cur.seekReseek
+	ran := pc
+	for ; ran < end; ran++ {
+		in := &insns[ran]
+		if in.Op == OpSeekIndexHint {
+			if m.execSeekIndexHint(in) != nil {
+				break
+			}
+			continue
+		}
+		kept = append(kept, m.regs[in.P2])
+		switch in.Op {
+		case OpInteger:
+			m.regs[in.P2] = Value{Typ: Int, I: int64(in.P1)}
+		case OpInt64:
+			m.regs[in.P2] = Value{Typ: Int, I: in.P4.(int64)}
+		case OpReal:
+			m.regs[in.P2] = Value{Typ: Float, F: in.P4.(float64)}
+		case OpString8:
+			m.regs[in.P2] = string8Value(in.P4.(string))
+		case OpVariable:
+			m.regs[in.P2] = paramAt(m.params, in.P1)
+		}
+	}
+	var pick *segPicked
+	if ran == end {
+		pick = cur.pager.segPKPick(cur)
+	}
+	for i := ran - 1; i >= pc; i-- {
+		if in := &insns[i]; in.Op != OpSeekIndexHint {
+			m.regs[in.P2] = kept[len(kept)-1]
+			kept = kept[:len(kept)-1]
+		}
+	}
+	cur.idxSeekConfigured, cur.seekReseek = configured, reseek
+	return pick
+}
+
+// blocksFor lays the picked rows out for low as a delta's rows are, in the
+// order's order; false for a program that reads other than clean INTEGER
+// columns.
+func (pk *segPicked) blocksFor(low *segLowered, ipkCol int) (*segDeltaSplit, bool) {
+	if low.textVar != nil || len(low.blocks) > 0 || low.fAcc || low.distinctReal() || slices.Contains(low.textCol, true) || slices.Contains(low.realCol, true) {
+		return nil, false
+	}
+	n := pk.hi - pk.lo
+	sp := &segDeltaSplit{blocks: make([][]int64, len(low.cols)), n: n}
+	flat := make([]int64, n*len(low.cols))
+	for i := range sp.blocks {
+		sp.blocks[i] = flat[i*n : (i+1)*n : (i+1)*n]
+	}
+	from := make([][][]int64, len(pk.o.segs))
+	for j, e := range pk.o.ord[pk.lo:pk.hi] {
+		si, r := e>>32, int(uint32(e))
+		if from[si] == nil {
+			s := pk.o.segs[si]
+			b, isRowid, ok := segProgColumns(s, low.cols, low.nullCol, ipkCol)
+			if !ok || slices.Contains(isRowid, true) {
+				return nil, false
+			}
+			for _, col := range b {
+				if len(col) < s.nRows {
+					return nil, false
+				}
+			}
+			from[si] = b
+		}
+		for i, col := range from[si] {
+			sp.blocks[i][j] = col[r]
+		}
+	}
+	return sp, true
 }

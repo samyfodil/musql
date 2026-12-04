@@ -287,7 +287,13 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 		return false, nil
 	}
 	var split *segDeltaSplit
-	if !p.segCleanFor(rootPage) {
+	if pick := m.segPick; pick != nil {
+		// The rows a seek lists stand for the table, run as a delta's are.
+		if split, ok = pick.blocksFor(low, ipkCol); !ok {
+			return false, nil
+		}
+		segs = nil
+	} else if !p.segCleanFor(rootPage) {
 		// A REAL sum is rounded in row order, which the split does not keep:
 		// it runs the delta's rows after every segment's.
 		if low.fAcc || low.distinctReal() {
