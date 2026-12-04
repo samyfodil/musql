@@ -468,12 +468,19 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 		}
 	}
 	if body.Distinct && len(body.OrderBy) != 0 {
-		// The DISTINCT-to-GROUP-BY rewrite (tag-select-0500) is not modelled.
-		// Lists of different lengths are never rewritten, nor are lists
-		// that certainly differ somewhere (cDistinctOrderDiffers).
-		if slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.Star }) ||
-			len(body.OrderBy) == len(body.Columns) && !cDistinctOrderDiffers(body) {
+		// The DISTINCT-to-GROUP-BY rewrite (tag-select-0500). Lists of
+		// different lengths are never rewritten, nor are lists that
+		// certainly differ somewhere (cDistinctOrderDiffers); lists that are
+		// certainly the same make the select a GROUP BY (select.c:8386).
+		// Anything between is not modelled.
+		if slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.Star }) {
 			return 0, false
+		}
+		if len(body.OrderBy) == len(body.Columns) && !cDistinctOrderDiffers(body) {
+			if !cDistinctOrderSame(body) || cHasWindow(body) || cSelectIsAggregate(body) {
+				return 0, false
+			}
+			return min(n, 66), true
 		}
 	}
 	if cHasWindow(body) && (cSelectIsAggregate(body) || body.Distinct || len(body.OrderBy) != 0) {
@@ -519,13 +526,27 @@ func cArmRowEst(body *SelectStmt, prog *Program, limit *int64, compile func(*Sel
 		body.From[0].Subquery != nil && body.From[0].On == nil && len(body.From[0].Using) == 0 {
 		// One loop over a subquery: its full scan outputs the item's
 		// nRowLogEst, the subquery's own estimate (where.c:4142), on the
-		// seed path's MIN(nQueryLoop, 48) (where.c:5921, :6250). Each OR
-		// term on it takes one off (whereLoopOutputAdjust, where.c:3086: no
-		// operator of its own, no likelihood); any other term is not
-		// modelled.
+		// seed path's MIN(nQueryLoop, 48) (where.c:5921, :6250). A term no
+		// loop over a subquery can use takes one off (whereLoopOutputAdjust,
+		// where.c:3086: no likelihood): an OR, or an inequality reading the
+		// subquery. Any other term is not modelled.
 		terms := logEst(0)
 		for _, cj := range splitTopLevelAnd(body.Where) {
-			if be, isOr := cj.(BinaryExpr); !isOr || be.Op != "OR" || prog == nil || prog.Correlated || body.Distinct {
+			be, isBin := cj.(BinaryExpr)
+			if !isBin || prog == nil || prog.Correlated || body.Distinct {
+				return 0, false
+			}
+			switch be.Op {
+			case "OR":
+			case "<", "<=", ">", ">=", "!=", "<>":
+				reads := false
+				if be.row != nil || !wherePlanWalkColumns(cj, func(ce ColumnExpr) bool {
+					reads = true
+					return ce.Name != "" && !equalFoldName(ce.Name, "true") && !equalFoldName(ce.Name, "false")
+				}) || !reads {
+					return 0, false
+				}
+			default:
 				return 0, false
 			}
 			terms++
@@ -597,6 +618,45 @@ func cDistinctOrderDiffers(body *SelectStmt) bool {
 		}
 	}
 	return false
+}
+
+// cDistinctOrderSame is whether sqlite3ExprListCompare certainly finds body's
+// result list and its ORDER BY of the same length equal (tag-select-0500):
+// every term names its own result column by ordinal or alias, or resolves to
+// the column that result column is. sqlite3CopySortOrder copies the DESC bit
+// alone, so a term placing NULLs against its direction differs.
+func cDistinctOrderSame(body *SelectStmt) bool {
+	for i, ot := range body.OrderBy {
+		if wherePlanSortBigNull(ot) {
+			return false
+		}
+		res := body.Columns[i].Expr
+		if exprContainsSubquery(res) {
+			return false
+		}
+		j := -1
+		if n, ok := orderByOrdinal(ot.Expr); ok {
+			if n < 1 || int(n) > len(body.Columns) {
+				return false
+			}
+			j = int(n) - 1
+		} else if ce, bare := ot.Expr.(ColumnExpr); bare && ce.Qualifier == "" && ce.Schema == "" {
+			j = slices.IndexFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) })
+		}
+		if j == i {
+			continue
+		}
+		term := ot.Expr
+		if j >= 0 {
+			term = body.Columns[j].Expr
+		}
+		a, aok := term.(ColumnExpr)
+		b, bok := res.(ColumnExpr)
+		if !aok || !bok || !equalFoldName(a.Name, b.Name) || !equalFoldName(a.Qualifier, b.Qualifier) || !equalFoldName(a.Schema, b.Schema) {
+			return false
+		}
+	}
+	return true
 }
 
 // exprTopDiffers is whether sqlite3ExprCompare certainly tells a from b by
@@ -2478,10 +2538,16 @@ func cReducedFrom(srcs []joinSource, stmt *SelectStmt) []FromItem {
 	if len(from) != len(srcs) {
 		return from
 	}
-	reduced := wherePlanOuterJoinsReduced(joinedTablesFor(srcs), tableScopesOf(srcs), srcs, stmt.Where)
+	var reduced []bool
 	copied := false
 	for i := range srcs {
-		if from[i].Join != JoinLeft || srcs[i].rightOuter || srcs[i].left && !reduced[i] {
+		if from[i].Join != JoinLeft || srcs[i].rightOuter {
+			continue
+		}
+		if srcs[i].left && reduced == nil {
+			reduced = wherePlanOuterJoinsReduced(joinedTablesFor(srcs), tableScopesOf(srcs), srcs, stmt.Where)
+		}
+		if srcs[i].left && !reduced[i] {
 			continue
 		}
 		if !copied {
