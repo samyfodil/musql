@@ -336,7 +336,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		var keep uint16
 		if revSat || defers {
 			keep = p5KeepReal
-		} else if c.pager != nil && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.cFlattened }) && c.pager.mayHoldIntReal() {
+		} else if c.pager != nil && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.cFlattened && !(s.cFlatPlain && s.cPlanDecided) }) && c.pager.mayHoldIntReal() {
 			// Whether C sorts is its plan of the FROM clause it flattened
 			// the subquery into.
 			for i := range len(orderKeys) + len(outCols) {

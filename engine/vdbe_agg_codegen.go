@@ -2244,9 +2244,9 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// scanOrderGroups and hash-aggregate ones (both require no ORDER BY at
 	// all, and the copy requires one).
 	desc1 := make([]bool, nSortKey)
-	for i := range desc1 {
-		if i < len(gp.groupDesc) {
-			desc1[i] = gp.groupDesc[i]
+	for i, d := range groupDescOf(gp, srcs) {
+		if i < nSortKey {
+			desc1[i] = d
 		}
 	}
 	nulls1 := make([]NullsOrder, nSortKey)
@@ -2971,8 +2971,8 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	}
 
 	var desc any
-	if slices.Contains(gp.groupDesc, true) {
-		desc = gp.groupDesc
+	if gd := groupDescOf(gp, srcs); slices.Contains(gd, true) {
+		desc = gd
 	}
 	// P3: the groups arrive in scan order (scanOrderGroups), which is the
 	// order they were made.
@@ -5367,6 +5367,42 @@ func groupKeyReadsFlattened(plan *aggPlan, srcs []joinSource, ge Expr) bool {
 	}
 	walk(ge)
 	return found
+}
+
+// groupDescOf is the direction each GROUP BY key's groups come out in:
+// gp.groupDesc where C sorts them, and the loop's own order where its outer
+// loop delivers them, since the direction of a GROUP BY term is not read
+// there (wherePathSatisfiesOrderBy under WHERE_GROUPBY). That order is
+// ascending for a table, whose descending or permuted walks
+// groupsArriveOutOfKeyOrder answers, and a subquery's own ORDER BY, term for
+// term (where.c:5098). The loop is reversed only for an ORDER BY it
+// satisfies too (groupOrderSat).
+func groupDescOf(gp *groupByPlan, srcs []joinSource) []bool {
+	if len(srcs) == 0 || !srcs[0].groupsKnown || !srcs[0].groupsSorted || srcs[0].groupOrderSat {
+		return gp.groupDesc
+	}
+	outer := &srcs[0]
+	if len(srcs) > 1 {
+		outer = nil
+		for i := range srcs {
+			if k := srcs[i].idxOrderKey; k != nil && k.level == 0 && srcs[i].wherePlanOK {
+				if outer != nil {
+					return gp.groupDesc
+				}
+				outer = &srcs[i]
+			}
+		}
+		if outer == nil {
+			return gp.groupDesc
+		}
+	}
+	switch {
+	case outer.derived == nil && outer.cteItem == nil:
+		return nil
+	case outer.subOrdered && len(outer.subDesc) >= len(gp.groupExprs):
+		return outer.subDesc[:len(gp.groupExprs)]
+	}
+	return gp.groupDesc
 }
 
 // cGroupOrderSorts is whether C keeps the ORDER BY sorter of a GROUP BY whose

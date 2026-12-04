@@ -164,6 +164,9 @@ type ReadOnlyPager struct {
 	// it is resolved.
 	r41Counted  []string
 	r41Counting bool
+	// r41PlanOnly is set while a statement is flattened to be planned, not
+	// run: a LEFT JOIN's right operand is taken whatever its body.
+	r41PlanOnly bool
 	// r41WinParent is set while the flattener takes a join into a window
 	// query (windowFlattenJoin): the parent C flattens into is the window's
 	// sub-select, and the copies land in window functions too.
