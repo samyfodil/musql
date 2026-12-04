@@ -628,7 +628,20 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	if g := distinctGroupStmt(srcs, stmt); !ok && g != nil {
-		key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, g)
+		into, w := c.planWinner, wherePlanWinner{}
+		c.planWinner = &w
+		gKey, gRow, gok := wherePlanSingleTableIndexOrder(p, c, srcs, g)
+		c.planWinner = into
+		if gok {
+			switch best, sv := distinctSurvivorOf(p, srcs, g, gKey); sv {
+			case distinctSurvivorFirst:
+			case distinctSurvivorBest:
+				srcs[0].distinctBest = best
+			default:
+				*into = w
+				key, nRow, ok = gKey, gRow, true
+			}
+		}
 	}
 	if !ok {
 		s := &srcs[0]
@@ -3370,6 +3383,141 @@ func distinctDuplicatesAlike(srcs []joinSource, stmt *SelectStmt) bool {
 		}
 	}
 	return true
+}
+
+// distinctSurvivor is how the row the loop C runs meets first in each group
+// of duplicates is found from the scan this engine runs when it follows no
+// plan: rowid order, or a WITHOUT ROWID table's PRIMARY KEY order.
+type distinctSurvivor int
+
+const (
+	distinctSurvivorByLoop distinctSurvivor = iota // only by following the loop
+	distinctSurvivorFirst                          // the scan's first
+	distinctSurvivorBest                           // the first by a distinctBestPlan
+)
+
+// distinctBestPlan orders the duplicates of one group as the loop meets them:
+// by the columns cols, each under colls and desc, and then as the scan reads
+// them, or backward with last.
+type distinctBestPlan struct {
+	cols  []int
+	colls []string
+	desc  []bool
+	last  bool
+}
+
+type distinctOrderCol struct {
+	col  int
+	coll string
+	desc bool
+}
+
+// distinctSurvivorOf compares the order key walks the rows of one group in
+// with the scan's. A key column the DISTINCT compares, under the collation it
+// compares by, is equal across a group and orders nothing, as is one the
+// WHERE pins. What is left of the key is the group's order: columns of the
+// row, then the table's own key, which, likewise reduced, is the scan's order
+// or its reverse.
+func distinctSurvivorOf(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) (*distinctBestPlan, distinctSurvivor) {
+	if key == nil {
+		return nil, distinctSurvivorFirst
+	}
+	s := &srcs[0]
+	if key.multiOr != nil || key.noNulls != nil || len(key.cols) == 0 ||
+		len(key.colls) != len(key.cols) || len(key.desc) != len(key.cols) {
+		return nil, distinctSurvivorByLoop
+	}
+	scopes := tableScopesOf(srcs)
+	jts := []joinedTable{{tbl: s.tbl}}
+	outExprs, _, ok := wherePlanSelectListExprs(stmt, jts, scopes)
+	if !ok {
+		return nil, distinctSurvivorByLoop
+	}
+	var terms []distinctOrderCol
+	for _, e := range outExprs {
+		if _, col, ok := wherePlanColumnRef(jts, scopes, e); ok {
+			coll := "BINARY"
+			if col >= 0 && col < len(s.tbl.cols) {
+				coll = effectiveCollation(s.tbl.cols[col].Collation)
+			}
+			if !s.tbl.withoutRowid && col == s.tbl.ipkIndex {
+				col = xnRowid
+			}
+			terms = append(terms, distinctOrderCol{col: col, coll: coll})
+		}
+	}
+	reduce := func(cols []int, colls []string, desc []bool, from int) ([]distinctOrderCol, bool) {
+		var out []distinctOrderCol
+		for j := from; j < len(cols); j++ {
+			if cols[j] == xnExpr {
+				return nil, false
+			}
+			if !slices.ContainsFunc(terms, func(t distinctOrderCol) bool {
+				return t.col == cols[j] && equalFoldName(t.coll, colls[j])
+			}) {
+				out = append(out, distinctOrderCol{col: cols[j], coll: colls[j], desc: desc[j]})
+			}
+		}
+		return out, true
+	}
+	walk, ok := reduce(key.cols, key.colls, key.desc, key.nEq)
+	if !ok {
+		return nil, distinctSurvivorByLoop
+	}
+	scan := []distinctOrderCol{{col: xnRowid, coll: "BINARY"}}
+	if s.tbl.withoutRowid {
+		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
+		if !ok || len(idxs) == 0 {
+			return nil, distinctSurvivorByLoop
+		}
+		pk := &idxs[len(idxs)-1]
+		if !pk.primaryKey || pk.nKeyCol > len(pk.aiColumn) {
+			return nil, distinctSurvivorByLoop
+		}
+		n := pk.nKeyCol
+		for j, ci := range pk.aiColumn[:n] {
+			// The scan orders a key column by its declared collation.
+			if ci < 0 || ci >= len(s.tbl.cols) || !equalFoldName(pk.azColl[j], effectiveCollation(s.tbl.cols[ci].Collation)) {
+				return nil, distinctSurvivorByLoop
+			}
+		}
+		if scan, ok = reduce(pk.aiColumn[:n], pk.azColl[:n], pk.aSortOrder[:n], 0); !ok {
+			return nil, distinctSurvivorByLoop
+		}
+	} else if scan, ok = reduce([]int{xnRowid}, []string{"BINARY"}, []bool{false}, 0); !ok {
+		return nil, distinctSurvivorByLoop
+	}
+	// The table's key is unique, so what the walk holds past it orders nothing.
+	for at := 0; at+len(scan) <= len(walk); at++ {
+		same, opposite := true, true
+		for j, sc := range scan {
+			w := walk[at+j]
+			if w.col != sc.col || !equalFoldName(w.coll, sc.coll) {
+				same, opposite = false, false
+				break
+			}
+			same = same && w.desc == sc.desc
+			opposite = opposite && w.desc != sc.desc
+		}
+		if !same && !opposite {
+			continue
+		}
+		if at == 0 && same {
+			return nil, distinctSurvivorFirst
+		}
+		best := &distinctBestPlan{last: !same}
+		for _, w := range walk[:at] {
+			// Read as a column of the row a rowid table's scan is on.
+			if s.tbl.withoutRowid || w.col < 0 || w.col >= len(s.tbl.cols) || w.col == s.tbl.ipkIndex || s.tbl.cols[w.col].IsGenerated() {
+				return nil, distinctSurvivorByLoop
+			}
+			best.cols = append(best.cols, w.col)
+			best.colls = append(best.colls, w.coll)
+			best.desc = append(best.desc, w.desc)
+		}
+		return best, distinctSurvivorBest
+	}
+	return nil, distinctSurvivorByLoop
 }
 
 // wherePlanDistinctGroup is the planner's verdict on a DISTINCT whose ORDER BY

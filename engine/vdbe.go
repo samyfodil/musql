@@ -3425,10 +3425,20 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.distinctSets[op.P1] = newDistinctSet(dcolls, m.encoding())
 
 		case OpDistinct:
+			if best, ok := op.P4.(*distinctBestPlan); ok {
+				if m.distinctSets[op.P1].checkAndKeepBest(m.recRegs[op.P3], int(op.P5), best) {
+					pc = op.P2
+					continue
+				}
+				break
+			}
 			if m.distinctSets[op.P1].checkAndAdd(m.recRegs[op.P3]) {
 				pc = op.P2
 				continue
 			}
+
+		case OpDistinctBest:
+			m.recRegs[op.P2] = m.distinctSets[op.P1].remembered(m.recRegs[op.P2], op.P3)
 
 		case OpAggReset:
 			// The set the machine's last execution left, rebuilt, for the first

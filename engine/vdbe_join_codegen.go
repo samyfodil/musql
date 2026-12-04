@@ -170,6 +170,9 @@ type joinSource struct {
 	groupSorter bool
 	// distinctGroupSorter is wherePlanDistinctGroup's sorter verdict.
 	distinctGroupSorter bool
+	// distinctBest, when set, picks a DISTINCT's survivor among the
+	// duplicates this source's scan reads (distinctSurvivorBest).
+	distinctBest *distinctBestPlan
 
 	// noAutoIndex is "PRAGMA automatic_index is OFF" -- whereLoopAddBtree's
 	// "(pParse->db->flags & SQLITE_AutoIndex)!=0" guard, the one input the ported

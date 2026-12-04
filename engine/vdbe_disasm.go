@@ -116,6 +116,7 @@ var opNames = [numOpCodes]string{
 	OpSorterNext:           "SorterNext",
 	OpDistinctOpen:         "DistinctOpen",
 	OpDistinct:             "Distinct",
+	OpDistinctBest:         "DistinctBest",
 	OpAggReset:             "AggReset",
 	OpAggStep:              "AggStep",
 	OpAggResult:            "AggResult",
@@ -435,7 +436,12 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 	case OpDistinctOpen:
 		return fmt.Sprintf("distinct(%d)=open", in.P1)
 	case OpDistinct:
+		if _, ok := in.P4.(*distinctBestPlan); ok {
+			return fmt.Sprintf("if distinct(%d).seen(rr[%d][:%d]) keep the first, goto %d else remember", in.P1, in.P3, in.P5, in.P2)
+		}
 		return fmt.Sprintf("if distinct(%d).seen(rr[%d]) goto %d else remember", in.P1, in.P3, in.P2)
+	case OpDistinctBest:
+		return fmt.Sprintf("rr[%d]=distinct(%d).remembered(rr[%d][:%d])", in.P2, in.P1, in.P2, in.P3)
 	case OpAggReset:
 		return "agg: reset accumulators"
 	case OpAggStep:

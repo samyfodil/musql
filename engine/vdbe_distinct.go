@@ -58,6 +58,50 @@ func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 	return false
 }
 
+// checkAndKeepBest is checkAndAdd over the first n values of row, the rest
+// being what best orders duplicates by: one that comes before the row
+// remembered takes its place.
+func (d *vdbeDistinctSet) checkAndKeepBest(row []Value, n int, best *distinctBestPlan) (found bool) {
+	h := d.hash(row[:n])
+	for _, i := range d.buckets[h] {
+		old := d.seen[i]
+		if !keysEqualGrouping(old[:n], row[:n], d.colls, d.enc) {
+			continue
+		}
+		replace := best.last
+		for k := range best.cols {
+			// autoIndexOrderCursor's comparison, whose order the loop walks.
+			c := compareValuesCollatedEnc(row[n+k], old[n+k], best.colls[k], d.enc)
+			if c == 0 {
+				continue
+			}
+			replace = (c < 0) != best.desc[k]
+			break
+		}
+		if replace {
+			d.seen[i] = row
+		}
+		return true
+	}
+	if d.buckets == nil {
+		d.buckets = make(map[uint64][]int32)
+	}
+	d.buckets[h] = append(d.buckets[h], int32(len(d.seen)))
+	d.seen = append(d.seen, row)
+	return false
+}
+
+// remembered returns the row checkAndKeepBest holds for key's first n values,
+// or key where it holds none.
+func (d *vdbeDistinctSet) remembered(key []Value, n int) []Value {
+	for _, i := range d.buckets[d.hash(key[:n])] {
+		if keysEqualGrouping(d.seen[i][:n], key[:n], d.colls, d.enc) {
+			return d.seen[i]
+		}
+	}
+	return key
+}
+
 // hash combines distinctHash over the key's values under their collations.
 func (d *vdbeDistinctSet) hash(key []Value) uint64 {
 	h := uint64(14695981039346656037)
