@@ -3149,6 +3149,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		// carries no index columns, so nEq is meaningless there and stays 0.
 		if w.idx != nil && !w.idx.ipk {
 			k.nEq = b.whereIdxConstantPrefix(w)
+			k.scanOrder = k.scanOrder || whereKeyTailIsPKOrder(k, in.items[0].idxs)
 		}
 		k.groupsSorted = res.groupsSorted(in.sort)
 		if res.orderBySatisfied(in.sort) {
@@ -3158,6 +3159,41 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		}
 	}
 	return k, nRow, true
+}
+
+// whereKeyTailIsPKOrder reports whether a walk of k, an index of a WITHOUT
+// ROWID table, visits its rows in the PRIMARY KEY's order: past the columns
+// the WHERE pins (nEq), the key is the PRIMARY KEY's columns in its order,
+// collations and directions, less those pinned under the same collation.
+func whereKeyTailIsPKOrder(k *autoIndexKey, idxs []whereIndexInfo) bool {
+	i := slices.IndexFunc(idxs, func(x whereIndexInfo) bool { return x.primaryKey })
+	if i < 0 || k.nEq == 0 || k.nEq > len(k.cols) {
+		return false
+	}
+	pk := &idxs[i]
+	at := func(j, c int, coll string) bool {
+		return j < len(k.cols) && k.cols[j] == c && equalFoldName(k.colls[j], coll)
+	}
+	pinned := func(c int, coll string) bool {
+		for e := 0; e < k.nEq; e++ {
+			if at(e, c, coll) {
+				return true
+			}
+		}
+		return false
+	}
+	j := k.nEq
+	for p := 0; p < pk.nKeyCol; p++ {
+		c, coll := pk.aiColumn[p], pk.azColl[p]
+		switch {
+		case pinned(c, coll):
+		case at(j, c, coll) && k.desc[j] == pk.aSortOrder[p]:
+			j++
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // wherePlanBigNullKey is WHERE_BIGNULL_SORT: an ORDER BY term the loop's

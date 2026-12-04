@@ -223,6 +223,14 @@ type vdbeCursor struct {
 	// rewind. ordering is set while OpAutoIndexOrder rewinds the cursor for
 	// rows to sort.
 	pkList, pkListOnce, ordering bool
+	// walkList is a WITHOUT ROWID table's scan that nothing but an index
+	// seek seeks, nothing marks and only OpAutoIndexOrder orders: where its
+	// key is an index of the table and no seek is configured, walk is the
+	// order list read in place of sorting the rows (walkOf), backwards under
+	// walkRev. A seek configured after that only prunes, and is not run, as
+	// it is not over rows built and sorted.
+	walkList, walkRev bool
+	walk              *autoIndexKey
 	// segOneRow is set while segAggFirstRow rewinds the cursor to read its
 	// first row alone (segRowSourceWins).
 	segOneRow bool
@@ -1353,6 +1361,9 @@ func (cur *vdbeCursor) rewind() error {
 			cur.pos = -1
 			return nil
 		}
+		if cur.walk != nil {
+			cur.seekConfigured, cur.idxSeekConfigured, cur.seekSetConfigured = false, false, false
+		}
 		if cur.rowStore != nil {
 			// Whichever exit below built the rows, they are walked in the
 			// planned one-pass order when one was installed.
@@ -1589,13 +1600,13 @@ func (cur *vdbeCursor) rewind() error {
 				return nil
 			}
 		}
-		if cur.pkList && !cur.keyOrders && !cur.ordering && cur.pendingOrder == nil && !cur.ranged {
+		if (cur.pkList || cur.walk != nil) && !cur.keyOrders && !cur.ordering && cur.pendingOrder == nil && !cur.ranged {
 			// The rows in PRIMARY KEY order, positioned on rather than
 			// built and sorted; then in the order of the index walk a seek
 			// fell back from.
 			if cur.pager.segPKOrderScan(cur) {
 				segPKListsServed.Add(1)
-				cur.keyListReady = cur.pkListOnce && cur.segSrc.list
+				cur.keyListReady = (cur.pkListOnce || cur.walk != nil) && cur.segSrc.list
 				return nil
 			}
 		}

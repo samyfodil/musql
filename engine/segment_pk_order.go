@@ -75,6 +75,45 @@ func (t *resolvedTable) keyHoldsPK(cols []int, colls []string) bool {
 	return true
 }
 
+// walkOf is the order list a walk of key, an index of t that holds its
+// PRIMARY KEY, reads: the PRIMARY KEY's own where key is it or its reverse,
+// else the key's with its leading column ascending, and whether the list is
+// read backwards. An index walked backwards visits its rows in exactly the
+// reverse order, as no two tie.
+func (t *resolvedTable) walkOf(key *autoIndexKey) (walk *autoIndexKey, rev, ok bool) {
+	pk := t.pkOrderKey()
+	if pk == nil || key == nil || key.multiOr != nil || key.exprs != nil || len(key.cols) == 0 ||
+		len(key.colls) != len(key.cols) || len(key.desc) != len(key.cols) || !t.keyHoldsPK(key.cols, key.colls) {
+		return nil, false, false
+	}
+	for _, c := range key.cols {
+		if c < 0 || c >= len(t.cols) {
+			return nil, false, false
+		}
+	}
+	if n := len(pk.cols); len(key.cols) >= n && slices.Equal(key.cols[:n], pk.cols) {
+		same, flipped := true, true
+		for i := range n {
+			if !equalFoldName(effectiveCollation(key.colls[i]), effectiveCollation(pk.colls[i])) {
+				same, flipped = false, false
+				break
+			}
+			same, flipped = same && key.desc[i] == pk.desc[i], flipped && key.desc[i] != pk.desc[i]
+		}
+		if same || flipped {
+			return pk, flipped, true
+		}
+	}
+	if !key.desc[0] {
+		return key, false, true
+	}
+	walk = &autoIndexKey{cols: key.cols, colls: key.colls, desc: make([]bool, len(key.desc))}
+	for i, d := range key.desc {
+		walk.desc[i] = !d
+	}
+	return walk, true, true
+}
+
 // segPKOrder is a table's rows in a key's order: ord lists them, each the
 // place of its segment in segs above its row there. sorted says the segments
 // hold them in that order already. rank is each row's
@@ -159,8 +198,46 @@ func segPKOrderOnceWorth(segs []*segment, key *autoIndexKey, plans []segColPlan,
 			return nil
 		}
 	}
+	first.pkOrder = sortSegPKOrder(string(sig), segs, n, key, plans, enc)
+	return first.pkOrder
+}
+
+// segWalkOrderOf is segPKOrderOf for a key other than the PRIMARY KEY's, an
+// index's that holds it: one order is kept for each such key.
+func segWalkOrderOf(segs []*segment, key *autoIndexKey, plans []segColPlan, enc TextEncoding) *segPKOrder {
+	var kb [96]byte
+	sig := pkKeySig(append(kb[:0], byte(enc)), key)
+	first := segs[0]
+	first.keyOrderMu.Lock()
+	defer first.keyOrderMu.Unlock()
+	if o := first.walkOrders[string(sig)]; o != nil && slices.Equal(o.segs, segs) {
+		return o
+	}
+	// An order of other segments is of the table before a write.
+	for k, o := range first.walkOrders {
+		if !slices.Equal(o.segs, segs) {
+			delete(first.walkOrders, k)
+		}
+	}
+	if first.walkOrders == nil {
+		first.walkOrders = map[string]*segPKOrder{}
+	}
+	n := 0
+	for _, s := range segs {
+		n += s.nRows
+	}
+	if n > 1<<31-1 {
+		return nil
+	}
+	o := sortSegPKOrder(string(sig), segs, n, key, plans, enc)
+	first.walkOrders[o.sig] = o
+	return o
+}
+
+// sortSegPKOrder sorts the n rows of segs into key's order.
+func sortSegPKOrder(sig string, segs []*segment, n int, key *autoIndexKey, plans []segColPlan, enc TextEncoding) *segPKOrder {
 	segPKOrdersBuilt.Add(1)
-	o := &segPKOrder{sig: string(sig), segs: slices.Clone(segs), n: n}
+	o := &segPKOrder{sig: sig, segs: slices.Clone(segs), n: n}
 	nk := len(key.cols)
 	ord := make([]uint64, 0, n)
 	for i, s := range segs {
@@ -236,7 +313,6 @@ func segPKOrderOnceWorth(segs []*segment, key *autoIndexKey, plans []segColPlan,
 		}
 	}
 	o.ord = ord
-	first.pkOrder = o
 	return o
 }
 
@@ -285,8 +361,9 @@ func (src *segSource) pkSegments(tbl *resolvedTable) ([]*segment, bool) {
 // segPKOrderScan positions cur on every row of its WITHOUT ROWID table in
 // PRIMARY KEY order, or on those the scan's pre-filter selects, and reports
 // whether it did: a lazy source over the segments where they hold the rows
-// in that order, else a list. false where the segments are not the whole
-// answer (segPKSegments).
+// in that order, else a list. The order is the cursor's walk's where it has
+// one (walkOf). false where the segments are not the whole answer
+// (segPKSegments).
 func (p *ReadOnlyPager) segPKOrderScan(cur *vdbeCursor) bool {
 	segs, ok := p.segPKSegments(cur)
 	key := cur.tbl.pkOrderKey()
@@ -294,11 +371,17 @@ func (p *ReadOnlyPager) segPKOrderScan(cur *vdbeCursor) bool {
 		return false
 	}
 	plans := segColPlansFor(cur.tbl)
-	o := segPKOrderOf(segs, key, plans, p.encoding())
+	var o *segPKOrder
+	rev := cur.walk != nil && cur.walkRev
+	if cur.walk == nil || cur.walk == key {
+		o = segPKOrderOf(segs, key, plans, p.encoding())
+	} else {
+		o = segWalkOrderOf(segs, cur.walk, plans, p.encoding())
+	}
 	if o == nil {
 		return false
 	}
-	if o.sorted && cur.streamable && cur.idxSeekOrder == nil {
+	if o.sorted && !rev && cur.streamable && cur.idxSeekOrder == nil {
 		cur.startSegSource(&segRowSource{segs: o.segs, cols: plans})
 		cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
 		cur.rowidNull = false
@@ -310,8 +393,8 @@ func (p *ReadOnlyPager) segPKOrderScan(cur *vdbeCursor) bool {
 	if len(o.segs) == 1 {
 		base.listOne = o.segs[0]
 	}
-	if !o.listSelected(cur, &base) {
-		base.listMore = &segKeyMerge{pk: o, left: o.n, chunk: segKeyMergeFirst}
+	if !o.listSelected(cur, &base, rev) {
+		base.listMore = &segKeyMerge{pk: o, left: o.n, chunk: segKeyMergeFirst, desc: rev}
 	}
 	if cur.idxSeekOrder != nil && !base.sortListBy(cur.idxSeekOrder, noSeekPins, p.encoding()) {
 		cur.filterPassed = 0
@@ -329,8 +412,8 @@ func (p *ReadOnlyPager) segPKOrderScan(cur *vdbeCursor) bool {
 // listSelected lists in base the rows cur's pre-filter selects, in o's order:
 // sorted by their places in it when they are few, else picked out of a walk
 // of it. false, listing none, where there is no filter or it declines a
-// segment.
-func (o *segPKOrder) listSelected(cur *vdbeCursor, base *segRowSource) bool {
+// segment. rev lists them in the reverse of that order.
+func (o *segPKOrder) listSelected(cur *vdbeCursor, base *segRowSource, rev bool) bool {
 	if cur.segFilter == nil {
 		return false
 	}
@@ -379,6 +462,10 @@ func (o *segPKOrder) listSelected(cur *vdbeCursor, base *segRowSource) bool {
 			}
 		}
 	}
+	if rev {
+		slices.Reverse(lsegs[len(base.listSegs):])
+		slices.Reverse(lrows[len(base.listRows):])
+	}
 	base.listSegs, base.listRows = lsegs, lrows
 	cur.filterPassed = int64(o.n - total)
 	return true
@@ -393,9 +480,16 @@ func (m *segKeyMerge) fillPK(src *segRowSource) {
 	if len(rows) >= segKeyMergeWhole && cap(rows) < len(rows)+m.left {
 		rows, segs = slices.Grow(rows, m.left), slices.Grow(segs, m.left)
 	}
-	at := o.n - m.left
-	for _, e := range o.ord[at : at+n] {
-		segs, rows = append(segs, o.segs[e>>32]), append(rows, int(uint32(e)))
+	if m.desc {
+		for i := m.left - 1; i >= m.left-n; i-- {
+			e := o.ord[i]
+			segs, rows = append(segs, o.segs[e>>32]), append(rows, int(uint32(e)))
+		}
+	} else {
+		at := o.n - m.left
+		for _, e := range o.ord[at : at+n] {
+			segs, rows = append(segs, o.segs[e>>32]), append(rows, int(uint32(e)))
+		}
 	}
 	m.left -= n
 	src.listSegs, src.listRows = segs, rows
