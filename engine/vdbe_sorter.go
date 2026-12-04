@@ -94,11 +94,13 @@ func newSorter(ki *sorterKeyInfo, enc TextEncoding) *vdbeSorter {
 
 // insert appends a record (key columns first, then payload) as a new entry.
 func (s *vdbeSorter) insert(rec []Value) {
-	e := sorterEntry{
-		key: rec[:s.keyInfo.nKey],
-		row: rec[s.keyInfo.nKey:],
-		seq: s.nextSeq,
-	}
+	s.insertKeyRow(rec[:s.keyInfo.nKey], rec[s.keyInfo.nKey:])
+}
+
+// insertKeyRow is insert for a payload kept apart from its key: the entry
+// reads row as it is when the sorter is drained.
+func (s *vdbeSorter) insertKeyRow(key, row []Value) {
+	e := sorterEntry{key: key, row: row, seq: s.nextSeq}
 	s.nextSeq++
 
 	b := s.keyInfo.bound

@@ -3381,6 +3381,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpSorterInsert:
+			if op.P3 != 0 {
+				d := m.distinctSets[op.P3-1]
+				m.sorters[op.P1].insertKeyRow(m.recRegs[op.P2], d.seen[len(d.seen)-1][:op.P5])
+				break
+			}
 			m.sorters[op.P1].insert(m.recRegs[op.P2])
 
 		case OpSorterSort:
@@ -3447,9 +3452,6 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				pc = op.P2
 				continue
 			}
-
-		case OpDistinctBest:
-			m.recRegs[op.P2] = m.distinctSets[op.P1].remembered(m.recRegs[op.P2], op.P3)
 
 		case OpAggReset:
 			// The set the machine's last execution left, rebuilt, for the first

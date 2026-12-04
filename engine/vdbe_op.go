@@ -300,7 +300,7 @@ const (
 	OpSorterOpen   // P1: sorter number. P4(*sorterKeyInfo): the ORDER BY key's column count and each column's DESC flag. Opens sorter[P1] empty.
 	OpMakeRecord   // P1: first source register. P2: register count (the ORDER BY key columns, then the payload/output columns, contiguous in r[]). P3: destination record register (rr[P3]). Packs r[P1..P1+P2-1] into one record, deep-copied so it survives past this loop iteration.
 	OpSorterCheck  // P1: sorter number. P2: jump target. P3: first key register (r[P3..P3+nKey-1], the SAME range OpMakeRecord is about to pack as the record's leading key columns). Emitted only for a BOUNDED sorter (ORDER BY .. LIMIT, sorterKeyInfo.bound): if a row with this key would be discarded again by OpSorterInsert (vdbeSorter.loses), jump to P2, skipping the row's OpMakeRecord entirely. This is pushOntoSorter's own OP_IfNotZero/OP_Last/OP_IdxLE guard, which likewise runs BEFORE the record is built (select.c:832-859).
-	OpSorterInsert // P1: sorter number. P2: source record register (rr[P2]). Appends that record to sorter[P1] as one new entry, split into its key (the leading columns, per sorter[P1]'s KeyInfo) and its payload (the rest).
+	OpSorterInsert // P1: sorter number. P2: source record register (rr[P2]). Appends that record to sorter[P1] as one new entry, split into its key (the leading columns, per sorter[P1]'s KeyInfo) and its payload (the rest). With P3 != 0, rr[P2] is the key alone and the payload is the first P5 values of the row distinctSets[P3-1] remembered last.
 	OpSorterSort   // P1: sorter number. P2: jump target. Stably sorts sorter[P1]'s entries by key (per-column DESC honored; a tie falls through to the next key column; a total tie preserves original insertion order) using the same value-level comparator (compareValues) every other comparison in this engine uses. If the sorter has no entries, jump to P2 (past the drain loop, exactly like OpRewind over an empty table); otherwise fall through with the first (now sorted) entry current.
 	// OpSorterData's P3 asks for the serialization loss C's sorter has: its
 	// drain reads columns with OP_Column over a pseudo-table
@@ -324,8 +324,8 @@ const (
 	// With a *distinctBestPlan in P4, P3 is instead the first of P5 registers
 	// holding the dedup key, the registers after them holding what the plan
 	// orders duplicates by: one that comes before the row remembered replaces
-	// it. OpDistinctBest reads back the one that stayed.
-	OpDistinctBest // P1: distinct-set number. P2: record register. P3: key length. rr[P2] = the row distinctSets[P1] remembers for the key rr[P2][:P3].
+	// it. An OpSorterInsert with P3 = P1+1 takes the remembered row itself as
+	// its payload, so the sorter drains the one that stayed.
 
 	// Aggregate / GROUP BY opcodes, after OP_AggStep0/OP_AggStep1/OP_AggFinal.
 	// They drive the engine's one accumulator implementation

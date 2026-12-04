@@ -381,8 +381,15 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		if best == nil {
 			recorded()
 		}
-		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
-		c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
+		if best != nil {
+			// The payload is the row OpDistinct just remembered, which a
+			// later duplicate may replace.
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys), P3: recReg, P5: keep})
+			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg, P3: distinctNum + 1, P5: uint16(len(outCols))})
+		} else {
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
+			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
+		}
 
 		bodyEnd := c.here()
 		for _, j := range whereJumps {
@@ -496,9 +503,6 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
-	if best != nil {
-		c.emit(Instruction{Op: OpDistinctBest, P1: distinctNum, P2: drainRecReg, P3: len(outCols)})
-	}
 	groupRead := stmt.Distinct && srcs[0].distinctGroupSorter
 	for i := range outCols {
 		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
