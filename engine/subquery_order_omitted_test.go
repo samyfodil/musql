@@ -196,6 +196,26 @@ func TestSubqueryOrderOmitted(t *testing.T) {
 		{`SELECT x.k, lag(x.v+0,1,0) OVER ()+0, typeof(lag(y.v*1) OVER (PARTITION BY y.v/2)) FROM (SELECT a k, p v FROM h ORDER BY v) x JOIN (SELECT k, a v FROM h WHERE v IS NOT NULL ORDER BY 2 DESC) y ON x.k = y.k WHERE x.v < 4 OR y.k = 2 ORDER BY y.k DESC`, `5|0|null 4|2|integer 3|2|null 2|3|integer 1|1|null`},
 		{`SELECT x.k, lag(x.v+0,1,0) OVER ()+0, typeof(lag(y.v*1) OVER (PARTITION BY y.v/2)) FROM (SELECT a k, p v FROM h ORDER BY v) x JOIN (SELECT k, a v FROM h WHERE a IS NOT NULL ORDER BY 2 DESC) y ON x.k = y.k WHERE x.v < 4 OR y.k = 2 ORDER BY y.k DESC`, `5|0|null 4|2|integer 3|2|null 2|3|integer 1|1|null`},
 		{`SELECT x.k, lag(x.v+0,1,0) OVER ()+0, typeof(lag(y.v*1) OVER (PARTITION BY y.v/2)) FROM (SELECT a k, p v FROM h ORDER BY v) x JOIN (SELECT k, a v FROM h ORDER BY 2 DESC) y ON x.k = y.k WHERE x.v < 4 OR y.k = 2 ORDER BY y.k DESC`, `5|0|null 4|2|null 3|1|integer 2|2|null 1|1|integer`},
+		// An inequality on a subquery that is scanned takes one off its estimate
+		// (whereLoopOutputAdjust).
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT a k, a*2 v FROM t ORDER BY k DESC LIMIT 3 OFFSET 1) x LEFT JOIN (SELECT k, v FROM (SELECT a k, a v FROM t LIMIT 10) ORDER BY v DESC) y ON y.v = x.k WHERE y.k > 1 LIMIT 3`, `4,3,2|4,3,2`},
+		{`SELECT group_concat(x.k), group_concat(y.k) FROM (SELECT k, a v FROM g ORDER BY p DESC, k LIMIT 5) x JOIN (SELECT k, v FROM (SELECT k, p v FROM h LIMIT 6) ORDER BY v DESC) y ON y.v = x.k WHERE y.k >= x.k - 5 AND y.k != 3`, `1,1,1|2,4,6`},
+		{`SELECT x.k, y.k, y.v FROM (SELECT k, a v FROM g ORDER BY p DESC, k LIMIT 5) x JOIN (SELECT k, v FROM (SELECT k, p v FROM h LIMIT 6) ORDER BY v DESC) y ON y.v <= x.k WHERE y.k > 2 AND y.v > 1`, `6|3|2 3|3|2 4|3|2 5|3|2`},
+		{`SELECT x.k, y.k, y.v, count(*) OVER () FROM (SELECT k, a v FROM g LIMIT 5) x, (SELECT k, v FROM (SELECT k, p v FROM h LIMIT 6)) y WHERE y.k > 2 AND y.v <= x.k`, `1|4|1|14 1|6|1|14 2|4|1|14 2|6|1|14 2|3|2|14 3|4|1|14 3|6|1|14 3|3|2|14 4|4|1|14 4|6|1|14 4|3|2|14 5|4|1|14 5|6|1|14 5|3|2|14`},
+		// A DISTINCT whose ORDER BY is its result list is the GROUP BY C rewrites
+		// it into (tag-select-0500), and is placed by that estimate.
+		{`WITH c_x AS (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1), c_y AS NOT MATERIALIZED (SELECT DISTINCT a k, a v FROM t ORDER BY v, k DESC LIMIT 10) SELECT x.k, y.k, count(*) FROM c_x x LEFT JOIN c_y y ON 1 WHERE y.k > 1 ORDER BY x.k`, `2|2|12`},
+		{`WITH c_y AS MATERIALIZED (SELECT DISTINCT a k, a v FROM g ORDER BY 1 DESC, 2 DESC) SELECT x.k, y.k, total(y.v) FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x, c_y y WHERE y.k > x.k`, `2|4|13.5`},
+		{`SELECT x.k, y.v, row_number() OVER () FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x LEFT JOIN (SELECT DISTINCT p k, a v FROM h WHERE a > 1 ORDER BY k, v LIMIT 5 OFFSET 1) y ON x.k = y.v WHERE y.k IS NOT NULL`, `2|2|1 3|3|2 4|4|3`},
+		{`SELECT x.k, y.k, y.v FROM (SELECT k, a v FROM g ORDER BY p DESC, k) x LEFT JOIN (SELECT DISTINCT p k, p+0 v FROM h ORDER BY k, v) y ON x.k = y.k`, `1|1|1 2|2|2 3|3|3 4|| 5|| 6||`},
+		{`WITH c_y AS MATERIALIZED (SELECT DISTINCT a k, a v FROM t ORDER BY v, k DESC LIMIT 10) SELECT x.k, y.k, total(y.v) FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x, c_y y WHERE y.k > x.k`, `2|3|26.0`},
+		{`WITH c_y AS NOT MATERIALIZED (SELECT DISTINCT p k, a v FROM h WHERE a > 1 ORDER BY k, v LIMIT 5 OFFSET 1) SELECT x.k, y.k, y.v FROM (SELECT a k FROM t) x LEFT JOIN c_y y ON 1 WHERE y.k > 1 LIMIT 7`, `1|2|3 2|2|3 3|2|3 4|2|3 5|2|3 1|2|5 2|2|5`},
+		{`SELECT x.k, y.k, y.v FROM (SELECT k, a v FROM g ORDER BY p DESC, k) x LEFT JOIN (SELECT DISTINCT p k, a v FROM h WHERE a > 1 ORDER BY k, v LIMIT 5 OFFSET 1) y ON x.k = y.k`, `1|1|2 1|1|4 2|2|3 2|2|5 3|| 4|| 5|| 6||`},
+		{`WITH c_y AS NOT MATERIALIZED (SELECT DISTINCT a k, p v FROM h ORDER BY v, k) SELECT x.k, y.k, y.v FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x LEFT JOIN c_y y ON 1 WHERE y.k > 1 LIMIT 7`, `2|5|2 2|4|1 2|3|2 2|2|1 2|3| 3|5|2 3|4|1`},
+		{`WITH c_y AS MATERIALIZED (SELECT DISTINCT p k, a v FROM h ORDER BY 1, 2) SELECT x.k, y.k, total(y.v) FROM (SELECT a k FROM t) x, c_y y WHERE y.k > x.k`, `1|2|10.0`},
+		{`WITH c_y AS NOT MATERIALIZED (SELECT DISTINCT p k, a v FROM h ORDER BY 1, 2) SELECT x.k, y.k, y.v FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x LEFT JOIN c_y y ON 1 WHERE y.k > 1 LIMIT 7`, `2|2|5 2|2|3 2|3|1 3|2|5 3|2|3 3|3|1 4|2|5`},
+		{`SELECT x.k, y.k, count(*) FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x LEFT JOIN (SELECT DISTINCT p k, p+0 v FROM h ORDER BY k, v) y ON 1 WHERE y.k > 1 ORDER BY x.k`, `2|2|6`},
+		{`SELECT x.k, y.v, row_number() OVER () FROM (SELECT a k, a*2 v FROM t ORDER BY v LIMIT 3 OFFSET 1) x LEFT JOIN (SELECT DISTINCT a k, a v FROM g ORDER BY 1 DESC, 2 DESC) y ON x.k = y.v WHERE y.k IS NOT NULL`, `2|2|1 3|3|2 4|4|3`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if err != nil {
@@ -235,6 +255,11 @@ func TestSubqueryOrderOmitted(t *testing.T) {
 	for _, tc := range []struct{ q, want string }{
 		{`SELECT x.k, group_concat(y.v) FROM (SELECT k, a v FROM (SELECT k, a, p FROM h ORDER BY p, k DESC)) x JOIN (SELECT k, p v FROM h LIMIT 4) y ON x.k = y.k+0 GROUP BY x.k`, `2|1 4|1 6|1 7|`},
 		{`SELECT x.k, group_concat(y.v) FROM (SELECT k, a v FROM vh) x LEFT JOIN (SELECT k, p v FROM h LIMIT 4) y ON x.k = y.k+0 WHERE y.k > 0 GROUP BY x.k`, `2|1 4|1 6|1 7|`},
+		// A UNION ALL that C flattens into a window's sub-select makes it a
+		// compound: a later subquery's ORDER BY sorts each arm, not the join.
+		{`SELECT x.k, y.k, lag(y.k) OVER () FROM (SELECT k, a v FROM g UNION ALL SELECT a, a FROM t) x JOIN (SELECT a k, a v FROM vt) y ON x.k = y.v+0 WHERE y.k > 1`, `5|5| 4|4|5 3|3|4 2|2|3 5|5|2 4|4|5 3|3|4 2|2|3`},
+		{`SELECT x.k, y.k, lag(y.k) OVER () FROM (SELECT k, a v FROM g UNION ALL SELECT a, a FROM t) x JOIN (SELECT a k, a v FROM t ORDER BY a DESC) y ON x.k = y.v+0 WHERE y.k > 1`, `5|5| 4|4|5 3|3|4 2|2|3 5|5|2 4|4|5 3|3|4 2|2|3`},
+		{`SELECT x.k, y.k, lag(y.k) OVER () FROM (SELECT k, a v FROM g UNION ALL SELECT a, a FROM t) x, (SELECT a k, a v FROM vt) y WHERE x.k = y.v`, `5|5| 4|4|5 3|3|4 2|2|3 1|1|2 5|5|1 4|4|5 3|3|4 2|2|3 1|1|2`},
 	} {
 		_, rows, err := p.Query(tc.q)
 		if errors.Is(err, errVDBEUnsupported) {
