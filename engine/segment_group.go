@@ -122,7 +122,7 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	if plan.pkOrder != 0 {
 		pk = &segGroupPK{p: p, tbl: tbl, segs: segs, rev: plan.pkOrder < 0}
 	}
-	switch m.segGroupBulk(segs, plan, segTableIPK(m, plan), row, rowids, keyVals, w, skips, deltaLive, segColPlansFor(tbl), pk, !hasGeneratedCols(tbl.cols)) {
+	switch m.segGroupBulk(segs, plan, segTableIPK(m, plan), row, rowids, keyVals, w, skips, deltaLive, segColPlansFor(tbl), pk, !hasGeneratedCols(tbl.cols), nil) {
 	case bulkAnswered:
 		return true
 	case bulkFailed:
