@@ -30,6 +30,9 @@ var segGroupBulkHits atomic.Int64
 //     ANY order overflows -- sumStep's overflow latch never fires either way;
 //   - min(col) and max(col) take the group's extreme. Two integers that compare
 //     equal are identical, so which of a tie arrived first cannot show;
+//   - group_concat(col) and group_concat(col, <literal>) take the group's
+//     whole text, concatenated from the column in the scan's order
+//     (segGroupCats): the argument may be of any class, NULLs among them;
 //   - no DISTINCT, FILTER, ORDER BY inside the call, order-strict
 //     accumulator or anchor certificate: each of those reads the rows
 //     individually.
@@ -136,6 +139,14 @@ func (t *segGroupTable) at(k int64) *segGroupAcc {
 	return &t.accs[j-1]
 }
 
+// find is key k's place in accs, a key that has a group.
+func (t *segGroupTable) find(k int64) int {
+	if t.idx != nil {
+		return int(t.idx[k-t.lo]) - 1
+	}
+	return int(t.m[k]) - 1
+}
+
 // each calls f on every group with its key, in key order when dense, until f
 // reports false.
 func (t *segGroupTable) each(f func(k int64, g *segGroupAcc) bool) bool {
@@ -175,7 +186,7 @@ const (
 
 // w, when not empty, is the WHERE: only rows satisfying it are summed, and a
 // group none of whose rows does never gets a bucket, as in the row walk.
-func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK) int {
+func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK, generic bool) int {
 	if len(plan.keyCols) != 1 || plan.agg.anchorCheck != nil {
 		return bulkNotEligible
 	}
@@ -209,6 +220,8 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	}
 	needSum := make([]bool, len(plan.argCols))
 	needMM := make([]bool, len(plan.argCols))
+	needInt := make([]bool, len(plan.argCols))
+	var cats []segGroupCat
 	for _, it := range aggPlanTemplates(plan.agg) {
 		if it.filter != nil || it.orderBy != nil || it.distinct || it.orderStrict || it.stepSeg != plan.seg {
 			return bulkNotEligible
@@ -222,16 +235,36 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			}
 			needSum[a] = needSum[a] || it.kind == aggSum
 			needMM[a] = needMM[a] || it.kind == aggMin || it.kind == aggMax
+			needInt[a] = true
+		case aggGroupConcat:
+			c, ok := m.segGroupCatOf(it, argOf)
+			if !ok {
+				return bulkNotEligible
+			}
+			if !slices.ContainsFunc(cats, func(x segGroupCat) bool { return x.argReg == c.argReg && x.sepReg == c.sepReg }) {
+				cats = append(cats, c)
+			}
 		default:
 			return bulkNotEligible
 		}
+	}
+	// A group_concat reads its rows from the segments alone, and its argument
+	// as any value: no other aggregate shares the column's blocks.
+	for _, c := range cats {
+		if needInt[c.arg] || len(deltaLive) > 0 || segAnySkips(skips) {
+			return bulkNotEligible
+		}
+	}
+	isCat := func(a int) bool {
+		return slices.ContainsFunc(cats, func(x segGroupCat) bool { return x.arg == a })
 	}
 
 	// Every block must be a clean int64 one: no NULLs, no exceptions.
 	type blocks struct {
 		key    []int64 // nil: the key is the rowid
 		args   [][]int64
-		lo, hi int64 // the segment's own keys' range
+		rd     []segColReader // the arguments' readers: a group_concat's may be of any kind
+		lo, hi int64          // the segment's own keys' range
 	}
 	bs := make([]blocks, len(segs))
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
@@ -243,16 +276,19 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		if plan.keyProg != nil {
 			want = plan.argCols
 		}
-		rd, ok := segColReaders(s, want, ipk)
-		if !ok {
-			return bulkNotEligible
-		}
-		for _, r := range rd {
-			if r.kind != segColInt {
-				return bulkNotEligible // the rowid as key or argument goes the row way
+		rd := segColReadersLenient(s, want, ipk)
+		for i, r := range rd {
+			// The rowid as key or argument goes the row way, but for a
+			// group_concat's argument, which is read a value at a time.
+			a := i - (len(want) - len(plan.argCols))
+			switch {
+			case r.kind == segColInt:
+			case a < 0 || !isCat(a) || r.kind == segColGeneric && !generic:
+				return bulkNotEligible
 			}
 		}
 		if plan.keyProg != nil {
+			var ok bool
 			if bs[si].key, ok = m.segGroupKeys(s, plan.keyProg, ipk, keyRegs, svc); !ok {
 				return bulkNotEligible
 			}
@@ -262,7 +298,11 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		} else {
 			bs[si].key, rd = rd[0].ints, rd[1:]
 		}
+		bs[si].rd = rd
 		for _, r := range rd {
+			if r.kind != segColInt {
+				r.ints = nil
+			}
 			bs[si].args = append(bs[si].args, r.ints)
 		}
 		slo, shi := int64(math.MaxInt64), int64(math.MinInt64)
@@ -387,6 +427,9 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			}
 			g.lastSeg, g.lastRow = si, r
 			for a, col := range b.args {
+				if !needMM[a] && !needSum[a] {
+					continue
+				}
 				v := col[r]
 				if needMM[a] {
 					g.mins[a], g.maxs[a] = min(g.mins[a], v), max(g.maxs[a], v)
@@ -508,13 +551,35 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			}
 		}
 	}
+	// argValue is argument a of row r of segment si, as the row walk reads it.
+	argValue := func(si, a, r int) (Value, bool) {
+		b, s := &bs[si], segs[si]
+		switch {
+		case b.args[a] != nil:
+			return Value{Typ: Int, I: b.args[a][r]}, true
+		case b.rd[a].kind == segColGeneric:
+			return segColumnValue(cols, s, r, min(s.Width(r), len(cols)), s.Rowid(r), plan.argCols[a]), true
+		}
+		return b.rd[a].value(s, r)
+	}
+	if len(cats) > 0 {
+		keys := make([][]int64, len(segs))
+		for si := range bs {
+			keys[si] = bs[si].key
+		}
+		ints := func(si, a int) []int64 { return bs[si].args[a] }
+		if !m.segGroupCats(cats, segs, keys, ints, argValue, plan.argCols, groups, w, pk) {
+			return bulkNotEligible
+		}
+	}
 	// A HAVING over aggregates, keys and constants alone is decided here, from
 	// the sums, and a group it drops gets no bucket: the drain would output
 	// nothing for it. Every aggregate is a count, sum, min or max over clean
 	// INTEGERs, whose finalized value the sums are.
 	var having *aggItemProgram
 	var havingVals []Value
-	if hp := plan.agg.havingPlan; hp != nil && !hp.usesGroupBare && len(hp.hoisted) == 0 && havingReadsNoRow(hp.rewritten) {
+	if hp := plan.agg.havingPlan; hp != nil && !hp.usesGroupBare && len(hp.hoisted) == 0 && havingReadsNoRow(hp.rewritten) &&
+		!slices.ContainsFunc(hp.aggTemplates, func(it *aggItem) bool { return it.kind == aggGroupConcat }) {
 		having = hp.prog
 	}
 	dropped := func(val Value, g *segGroupAcc) bool {
@@ -549,6 +614,10 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// Step each group's last row through the shared code, then add the rest.
 	apply := func(key int64, g *segGroupAcc) bool {
 		b := bs[g.lastSeg]
+		gi := 0
+		if len(cats) > 0 {
+			gi = groups.find(key)
+		}
 		if plan.bare {
 			s := segs[g.firstSeg]
 			width, rid := min(s.Width(g.firstRow), len(cols)), s.Rowid(g.firstRow)
@@ -580,7 +649,15 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			return b.args[a][g.lastRow]
 		}
 		for a := range b.args {
-			v := Value{Typ: Int, I: lastArg(a)}
+			v := Value{Typ: Int}
+			if b.args[a] != nil {
+				v.I = lastArg(a)
+			} else {
+				var ok bool
+				if v, ok = argValue(g.lastSeg, a, g.lastRow); !ok {
+					return false
+				}
+			}
 			m.regs[plan.argRegs[a]] = v
 			if c := plan.argCols[a]; c >= 0 && c < len(row) && !plan.bare {
 				row[c] = v
@@ -605,6 +682,16 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 				it.best = Value{Typ: Int, I: g.mins[argOf[it.rowRegs[aggExprArg]-1]]}
 			case aggMax:
 				it.best = Value{Typ: Int, I: g.maxs[argOf[it.rowRegs[aggExprArg]-1]]}
+			case aggGroupConcat:
+				for i := range cats {
+					c := &cats[i]
+					if txt := c.bufs[gi]; txt != nil && c.argReg == it.rowRegs[aggExprArg] && c.sepReg == it.rowRegs[aggExprSep] {
+						gc := it.concat()
+						gc.buf.Reset()
+						gc.buf.Write(txt)
+						gc.have = true
+					}
+				}
 			}
 		}
 		accs := m.aggAccs
@@ -698,6 +785,9 @@ func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
 	mins := make([][]int64, na)
 	maxs := make([][]int64, na)
 	for a, col := range args {
+		if !needSum[a] && !needMM[a] {
+			continue
+		}
 		col = col[:nr]
 		if needSum[a] {
 			sm := make([]int64, width)

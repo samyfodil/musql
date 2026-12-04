@@ -17,6 +17,7 @@ import (
 //	top:   [<predicate blocks and IN lists, each jumping to the Next>]
 //	       <the key, Column c.x or computed> ...; MakeRecord -> key
 //	       [Column c.x -> r; [ClearSubtype r]; SCopy r -> arg] ...   the aggregates' arguments
+//	       [<literal> -> r; SCopy r -> sep] ...                      a group_concat's separator
 //	       HashAggStep; Next c -> top
 //	close: Close c; HashAggSort ... <the drain, unchanged>
 //
@@ -85,6 +86,10 @@ func segGroupPeephole(prog *Program) bool {
 	// each argument, then the step. A key that is more than a column is
 	// computed by a program over the body before the record (segGroupKeys).
 	regCol := map[int]int{}
+	// A literal the body loads past the key, and the copy of it an aggregate
+	// reads: a group_concat's separator, checked below.
+	litReg := map[int]bool{}
+	var lits []Instruction
 	bodyAt := pc
 	keyAt := -1
 	plainKey := true
@@ -96,7 +101,16 @@ func segGroupPeephole(prog *Program) bool {
 			}
 			keyAt = pc
 		case op.Op == OpColumn && op.P1 == cursor:
+			if litReg[op.P3] {
+				return false
+			}
 			regCol[op.P3] = op.P2
+		case keyAt >= 0 && (segLoadsLiteral(op.Op) || op.Op == OpSCopy && litReg[op.P1]):
+			if _, isCol := regCol[op.P2]; isCol || litReg[op.P2] {
+				return false
+			}
+			litReg[op.P2] = true
+			lits = append(lits, op)
 		case op.Op == OpClearSubtype && keyAt >= 0:
 			// A column's value carries no subtype to drop.
 			if _, ok := regCol[op.P1]; !ok {
@@ -257,6 +271,9 @@ func segGroupPeephole(prog *Program) bool {
 		if dst >= keyBase && dst < keyBase+keyN {
 			continue // part of the group key
 		}
+		if litReg[dst] {
+			continue
+		}
 		c, okc := regCol[dst]
 		if !okc {
 			return false
@@ -297,6 +314,18 @@ func segGroupPeephole(prog *Program) bool {
 			once = append(once, x)
 		}
 	}
+	// A literal is a group_concat's separator, or is copied to one, and is
+	// loaded before the walk, which runs no body.
+	for _, x := range lits {
+		sep := slices.ContainsFunc(aggPlanTemplates(agg), func(it *aggItem) bool {
+			return it.kind == aggGroupConcat && it.sepExpr != nil && it.rowRegs[aggExprSep]-1 == x.P2
+		})
+		copied := x.Op != OpSCopy && slices.ContainsFunc(lits, func(y Instruction) bool { return y.Op == OpSCopy && y.P1 == x.P2 })
+		if !sep && !copied {
+			return false
+		}
+	}
+	once = append(once, lits...)
 	shift := 1 + len(once)
 
 	// Rewrite: the guard goes before the Rewind, and on success jumps straight
@@ -313,6 +342,16 @@ func segGroupPeephole(prog *Program) bool {
 	}
 	prog.Insns = out
 	return true
+}
+
+// segLoadsLiteral reports an opcode that writes a constant, or a bound
+// parameter, to its P2 and does nothing else.
+func segLoadsLiteral(op OpCode) bool {
+	switch op {
+	case OpString8, OpInteger, OpInt64, OpReal, OpNull, OpBlob, OpVariable:
+		return true
+	}
+	return false
 }
 
 // segGroupPrologue is segIsScanPrologue with every literal a seek key may load
