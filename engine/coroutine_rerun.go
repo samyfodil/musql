@@ -1068,11 +1068,13 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		c.planNRow, c.planNRowOK = planNRow, c.outer == nil || c.nQueryLoopKnown
 		// The plan was made under outer join strength reduction; the sources
 		// take it now, as markWherePlanEligibility's do.
-		jts := make([]joinedTable, len(srcs))
-		for i := range srcs {
-			jts[i] = joinedTable{tbl: srcs[i].tbl}
+		if slices.ContainsFunc(srcs, func(js joinSource) bool { return js.left }) {
+			jts := make([]joinedTable, len(srcs))
+			for i := range srcs {
+				jts[i] = joinedTable{tbl: srcs[i].tbl}
+			}
+			wherePlanReduceOuterJoins(jts, tableScopesOf(srcs), srcs, s.Where)
 		}
-		wherePlanReduceOuterJoins(jts, tableScopesOf(srcs), srcs, s.Where)
 		noAutoIdx := !p.AutomaticIndex()
 		for level, iTab := range order {
 			k := keys[level]
