@@ -582,12 +582,6 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 				n--
 				break
 			}
-			if left && out.From[i].Join != JoinLeft {
-				// Beside a LEFT JOIN only that join's own right operand is
-				// flattened here, and only the one r41FlattenItem's outer arm
-				// takes; see r41ParentOKLeft.
-				continue
-			}
 			mark := len(p.r41Counted)
 			if f, ok := p.r41FlattenItem(out, i, expand); ok {
 				out, merged = f, true
@@ -1010,6 +1004,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		return nil, false
 	}
 	body := it.Subquery
+	_, left := r41ParentOKLeft(stmt)
 	// tag-select-0230 (select.c:7811-7848): a body's ORDER BY that cannot
 	// accomplish anything -- the parent has an ORDER BY of its own, or the body
 	// is one item of a join -- is DELETED before flattening is even tried,
@@ -1017,6 +1012,14 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
 	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+		if left && !orderByResolves(body) {
+			// C resolves the ORDER BY before deleting it: a body that does
+			// not compile with it is left to raise what its terms raise
+			// (omitOrderBy).
+			if _, err := compileSubProgram(p, body, nil); err != nil {
+				return nil, false
+			}
+		}
 		cp := *body
 		cp.OrderBy = nil
 		body = &cp
@@ -1030,7 +1033,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// rejects every NULL row, and the compiler reduces the flattened join
 		// itself (wherePlanReduceOuterJoins). An expression column's copy
 		// reads its value on every row that is not a NULL row either way.
-		if !p.cVolatile(body) || len(body.Compound) != 0 || stmt.Distinct ||
+		if !p.cVolatile(body) && !p.r41PlanOnly || len(body.Compound) != 0 || stmt.Distinct ||
 			len(it.Using) != 0 || it.Natural {
 			return nil, false
 		}
@@ -1227,7 +1230,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if j == i {
 			continue
 		}
-		name, cols, ok := p.r41ItemNames(o)
+		name, cols, ok := p.r41ItemNamesWith(o, true)
 		if !ok {
 			return nil, false
 		}
@@ -2627,6 +2630,12 @@ func r41BinaryOrNone(coll string) bool { return coll == "" || coll == "binary" }
 // the expression's text). false when the item is anything else, or its names
 // cannot be read without resolving it.
 func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
+	return p.r41ItemNamesWith(o, false)
+}
+
+// r41ItemNamesWith also names a MATERIALIZED CTE's columns when m10d is set:
+// for a caller that leaves the item where it is.
+func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []string, bool) {
 	name := o.Alias
 	if o.Subquery == nil {
 		if name == "" {
@@ -2645,7 +2654,7 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 			}
 			return name, cols, true
 		}
-		ex, ok := p.r38cExpandCTERef(o)
+		ex, ok := p.r38cExpandCTERefWith(o, m10d)
 		if !ok {
 			ex, ok = p.r37cExpandViewRef(o)
 		}
@@ -2662,7 +2671,7 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 			if c.StarQualifier != "" || len(body.From) != 1 {
 				return "", nil, false
 			}
-			_, inner, ok := p.r41ItemNames(body.From[0])
+			_, inner, ok := p.r41ItemNamesWith(body.From[0], m10d)
 			if !ok {
 				return "", nil, false
 			}

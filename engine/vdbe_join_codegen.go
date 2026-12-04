@@ -100,6 +100,14 @@ type joinSource struct {
 	// engine reads as a subquery: C plans another FROM clause, so whether
 	// its GROUP BY sorts is not known here. Set by markRecordRows.
 	cFlattened bool
+	// subDesc is the direction of each term of the ORDER BY this subquery's
+	// loop carries into C's plan, where that plan was followed (subOrdered)
+	// and no term puts its NULLs against its direction.
+	subDesc    []bool
+	subOrdered bool
+	// cFlatPlain is set on such a subquery whose table holds no MEM_IntReal,
+	// where C's plan of that FROM clause was followed (cPlanDecided).
+	cFlatPlain bool
 	// cFlatLone is cFlattened for the one item of a FROM clause, and
 	// cFlatLoneOpen that whether C flattens it is not known.
 	cFlatLone, cFlatLoneOpen bool

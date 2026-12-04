@@ -290,7 +290,7 @@ func cSelectRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *P
 	if len(body.Compound) == 0 {
 		return cArmRowEst(body, prog, body.Limit, compile, seed, seedOK)
 	}
-	if len(body.Compound) == 1 && body.Compound[0].Op != "UNION ALL" {
+	if len(body.Compound) == 1 && (body.Compound[0].Op != "UNION ALL" || len(body.OrderBy) != 0) {
 		return cMergeRowEst(body, prog, compile, seed, seedOK)
 	}
 	// multiSelect's UNION ALL arm (select.c:3005-3049): the left-most select
@@ -326,35 +326,49 @@ func cSelectRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *P
 	return total, true
 }
 
-// cMergeRowEst is multiSelectByMerge's estimate for a two-arm UNION, EXCEPT or
-// INTERSECT with no ORDER BY or LIMIT of its own. Each arm is coded under the
-// ORDER BY C invents, every result column in turn under the compound's
-// collating sequence (select.c:2997, :3462-3476, :3490); then the right arm's
-// estimate stands for an EXCEPT, the smaller one for an INTERSECT and the sum
-// for a UNION (select.c:3636-3644).
+// cMergeRowEst is multiSelectByMerge's estimate for a two-arm compound with no
+// LIMIT of its own: a UNION, EXCEPT or INTERSECT, or a UNION ALL under an
+// ORDER BY. Each arm is coded under the compound's ORDER BY, then, for an
+// operator other than UNION ALL, every result column it lacks in turn under
+// the compound's collating sequence (select.c:2997, :3462-3476, :3490); then
+// the right arm's estimate stands for an EXCEPT, the smaller one for an
+// INTERSECT and the sum for a UNION or a UNION ALL (select.c:3636-3644).
 func cMergeRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *Program, seed logEst, seedOK bool) (logEst, bool) {
 	right := body.Compound[0].Stmt
-	if compile == nil || prog == nil || prog.Compound == nil || right == nil || len(body.OrderBy) != 0 ||
+	if compile == nil || prog == nil || prog.Compound == nil || right == nil ||
 		body.Limit != nil || body.Offset != nil || body.OffsetParam != nil {
 		return 0, false
 	}
-	colls := prog.Compound.collations
+	cp := prog.Compound
+	if len(body.OrderBy) != 0 && (cp.viaSubquery || len(cp.orderByIdx) != len(body.OrderBy) || len(cp.orderByColl) != len(body.OrderBy)) {
+		return 0, false
+	}
+	colls := cp.collations
+	all := body.Compound[0].Op == "UNION ALL"
 	arm := func(s *SelectStmt) (logEst, bool) {
-		if len(s.Columns) != len(colls) {
+		if len(s.Columns) != len(colls) || slices.ContainsFunc(s.Columns, func(c SelectColumn) bool { return c.Star }) {
 			return 0, false
 		}
 		a := *s
 		a.Compound, a.Limit, a.Offset = nil, nil, nil
-		a.OrderBy = make([]OrderTerm, len(colls))
-		for k, col := range a.Columns {
-			if col.Star {
+		a.OrderBy = make([]OrderTerm, 0, len(colls))
+		key := func(k int, coll string) Expr {
+			if coll != "" && !equalFoldName(coll, "BINARY") {
+				return CollateExpr{X: a.Columns[k].Expr, Name: coll}
+			}
+			return LiteralExpr{Val: Value{Typ: Int, I: int64(k + 1)}}
+		}
+		for k, ot := range body.OrderBy {
+			idx := cp.orderByIdx[k]
+			if idx < 0 || idx >= len(colls) {
 				return 0, false
 			}
-			var e Expr = LiteralExpr{Val: Value{Typ: Int, I: int64(k + 1)}}
-			if colls[k] != "" && !equalFoldName(colls[k], "BINARY") {
-				e = CollateExpr{X: col.Expr, Name: colls[k]}
+			a.OrderBy = append(a.OrderBy, OrderTerm{Expr: key(idx, cp.orderByColl[k]), Desc: ot.Desc, Nulls: ot.Nulls})
+		}
+		for k := range colls {
+			if !all && !slices.Contains(cp.orderByIdx[:len(body.OrderBy)], k) {
+				a.OrderBy = append(a.OrderBy, OrderTerm{Expr: key(k, colls[k])})
 			}
-			a.OrderBy[k] = OrderTerm{Expr: e}
 		}
 		return cArmRowEst(&a, compile(&a), nil, compile, seed, seedOK)
 	}
@@ -367,7 +381,7 @@ func cMergeRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *Pr
 		return 0, false
 	}
 	switch body.Compound[0].Op {
-	case "UNION":
+	case "UNION", "UNION ALL":
 		return logEstAdd(r, l), true
 	case "INTERSECT":
 		return min(r, l), true
@@ -787,7 +801,8 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	}
 	subs := map[int]subq{}
 	rerun := map[int]bool{}
-	flatKept := map[int]bool{}
+	flatKept := map[int]*cteBinding{}
+	flatPassed := false
 	passed := map[int]bool{}
 	copied := false
 	for i := range srcs {
@@ -855,7 +870,8 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			if srcs[i].derived == nil && srcs[i].cteItem == nil {
 				return decline("beside a FROM item this cannot place")
 			}
-			flatKept[i] = true
+			flatKept[i] = cte
+			flatPassed = flatPassed || passThrough
 			continue
 		}
 		co, certain := p.cCoroutineVerdict(stmt, items, i, pushFree)
@@ -888,9 +904,10 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		}
 		return decline(why)
 	}
-	if len(flatKept) != 0 {
-		// C's FROM clause holds that body's tables where this one holds the
-		// subquery, so its loop order is not this FROM clause's.
+	// C's FROM clause holds a flattened body's tables where this one holds
+	// the subquery: its plan is that FROM clause's (windowFlatPlan).
+	flatPlan := len(flatKept) != 0 && optional && !flatPassed && !passedAny && !selectHasWindow(stmt) && !orderByHasWindow(stmt)
+	if len(flatKept) != 0 && !flatPlan {
 		return giveUp("beside a subquery C flattens")
 	}
 	der := map[int]wherePlanDerivedItem{}
@@ -1058,6 +1075,15 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			srcs[iTab].groupOrderSat, srcs[iTab].groupSorter = k.groupOrderSat, k.groupSorter
 			srcs[iTab].pathOrderSat = k.pathOrderSat
 		}
+		for i, item := range der {
+			if len(item.subOB) == 0 || slices.ContainsFunc(item.subOB, func(ob whereSubOB) bool { return ob.bigNull }) {
+				continue
+			}
+			srcs[i].subOrdered, srcs[i].subDesc = true, make([]bool, len(item.subOB))
+			for k, ob := range item.subOB {
+				srcs[i].subDesc[k] = ob.desc
+			}
+		}
 		for i := range srcs {
 			srcs[i].wherePlanOK = true
 			srcs[i].cPlanDecided = true
@@ -1067,6 +1093,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			}
 		}
 		return true, nil
+	}
+	if flatPlan {
+		order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, stmt, flatKept, der)
+		if !ok {
+			return nil
+		}
+		_, err := install(stmt, order, keys, auto, planNRow)
+		return err
 	}
 	if cHasWindow(stmt) {
 		c.winSubPlan = func(sub *SelectStmt) ([]bool, bool) {
@@ -1097,25 +1131,33 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 				}
 				// The FROM clause is the sub-select's in C, which flattens
 				// into it what the window keeps out of the statement (25).
-				nFlat := 0
-				for i := range subs {
+				flatIn := map[int]*cteBinding{}
+				for i, sq := range subs {
 					flat, certain := p.cFlattens(sub, items, i)
 					if !certain {
 						return false
 					}
 					if flat {
-						nFlat++
+						flatIn[i] = sq.cte
 					}
 				}
-				if nFlat != 0 {
-					if nFlat != len(subs) || passedAny {
+				if len(flatIn) != 0 {
+					if passedAny {
 						return false
 					}
-					bodies := make(map[int]*cteBinding, len(subs))
-					for i, sq := range subs {
-						bodies[i] = sq.cte
+					kept := make(map[int]wherePlanDerivedItem, len(der))
+					for i, item := range der {
+						if _, flat := flatIn[i]; flat {
+							continue
+						}
+						ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
+						if !ok {
+							return false
+						}
+						item.subOB = ob
+						kept[i] = item
 					}
-					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, bodies)
+					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept)
 					if !ok {
 						return false
 					}
@@ -1155,7 +1197,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 // that way hands over the same rows in the same order, whichever of them a
 // term then picks. cte[i] is item i's CTE, nil for a subquery or a view.
 func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []FromItem, sub *SelectStmt,
-	cte map[int]*cteBinding) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
+	cte map[int]*cteBinding, kept map[int]wherePlanDerivedItem) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
 	fail := func() ([]int, []*autoIndexKey, []bool, logEst, bool) { return nil, nil, nil, 0, false }
 	if len(items) != len(srcs) || p.fullColumnNames || p.shortColumnNamesOff {
 		return fail()
@@ -1166,6 +1208,11 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// Each kept body reads its table by rowid.
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
+		if body != nil && cDeletesOrderBy(sub, body) {
+			cp := *body
+			cp.OrderBy = nil
+			body = &cp
+		}
 		if body == nil || tbl == nil || len(body.OrderBy) != 0 || body.Distinct || body.Limit != nil || body.Offset != nil {
 			return fail()
 		}
@@ -1189,6 +1236,8 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	p.r41Written = true
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
+	defer func(was bool) { p.r41PlanOnly = was }(p.r41PlanOnly)
+	p.r41PlanOnly = true
 	flat := *sub
 	flat.From = items
 	cur := &flat
@@ -1202,11 +1251,19 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		}
 		cur = f
 	}
-	psrcs, err := resolveJoinSources(p, tmp(), cur.From)
+	var psrcs []joinSource
+	var err error
+	p.keepingCTEUses(func() { psrcs, err = resolveJoinSources(p, tmp(), cur.From) })
 	if err != nil || len(psrcs) != len(srcs) {
 		return fail()
 	}
 	for i := range psrcs {
+		if _, isKept := kept[i]; isKept {
+			if (psrcs[i].derived == nil) != (srcs[i].derived == nil) || (psrcs[i].cteItem == nil) != (srcs[i].cteItem == nil) {
+				return fail()
+			}
+			continue
+		}
 		if psrcs[i].derived != nil || psrcs[i].cteItem != nil || psrcs[i].vtabItem != nil || psrcs[i].tbl == nil {
 			return fail()
 		}
@@ -1215,7 +1272,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			return fail()
 		}
 	}
-	order, keys, planNRow, ok = wherePlanMultiTableOrderWith(p, tmp(), psrcs, cur, nil, &auto)
+	order, keys, planNRow, ok = wherePlanMultiTableOrderWith(p, tmp(), psrcs, cur, kept, &auto)
 	if !ok || len(auto) != len(order) || len(order) != len(srcs) {
 		return fail()
 	}
@@ -1223,10 +1280,21 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if _, isSub := cte[iTab]; !isSub {
 			continue
 		}
-		if k := keys[level]; auto[level] || k != nil && (len(k.cols) != 0 || k.index != "" || k.root != 0 || k.multiOr != nil || k.scanOrder) {
+		// An automatic index hands over, for each row of the loops outside
+		// it, the matching rows by rowid, as the kept body's scan does; its
+		// record is what a MEM_IntReal would not come out of unchanged.
+		plain := !slices.ContainsFunc(psrcs[iTab].tbl.cols, func(ci columnInfo) bool { return ci.readsIntRealAsReal(false) })
+		if k := keys[level]; auto[level] && !plain || k != nil && !auto[level] && (len(k.cols) != 0 || k.index != "" || k.root != 0 || k.multiOr != nil || k.scanOrder) {
 			return fail()
 		}
-		keys[level] = nil
+		if k := keys[level]; k != nil && auto[level] {
+			// The key's order is the scan's; what it says of the groups stays.
+			kk := *k
+			kk.cols, kk.colls, kk.desc, kk.exprs = nil, nil, nil, nil
+			keys[level] = &kk
+		}
+		auto[level] = false
+		srcs[iTab].cFlatPlain = plain
 	}
 	return order, keys, auto, planNRow, true
 }
@@ -1358,9 +1426,10 @@ func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectS
 			cp.OrderBy = nil
 			return cSubqueryOrderBy(parent, items, i, &cp, cte)
 		}
-		return nil, false
-	}
-	if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1 || parent.flatOrderless) &&
+		if !m10d && len(items) != len(parent.From) {
+			return nil, false
+		}
+	} else if !m10d && !cSelectIsAggregate(body) && (len(parent.OrderBy) != 0 || len(items) > 1 || parent.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(parent) && !parent.hasUpdateTarget() &&
 		!parent.winSubSelect {
 		return nil, true
@@ -1395,7 +1464,20 @@ func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectS
 				}
 			}
 		}
+		if col < 0 && len(body.Compound) != 0 {
+			// A later arm may match it (resolveCompoundOrderBy).
+			return nil, false
+		}
 		out[k] = whereSubOB{col: col, desc: ot.Desc, bigNull: wherePlanSortBigNull(ot)}
+	}
+	if n := len(body.Compound); n != 0 && body.Compound[n-1].Op != "UNION ALL" {
+		// multiSelectByMerge adds every result column the ORDER BY lacks
+		// (select.c:3462-3476).
+		for k := range body.Columns {
+			if !slices.ContainsFunc(out, func(ob whereSubOB) bool { return ob.col == k }) {
+				out = append(out, whereSubOB{col: k})
+			}
+		}
 	}
 	return out, true
 }
