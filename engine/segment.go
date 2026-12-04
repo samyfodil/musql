@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -99,10 +100,13 @@ type segment struct {
 	firstRowid uint64
 	// fullWidth is segFlagFullWidth: every row stored every column.
 	fullWidth bool
-	exc       map[uint64]Value // row*nCols+col -> the value that did not fit
-	// excRows[c] is a bitmap of the rows of column c in exc, nil for a column
-	// with none: most reads are of a row that is not, and need no map probe.
+	// exc[c] is the values of column c that did not fit, in row order, and
+	// excRows[c] a bitmap of their rows, nil for a column with none.
+	// excBase[c][w] counts those in the rows before 64*w, so a value is found
+	// by counting bits (excValue).
+	exc     [][]Value
 	excRows [][]uint64
+	excBase [][]uint32
 
 	// cells is the 8-byte cells built from segCellBounds columns, kept while
 	// the process-wide budget allows (boundsCells).
@@ -704,8 +708,14 @@ func openSegment(buf []byte) (*segment, error) {
 	case excLen > 4:
 		exc := buf[excOff : excOff+excLen]
 		n := int(binary.LittleEndian.Uint32(exc))
-		s.exc = make(map[uint64]Value, n)
+		s.exc = make([][]Value, nCols)
 		s.excRows = make([][]uint64, nCols)
+		s.excBase = make([][]uint32, nCols)
+		type excAt struct {
+			row, col uint32
+			v        Value
+		}
+		at := make([]excAt, 0, min(n, len(exc)/13))
 		p := 4
 		for k := 0; k < n; k++ {
 			if p+12 > len(exc) {
@@ -726,19 +736,39 @@ func openSegment(buf []byte) (*segment, error) {
 			if int(row) >= nRows || int(col) >= nCols {
 				return nil, fmt.Errorf("segment: exception %d names row %d column %d, out of range", k, row, col)
 			}
-			s.exc[uint64(row)*uint64(nCols)+uint64(col)] = vals[0]
+			at = append(at, excAt{row, col, vals[0]})
 			if s.excRows[col] == nil {
 				s.excRows[col] = make([]uint64, (nRows+63)/64)
 			}
 			s.excRows[col][row/64] |= 1 << (row % 64)
 		}
+		for c, rows := range s.excRows {
+			if rows == nil {
+				continue
+			}
+			base, sum := make([]uint32, len(rows)), 0
+			for w, b := range rows {
+				base[w] = uint32(sum)
+				sum += bits.OnesCount64(b)
+			}
+			s.excBase[c], s.exc[c] = base, make([]Value, sum)
+		}
+		for _, e := range at {
+			*s.excValue(int(e.col), int(e.row)) = e.v
+		}
 	}
 	return s, nil
 }
 
-// segNoExceptions is the exception map of every segment that has none. Nothing
-// writes to it.
-var segNoExceptions = map[uint64]Value{}
+// segNoExceptions is the exception list of every segment that has none.
+// Nothing writes to it.
+var segNoExceptions = [][]Value{}
+
+// excValue is where column c keeps row i's value, one excRows[c] marks.
+func (s *segment) excValue(c, i int) *Value {
+	w := i / 64
+	return &s.exc[c][int(s.excBase[c][w])+bits.OnesCount64(s.excRows[c][w]&(1<<uint(i%64)-1))]
+}
 
 // isNull reports whether column c of row i is NULL.
 func (s *segment) isNull(c, i int) bool {
@@ -1001,7 +1031,7 @@ func (s *segment) Value(c, i int) Value {
 		return Value{Typ: Null}
 	}
 	if b := s.excRows; b != nil && b[c] != nil && b[c][i/64]&(1<<uint(i%64)) != 0 {
-		return s.exc[uint64(i)*uint64(len(s.cols))+uint64(c)]
+		return *s.excValue(c, i)
 	}
 	col := s.cols[c]
 	if col.phys.Width() == 0 {
