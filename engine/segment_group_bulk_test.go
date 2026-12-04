@@ -71,10 +71,10 @@ func TestColumnarGroupBulkMatchesTheLoop(t *testing.T) {
 		{`SELECT k, max(v), v FROM t GROUP BY k ORDER BY k`, true},
 		{`SELECT k, min(v), id, wide, count(*) FROM t GROUP BY k ORDER BY k`, true},
 		{`SELECT k, min(v), max(v), id FROM t GROUP BY k ORDER BY k`, false},
-		{`SELECT n + 1, count(*) FROM t GROUP BY n + 1`, false},        // NULLs
-		{`SELECT k / 2.0, count(*) FROM t GROUP BY k / 2.0`, true},     // a REAL key
-		{`SELECT k+1, count(*) FROM t GROUP BY k+1 ORDER BY 1`, false}, // a sorter drains it
-		{`SELECT big * 5, count(*) FROM t GROUP BY big * 5`, false},    // overflow
+		{`SELECT n + 1, count(*) FROM t GROUP BY n + 1`, false},       // NULLs
+		{`SELECT k / 2.0, count(*) FROM t GROUP BY k / 2.0`, true},    // a REAL key
+		{`SELECT k+1, count(*) FROM t GROUP BY k+1 ORDER BY 1`, true}, // a sorter drains it, after the walk
+		{`SELECT big * 5, count(*) FROM t GROUP BY big * 5`, false},   // overflow
 	}
 	check := func(label string, delta bool) {
 		for i := range len(cases) + len(segOnly) {
