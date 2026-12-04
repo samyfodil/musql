@@ -26,7 +26,7 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(p.windowPassThrough(stmt)), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenJoin(p.windowPassThrough(stmt))), true)
 	p.r41Counted = p.r41Counted[:mark]
 	return out
 }
@@ -77,6 +77,35 @@ func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
 		it.Subquery = in.Subquery
 		cp.From = []FromItem{it}
 		out = &cp
+	}
+	return out
+}
+
+// windowFlattenJoin takes the one FROM item of a window query, a subquery
+// joining tables, into the query as C does: flattenSubquery looks at the
+// windows of the select it flattens into (restriction (25)), and that select
+// is the sub-select sqlite3WindowRewrite moved the FROM clause to, which has
+// none. where.c then plans the join under the window's keys, reading the
+// columns the statement names, which is the plan windowFollowJoinPlan
+// follows; left a subquery, the join would run by a plan of its own.
+func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
+	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
+		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
+		return stmt
+	}
+	body, _, _, ok := p.cSubqueryBody(stmt.From[0])
+	if !ok || body == nil || len(body.From) < 2 || len(body.OrderBy) != 0 || len(body.CTEs) != 0 ||
+		!r41FlattenPlainJoin(stmt, body) {
+		return stmt
+	}
+	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
+	p.r41WinParent = true
+	mark := len(p.r41Counted)
+	out, ok := p.r41FlattenMultiItem(stmt, 0, true)
+	if !ok {
+		p.r41Uncount(mark)
+		return stmt
 	}
 	return out
 }
@@ -482,6 +511,12 @@ func r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
 // r41ParentOK is every restriction on the PARENT statement that does not
 // depend on which FROM item is being flattened.
 func r41ParentOK(stmt *SelectStmt) bool {
+	return r41ParentOKOpt(stmt, false)
+}
+
+// r41ParentOKOpt is r41ParentOK; win lets a window query through, whose
+// sub-select is the parent (windowFlattenJoin).
+func r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
 	// FromParenthesized is not one: it only scopes errIfDuplicateOutputNames
 	// (query.go) to a parenthesized FROM, and every derived table sets it.
 	if len(stmt.Compound) != 0 || len(stmt.Windows) != 0 || stmt.ValuesArms != 0 ||
@@ -507,12 +542,12 @@ func r41ParentOK(stmt *SelectStmt) bool {
 		}
 	}
 	for _, c := range stmt.Columns { // (25)
-		if !c.Star && exprHasWindow(c.Expr) {
+		if !win && !c.Star && exprHasWindow(c.Expr) {
 			return false
 		}
 	}
 	for _, ot := range stmt.OrderBy { // (25)
-		if exprHasWindow(ot.Expr) {
+		if !win && exprHasWindow(ot.Expr) {
 			return false
 		}
 	}
@@ -1088,7 +1123,7 @@ func (a *r41ArmFlat) parent(stmt *SelectStmt, i int, it FromItem) (*SelectStmt, 
 	}
 	f.aliasExpr, f.aliasOn = map[string]Expr{}, false
 	sub := func(ce ColumnExpr) (Expr, bool) { return f.parentRef(ce) }
-	rewrite := func(e Expr) (Expr, bool) { return r41RewriteS(e, sub, f.substSub) }
+	rewrite := func(e Expr) (Expr, bool) { return r41RewriteW(e, sub, f.substSub, a.p != nil && a.p.r41WinParent) }
 	out := *stmt
 	out.Columns = nil
 	for _, c := range stmt.Columns {

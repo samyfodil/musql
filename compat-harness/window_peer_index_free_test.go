@@ -151,3 +151,75 @@ func TestWindowSubSelectLimitParity(t *testing.T) {
 		`WITH x(q, w) AS (SELECT id, a FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`,
 	})
 }
+
+// TestWindowTiedRowsParity holds window queries whose rows tie to C's
+// answers: several windows nested as C nests them, a join or a UNION ALL
+// subquery flattened into the window's sub-select, and scans in the order of
+// C's plan of it (engine.TestWindowTiedRows).
+func TestWindowTiedRowsParity(t *testing.T) {
+	driverParity(t, "window-tied-rows-a", []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`SELECT k, z, q, row_number() OVER (ORDER BY q DESC) AS c2 FROM (SELECT t.id k, t.a w, u.a v, t.c s, t.b z, u.id q FROM t JOIN u ON u.a=t.a)`,
+		`SELECT t.id, t.b, u.id, row_number() OVER (ORDER BY u.id DESC) AS c2 FROM t JOIN u ON u.a=t.a`,
+		`SELECT k, z, q, row_number() OVER () AS c2 FROM (SELECT t.id k, t.a w, u.a v, t.c s, t.b z, u.id q FROM t JOIN u ON u.a=t.a)`,
+		`SELECT k, s, q, row_number() OVER (ORDER BY q DESC) AS c2 FROM (SELECT t.id k, t.a w, u.a v, t.c s, t.b z, u.id q FROM t JOIN u ON u.a=t.a)`,
+		`SELECT k, q, lead(k) OVER (), row_number() OVER (ORDER BY q) FROM (SELECT t.id k, t.b z, u.id q FROM u JOIN t ON u.a=t.a) ORDER BY k`,
+		`SELECT k, q, row_number() OVER (ORDER BY q DESC) FROM (SELECT t.id k, u.id q FROM t JOIN u ON u.a=t.a LIMIT 9)`,
+		`SELECT a AS c0, group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) AS c1, b AS c2, last_value(a) OVER (ORDER BY b DESC ROWS 1 PRECEDING) AS c3 FROM t ORDER BY c1 DESC`,
+		`SELECT a, group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) AS c1, last_value(a) OVER (ORDER BY b DESC ROWS 1 PRECEDING) FROM t`,
+		`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY b), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM t WHERE id<8`,
+		`SELECT k, row_number() OVER (), count(*) OVER () FROM (SELECT t.id k, u.id q FROM t JOIN u ON u.a=t.a LIMIT 5)`,
+	})
+	driverParity(t, "window-tied-rows-b", []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`CREATE INDEX ta ON t(a)`,
+		`CREATE INDEX tcb ON t(c,b)`,
+		`CREATE INDEX ub ON u(a)`,
+		`SELECT b AS c1, c AS c2, row_number() OVER () AS c3 FROM t`,
+		`SELECT a, id, row_number() OVER () FROM t`,
+		`SELECT a, row_number() OVER (ORDER BY a) FROM t`,
+		`SELECT w, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`,
+		`SELECT k, z, q, row_number() OVER (ORDER BY q DESC) AS c2 FROM (SELECT t.id k, t.a w, u.a v, t.c s, t.b z, u.id q FROM t JOIN u ON u.a=t.a)`,
+		`SELECT u.id, t.a, row_number() OVER (ORDER BY t.c DESC), first_value(u.id) OVER () FROM u JOIN t ON u.a=t.a`,
+		`SELECT c, b, count(*) OVER (PARTITION BY c ROWS 1 PRECEDING), sum(b) OVER () FROM t`,
+	})
+	driverParity(t, "window-tied-rows-c", []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT, r REAL GENERATED ALWAYS AS (a) VIRTUAL)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,2,'x'),(2,3,7,'w'),(3,NULL,6,'y'),(4,2,5,'w'),(5,1,4,'X'),(6,5,1,'x'),(7,1,8,'w'),(8,1,9,NULL),(9,4,6,'x'),(10,2,1,'X'),(11,3,3,'X'),(12,2,6,'X'),(13,3,5,NULL),(14,3,2,'w')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`CREATE INDEX ta ON t(a)`,
+		`CREATE INDEX tcb ON t(c,b)`,
+		`CREATE INDEX ub ON u(a)`,
+		`CREATE INDEX tr ON t(r)`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t)`,
+		`SELECT k, q, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, q, max(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, q, max(q) OVER (ORDER BY q) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, q, max(q) OVER (PARTITION BY q) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, a q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t WHERE id<3)`,
+		`SELECT k, lag(q) OVER (ORDER BY k), max(q) OVER () FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k+1) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) WHERE k<3`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t LIMIT 5)`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) ORDER BY k`,
+		`SELECT k, lag(q) OVER (ORDER BY k) FROM (SELECT id k, r q FROM t UNION ALL SELECT id k, r q FROM t) ORDER BY 2`,
+	})
+	driverParity(t, "window-tied-rows-n", []string{
+		`CREATE TABLE n(id INTEGER PRIMARY KEY, a INT, b INT)`,
+		`INSERT INTO n VALUES (1,3,9),(2,1,8),(3,3,1),(4,2,7),(5,1,2),(6,2,3),(7,5,4)`,
+		`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY b), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n WHERE id<5`,
+		`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY b), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n`,
+		`SELECT id, sum(id) OVER (ORDER BY a ROWS 2 PRECEDING), sum(id) OVER (ORDER BY b), sum(id) OVER (ORDER BY a ROWS 1 PRECEDING) FROM n`,
+		`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n`,
+		`SELECT id, group_concat(id) OVER (ORDER BY a ROWS 1+1 PRECEDING), count(*) OVER (ORDER BY b), group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM n`,
+	})
+}

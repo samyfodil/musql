@@ -2136,6 +2136,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		return nil, fmt.Errorf("%w: a GROUP BY with no ORDER BY, over a table carrying an index that could deliver the grouping, in a statement the ported planner declined -- so WHICH ORDER THE GROUPS come out in (select.c's groupBySort==0 arm) is not reproducible", errVDBEUnsupported)
 	}
 	scanOrderGroups := !hasOrder && groupsArriveOutOfKeyOrder(srcs, scopes, gp)
+	sortedAsC := !hasOrder && !scanOrderGroups && !groupingCouldArriveOrdered(p, srcs, scopes, gp, stmt)
 	cStreams := len(srcs) == 1 && srcs[0].tbl != nil && srcs[0].idxOrderKey != nil && srcs[0].idxOrderKey.groupsSorted
 	plan := &aggPlan{
 		scopes:     scopes,
@@ -2214,7 +2215,11 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	if !useDistinctBatch && !gp.selectHasSubquery &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
-		return compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree)
+		prog, err := compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree)
+		if prog != nil {
+			prog.groupsSortedAsC = sortedAsC
+		}
+		return prog, err
 	}
 
 	sorter1 := c.allocSorter()
@@ -2763,6 +2768,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		Correlated: c.correlated,
 
 		groupsDelivered: scanOrderGroups && srcs[0].groupsKnown && srcs[0].groupsSorted,
+		groupsSortedAsC: sortedAsC,
 	}, nil
 }
 

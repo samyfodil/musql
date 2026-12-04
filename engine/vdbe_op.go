@@ -1296,6 +1296,9 @@ type Program struct {
 	// groupsDelivered: the loop delivers the GROUP BY's groups as C's does,
 	// which then opens no sorter, and they come out in its order.
 	groupsDelivered bool
+	// groupsSortedAsC: no access path delivers the grouping, so C sorts the
+	// groups as this program does, ascending by the GROUP BY's terms.
+	groupsSortedAsC bool
 
 	// memberRows: the program is an IN subquery's, whose rows only answer
 	// whether a value is among them, so a row identical to one it already
@@ -1321,6 +1324,9 @@ type Program struct {
 	// (compileScanAttempt). UPDATE ... FROM reads it to keep the last of
 	// several rows matching one target row, as C's OP_Insert does.
 	orderDecided bool
+	// joinPlanned: the program is a join under an ORDER BY whose rows reach
+	// the sorter in the order C's plan delivers them (joinArrivesPlanned).
+	joinPlanned bool
 
 	Insns      []Instruction
 	vmJIT      unsafe.Pointer // *vmJIT: the native code jitCode compiled for Insns, or noVMJIT

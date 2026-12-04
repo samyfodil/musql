@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"errors"
 	"slices"
 	"testing"
 )
@@ -67,11 +66,10 @@ func TestWindowBatchStoresOnlyReadSlots(t *testing.T) {
 	if _, rows, err := p.Query(`SELECT max(i), min(i), count(*) FROM (SELECT sum(w.a) OVER () i FROM w, s)`); err != nil || renderPlain(rows) != "12 12 6" {
 		t.Errorf("sum over a join: %v, %v", renderPlain(rows), err)
 	}
-	// Both sources vary within the one peer group, so the order the rows
-	// step in is not proven: the rows' rowids, not their unread columns,
-	// show that, and the statement still declines.
+	// Both sources vary within the one peer group, and the rows step in the
+	// order of C's plan of the join (windowFollowJoinPlan).
 	q := `SELECT group_concat(s.x) OVER (ROWS 1 PRECEDING) FROM w, s`
-	if _, rows, err := p.Query(q); !errors.Is(err, errVDBEUnsupported) {
-		t.Errorf("%s: got %v, %v; want a decline", q, renderPlain(rows), err)
+	if _, rows, err := p.Query(q); err != nil || renderPlain(rows) != "10|10,20|20,10|10,20|20,10|10,20" {
+		t.Errorf("%s: got %v, %v", q, renderPlain(rows), err)
 	}
 }

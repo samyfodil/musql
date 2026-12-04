@@ -95,9 +95,17 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		markWherePlanIndexEligibility(p, c, srcs, stmt)
 		return
 	}
+	markWherePlanJoin(p, c, srcs, stmt)
+}
+
+// markWherePlanJoin is markWherePlanEligibility's verdict for a FROM clause of
+// several items, under the ORDER BY, GROUP BY and DISTINCT of stmt: the
+// statement itself, or the sub-select a window query's FROM clause moves into
+// (windowSubSelectStmt). It reports whether the planner decided.
+func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) bool {
 	markRightJoinGroupVerdict(srcs, stmt)
 	if !wherePlanMultiTableSources(p, c, srcs, stmt) {
-		return
+		return false
 	}
 
 	scopes := tableScopesOf(srcs)
@@ -122,14 +130,14 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 
 	order, keys, planNRow, ok := wherePlanMultiTableOrder(p, c, srcs, stmt)
 	if !ok {
-		return
+		return false
 	}
 	for level, iTab := range order {
 		if keys[level] != nil && keys[level].multiOr != nil && srcs[iTab].updateTarget {
 			// UPDATE ... FROM's own target is scanned through a WRITE cursor,
 			// whose rows OpMultiOrSort does not own. Declined rather than
 			// reordered by a path that has never seen one.
-			return
+			return false
 		}
 	}
 	// See markWherePlanIndexEligibility's identical stash: compileScanPlain/
@@ -181,6 +189,7 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 			srcs[i].onToWhere = true
 		}
 	}
+	return true
 }
 
 // wherePlanMultiTableSources is the per-SOURCE half of the gate above: the

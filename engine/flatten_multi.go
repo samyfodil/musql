@@ -54,7 +54,16 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 		len(it.Using) != 0 || it.Natural || it.IndexedBy != "" || it.NotIndexed {
 		return nil, false
 	}
-	if flat, certain := p.cFlattens(stmt, stmt.From, i); !flat || !certain {
+	asked := stmt
+	if p.r41WinParent {
+		cp := *stmt
+		cp.Columns, cp.OrderBy = nil, nil
+		cp.Distinct = false
+		cp.Limit, cp.LimitParam, cp.Offset, cp.OffsetParam = nil, nil, nil, nil
+		cp.winSubSelect = true
+		asked = &cp
+	}
+	if flat, certain := p.cFlattens(asked, asked.From, i); !flat || !certain {
 		return nil, false
 	}
 	// cFlattens has answered for the C side; what remains is what this
