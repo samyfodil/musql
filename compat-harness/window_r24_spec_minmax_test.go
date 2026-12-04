@@ -38,13 +38,12 @@ func TestWindowR24SpecMinMaxAnchorsTheBareColumn(t *testing.T) {
 	differ(t, "HAVING/ORDER BY split", q(
 		`SELECT g, c, count(*) OVER () FROM t GROUP BY g HAVING max(a)>0 ORDER BY min(a)`,
 	))
-	for _, s := range []string{
+	differ(t, "a spec's site follows the select list's, HAVING's follows both", q(
 		`SELECT g, c, count(*) OVER (ORDER BY min(a)), max(a) FROM t GROUP BY g ORDER BY g`,
 		`SELECT g, c, count(*) OVER (ORDER BY min(a)) FROM t GROUP BY g HAVING max(a)>0`,
-	} {
-		res := run(t, "musql", append(append([]string{}, setup...), s))
-		if res[len(res)-1]["kind"] != "error" {
-			t.Errorf("expected a clean decline for %q, got %v", s, res[len(res)-1])
-		}
-	}
+		`SELECT g, c, count(max(a)) OVER (ORDER BY min(a)) FROM t GROUP BY g ORDER BY g`,
+		`SELECT g, c, count(max(a)) OVER (), count(min(a)) OVER () FROM t GROUP BY g ORDER BY g`,
+		`SELECT g, c, count(min(a)) OVER (ORDER BY 1), count(max(a)) OVER (PARTITION BY 1) FROM t GROUP BY g ORDER BY g`,
+		`SELECT g, c, count(max(a)) FILTER (WHERE min(a)>0) OVER () FROM t GROUP BY g ORDER BY g`,
+	))
 }
