@@ -33,6 +33,10 @@ type tableScope struct {
 	// case_sensitive_like" and a UTF-16LE text encoding, which decide the LIKE
 	// optimization (whereLikeRange).
 	planCaseSensitiveLike, planUTF16LE bool
+	// planSelectWhere marks the terms as a top-level SELECT's WHERE, the one
+	// place the planner knows resolve.c reduced "X IS NOT NULL" over a NOT NULL
+	// column (whereNotNullFolds).
+	planSelectWhere bool
 	// planPager is the compile's pager, which resolving the names inside a
 	// subquery term needs (wherePlanSubqueryUsage).
 	planPager *ReadOnlyPager

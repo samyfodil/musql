@@ -655,6 +655,25 @@ func wherePlanAutoIndexKey(in wherePlanInput, order []int, level int) *autoIndex
 	if it.ephemeral {
 		extra = ^idxCols
 	}
+	if it.noRowid {
+		// "For WITHOUT ROWID tables, ensure that all PRIMARY KEY columns are
+		// either in the idxCols mask or in the extraCols mask".
+		pk := false
+		for i := range it.idxs {
+			if ix := &it.idxs[i]; ix.primaryKey {
+				pk = true
+				for _, c := range ix.aiColumn[:ix.nKeyCol] {
+					if c < 0 || c >= 63 {
+						return nil
+					}
+					extra |= uint64(1) << uint(c) &^ idxCols
+				}
+			}
+		}
+		if !pk {
+			return nil
+		}
+	}
 	if n := len(it.cols); n < 64 {
 		extra &= uint64(1)<<uint(n) - 1
 	}
@@ -685,10 +704,11 @@ func wherePlanAutoIndexKey(in wherePlanInput, order []int, level int) *autoIndex
 	k.autoEq = len(k.cols)
 
 	// extraCols. A subquery's table is a view's (TABTYP_VIEW, select.c:5904),
-	// so IsView's ALLBITS arm takes every column for it. The WITHOUT ROWID
-	// PRIMARY KEY force-add is unreachable here (the gate declines a WITHOUT
-	// ROWID table), and so is "colUsed & MASKBIT(BMS-1)", which only fires for
-	// a reference to column 63 or beyond.
+	// so IsView's ALLBITS arm takes every column for it. "colUsed &
+	// MASKBIT(BMS-1)" only fires for a reference to column 63 or beyond, which
+	// the gate declines. A WITHOUT ROWID table's index ends at its last
+	// column; the rowid appended here orders nothing its PRIMARY KEY columns,
+	// all in the key, have not.
 	for c := 0; c < len(it.cols); c++ {
 		if extra&(uint64(1)<<uint(c)) != 0 {
 			k.cols = append(k.cols, c)
@@ -817,6 +837,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		if !ok {
 			e, tp = cj, 1 // an invalid probability: refused below as it stands
 		}
+		e = whereOneElementIn(e)
 		raws = append(raws, raw{e: e, outerON: outerON, onItem: onItem, truthProb: tp})
 	}
 	for _, c := range conj {
@@ -937,6 +958,14 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 				// (measured on 2 of the 3 remaining shapes of the 800-case
 				// placement battery).
 				tab, col, ok := wherePlanColumnRef(jts, scopes, whereSkipCollate(x.X))
+				if ok && !outerON && whereNotNullFolds(jts, scopes, x.X, tab, col) {
+					// resolve.c:1043, the NOT NULL strength reduction: in a
+					// SELECT's WHERE "X IS NOT NULL" over what cannot be NULL
+					// is the integer 1 before the planner sees it.
+					t.prereqAll = 0
+					t.pcx = &pcx{op: pcxTrueFalse, opaque: true}
+					break
+				}
 				if !ok || col < 0 || outerON {
 					break // "pLeft->iColumn>=0 && !ExprHasProperty(EP_OuterON)"
 				}
@@ -1627,6 +1656,40 @@ func wherePlanInShape(jts []joinedTable, scopes []tableScope, x InExpr) (int, in
 	return tab, col, len(x.List), true
 }
 
+// whereNotNullFolds reports "X IS NOT NULL" as resolve.c:1043 reduces it: X a
+// plain column that sqlite3ExprCanBeNull says cannot be NULL (NOT NULL, or the
+// rowid, and not of a table an outer join NULL-extends), in the WHERE of a
+// top-level SELECT. A nested SELECT is reduced only where every enclosing
+// clause is a WHERE too, which is not known here: it keeps its term.
+func whereNotNullFolds(jts []joinedTable, scopes []tableScope, e Expr, tab, col int) bool {
+	if _, plain := e.(ColumnExpr); !plain || len(scopes) == 0 || !scopes[0].planSelectWhere {
+		return false
+	}
+	for i := range jts {
+		if jts[i].rightOuter {
+			return false
+		}
+	}
+	if tab >= len(jts) || jts[tab].left || jts[tab].tbl == nil {
+		return false
+	}
+	return col < 0 || col < len(jts[tab].tbl.cols) && jts[tab].tbl.cols[col].NotNull
+}
+
+// whereOneElementIn is the parser's rewrite of "x IN (c)", c constant, into
+// "x = +c" (parse.y:1515): the term is a WO_EQ one, priced as an equality.
+// "x NOT IN (c)" is that under a TK_NOT, as inert as the TK_IN it was.
+func whereOneElementIn(e Expr) Expr {
+	x, ok := e.(InExpr)
+	if !ok || x.Not || x.Sub != nil || len(x.List) != 1 || pcxConstantKind(x.List[0]) != triYes {
+		return e
+	}
+	if _, row := x.X.(RowExpr); row {
+		return e
+	}
+	return BinaryExpr{Op: "=", L: x.X, R: UnaryExpr{Op: "+", X: x.List[0]}}
+}
+
 // whereInCollation is sqlite3BinaryCompareCollSeq(pLeft, 0) -- what
 // sqlite3ExprCompareCollSeq answers for a TK_IN, whose pRight is 0: an explicit
 // COLLATE on the left operand, else that column's declared collating sequence,
@@ -1672,7 +1735,7 @@ func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool
 			split(b.R)
 			return
 		}
-		subs = append(subs, x)
+		subs = append(subs, whereOneElementIn(x))
 	}
 	split(be)
 	if len(subs) < 2 {
@@ -1689,7 +1752,7 @@ func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool
 		if _, hasColl := exprCollation(sb.L); hasColl {
 			return nil, false
 		}
-		switch sb.R.(type) {
+		switch whereSkipUPlus(sb.R).(type) {
 		case LiteralExpr, ParamExpr:
 		default:
 			return nil, false
@@ -1723,6 +1786,12 @@ func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool
 // declines an OR that could have been converted; erring the other way would
 // build the IN term for a pair the C sent to whereCombineDisjuncts first.
 func whereLiteralsMayCompareEqual(a, b Expr) bool {
+	_, aPlus := a.(UnaryExpr)
+	_, bPlus := b.(UnaryExpr)
+	if aPlus != bPlus {
+		return false // TK_UPLUS against a bare operand: different ops
+	}
+	a, b = whereSkipUPlus(a), whereSkipUPlus(b)
 	a, b = shapeOperand(a), shapeOperand(b)
 	pa, aParam := a.(ParamExpr)
 	pb, bParam := b.(ParamExpr)
@@ -1741,6 +1810,18 @@ func whereLiteralsMayCompareEqual(a, b Expr) bool {
 		return equalFoldName(string(la.Val.S), string(lb.Val.S))
 	}
 	return valuesEqualExact(la.Val, lb.Val)
+}
+
+// whereSkipUPlus is e without the one unary plus a literal or parameter wears,
+// which gives it no affinity (the "+c" of whereOneElementIn among them).
+func whereSkipUPlus(e Expr) Expr {
+	if u, ok := e.(UnaryExpr); ok && u.Op == "+" {
+		switch u.X.(type) {
+		case LiteralExpr, ParamExpr:
+			return u.X
+		}
+	}
+	return e
 }
 
 // whereAllowedOp ports allowedOp (whereexpr.c): the operators that can carry
