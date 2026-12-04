@@ -96,3 +96,59 @@ func TestCircularViewStatements(t *testing.T) {
 		})
 	}
 }
+
+// TestCircularViewFollowsSchema checks that what is remembered about a view's
+// cycles ends with the schema it was read from: one connection asks before and
+// after each change.
+func TestCircularViewFollowsSchema(t *testing.T) {
+	db, err := Create(t.TempDir() + "/x.musq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ask := func(want string) {
+		t.Helper()
+		p, err := db.SnapshotPager()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Twice: the second answer comes from what the first remembered.
+		for range 2 {
+			_, rows, err := p.Query(`SELECT * FROM (SELECT * FROM v2)`)
+			got := ""
+			if err != nil {
+				got = strings.TrimSuffix(err.Error(), " (no fallback)")
+				got = got[strings.LastIndex(got, "engine: ")+len("engine: "):]
+			} else if len(rows) != 1 {
+				t.Fatalf("%d rows, want 1", len(rows))
+			}
+			if got != want {
+				t.Fatalf("error %q, want %q", got, want)
+			}
+		}
+	}
+	for _, s := range []string{
+		`CREATE TABLE t (a, b)`,
+		`INSERT INTO t VALUES (1, 2)`,
+		`CREATE VIEW v1 AS SELECT * FROM t`,
+		`CREATE VIEW v2 AS SELECT * FROM v1`,
+	} {
+		if err := db.Exec(s); err != nil {
+			t.Fatalf("%q: %v", s, err)
+		}
+	}
+	ask("")
+	for _, step := range []struct{ drop, create, want string }{
+		{`DROP VIEW v1`, `CREATE VIEW v1 AS SELECT * FROM v2`, "view v2 is circularly defined"},
+		{`DROP VIEW v1`, `CREATE VIEW v1 AS SELECT * FROM t`, ""},
+		{`DROP VIEW v1`, `CREATE TEMP VIEW v1 AS SELECT * FROM v2`, "no such table: main.v1"},
+		{`DROP VIEW v1`, `CREATE VIEW v1 AS SELECT * FROM t`, ""},
+	} {
+		for _, s := range []string{step.drop, step.create} {
+			if err := db.Exec(s); err != nil {
+				t.Fatalf("%q: %v", s, err)
+			}
+		}
+		ask(step.want)
+	}
+}
