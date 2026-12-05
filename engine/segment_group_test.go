@@ -60,8 +60,8 @@ func TestColumnarGroupByMatchesTheLoop(t *testing.T) {
 		{`SELECT k, sum(n) FROM t GROUP BY k`, false},
 		// DESC on the keys: the hash drain sorts descending.
 		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC`, true},
-		// DESC NULLS FIRST is not the keys' order:
-		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`, false},
+		// DESC NULLS FIRST is not the keys' order: the drain's sorter takes it.
+		{`SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC NULLS FIRST`, true},
 		// expression argument:
 		{`SELECT k, sum(v * 2) FROM t GROUP BY k`, false},
 		// DISTINCT is SERVED, and correctly -- which is the design paying off.

@@ -161,7 +161,7 @@ func (p *ReadOnlyPager) ctasSeriesSegments(sel *SelectStmt, cols []columnInfo) (
 			for j := range cells {
 				view[j] = cells[j][:got]
 			}
-			raw, err := buildSegmentCells(cols, stored+1, view, real)
+			raw, err := buildSegmentCells(cols, stored+1, view, real, true)
 			if err != nil {
 				return nil, 0, false
 			}

@@ -181,13 +181,56 @@ func (t *segGroupTable) eachMade(f func(k int64, g *segGroupAcc) bool) bool {
 const (
 	bulkNotEligible = iota // nothing written: walk the rows
 	bulkAnswered
-	bulkFailed // buckets partly written: decline the statement
+	bulkFailed  // buckets partly written: decline the statement
+	bulkCarried // the groups were added to the carry: the next window's call writes them
 )
+
+// segGroupCarry is the groups of a walk taken a window of segments at a time:
+// each window's groups are added to it, keeping each group's last row's
+// arguments, so its segments are not held; the last window's call writes them.
+type segGroupCarry struct {
+	groups *segGroupTable
+	slab   segGroupSlab
+	last   bool // the call is the last window's
+}
+
+// add adds a window's group from, whose last row's arguments are args at
+// from.lastRow. It reports false where the group's integer sum could overflow.
+func (c *segGroupCarry) add(k int64, from *segGroupAcc, args [][]int64, ext int, extMax bool) bool {
+	if from.n == 0 {
+		return true
+	}
+	na := len(args)
+	g := c.groups.at(k)
+	if g.n == 0 {
+		c.slab.take(g, na)
+		g.lastDelta = make([]int64, na)
+	}
+	g.n += from.n
+	// Of two equal extremes the earlier window's is the scan's first.
+	if ext >= 0 && (g.n == from.n || segExtBefore(from.ext, 0, g.ext, 0, extMax, false)) {
+		g.ext = from.ext
+	}
+	for a := range na {
+		g.mins[a], g.maxs[a] = min(g.mins[a], from.mins[a]), max(g.maxs[a], from.maxs[a])
+		g.sums[a] += from.sums[a]
+		if g.abs[a]+from.abs[a] < g.abs[a] || g.abs[a]+from.abs[a] > math.MaxInt64 {
+			return false
+		}
+		g.abs[a] += from.abs[a]
+		g.lastDelta[a] = args[a][from.lastRow]
+	}
+	return true
+}
 
 // w, when not empty, is the WHERE: only rows satisfying it are summed, and a
 // group none of whose rows does never gets a bucket, as in the row walk.
-func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK, generic bool) int {
+func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK, generic bool, carry *segGroupCarry) int {
 	if len(plan.keyCols) != 1 || plan.agg.anchorCheck != nil {
+		return bulkNotEligible
+	}
+	// A carried group keeps no row: nothing may read one but its last.
+	if carry != nil && (plan.bare || len(deltaLive) > 0 || segAnySkips(skips)) {
 		return bulkNotEligible
 	}
 	// A computed key, or a whole last row, is read from the segments alone:
@@ -255,6 +298,9 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			return bulkNotEligible
 		}
 	}
+	if carry != nil && len(cats) > 0 {
+		return bulkNotEligible
+	}
 	isCat := func(a int) bool {
 		return slices.ContainsFunc(cats, func(x segGroupCat) bool { return x.arg == a })
 	}
@@ -313,7 +359,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		lo, hi = min(lo, slo), max(hi, shi)
 	}
 	if lo > hi {
-		if len(deltaLive) > 0 {
+		if len(deltaLive) > 0 || carry != nil {
 			return bulkNotEligible // only log rows: the walk takes them
 		}
 		return bulkAnswered // no rows: no groups, which is what the walk would leave
@@ -497,6 +543,17 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		if !pt.t.eachMade(merge) {
 			return bulkNotEligible
 		}
+	}
+	if carry != nil {
+		if !groups.eachMade(func(k int64, g *segGroupAcc) bool {
+			return carry.add(k, g, bs[g.lastSeg].args, ext, extMax)
+		}) {
+			return bulkNotEligible
+		}
+		if !carry.last {
+			return bulkCarried
+		}
+		groups = carry.groups
 	}
 	// The log's own live rows, after every segment's and in rowid order, as the
 	// walk steps them. A value the blocks could not have held -- not an

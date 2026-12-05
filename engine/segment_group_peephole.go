@@ -32,11 +32,17 @@ func segGroupPeephole(prog *Program) bool {
 	if len(in) < 10 || in[0].Op != OpInit {
 		return false
 	}
-	series := segSeriesOpen(in[1])
-	if in[1].Op != OpOpenRead && !series {
+	// An ORDER BY's sorter is opened ahead of the scan.
+	openAt := 1
+	for openAt < len(in)-1 && in[openAt].Op == OpSorterOpen {
+		openAt++
+	}
+	open := in[openAt]
+	series := segSeriesOpen(open)
+	if open.Op != OpOpenRead && !series {
 		return false
 	}
-	rewindAt := 2
+	rewindAt := openAt + 1
 	for rewindAt < len(in) && segGroupPrologue(in[rewindAt].Op) {
 		rewindAt++
 	}
@@ -44,13 +50,13 @@ func segGroupPeephole(prog *Program) bool {
 		return false
 	}
 	cursor := in[rewindAt].P1
-	if in[1].P1 != cursor {
+	if open.P1 != cursor {
 		return false
 	}
 	// The guard goes after the seek hints, so the cursor it weighs knows its
 	// seek, and before an OpAutoIndexOrder, whose materializing the walk avoids.
-	guardAt := 2
-	for i := 2; i < rewindAt; i++ {
+	guardAt := openAt + 1
+	for i := openAt + 1; i < rewindAt; i++ {
 		switch in[i].Op {
 		case OpSeekRowidHint, OpSeekRowidSetHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound:
 			guardAt = i + 1
@@ -151,7 +157,7 @@ func segGroupPeephole(prog *Program) bool {
 	// OpAutoIndexOrder's, which the walk keeps where each group's rows then
 	// run in the PRIMARY KEY's order or its reverse (segGroupPKOrder): pkDir.
 	pkDir, pkInts := 0, false
-	if segOpensKeyOrdered(in[1]) {
+	if segOpensKeyOrdered(open) {
 		var groupCols []int
 		for i := 0; plainKey && i < in[keyAt].P2; i++ {
 			if c, ok := regCol[in[keyAt].P1+i]; ok {
@@ -160,26 +166,38 @@ func segGroupPeephole(prog *Program) bool {
 		}
 		var order *autoIndexKey
 		orders := 0
-		for i := 2; i < rewindAt; i++ {
+		for i := openAt + 1; i < rewindAt; i++ {
 			if in[i].Op == OpAutoIndexOrder {
 				order, _ = in[i].P4.(*autoIndexKey)
 				orders++
 			}
 		}
 		if orders == 0 || orders == 1 && order != nil {
-			pkDir, pkInts = segGroupPKOrder(in[1].P4.(*resolvedTable), order, groupCols)
+			pkDir, pkInts = segGroupPKOrder(open.P4.(*resolvedTable), order, groupCols)
 		}
 	}
+	// An ORDER BY term the sorter evaluates reads what a result column does;
+	// a subquery in one can read any of the row.
+	orderBare := false
+	for _, o := range agg.orderPlans {
+		if o.item == nil {
+			continue
+		}
+		if len(o.item.hoisted) != 0 || exprHasAnchorSubquery(o.item.rewritten) {
+			return false
+		}
+		orderBare = orderBare || o.item.usesGroupBare
+	}
 	bare, magnet := false, false
-	if !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
+	if orderBare || !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
 		magnet = aggPlanBareMagnet(agg)
 		if series || !magnet && !aggPlanBareOnly(agg) {
 			return false
 		}
-		if segOpensKeyOrdered(in[1]) && pkDir == 0 {
+		if segOpensKeyOrdered(open) && pkDir == 0 {
 			return false
 		}
-		for i := 2; i < rewindAt; i++ {
+		for i := openAt + 1; i < rewindAt; i++ {
 			switch in[i].Op {
 			case OpSeekRowidHint, OpSeekRowidSetHint, OpSeekIndexHint, OpSeekRowidRangeHint, OpRowidReadBound:
 				return false
@@ -288,12 +306,17 @@ func segGroupPeephole(prog *Program) bool {
 		return false
 	}
 	at++
+	// The walk resumes the loop's own path past the Close: an ORDER BY's
+	// counters are set there before the drain.
+	drainAt := at
+	for at < len(in) && in[at].Op == OpInteger {
+		at++
+	}
 	// A drain in the order the groups were made (P3) reads the scan's order,
 	// which the walk does not keep.
 	if at >= len(in) || in[at].Op != OpHashAggSort || in[at].P3 != 0 {
 		return false
 	}
-	sortAt := at
 
 	// A bound a once-block computes is computed before the walk: a copy of
 	// each such block goes ahead of the guard, which then reads its register.
@@ -333,7 +356,7 @@ func segGroupPeephole(prog *Program) bool {
 	out := make([]Instruction, 0, len(in)+shift)
 	out = append(out, in[:guardAt]...)
 	out = append(out, once...)
-	out = append(out, Instruction{Op: OpSegHashAgg, P1: cursor, P2: sortAt + shift, P4: gplan})
+	out = append(out, Instruction{Op: OpSegHashAgg, P1: cursor, P2: drainAt + shift, P4: gplan})
 	for _, ins := range in[guardAt:] {
 		if segJoinJumpsP2(ins.Op) && ins.P2 >= guardAt {
 			ins.P2 += shift
