@@ -608,12 +608,17 @@ func (n *Session) Commit() (bool, error) {
 		wasExcl := n.txnExclusive
 		n.txnExclusive = true
 		if err = n.applyLocks(); err == nil {
+			n.appendAt.deferSync = !wasExcl // see withCommitLock
 			err = commit()
+			n.appendAt.deferSync = false
 		} else {
 			err = segmentLockBusy(err, "write")
 		}
 		n.txnExclusive = wasExcl
-		n.applyLocks()
+		n.applyLocks() // the state byte goes back; the reserved byte stays
+		if serr := n.runPendingSync(); err == nil {
+			err = serr
+		}
 	} else if n.DB != nil && n.segLockFile != nil {
 		err = commit()
 	} else if !n.nothingToCommit() {
@@ -2582,8 +2587,38 @@ func (n *Session) withCommitLock(fn func() error) error {
 	if lerr := acquireLock(n.commitLock, segStateByte, 2, true, n.busyTimeout()); lerr != nil {
 		return segmentLockBusy(lerr, "write")
 	}
-	defer releaseLock(n.commitLock, segStateByte, 2)
-	return fn()
+	n.appendAt.deferSync = true
+	err := fn()
+	n.appendAt.deferSync = false
+	// The batch is written, and a replay reads only complete batches, so readers
+	// may come back in while it reaches the disk; the RESERVED byte keeps every
+	// other writer out until it has. Holding the state byte across the fsync
+	// made every reader -- a new connection's open included -- wait for the
+	// disk, and under I/O load that outlasted busy_timeout (SQLITE_BUSY "(read)").
+	// A reader can so see a commit a power loss would drop, as with C's WAL at
+	// synchronous=NORMAL; Commit still returns only once it is durable.
+	releaseLock(n.commitLock, segStateByte, 1)
+	if serr := n.runPendingSync(); err == nil {
+		err = serr
+	}
+	releaseLock(n.commitLock, segReservedByte, 1)
+	return err
+}
+
+// runPendingSync runs the fsync an append deferred (SegDeltaAppendState
+// deferSync). A failure leaves a written batch the session counts as committed
+// and the disk may not hold, so the session is rebuilt from the file.
+func (n *Session) runPendingSync() error {
+	s := n.appendAt.pendingSync
+	n.appendAt.pendingSync = nil
+	if s == nil {
+		return nil
+	}
+	if err := s(); err != nil {
+		n.poisoned = true
+		return err
+	}
+	return nil
 }
 
 // releaseCommitLock closes the commit lock file, if this session holds one.
