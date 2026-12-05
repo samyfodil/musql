@@ -1292,7 +1292,8 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	tmp := func() *compiler {
 		return &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
 	}
-	// Each kept body reads its table by rowid.
+	// Each kept body reads its table by rowid, or walks one index whole.
+	walks := map[int]*autoIndexKey{}
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
 		if body != nil && (i == moved || cDeletesOrderBy(sub, body)) {
@@ -1303,7 +1304,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if body == nil || tbl == nil || len(body.OrderBy) != 0 || body.Distinct || body.Limit != nil || body.Offset != nil {
 			return fail()
 		}
-		rowid := false
+		followed := false
 		func() {
 			if cte[i] != nil {
 				defer p.enterCTEBodyScope(items[i].Table, cte[i])()
@@ -1313,9 +1314,12 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 				return
 			}
 			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
-			rowid = planned && key == nil
+			followed = planned && (key == nil || wholeIndexWalk(key))
+			if followed && key != nil {
+				walks[i] = key
+			}
 		}()
-		if !rowid {
+		if !followed {
 			return fail()
 		}
 	}
@@ -1327,6 +1331,9 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	p.r41PlanOnly = true
 	flat := *sub
 	flat.From = items
+	if !planStarsByItem(&flat) {
+		return fail()
+	}
 	cur := &flat
 	for i := range items {
 		if _, isSub := cte[i]; !isSub {
@@ -1372,6 +1379,19 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		// it, the matching rows by rowid, as the kept body's scan does; its
 		// record is what a MEM_IntReal would not come out of unchanged.
 		plain := !slices.ContainsFunc(psrcs[iTab].tbl.cols, func(ci columnInfo) bool { return ci.readsIntRealAsReal(false) })
+		if w := walks[iTab]; w != nil {
+			// The same index walked whole on both sides hands over the same
+			// rows in the same order; the kept body's own scan sorts nothing.
+			k := keys[level]
+			if auto[level] || k == nil || !wholeIndexWalk(k) || k.root != w.root || k.index != w.index || !autoIndexKeysEqual(k, w) {
+				return fail()
+			}
+			kk := *k
+			kk.cols, kk.colls, kk.desc, kk.root, kk.index = nil, nil, nil, 0, ""
+			keys[level] = &kk
+			srcs[iTab].cFlatPlain = plain
+			continue
+		}
 		if k := keys[level]; auto[level] && !plain || k != nil && !auto[level] && (len(k.cols) != 0 || k.index != "" || k.root != 0 || k.multiOr != nil || k.scanOrder) {
 			return fail()
 		}
@@ -1385,6 +1405,62 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		srcs[iTab].cFlatPlain = plain
 	}
 	return order, keys, auto, planNRow, true
+}
+
+// planStarsByItem spells a bare "*" over several FROM items as one star per
+// item, which the flattener can then replace for the item it takes. A
+// subquery with no name is given one nothing else can spell. The statement is
+// planned only, never run: it reads the same columns of the same items. It
+// reports false where the stars are not those columns, under USING or
+// NATURAL, or where two items share a name.
+func planStarsByItem(s *SelectStmt) bool {
+	if len(s.From) < 2 || !slices.ContainsFunc(s.Columns, func(c SelectColumn) bool { return c.Star && c.StarQualifier == "" }) {
+		return true
+	}
+	from := slices.Clone(s.From)
+	seen := map[string]bool{}
+	stars := make([]SelectColumn, len(from))
+	for i := range from {
+		it := &from[i]
+		if len(it.Using) != 0 || it.Natural || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 {
+			return false
+		}
+		name := it.Alias
+		if name == "" {
+			name = it.Table
+		}
+		if name == "" {
+			if it.Subquery == nil {
+				return false
+			}
+			name = fmt.Sprintf("\x00%d", i)
+			it.Alias = name
+		}
+		l := r33sFoldIdent(name)
+		if seen[l] {
+			return false
+		}
+		seen[l] = true
+		stars[i] = SelectColumn{Star: true, StarQualifier: name}
+	}
+	var cols []SelectColumn
+	for _, c := range s.Columns {
+		if c.Star && c.StarQualifier == "" {
+			cols = append(cols, stars...)
+			continue
+		}
+		cols = append(cols, c)
+	}
+	s.From, s.Columns = from, cols
+	return true
+}
+
+// wholeIndexWalk reports a key that is one real index read from end to end:
+// no equality pins a leading column, so no row is visited out of the index's
+// own order.
+func wholeIndexWalk(k *autoIndexKey) bool {
+	return (k.root != 0 || k.index != "") && len(k.cols) != 0 && k.multiOr == nil && k.exprs == nil &&
+		!k.scanOrder && k.rjSweep == nil && k.nEq == 0 && k.autoEq == 0
 }
 
 // cteBodyProgram compiles a CTE's body, in the scope it was defined in, for

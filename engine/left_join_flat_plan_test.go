@@ -166,6 +166,38 @@ func TestLeftJoinFlatPlan(t *testing.T) {
 	}
 }
 
+// TestFlatPlanIndexWalk pins a bare column's group row where C flattens a
+// subquery this engine keeps and walks its table by an index, under a bare
+// "*" over unnamed subqueries. Every answer is C SQLite 3.53.3's.
+func TestFlatPlanIndexWalk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d.musq")
+	buildDB(t, path,
+		`CREATE TABLE t1(c PRIMARY KEY, a TEXT(10000), b TEXT(10000))`,
+		`INSERT INTO t1(c) VALUES (5),(1),(9),(3)`,
+		`CREATE VIEW v1 AS SELECT c+222 AS y FROM t1`,
+	)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT * FROM (SELECT 111 AS x) LEFT JOIN (SELECT c+222 AS y FROM t1) WHERE y > 200 GROUP BY 1`, `111|223`},
+		{`SELECT * FROM (SELECT 111 AS x) LEFT JOIN (SELECT c+222 AS y FROM t1) WHERE y > 224 GROUP BY 1`, `111|225`},
+		{`SELECT * FROM (SELECT 111 AS x) JOIN (SELECT c+222 AS y FROM t1) WHERE y > 200 GROUP BY 1`, `111|223`},
+		{`SELECT * FROM (SELECT 111 AS x) LEFT JOIN v1 WHERE y > 200 GROUP BY 1`, `111|223`},
+	} {
+		_, rows, err := p.Query(tc.q)
+		if err != nil {
+			t.Errorf("%s: %v", tc.q, err)
+			continue
+		}
+		if got := renderShell(rows); got != tc.want {
+			t.Errorf("%s:\n got  %s\n want %s", tc.q, got, tc.want)
+		}
+	}
+}
+
 // TestLeftJoinOnTermLeavesLeftTable pins the rowid walk of a LEFT JOIN's
 // left table whose column an ON term compares with a constant: the term
 // drives no index there (whereexpr.c:1574). The answer is C SQLite 3.53.3's.
