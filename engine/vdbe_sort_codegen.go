@@ -259,6 +259,15 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	resultBase := c.allocN(len(outCols))
 	recReg := c.allocRec()
 
+	var best *distinctBestPlan
+	if stmt.Distinct {
+		best = srcs[0].distinctBest
+	}
+	var bestBase int
+	if best != nil {
+		// Right after the output registers: OpDistinct reads both as one row.
+		bestBase = c.allocN(len(best.cols))
+	}
 	var distinctNum, distinctRecReg int
 	if stmt.Distinct {
 		distinctNum = c.allocDistinct()
@@ -310,8 +319,44 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		// already inserted; a duplicate skips straight to bodyEnd (see this
 		// function's doc comment) -- its key, computed above, is simply
 		// discarded, never reaching the sorter.
+		// The row a distinctBestPlan remembers is what the drain returns, so
+		// it holds what the sorter's record would.
+		var keep uint16
+		recorded := func() {
+			if revSat || defers {
+				keep = p5KeepReal
+			} else if c.pager != nil && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.cFlattened }) && c.pager.mayHoldIntReal() {
+				// Whether C sorts is its plan of the FROM clause it flattened
+				// the subquery into.
+				for i := range len(orderKeys) + len(outCols) {
+					c.emit(Instruction{Op: OpIntRealInt, P1: keyBase + i, P2: 3})
+				}
+			}
+		}
 		distinctJump := -1
-		if stmt.Distinct {
+		if best != nil {
+			recorded()
+			best.keepReal = keep != 0
+			for i, col := range best.cols {
+				// Only compared, so read as stored.
+				if cur := srcs[best.src[i]].scope.cursor; col == xnExpr {
+					// An index's expression names its own table's columns bare.
+					saved := c.scopes
+					c.scopes = []compileScope{srcs[best.src[i]].scope}
+					reg, cerr := c.compileExpr(best.exprs[i])
+					c.scopes = saved
+					if cerr != nil {
+						return cerr
+					}
+					c.emit(Instruction{Op: OpSCopy, P1: reg, P2: bestBase + i})
+				} else if col == xnRowid {
+					c.emit(Instruction{Op: OpRowid, P1: cur, P2: bestBase + i})
+				} else {
+					c.emit(Instruction{Op: OpColumn, P1: cur, P2: col, P3: bestBase + i})
+				}
+			}
+			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: resultBase, P4: best, P5: uint16(len(outCols))})
+		} else if stmt.Distinct {
 			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
 		}
@@ -333,18 +378,18 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		if bound > 0 {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
 		}
-		var keep uint16
-		if revSat || defers {
-			keep = p5KeepReal
-		} else if c.pager != nil && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.cFlattened }) && c.pager.mayHoldIntReal() {
-			// Whether C sorts is its plan of the FROM clause it flattened
-			// the subquery into.
-			for i := range len(orderKeys) + len(outCols) {
-				c.emit(Instruction{Op: OpIntRealInt, P1: keyBase + i, P2: 3})
-			}
+		if best == nil {
+			recorded()
 		}
-		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
-		c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
+		if best != nil {
+			// The payload is the row OpDistinct just remembered, which a
+			// later duplicate may replace.
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys), P3: recReg, P5: keep})
+			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg, P3: distinctNum + 1, P5: uint16(len(outCols))})
+		} else {
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
+			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
+		}
 
 		bodyEnd := c.here()
 		for _, j := range whereJumps {

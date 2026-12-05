@@ -34,8 +34,12 @@ func BenchmarkSegmentScan(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	nExc := 0
+	for _, vals := range seg.exc {
+		nExc += len(vals)
+	}
 	b.Logf("segment is %d bytes for %d rows (%.1f bytes/row), %d exceptions",
-		len(buf), n, float64(len(buf))/float64(n), len(seg.exc))
+		len(buf), n, float64(len(buf))/float64(n), nExc)
 
 	b.Run("btree_scan", func(b *testing.B) {
 		rp, oerr := Open(seed)

@@ -420,6 +420,9 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 	case OpSorterCheck:
 		return fmt.Sprintf("sorter(%d): if bounded and r[%d..] loses goto %d", in.P1, in.P3, in.P2)
 	case OpSorterInsert:
+		if in.P3 != 0 {
+			return fmt.Sprintf("sorter(%d): insert key rr[%d], row distinct(%d)'s newest", in.P1, in.P2, in.P3-1)
+		}
 		return fmt.Sprintf("sorter(%d): insert rr[%d]", in.P1, in.P2)
 	case OpSorterSort:
 		return fmt.Sprintf("sorter(%d): sort; if empty goto %d", in.P1, in.P2)
@@ -435,6 +438,9 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 	case OpDistinctOpen:
 		return fmt.Sprintf("distinct(%d)=open", in.P1)
 	case OpDistinct:
+		if _, ok := in.P4.(*distinctBestPlan); ok {
+			return fmt.Sprintf("if distinct(%d).seen(r[%d..+%d]) keep the first, goto %d else remember", in.P1, in.P3, in.P5, in.P2)
+		}
 		return fmt.Sprintf("if distinct(%d).seen(rr[%d]) goto %d else remember", in.P1, in.P3, in.P2)
 	case OpAggReset:
 		return "agg: reset accumulators"
