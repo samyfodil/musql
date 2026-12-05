@@ -59,6 +59,10 @@ func TestPragmaVtabMatchesCSQLite(t *testing.T) {
 		`SELECT * FROM pragma_user_version`,
 		`SELECT * FROM pragma_encoding`,
 		`SELECT * FROM pragma_integrity_check`,
+		`SELECT * FROM pragma_collation_list`,
+		`SELECT name FROM pragma_collation_list ORDER BY name`,
+		`SELECT count(*) FROM pragma_collation_list WHERE name='NOCASE'`,
+		`SELECT * FROM pragma_data_version`,
 
 		// The hidden input columns: echoed when named, and schema is NULL --
 		// not 'main' -- when it was not supplied.
@@ -179,7 +183,8 @@ func TestPragmaVtabDeclinesStayDeclined(t *testing.T) {
 		// Not implemented as bare pragmas either, so not wrappable yet.
 		`SELECT * FROM pragma_page_count`,
 		`SELECT * FROM pragma_freelist_count`,
-		`SELECT * FROM pragma_collation_list`,
+		// pragma_collation_list is served now, gated against the oracle in
+		// TestPragmaVtabMatchesCSQLite.
 		// pragma_function_list is served now, row for row in both oracle
 		// builds -- see pragma_function_list_test.go, and pragma_database_list
 		// likewise -- see pragma_database_list_test.go, which gates its rows
