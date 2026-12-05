@@ -107,16 +107,23 @@ func TestR37CFlattenGuards(t *testing.T) {
 	r37cCase(t, "guard/full-column-names", []string{
 		"PRAGMA full_column_names=ON", "PRAGMA short_column_names=OFF",
 	}, "SELECT a FROM (SELECT * FROM t) AS d")
-	// An OUTER join anywhere in the FROM clause blocks the rewrite, because
-	// this engine's planner and SQLite's disagree about outer joins with no
-	// derived table in them at all: over the same schema,
-	// "SELECT * FROM t AS u LEFT JOIN t AS d ON u.a=99" scans u in rowid order
-	// on 3.53.3 and walks the index on t(a,b,c) here -- an ON conjunct of a
-	// LEFT JOIN naming only the LEFT table is not a filter on it. Flattening
-	// into that plan would trade an agreeing answer for a wrong one; this case
-	// is the one that catches it.
+	// An ON conjunct of a LEFT JOIN naming only the LEFT table is not a
+	// filter on it, and drives no index there: C scans u in rowid order, with
+	// the subquery flattened or with none in the join at all.
 	r37cCase(t, "guard/left-join", []string{"CREATE INDEX i1 ON t(a,b,c)"},
 		"SELECT * FROM t AS u LEFT JOIN (SELECT * FROM t) AS d ON u.a=99")
+	r37cCase(t, "guard/left-join-columns", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT u.c, d.a FROM t AS u LEFT JOIN (SELECT * FROM t) AS d ON u.a=99")
+	r37cCase(t, "guard/left-join-tables", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT * FROM t AS u LEFT JOIN t AS d ON u.a=99")
+	r37cCase(t, "guard/left-join-tables-one-column", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a=99")
+	r37cCase(t, "guard/left-join-tables-in", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a IN (98,99)")
+	r37cCase(t, "guard/left-join-tables-range", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a > 1")
+	r37cCase(t, "guard/left-join-tables-is-null", []string{"CREATE INDEX i1 ON t(a,b,c)"},
+		"SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a IS NULL")
 	// A body that is not transparent is not this rewrite's business.
 	r37cCase(t, "guard/body-where", []string{"CREATE INDEX i1 ON t(a,b,c)"},
 		"SELECT a, typeof(a) FROM (SELECT * FROM t WHERE a IS NOT NULL) AS d WHERE a IN (1,2,3) LIMIT 2")
