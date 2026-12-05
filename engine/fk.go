@@ -217,6 +217,9 @@ type fkParentWork struct {
 	// oldErr/newErr are what the scan for each key raised (see
 	// fkChildRowsMatching); fkParentSide reports one only where C runs that scan.
 	oldErr, newErr error
+	// lazyNew: newKids/newErr were not scanned at mutation time (an insert);
+	// fkParentSide scans only if a violation is outstanding (fkMayDecrement).
+	lazyNew bool
 }
 
 // fkStmtState is one statement's foreign key bookkeeping.
@@ -236,6 +239,10 @@ type fkStmtState struct {
 	// Those two orders agree unless the action acts on a table the statement
 	// also inserted into -- see fkParentSide.
 	insertedInto map[*tableMeta]bool
+	// sawOld: an event so far carried an old row (a delete or update, so a
+	// REPLACE/upsert victim or a cascade that may rewrite children). Until
+	// then an inserted parent key's children can be scanned lazily.
+	sawOld bool
 	// restrict is set the moment a RESTRICT action is violated. It is REPORTED
 	// by the drain after that row's write opcode (fkDrain) rather than thrown
 	// from the mutation site, which has no error return on every path.
@@ -1096,6 +1103,8 @@ func (db *DB) fkRowMutated(tbl *tableMeta, oldRowid, newRowid uint64, old, new [
 		// the very foreign key whose parent has just ceased to exist.
 		noChild: db.fkSuppressChild,
 	}
+	sawOld := db.fkStmt.sawOld
+	db.fkStmt.sawOld = sawOld || ev.old != nil
 	for _, fk := range parentFKs {
 		if fk.resolveErr != nil {
 			continue // a broken foreign key has no resolvable children to act on
@@ -1107,8 +1116,15 @@ func (db *DB) fkRowMutated(tbl *tableMeta, oldRowid, newRowid uint64, old, new [
 		}
 		if k, ok := fkParentKeyOf(fk, ev.new); ok {
 			w.newKey = k
-			kids, err := db.fkChildRowsMatching(fk, k)
-			w.newKids, w.newErr = len(kids), err
+			if ev.old == nil && !sawOld {
+				// An insert can only adopt orphans while a violation is
+				// outstanding; scanning every child row per inserted parent row
+				// made a bulk insert quadratic.
+				w.lazyNew = true
+			} else {
+				kids, err := db.fkChildRowsMatching(fk, k)
+				w.newKids, w.newErr = len(kids), err
+			}
 		}
 		// RESTRICT is checked HERE, not at the end of the statement: it is the
 		// one action C SQLite refuses to defer (see fkStmtState.restrict).
@@ -1462,6 +1478,10 @@ func (db *DB) fkParentSide(st *fkStmtState, ev fkEvent) error {
 		// C scans the children only when the statement assigns the parent key
 		// (fkParentIsModified), and the new key's children only while a
 		// violation is outstanding (OP_FkIfZero).
+		if w.lazyNew && w.newKey != nil && db.fkMayDecrement(st, fk) {
+			kids, err := db.fkChildRowsMatching(fk, w.newKey)
+			w.newKids, w.newErr = len(kids), err
+		}
 		if ev.mask == nil || fkAssignsParentCols(fk, ev.mask) {
 			if w.oldErr != nil {
 				return w.oldErr
