@@ -414,6 +414,9 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	if windowSubSelectPlanProved(p, c, srcs, stmt, calls, levels[len(levels)-1]) {
 		return true
 	}
+	if windowWithoutRowidUnfollowed(p, srcs, stmt, calls[levels[len(levels)-1]].spec) {
+		return false
+	}
 	if !windowFlattenedPlansAlike(srcs, scopes, stmt, calls, levels) {
 		return false
 	}
@@ -436,6 +439,75 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 		return false
 	}
 	return wherePlanIndexesProvablyInert(p, c, srcs, stmt, opts)
+}
+
+// windowWithoutRowidUnfollowed is whether a window query whose plan was not
+// followed reads a WITHOUT ROWID table in a loop C picks under the window's
+// keys: the table is an item of the FROM clause, or is under a subquery, view
+// or CTE that C flattens into the sub-select. Such a table has no scan that
+// is the only one: its PRIMARY KEY is an index, walked backwards for keys
+// against its direction, and the rows the keys leave tied come out reversed.
+// A subquery C leaves alone reads the table by a plan of its own. inner is
+// the innermost window, whose keys order the sub-select.
+func windowWithoutRowidUnfollowed(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, inner *WindowSpec) bool {
+	if len(stmt.From) != len(srcs) {
+		return p.reachesWithoutRowid(stmt.From, 0)
+	}
+	var asked *SelectStmt
+	for i := range srcs {
+		s := &srcs[i]
+		if s.derived == nil && s.cteItem == nil {
+			if s.tbl != nil && s.tbl.withoutRowid && s.vtabItem == nil {
+				return true
+			}
+			continue
+		}
+		if !p.reachesWithoutRowid(stmt.From[i:i+1], 0) {
+			continue
+		}
+		if asked == nil {
+			cp := *stmt
+			cp.Columns, cp.OrderBy, cp.Windows = nil, nil, nil
+			cp.Distinct = false
+			cp.Limit, cp.LimitParam, cp.Offset, cp.OffsetParam = nil, nil, nil, nil
+			cp.winSubSelect = true
+			if inner != nil {
+				for _, e := range inner.PartitionBy {
+					cp.OrderBy = append(cp.OrderBy, OrderTerm{Expr: e})
+				}
+				cp.OrderBy = append(cp.OrderBy, inner.OrderBy...)
+			}
+			asked = &cp
+		}
+		if flat, certain := p.cFlattens(asked, asked.From, i); flat || !certain {
+			return true
+		}
+	}
+	return false
+}
+
+// reachesWithoutRowid is whether a WITHOUT ROWID table is among items, or in
+// the FROM clause of a subquery, view or CTE among them however deep.
+func (p *ReadOnlyPager) reachesWithoutRowid(items []FromItem, depth int) bool {
+	for _, it := range items {
+		body, _, _, ok := p.cSubqueryBody(it)
+		if !ok || body == nil {
+			it.On, it.Using, it.Natural = nil, nil, false
+			if tbl, ok := p.r37cOrdinaryBase(it); ok && tbl != nil && tbl.withoutRowid {
+				return true
+			}
+			continue
+		}
+		if depth > 8 || p.reachesWithoutRowid(body.From, depth+1) {
+			return true
+		}
+		for _, a := range body.Compound {
+			if a.Stmt != nil && p.reachesWithoutRowid(a.Stmt.From, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // windowFlattenedPlansAlike reports whether every subquery over an indexed
