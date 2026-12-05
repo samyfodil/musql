@@ -2,6 +2,8 @@
 // indexProvablyIrrelevant checks if an index's expression is unused in the query.
 package engine
 
+import "strings"
+
 // exprEqualIgnoringQualifier is exprEqual with one relaxation: two ColumnExpr
 // nodes compare equal by name alone, ignoring the qualifier.
 func exprEqualIgnoringQualifier(a, b Expr) bool {
@@ -207,7 +209,10 @@ func stmtMightReference(stmt *SelectStmt, target Expr) bool {
 //     never be the column whereScanInitIndexExpr (where.c:461) matches a term
 //     against, so it can never anchor an eq/range term, satisfy an ORDER BY,
 //     or serve a min()/max() seek either.
-func indexProvablyIrrelevant(idx *parsedCreateIndex, stmt *SelectStmt) bool {
+func indexProvablyIrrelevant(idx *parsedCreateIndex, stmt *SelectStmt, tbl *resolvedTable) bool {
+	if idx.where != nil && partialIndexNeverUsable(idx.where, stmt, tbl) {
+		return true // whereLoopAddBtree skips it before looking at its key (where.c:4120)
+	}
 	if idx.where != nil && stmt.Where != nil {
 		return false
 	}
@@ -217,4 +222,101 @@ func indexProvablyIrrelevant(idx *parsedCreateIndex, stmt *SelectStmt) bool {
 		}
 	}
 	return true
+}
+
+// partialIndexNeverUsable proves whereUsablePartialIndex (where.c) false for a
+// single-table stmt: it needs EVERY conjunct of the index's condition implied by
+// some WHERE term, and sqlite3ExprImpliesExpr only ever answers yes through a
+// sqlite3ExprCompare match of the term (or a sub-expression of it) against the
+// conjunct, one of its OR operands or its NOT NULL operand -- each of which then
+// shares the column references of that piece. So a conjunct whose every such
+// piece names a column no WHERE/HAVING term (havingToWhere, select.c) mentions
+// can never be implied. Names are compared qualifier-blind with every rowid
+// alias folded together; an unresolvable node (subquery, row value...) or a
+// column-free piece answers "might be implied".
+func partialIndexNeverUsable(cond Expr, stmt *SelectStmt, tbl *resolvedTable) bool {
+	if stmt == nil || tbl == nil {
+		return false
+	}
+	canon := func(name string) string {
+		n := strings.ToLower(name)
+		if n == "rowid" || n == "oid" || n == "_rowid_" ||
+			tbl.ipkIndex >= 0 && tbl.ipkIndex < len(tbl.cols) && equalFoldName(tbl.cols[tbl.ipkIndex].Name, name) {
+			return "\x00rowid"
+		}
+		return n
+	}
+	// colsOf is ok == false when some node is not understood.
+	colsOf := func(e Expr) (map[string]bool, bool) {
+		m := map[string]bool{}
+		ok := wherePlanWalkColumns(e, func(ce ColumnExpr) bool {
+			if ce.Name == "" {
+				return false
+			}
+			m[canon(ce.Name)] = true
+			return true
+		})
+		return m, ok
+	}
+	termCols, ok := colsOf(stmt.Where)
+	if !ok {
+		return false
+	}
+	having, ok := colsOf(stmt.Having)
+	if !ok {
+		return false
+	}
+	for k := range having {
+		termCols[k] = true
+	}
+	var mightBeImplied func(e Expr) bool
+	mightBeImplied = func(e Expr) bool {
+		if b, isBin := e.(BinaryExpr); isBin && strings.EqualFold(b.Op, "OR") {
+			if mightBeImplied(b.L) || mightBeImplied(b.R) {
+				return true
+			}
+		}
+		cols, ok := colsOf(e)
+		if !ok || len(cols) == 0 {
+			return true
+		}
+		for k := range cols {
+			if termCols[k] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, conj := range splitTopLevelAnd(cond) {
+		if !mightBeImplied(conj) {
+			return true
+		}
+	}
+	return false
+}
+
+// stmtTermsMightUseIndexExpr reports whether any clause that becomes a WHERE
+// term -- WHERE, HAVING (havingToWhere, select.c) or a FROM item's ON -- might
+// mention one of an index's key expressions (exprMightReference's "might").
+// A conjunct that is a bare scalar subquery is skipped: exprAnalyze gives a
+// TK_SELECT term no index use, and its body is planned as its own statement,
+// never flattened into this loop.
+func stmtTermsMightUseIndexExpr(stmt *SelectStmt, exprs []Expr) bool {
+	clauses := []Expr{stmt.Where, stmt.Having}
+	for i := range stmt.From {
+		clauses = append(clauses, stmt.From[i].On)
+	}
+	for _, e := range exprs {
+		if e == nil {
+			continue
+		}
+		for _, c := range clauses {
+			for _, term := range splitTopLevelAnd(c) {
+				if _, scalar := term.(SubqueryExpr); !scalar && exprMightReference(term, e) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
