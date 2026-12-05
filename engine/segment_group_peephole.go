@@ -176,8 +176,20 @@ func segGroupPeephole(prog *Program) bool {
 			pkDir, pkInts = segGroupPKOrder(open.P4.(*resolvedTable), order, groupCols)
 		}
 	}
+	// An ORDER BY term the sorter evaluates reads what a result column does;
+	// a subquery in one can read any of the row.
+	orderBare := false
+	for _, o := range agg.orderPlans {
+		if o.item == nil {
+			continue
+		}
+		if len(o.item.hoisted) != 0 || exprHasAnchorSubquery(o.item.rewritten) {
+			return false
+		}
+		orderBare = orderBare || o.item.usesGroupBare
+	}
 	bare, magnet := false, false
-	if !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
+	if orderBare || !aggPlanReadsOnlyLoweredColsExceptOrder(agg) {
 		magnet = aggPlanBareMagnet(agg)
 		if series || !magnet && !aggPlanBareOnly(agg) {
 			return false
