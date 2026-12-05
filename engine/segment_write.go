@@ -1403,6 +1403,9 @@ func (db *DB) segmentPagerInto(p *ReadOnlyPager, freeze bool) (*ReadOnlyPager, e
 	p.segs = src
 	p.schemaRows = rows
 	p.schemaLoaded = true
+	if len(db.views) != 0 {
+		p.schemaMemo = &db.schemaRowsMemo
+	}
 	// THE ATTACHED DATABASES AND TEMP, exactly as DB.SnapshotPager wires them
 	// (writer.go): a statement this session runs may name a table another database
 	// owns, and this is the pager that has to resolve it. Without them an
@@ -1477,7 +1480,7 @@ func (db *DB) segmentSchemaRowsShared() []SchemaRow {
 	}
 	raw, seqs := slices.Clone(m.scratch), slices.Clone(m.seqScratch)
 	out := db.renderSchemaRows(nil, nil, &raw)
-	m.raw, m.seqs, m.out, m.fp = raw, seqs, out[:len(out):len(out)], 0
+	m.raw, m.seqs, m.out, m.fp, m.viewCyclic = raw, seqs, out[:len(out):len(out)], 0, nil
 	clear(m.scratch)
 	return m.out
 }
@@ -1491,6 +1494,24 @@ type schemaRowsMemo struct {
 	// fp is out's schemaRowsFingerprint, 0 until asked: a statement's pager
 	// asks once, and a new render replaces out with a new slice.
 	fp uint64
+	// viewCyclic is viewReachesCycle's answers over out, by view, for a pager
+	// named viewCyclicLocal, the two things a view's parsed body depends on:
+	// every such pager fills and reads the one map, and a new render or a new
+	// name starts another.
+	viewCyclic      map[viewCyclicKey]bool
+	viewCyclicLocal string
+}
+
+// viewCyclicFor is the memo's viewCyclic while rows is its own out, nil
+// otherwise.
+func (m *schemaRowsMemo) viewCyclicFor(rows []SchemaRow, local string) map[viewCyclicKey]bool {
+	if len(rows) == 0 || len(m.out) != len(rows) || &m.out[0] != &rows[0] {
+		return nil
+	}
+	if m.viewCyclic == nil || m.viewCyclicLocal != local {
+		m.viewCyclic, m.viewCyclicLocal = make(map[viewCyclicKey]bool), local
+	}
+	return m.viewCyclic
 }
 
 // fingerprint is schemaRowsFingerprint(rows), memoised while rows is the

@@ -5327,10 +5327,13 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 	db.keepBodyOrderBy = true
 	defer func() { db.keepBodyOrderBy = false }()
 	var firstSeq uint64
+	var firstTemp bool
 	var first error
-	note := func(seq uint64, err error) {
-		if first == nil || seq < firstSeq {
-			firstSeq, first = seq, err
+	// C tests the altered table's own schema, then temp (renameTestSchema), and
+	// a creation rank only orders objects of one database.
+	note := func(temp bool, seq uint64, err error) {
+		if first == nil || firstTemp && !temp || firstTemp == temp && seq < firstSeq {
+			firstTemp, firstSeq, first = temp, seq, err
 		}
 	}
 	for _, tr := range db.triggers {
@@ -5343,7 +5346,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 		}
 		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		if msg, ok := promote(err); ok {
-			note(tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
+			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
 		}
 	}
 	var pager *ReadOnlyPager
@@ -5380,7 +5383,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 			}
 		}
 		if ok {
-			note(v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
+			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
 	}
 	return first

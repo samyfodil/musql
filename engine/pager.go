@@ -254,6 +254,12 @@ type ReadOnlyPager struct {
 	// viewDefs memoizes, the same way, a view's parsed definition for the
 	// callers that only read it (sharedViewDefIn).
 	viewDefs map[string]viewDefMemo
+	// viewCyclic memoizes whether a view reaches a view
+	// that reads itself (viewReachesCycle). A session's pager uses the map kept
+	// with the schema rows it was built on instead (schemaMemo), which outlives
+	// the statement and ends with those rows.
+	viewCyclic map[viewCyclicKey]bool
+	schemaMemo *schemaRowsMemo
 	// autoSpecs and indexStmts memoize the planner's reading of a table's
 	// automatic indexes and of a CREATE INDEX, by their text
 	// (wherePlanIndexChain).
