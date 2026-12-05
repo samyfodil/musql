@@ -45,3 +45,15 @@ func TestColumnarGroupBareInSession(t *testing.T) {
 		}
 	}
 }
+
+// TestSegmentSameBytes: a segment read into a copy of its own, as a platform
+// without mapping reads it, is the segment the file holds.
+func TestSegmentSameBytes(t *testing.T) {
+	a := &segment{buf: []byte{1, 2, 3, 4}}
+	if !a.sameBytes(&segment{buf: a.buf}) || !a.sameBytes(&segment{buf: []byte{1, 2, 3, 4}}) {
+		t.Error("a segment over the same bytes did not match")
+	}
+	if a.sameBytes(&segment{buf: []byte{1, 2, 3, 5}}) || a.sameBytes(&segment{buf: a.buf[:3]}) || a.sameBytes(&segment{}) {
+		t.Error("a segment over other bytes matched")
+	}
+}

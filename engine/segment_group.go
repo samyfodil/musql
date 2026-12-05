@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"math"
 	"slices"
 )
@@ -452,10 +453,12 @@ func (g *segGroupPK) get() *segPKOrder {
 	return g.order
 }
 
-// sameBytes reports whether s and o read the same mapped bytes: a write
-// session and the file it reads open each segment once each.
+// sameBytes reports whether s and o hold the same bytes: a write session and
+// the file it reads open each segment once each, over one mapping, or over
+// two copies where the platform reads the file instead (mmapfile).
 func (s *segment) sameBytes(o *segment) bool {
-	return s == o || len(s.buf) > 0 && len(s.buf) == len(o.buf) && &s.buf[0] == &o.buf[0]
+	return s == o || len(s.buf) > 0 && len(s.buf) == len(o.buf) &&
+		(&s.buf[0] == &o.buf[0] || bytes.Equal(s.buf, o.buf))
 }
 
 // ranks is each row of segs' place in the order the walk reads, by segment:
