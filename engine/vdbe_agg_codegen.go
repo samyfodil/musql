@@ -3404,7 +3404,8 @@ func groupsArriveOutOfKeyOrder(srcs []joinSource, scopes []tableScope, gp *group
 	// or IPK maps to xnRowid.
 	gcol := make([]int, n)
 	for i, ge := range gp.groupExprs {
-		ce, ok := ge.(ColumnExpr)
+		// The planner matched the term under its COLLATE (whereSortTerm.coll).
+		ce, ok := whereSkipCollate(ge).(ColumnExpr)
 		if !ok {
 			return false
 		}

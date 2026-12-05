@@ -629,23 +629,12 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		w := wherePlanWinner{flagsOnly: true}
 		saved := c.planWinner
 		c.planWinner = &w
-		switch {
-		case c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 && (s.derived != nil || s.cteItem != nil):
+		if c.outer == nil && len(stmt.GroupBy) != 0 && len(stmt.From) == 1 && (s.derived != nil || s.cteItem != nil) {
 			// Whether C's GROUP BY over a lone subquery reads its rows back
 			// from a sorter. Only the verdict is taken.
 			if _, _, dok := wherePlanSingleDerivedOrder(p, c, srcs, stmt); dok {
 				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
 				srcs[0].groupSorter = w.groupSorter
-			}
-		case s.tbl != nil && s.tbl.withoutRowid:
-			// The scan is this engine's own, and so is its sorter: where C
-			// codes none, the record keeps what the row holds (revSat).
-			if _, nRow, wok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt); wok {
-				c.planNRow, c.planNRowOK = nRow, c.outer == nil || c.nQueryLoopKnown
-				srcs[0].groupsKnown, srcs[0].groupsSorted = w.groupsKnown, w.groupsSorted
-				srcs[0].groupOrderSat = srcs[0].groupOrderSat || w.groupOrderSat
-				srcs[0].groupSorter = w.groupSorter
-				srcs[0].revSat = w.orderSat || w.revSat
 			}
 		}
 		c.planWinner = saved
@@ -841,22 +830,17 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if (s.derived != nil || s.cteItem != nil) && c.outer != nil {
 		return wherePlanSingleDerivedOrder(p, c, srcs, stmt)
 	}
-	// A WITHOUT ROWID table has no index this engine walks: following a loop
-	// means sorting every row the scan reads. An aggregate does, since its
-	// values can depend on the loop's order (and the PRIMARY KEY walked
-	// forward is the scan's own order, sorted for nothing), and so does a
-	// statement that keeps rows by the order they arrive in
-	// (selectKeepsArrivalOrder). Any other statement is planned for its
-	// verdicts alone, at the cost of the order of rows no ORDER BY tells apart.
+	// A WITHOUT ROWID table's loop is followed as any other: the PRIMARY KEY
+	// walked forward is the scan's own order, and another index, or the
+	// PRIMARY KEY backwards, is its rows in that order (walkOf).
 	//
 	// An UPDATE's or DELETE's loop over one is not followed: its index is
 	// covering by its columns only in a SELECT (where.c, "HasRowid(pTab) ||
 	// pWInfo->pSelect!=0").
-	verdicts := c.planWinner != nil && c.planWinner.flagsOnly
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
 		s.left || s.rightOuter || s.tbl == nil ||
-		s.tbl.withoutRowid && (c.onePassPlan || !verdicts && !selectIsAggregateQuery(stmt) && !selectKeepsArrivalOrder(c, stmt)) ||
+		s.tbl.withoutRowid && c.onePassPlan ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}
@@ -3351,13 +3335,4 @@ func wherePlanDistinctGroup(p *ReadOnlyPager, c *compiler, srcs []joinSource, st
 		return false, false
 	}
 	return keys[0].groupOrderSat, keys[0].groupSorter
-}
-
-// selectKeepsArrivalOrder reports a statement whose answer shows the order its
-// rows arrive in though no ORDER BY names one: a LIMIT or OFFSET keeps the
-// first of them, as does a subquery read for its first row, and a DISTINCT
-// keeps the first of the rows its collations call equal.
-func selectKeepsArrivalOrder(c *compiler, stmt *SelectStmt) bool {
-	return stmt.Distinct || len(stmt.OrderBy) == 0 && (stmt.Limit != nil || stmt.Offset != nil ||
-		stmt.LimitParam != nil || stmt.OffsetParam != nil || c.outer != nil)
 }

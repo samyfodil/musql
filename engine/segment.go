@@ -154,6 +154,9 @@ type segment struct {
 	// pkOrder is a WITHOUT ROWID table's rows in PRIMARY KEY order, on its
 	// first segment with rows (segPKOrderOf).
 	pkOrder *segPKOrder
+	// walkOrders is its rows in the order of each other key walked whole,
+	// by the key (segWalkOrderOf).
+	walkOrders map[string]*segPKOrder
 	// pkSorted is the rows the seeks that came before pkOrder was built
 	// listed, each list sorted for itself (segPKOrderOnceWorth).
 	pkSorted int
