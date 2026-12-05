@@ -128,9 +128,21 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 			len(body.OrderBy) == 0 && body.Limit == nil && body.LimitParam == nil && body.Offset == nil && body.OffsetParam == nil &&
 			!body.Distinct && !cSelectIsAggregate(body) && !cHasWindow(body)
 	}
+	intReal := -1
 	for i := 0; i < len(stmt.From); i++ {
 		body, _, _, ok := p.cSubqueryBody(stmt.From[i])
 		if !ok || !plain(body) {
+			continue
+		}
+		if intReal < 0 {
+			intReal = 0
+			if p.mayHoldIntReal() {
+				intReal = 1
+			}
+		}
+		// As windowFlattenItems: an expression is not copied out of a body
+		// where it may come to a MEM_IntReal.
+		if intReal == 1 && !p.windowBareBody(stmt.From[i], 0) {
 			continue
 		}
 		mark := len(p.r41Counted)
@@ -2848,4 +2860,30 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 		}
 	}
 	return &out, ok
+}
+
+// windowBareBody is whether item, a subquery, view or CTE, hands out nothing
+// but columns of the tables below it. An expression among its result columns
+// is computed where the sub-select scans, and the window's buffer holds its
+// value: a MEM_IntReal it came to is an integer to the query above
+// (windowIntReals), which a copy of the expression computed there is not.
+func (p *ReadOnlyPager) windowBareBody(item FromItem, depth int) bool {
+	body, _, _, ok := p.cSubqueryBody(item)
+	if !ok || body == nil {
+		return true
+	}
+	if depth > 8 || len(body.Compound) != 0 {
+		return false
+	}
+	for _, sc := range body.Columns {
+		if _, bare := sc.Expr.(ColumnExpr); !bare && !sc.Star {
+			return false
+		}
+	}
+	for _, it := range body.From {
+		if !p.windowBareBody(it, depth+1) {
+			return false
+		}
+	}
+	return true
 }
