@@ -605,8 +605,8 @@ func (cur *vdbeCursor) seekIsNarrow() bool {
 }
 
 // idxSeekKeyServed reports whether the segments can answer key k: not a VIRTUAL
-// generated column (idxSeekRowids), and no TEXT value under a sequence other
-// than BINARY (SeekIndexRowidsSegments).
+// generated column (idxSeekRowids), and no TEXT value under a sequence
+// SeekIndexRowidsSegments refuses.
 func (cur *vdbeCursor) idxSeekKeyServed(k idxSeekKey) bool {
 	if c := k.col; c >= 0 && c < len(cur.tbl.cols) && cur.tbl.cols[c].IsGenerated() && !cur.tbl.cols[c].GeneratedStored {
 		return false
@@ -614,7 +614,7 @@ func (cur *vdbeCursor) idxSeekKeyServed(k idxSeekKey) bool {
 	if k.rng != nil {
 		return k.rng.numeric()
 	}
-	if equalFoldName(effectiveCollation(k.coll), "BINARY") {
+	if fold, ok := seekFoldColl(k.coll); ok && (fold == "" || cur.pager != nil && !isUTF16(cur.pager.encoding())) {
 		return true
 	}
 	if k.set == nil {

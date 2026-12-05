@@ -42,7 +42,9 @@ func (s *segment) segEqualityCount(col int, v int64) (int, bool) {
 // probe in, and those of another storage class that might equal it. false
 // when col has no index probe can ask, unless strict: the comparison converts
 // neither side, so an index of another class than the probe's holds no match.
-func (s *segment) seekRows(col int, probe Value, strict bool, dst []int32) ([]int32, bool) {
+// fold is the sequence a TEXT probe is compared under, "" for BINARY
+// (seekFoldColl).
+func (s *segment) seekRows(col int, probe Value, fold string, strict bool, dst []int32) ([]int32, bool) {
 	s.eqMu.Lock()
 	x, exc, ok := s.seekIndexFor(col)
 	s.eqMu.Unlock()
@@ -80,7 +82,15 @@ func (s *segment) seekRows(col int, probe Value, strict bool, dst []int32) ([]in
 			}
 		}
 	case Text, Blob:
-		if dst, ok = x.rowsForBytes(probe.S, dst); !ok && !strict {
+		var order []int32
+		if probe.Typ == Text && fold != "" && s.cols[col].phys == PhysText {
+			if order = s.foldOrderFor(col, x, fold); order == nil {
+				return dst, false
+			}
+		}
+		if order != nil {
+			dst = x.rowsForFold(order, fold, probe.S, dst)
+		} else if dst, ok = x.rowsForBytes(probe.S, dst); !ok && !strict {
 			return dst, false
 		}
 	default:

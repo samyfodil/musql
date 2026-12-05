@@ -71,6 +71,9 @@ type rsEqIndex struct {
 	// short is every rowid whose stored row does not reach this column. They
 	// read as the column DEFAULT, so they are unioned into every answer.
 	short []uint64
+	// folds is, per sequence asked (eqRowidsFold), each fold key's values in
+	// bytes. A value no row holds any more may stay listed.
+	folds map[string]map[string][]string
 }
 
 // eqRowids is "which rowids have column col = v", ascending, or false when this
@@ -130,7 +133,7 @@ func (s *rowStore) segEqRowids(col int, probe Value) ([]uint64, bool) {
 	if !ok {
 		return nil, false
 	}
-	hits, ok := segIndexRowids(segs, col, probe, false)
+	hits, ok := segIndexRowids(segs, col, probe, "", false)
 	if !ok {
 		return nil, false
 	}
@@ -364,6 +367,9 @@ func (idx *rsEqIndex) addRow(col int, rowid uint64, vals []Value) bool {
 		}
 		k := string(v.S)
 		list := idx.bytes[k]
+		if len(list) == 0 {
+			idx.noteFoldValue(k)
+		}
 		insertSorted(&list, rowid)
 		idx.bytes[k] = list
 		return true

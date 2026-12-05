@@ -142,8 +142,8 @@ func TestLazyColumnIndexMatchesFile(t *testing.T) {
 		}
 	}
 	for v := int64(-1); v < 40; v++ {
-		want, okW := file.seekRows(0, Value{Typ: Int, I: v}, false, nil)
-		got, okG := lazy.seekRows(0, Value{Typ: Int, I: v}, false, nil)
+		want, okW := file.seekRows(0, Value{Typ: Int, I: v}, "", false, nil)
+		got, okG := lazy.seekRows(0, Value{Typ: Int, I: v}, "", false, nil)
 		if !okW || !okG || !slices.Equal(want, got) {
 			t.Fatalf("k = %d: file %v %v, lazy %v %v", v, okW, want, okG, got)
 		}
@@ -165,7 +165,7 @@ func TestLazyColumnIndexMatchesFile(t *testing.T) {
 			}
 		}
 		for _, sg := range []*segment{file, lazy} {
-			if got, ok := sg.seekRows(3, Value{Typ: Int, I: v}, false, nil); !ok || !slices.Equal(got, want3) {
+			if got, ok := sg.seekRows(3, Value{Typ: Int, I: v}, "", false, nil); !ok || !slices.Equal(got, want3) {
 				t.Fatalf("n = %d: %v %v, want %v", v, ok, got, want3)
 			}
 		}
@@ -181,7 +181,7 @@ func TestLazyColumnIndexMatchesFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := sg.seekRows(0, Value{Typ: Int, I: 0}, false, nil); ok {
+	if _, ok := sg.seekRows(0, Value{Typ: Int, I: 0}, "", false, nil); ok {
 		t.Fatal("a segment with a short row built an index from its cells")
 	}
 }

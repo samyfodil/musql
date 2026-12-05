@@ -123,8 +123,8 @@ func buildSegColumnIndexFloat(cells []int64) ([]byte, bool) {
 
 // buildSegColumnIndexBytes lays out one column's index over TEXT or BLOB cells,
 // ordered by BYTES -- SQLite's BINARY collation, which is the only one this can
-// answer (NOCASE and RTRIM change which values are equal, so a column compared
-// under either gets no index and is scanned).
+// answer (NOCASE and RTRIM change which values are equal: a seek under either
+// asks an order of its own over this index's values, segment_foldindex.go).
 //
 // cells are the raw packed (heapOffset, length) uint64s; heap is the segment's
 // own byte arena, so a comparison reads the mapped bytes and copies nothing.

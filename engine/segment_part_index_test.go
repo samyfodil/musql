@@ -66,7 +66,7 @@ func TestSeekRowsOverMixedClasses(t *testing.T) {
 						want = append(want, int32(k))
 					}
 				}
-				got, ok := sg.seekRows(c, p, false, nil)
+				got, ok := sg.seekRows(c, p, "", false, nil)
 				if ok {
 					var kept []int32
 					for _, k := range got {

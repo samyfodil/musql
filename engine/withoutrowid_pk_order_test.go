@@ -216,8 +216,8 @@ func TestWithoutRowidPKOrderServed(t *testing.T) {
 	served("PRIMARY KEY order scan", &segPKListsServed, `SELECT * FROM wa WHERE k = 1234`, false)
 	served("index seek", &segIndexSeeksServed, `SELECT * FROM wb WHERE p = 7 AND a < 500`, true)
 	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT k FROM wc WHERE p = 7 AND k > 2900`, true)
-	// A NOCASE key, which no column index answers, is sought in the order.
-	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT * FROM wt WHERE name = 'n0007'`, true)
+	// A NOCASE key is sought in its column's index, in NOCASE order.
+	served("index seek", &segIndexSeeksServed, `SELECT * FROM wt WHERE name = 'n0007'`, true)
 	served("PRIMARY KEY order scan", &segPKListsServed, `SELECT * FROM wt WHERE name = 'n0007'`, false)
 	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT b FROM wm WHERE a = 'zz'`, false)
 	served("PRIMARY KEY seek", &segPKSeeksServed, `SELECT k FROM wa WHERE k BETWEEN 10 AND 20`, true)
