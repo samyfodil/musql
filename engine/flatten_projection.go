@@ -26,7 +26,7 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenJoin(p.windowPassThrough(stmt))), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(stmt)))), true)
 	p.r41Counted = p.r41Counted[:mark]
 	return out
 }
@@ -108,6 +108,69 @@ func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
 		return stmt
 	}
 	return out
+}
+
+// windowFlattenScan is windowFlattenJoin for each subquery, view or CTE
+// reading one WITHOUT ROWID table. where.c plans that table under the
+// window's keys, through its PRIMARY KEY either way or an index, which is the
+// loop windowFollowScanPlan or windowFollowJoinPlan follows; left a subquery,
+// it would be read in the order of a plan of its own, and the rows the keys
+// leave tied would differ. A body with an ORDER BY or a LIMIT is left alone:
+// the sub-select takes those, not this statement.
+func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
+	if p == nil || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
+		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
+		return stmt
+	}
+	plain := func(body *SelectStmt) bool {
+		return body != nil && len(body.From) == 1 && len(body.Compound) == 0 && len(body.CTEs) == 0 &&
+			len(body.OrderBy) == 0 && body.Limit == nil && body.LimitParam == nil && body.Offset == nil && body.OffsetParam == nil &&
+			!body.Distinct && !cSelectIsAggregate(body) && !cHasWindow(body)
+	}
+	for i := 0; i < len(stmt.From); i++ {
+		body, _, _, ok := p.cSubqueryBody(stmt.From[i])
+		if !ok || !plain(body) {
+			continue
+		}
+		mark := len(p.r41Counted)
+		if out, ok := p.windowFlattenScanItem(stmt, i, body, plain); ok {
+			stmt = out
+		} else {
+			p.r41Uncount(mark)
+		}
+	}
+	return stmt
+}
+
+// windowFlattenScanItem takes item i of stmt, whose body is plain, into
+// stmt where it reads one WITHOUT ROWID table. A subquery of a subquery is
+// taken into that one first, which leaves the statement C ends with.
+func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *SelectStmt, plain func(*SelectStmt) bool) (*SelectStmt, bool) {
+	if stmt.From[i].Subquery != nil && body.From[0].Subquery != nil {
+		in := p.r41Flatten(body, true)
+		if in == body || !plain(in) {
+			return nil, false
+		}
+		cp := *stmt
+		cp.From = append([]FromItem(nil), stmt.From...)
+		cp.From[i].Subquery = in
+		stmt, body = &cp, in
+	}
+	if tbl, ok := p.r37cOrdinaryBase(body.From[0]); !ok || tbl == nil || !tbl.withoutRowid {
+		return nil, false
+	}
+	asked := *stmt
+	asked.Columns, asked.OrderBy = nil, nil
+	asked.Distinct = false
+	asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
+	asked.winSubSelect = true
+	if flat, certain := p.cFlattens(&asked, asked.From, i); !flat || !certain {
+		return nil, false
+	}
+	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
+	p.r41WinParent = true
+	return p.r41FlattenItem(stmt, i, true)
 }
 
 // r41CountView counts a view the flattener expands, as resolving it would

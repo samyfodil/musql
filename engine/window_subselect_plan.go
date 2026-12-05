@@ -43,11 +43,11 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
-	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, ok bool) {
+	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
 		flat = p.r41Flatten(s, true)
 		if flat == s || len(flat.From) != 1 || len(flat.Compound) != 0 || len(flat.GroupBy) != 0 || flat.Distinct ||
 			flat.Limit != nil || flat.LimitParam != nil || flat.Offset != nil || flat.OffsetParam != nil {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		if lim != nil {
 			// The LIMIT the flattener brought with the subquery, which C plans
@@ -57,8 +57,8 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 			flat = &cp
 		}
 		it := flat.From[0]
-		if tbl, ok = p.r37cOrdinaryBase(it); !ok || tbl == nil || tbl.withoutRowid {
-			return nil, nil, false
+		if tbl, ok = p.r37cOrdinaryBase(it); !ok || tbl == nil {
+			return nil, nil, nil, false
 		}
 		name := it.Alias
 		if name == "" {
@@ -70,16 +70,18 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 				name: name, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 			}},
 		}}
-		key, _, ok := wherePlanSingleTableIndexOrder(p, c, one, flat)
-		return flat, tbl, ok && key == nil
+		key, _, ok = wherePlanSingleTableIndexOrder(p, c, one, flat)
+		// A WITHOUT ROWID table's rows are in the order of any one walk
+		// (windowSameWalk).
+		return flat, tbl, key, ok && (key == nil || tbl.withoutRowid)
 	}
-	cFlat, cTbl, ok := plan(&sub, stmt.winSubLimit)
+	cFlat, cTbl, cKey, ok := plan(&sub, stmt.winSubLimit)
 	if !ok {
 		return false
 	}
-	ownFlat, ownTbl, ok := plan(&own, nil)
+	ownFlat, ownTbl, ownKey, ok := plan(&own, nil)
 	if !ok || cTbl != ownTbl && !equalFoldName(cTbl.name, ownTbl.name) ||
-		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) {
+		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) || !windowSameWalk(cKey, ownKey) {
 		return false
 	}
 	if len(sub.OrderBy) != 0 {
@@ -95,6 +97,20 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		}
 	}
 	return true
+}
+
+// windowSameWalk is whether two plans of one table read its rows in one
+// order: both by its own scan, or both along the same index columns, each in
+// the same direction and collation, with nothing else ordering them.
+func windowSameWalk(a, b *autoIndexKey) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	plain := func(k *autoIndexKey) bool {
+		return k.rjSweep == nil && k.exprs == nil && k.multiOr == nil && k.noNulls == nil
+	}
+	return plain(a) && plain(b) && a.scanOrder == b.scanOrder && slices.Equal(a.cols, b.cols) &&
+		slices.Equal(a.desc, b.desc) && slices.EqualFunc(a.colls, b.colls, equalFoldName)
 }
 
 // windowSubSelectStmt is the sub-select sqlite3WindowRewrite moves a window
