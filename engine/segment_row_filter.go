@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"math/bits"
 	"sort"
 	"sync"
 	"unsafe"
@@ -364,18 +365,16 @@ func segFilterColumns(s *segment, want []int, asNull, real []bool, ipkCol int) (
 			}
 		}
 	}
-	if len(s.exc) != 0 {
-		nCols := uint64(len(s.cols))
-		for k := range s.exc {
-			c := int(k % nCols)
-			for i, w := range want {
-				// An indicator slot reads the bitmap, which an exception does
-				// not disturb: a value that missed its physical type is still
-				// NOT NULL, and the bitmap says so.
-				if w == c && !(i < len(asNull) && asNull[i]) {
-					seen[int(k/nCols)] = true
-					break
-				}
+	for i, c := range want {
+		// An indicator slot reads the bitmap, which an exception does not
+		// disturb: a value that missed its physical type is still NOT NULL,
+		// and the bitmap says so.
+		if i < len(asNull) && asNull[i] || !s.hasException(c) {
+			continue
+		}
+		for w, b := range s.excRows[c] {
+			for ; b != 0; b &= b - 1 {
+				seen[w*64+bits.TrailingZeros64(b)] = true
 			}
 		}
 	}

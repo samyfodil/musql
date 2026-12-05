@@ -968,7 +968,7 @@ func segColumnRun(plans []segColPlan, s *segment, c, i0 int, rowids []uint64, ds
 		switch {
 		case nulls != nil && nulls[i/8]&(1<<uint(i%8)) != 0:
 		case exc != nil && exc[i/64]&(1<<uint(i%64)) != 0:
-			v = s.exc[uint64(i)*uint64(len(s.cols))+uint64(c)]
+			v = *s.excValue(c, i)
 		case fixed:
 			raw := binary.LittleEndian.Uint64(block[i*segCellWidth:])
 			switch col.phys {

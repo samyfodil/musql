@@ -1320,6 +1320,11 @@ type SelectStmt struct {
 	// this DISTINCT into when its ORDER BY is the result set
 	// (wherePlanDistinctGroup).
 	distinctAsGroup bool
+	// distinctNearAlike, on that GROUP BY, is a DISTINCT whose duplicates
+	// show apart only as the integer -2^63 and the REAL equal to it
+	// (distinctDuplicatesAlike): where the planner cannot say which is kept,
+	// the statement runs as written.
+	distinctNearAlike bool
 }
 
 // valuesFold is how sqlite3MultiValues folded a multi-row VALUES clause, which

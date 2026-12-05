@@ -8,6 +8,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 )
 
@@ -16,8 +17,12 @@ import (
 // only because a plain slice is the simplest shape, matching the sorter
 // cursor's own entries-as-a-slice representation).
 type vdbeDistinctSet struct {
-	seen    [][]Value
-	buckets map[uint64][]int32 // distinctHash -> indexes into seen
+	seen [][]Value
+	// buckets[h] is one more than the index in seen of the newest key that
+	// hashes to h, and chain[i] the same for the one before seen[i]: 0 ends
+	// the list.
+	buckets map[uint64]int32
+	chain   []int32
 
 	// colls is the per-output-column collating sequence this dedup compares
 	// under, or nil when every column is BINARY -- exactly OpGroup's own P4
@@ -29,12 +34,20 @@ type vdbeDistinctSet struct {
 	// "SELECT DISTINCT a FROM t1" is ONE row in C SQLite (in5.test) and
 	// two under a BINARY dedup.
 	colls []string
+	kinds []uint8 // distinctTextKind of each of colls
 	enc   TextEncoding
 }
 
 // newDistinctSet creates an empty tracker for OpDistinctOpen.
 func newDistinctSet(colls []string, enc TextEncoding) *vdbeDistinctSet {
-	return &vdbeDistinctSet{colls: colls, enc: enc}
+	d := &vdbeDistinctSet{colls: colls, enc: enc}
+	if len(colls) != 0 {
+		d.kinds = make([]uint8, len(colls))
+		for i, c := range colls {
+			d.kinds[i] = distinctTextKind(c)
+		}
+	}
+	return d
 }
 
 // checkAndAdd reports whether key duplicates a row already seen (found==true,
@@ -45,26 +58,99 @@ func newDistinctSet(colls []string, enc TextEncoding) *vdbeDistinctSet {
 // entries), so it needs no defensive copy of its own here either.
 func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 	h := d.hash(key)
-	for _, i := range d.buckets[h] {
-		if keysEqualGrouping(d.seen[i], key, d.colls, d.enc) {
+	for i := d.buckets[h]; i != 0; i = d.chain[i-1] {
+		if keysEqualGrouping(d.seen[i-1], key, d.colls, d.enc) {
 			return true
 		}
 	}
-	if d.buckets == nil {
-		d.buckets = make(map[uint64][]int32)
-	}
-	d.buckets[h] = append(d.buckets[h], int32(len(d.seen)))
-	d.seen = append(d.seen, key)
+	d.add(key, h)
 	return false
+}
+
+// probeBest looks up the first n values of row, the rest being what best
+// orders duplicates by. at is where the group's row is remembered, or -1 for
+// a new group, which add takes with h; replace reports that row comes before
+// the one remembered.
+func (d *vdbeDistinctSet) probeBest(row []Value, n int, best *distinctBestPlan) (at int, replace bool, h uint64) {
+	h = d.hash(row[:n])
+	for i := d.buckets[h]; i != 0; i = d.chain[i-1] {
+		i := i - 1
+		old := d.seen[i]
+		if !keysEqualGrouping(old[:n], row[:n], d.colls, d.enc) {
+			continue
+		}
+		replace = best.last
+		swept := false
+		if best.sweep {
+			swept = row[n].Typ == Null
+			if swept != (old[n].Typ == Null) {
+				return int(i), !swept, h
+			}
+		}
+		for k := range best.cols {
+			if best.sweep && (k == 0 || best.only[k] > 0 && !swept || best.only[k] < 0 && swept) {
+				continue
+			}
+			// autoIndexOrderCursor's comparison, whose order the loop walks.
+			var c int
+			if x, y := &row[n+k], &old[n+k]; x.Typ == Int && y.Typ == Int {
+				c = cmp.Compare(x.I, y.I)
+			} else {
+				c = compareValuesCollatedEnc(*x, *y, best.colls[k], d.enc)
+			}
+			if c == 0 {
+				continue
+			}
+			replace = (c < 0) != best.desc[k]
+			break
+		}
+		return int(i), replace, h
+	}
+	return -1, false, h
+}
+
+// add remembers row, which hashes to h and was not found.
+func (d *vdbeDistinctSet) add(row []Value, h uint64) {
+	if d.buckets == nil {
+		d.buckets = make(map[uint64]int32)
+	}
+	d.chain = append(d.chain, d.buckets[h])
+	d.seen = append(d.seen, row)
+	d.buckets[h] = int32(len(d.seen))
 }
 
 // hash combines distinctHash over the key's values under their collations.
 func (d *vdbeDistinctSet) hash(key []Value) uint64 {
 	h := uint64(14695981039346656037)
 	for i, v := range key {
-		h = (h ^ distinctHash(v, atOrEmpty(d.colls, i))) * 1099511628211
+		var kind uint8
+		if i < len(d.kinds) {
+			kind = d.kinds[i]
+		}
+		h = (h ^ distinctHashKind(v, kind)) * 1099511628211
 	}
 	return h
+}
+
+// The ways distinctHash folds a TEXT: as its bytes, by NOCASE, by RTRIM, or
+// not at all under any other collation.
+const (
+	distinctTextBinary uint8 = iota
+	distinctTextNocase
+	distinctTextRtrim
+	distinctTextOther
+)
+
+func distinctTextKind(coll string) uint8 {
+	switch {
+	case coll == "" || equalFoldName(coll, "BINARY"):
+		return distinctTextBinary
+	case equalFoldName(coll, "NOCASE"):
+		return distinctTextNocase
+	case equalFoldName(coll, "RTRIM"):
+		return distinctTextRtrim
+	}
+	return distinctTextOther
 }
 
 // distinctHash hashes v so that values equal under coll hash alike:
@@ -77,6 +163,12 @@ func (d *vdbeDistinctSet) hash(key []Value) uint64 {
 //     such a collation may equate different bytes (a malformed sequence read
 //     as U+FFFD, or a collation of the application's own).
 func distinctHash(v Value, coll string) uint64 {
+	return distinctHashKind(v, distinctTextKind(coll))
+}
+
+// distinctHashKind is distinctHash under the collation of distinctTextKind
+// kind.
+func distinctHashKind(v Value, kind uint8) uint64 {
 	switch v.Typ {
 	case Null:
 		return 1
@@ -90,10 +182,10 @@ func distinctHash(v Value, coll string) uint64 {
 	case Blob:
 		return 3 ^ fnvBytes(v.S, false, false)
 	case Text:
-		if coll == "" || equalFoldName(coll, "BINARY") {
+		if kind == distinctTextBinary {
 			return 2 ^ fnvBytes(v.S, false, false)
 		}
-		nocase, rtrim := equalFoldName(coll, "NOCASE"), equalFoldName(coll, "RTRIM")
+		nocase, rtrim := kind == distinctTextNocase, kind == distinctTextRtrim
 		if !nocase && !rtrim {
 			return 4
 		}
