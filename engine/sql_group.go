@@ -2151,8 +2151,9 @@ func (p *ReadOnlyPager) planGroupByStmt(stmt *SelectStmt, scopes []tableScope, o
 	// RULE), so min()/max() needs no decline. Checked for every key, ordinals
 	// included.
 	// See groupPlan.groupDesc: ORDER BY's DESC bits land on the GROUP BY keys
-	// positionally when the lists have the same length.
-	var groupDesc []bool
+	// positionally when the lists have the same length. Under a window that
+	// ORDER BY is the innermost window's keys (SelectStmt.groupSortDesc).
+	groupDesc := stmt.groupSortDesc
 	if len(stmt.OrderBy) == len(groupExprs) {
 		for i := range groupExprs {
 			if stmt.OrderBy[i].Desc {

@@ -1297,8 +1297,12 @@ type Program struct {
 	// which then opens no sorter, and they come out in its order.
 	groupsDelivered bool
 	// groupsSortedAsC: no access path delivers the grouping, so C sorts the
-	// groups as this program does, ascending by the GROUP BY's terms.
+	// groups as this program does, by the GROUP BY's terms.
 	groupsSortedAsC bool
+	// groupsUnsorted: the planner decided the loop and it delivers the
+	// groups, so C sorts them by no direction, whichever order this program
+	// emits them in.
+	groupsUnsorted bool
 
 	// memberRows: the program is an IN subquery's, whose rows only answer
 	// whether a value is among them, so a row identical to one it already

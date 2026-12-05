@@ -1279,6 +1279,14 @@ type SelectStmt struct {
 	// builds, whose FROM is the aggregate query C runs as the innermost
 	// window sub-select itself.
 	winOverGroups bool
+	// winGroupDesc is what compileScanWindow hands back with
+	// errWindowGroupResort: the directions that statement's aggregate query
+	// sorts its groups by (windowGroupSortDesc).
+	winGroupDesc []bool
+	// groupSortDesc, on the aggregate query under a window, is the direction
+	// each GROUP BY term takes from the ORDER BY C gives the sub-select, the
+	// innermost window's keys (windowGroupSortDesc).
+	groupSortDesc []bool
 
 	// r35dCompoundOf is set only on the copy compileCompound makes to compile a
 	// compound's first arm, pointing at the compound. The aggregate hoist

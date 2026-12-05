@@ -2199,7 +2199,20 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		calls = append(slices.Clone(calls), *moved)
 		heads = append(slices.Clone(heads), len(calls)-1)
 	}
-	flipped := windowGroupSortFlipped(stmt, plan)
+	groupDesc, flipped := windowGroupSortDesc(stmt, plan)
+	if flipped && len(srcs) == 1 && srcs[0].derived != nil {
+		switch inner := stmt.From[0].Subquery; {
+		case srcs[0].derived.groupsDelivered || srcs[0].derived.groupsUnsorted:
+			// C opens no sorter either, and the directions sort nothing.
+			flipped = false
+		case groupDesc == nil || !srcs[0].derived.groupsSortedAsC:
+		case inner.groupSortDesc == nil:
+			stmt.winGroupDesc = groupDesc
+			return nil, errWindowGroupResort
+		case slices.Equal(groupDesc, inner.groupSortDesc):
+			flipped = false
+		}
+	}
 	pathProvable := !movedOpen && !flipped && (followed || windowScanPathProvable(c.pager, c, srcs, scopes, stmt, calls, heads) &&
 		!windowAutoIndexPossible(c, srcs, scopes, stmt) &&
 		(!windowJoinBelow(c.pager, stmt) || windowJoinBodyPlanned(c, stmt, srcs, plan)))
