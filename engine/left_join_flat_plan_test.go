@@ -165,3 +165,34 @@ func TestLeftJoinFlatPlan(t *testing.T) {
 		}
 	}
 }
+
+// TestLeftJoinOnTermLeavesLeftTable pins the rowid walk of a LEFT JOIN's
+// left table whose column an ON term compares with a constant: the term
+// drives no index there (whereexpr.c:1574). The answer is C SQLite 3.53.3's.
+func TestLeftJoinOnTermLeavesLeftTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d.musq")
+	buildDB(t, path,
+		`CREATE TABLE t(a, b, c)`,
+		`INSERT INTO t VALUES (3,'x',10),(1,'Y',20),(2,'x',30),(2,'z',40),(NULL,'w',50),(1.0,'X',60)`,
+		`CREATE INDEX i1 ON t(a,b,c)`,
+	)
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, q := range []string{
+		`SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a=99`,
+		`SELECT u.c FROM t AS u LEFT JOIN (SELECT * FROM t) AS d ON u.a=99`,
+		`SELECT u.c FROM t AS u LEFT JOIN t AS d ON u.a IN (98,99)`,
+	} {
+		_, rows, err := p.Query(q)
+		if err != nil {
+			t.Errorf("%s: %v", q, err)
+			continue
+		}
+		if got, want := renderShell(rows), `10 20 30 40 50 60`; got != want {
+			t.Errorf("%s:\n got  %s\n want %s", q, got, want)
+		}
+	}
+}

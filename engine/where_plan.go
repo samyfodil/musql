@@ -1170,6 +1170,10 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			}
 			t.coll = whereInCollation(jts, scopes, x.X)
 		}
+		// The term itself takes extraRight last (whereexpr.c:1574), after its
+		// operator was chosen: no ON term of a LEFT JOIN drives an index for
+		// a table to the join's left.
+		t.prereqRight |= extraRight
 		return t, virt
 	}
 
