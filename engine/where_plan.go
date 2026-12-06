@@ -464,9 +464,13 @@ func wherePlanIndexOrderKey(idx *whereIndexInfo, rev bool) *autoIndexKey {
 		}
 		if k.exprs == nil {
 			k.exprs = make([]*selfRowExpr, len(idx.aiColumn))
+			k.exprPcx = make([]*pcx, len(idx.aiColumn))
 		}
 		if j < len(idx.exprProgs) {
 			k.exprs[j] = idx.exprProgs[j]
+		}
+		if j < len(idx.exprPcx) {
+			k.exprPcx[j] = idx.exprPcx[j]
 		}
 	}
 	if rev {
@@ -590,6 +594,9 @@ type autoIndexKey struct {
 	// nil when no key column is an expression. A key with an xnExpr column and
 	// no program here is never built (wherePlanIndexChain declines the chain).
 	exprs []*selfRowExpr
+	// exprPcx is parallel to exprs: the expression as the planner compares
+	// it with a GROUP BY term (whereIndexInfo.exprPcx).
+	exprPcx []*pcx
 
 	// multiOr, when set, replaces the whole cols/colls/desc key: the winning loop
 	// is a WHERE_MULTI_OR union of one sub-scan per disjunct, whose order is a
@@ -930,6 +937,28 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 	// vector operand, or sqlite3BinaryCompareCollSeq answering differently
 	// for the two operand orders.
 	cv := wherePlanTermConv(jts, scopes)
+	// indexable is exprMightBeIndexed (whereexpr.c:1066): a column, or an
+	// expression some index of a FROM item holds as a key column, which is
+	// column XN_EXPR of that item with px its mirror.
+	ix := newWhereIdxExprs(jts, scopes)
+	ixFailed := false
+	indexable := func(e Expr) (tab, col int, px *pcx, ok bool) {
+		if tab, col, ok = wherePlanColumnRef(jts, scopes, e); ok {
+			return tab, col, nil, true
+		}
+		switch e.(type) {
+		case ColumnExpr, whereFixedCol, RowExpr:
+			return -1, xnRowid, nil, false
+		}
+		tab, px, mok := ix.match(e)
+		if !mok {
+			ixFailed = true
+		}
+		if px == nil {
+			return -1, xnRowid, nil, false
+		}
+		return tab, xnExpr, px, true
+	}
 	commuteToggles := func(x BinaryExpr) bool {
 		_, lRow := x.L.(RowExpr)
 		_, rRow := x.R.(RowExpr)
@@ -1036,10 +1065,11 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 				virt = append(virt, v)
 				break
 			}
-			tab, col, ok := wherePlanColumnRef(jts, scopes, whereSkipCollate(x.X))
+			tab, col, px, ok := indexable(whereSkipCollate(x.X))
 			if !ok {
 				break
 			}
+			t.xpr = px
 			if !outerON && col >= 0 && tab < len(jts) && jts[tab].tbl != nil &&
 				col < len(jts[tab].tbl.cols) && jts[tab].tbl.cols[col].NotNull {
 				// tag-20230504-1: "X IS NULL" on a NOT NULL column is rewritten
@@ -1109,8 +1139,8 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			// skip left every explicit-COLLATE equi-join unable to build one
 			// (measured: 6 of 240 shapes and one named rule in
 			// compat-harness/joinorder_r28_autoindex_test.go).
-			lTab, lCol, lOK := wherePlanColumnRef(jts, scopes, lFirst)
-			rTab, rCol, rOK := wherePlanColumnRef(jts, scopes, rFirst)
+			lTab, lCol, lPx, lOK := indexable(lFirst)
+			rTab, rCol, rPx, rOK := indexable(rFirst)
 			if _, fixed := rFirst.(whereFixedCol); fixed && o == nil {
 				// "&& !ExprHasProperty(pRight, EP_FixedCol)" (whereexpr.c:1223)
 				// -- tested on pRight itself, which for a row value is the
@@ -1128,12 +1158,15 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			isSmall := func(e []Expr) bool { return o == nil && whereIsSmallInt(e[0]) }
 			switch {
 			case lOK:
-				t.cursor, t.column = lTab, lCol
+				t.cursor, t.column, t.xpr = lTab, lCol, lPx
 				t.op = whereIdxOperatorMask(op, false) & opMask
 				t.smallInt = isSmall(rhs)
 				t.aff, t.coll = aff, coll
 				if rOK {
-					t.rCursor, t.rColumn = rTab, rCol
+					// whereRightSubexprIsColumn: only a column is one.
+					if rPx == nil {
+						t.rCursor, t.rColumn = rTab, rCol
+					}
 					// termIsEquivalence decides whether the pair takes part in
 					// whereScanNext's transitive closure. The C ORs WO_EQUIV
 					// onto the original AFTER masking, so a same-table equality
@@ -1152,8 +1185,11 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 					v.virt = true
 					v.parent = ri
 					v.pcx = t.pcx.commute(commuteToggles(x))
-					v.cursor, v.column = rTab, rCol
+					v.cursor, v.column, v.xpr = rTab, rCol, rPx
 					v.rCursor, v.rColumn = lTab, lCol
+					if lPx != nil {
+						v.rCursor, v.rColumn = -1, xnRowid
+					}
 					v.expr = whereFlipCmp(x)
 					v.prereqRight = prereqLeft | extraRight
 					v.smallInt = isSmall(lhs)
@@ -1164,7 +1200,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 				// exprCommute rewrites the term in place; there is no copy.
 				t.pcx = t.pcx.commute(commuteToggles(x))
 				t.expr = whereFlipCmp(x)
-				t.cursor, t.column = rTab, rCol
+				t.cursor, t.column, t.xpr = rTab, rCol, rPx
 				t.rCursor, t.rColumn = lTab, lCol
 				t.prereqRight = prereqLeft | extraRight
 				t.op = whereIdxOperatorMask(op, true) & opMask
@@ -1183,6 +1219,11 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			// 0 and constrains nothing -- which is what falling out of
 			// wherePlanInShape below leaves behind.
 			inTab, inCol, n, ok := wherePlanInShape(jts, scopes, x)
+			if !ok {
+				if n, ok = wherePlanInCount(x); ok {
+					inTab, inCol, t.xpr, ok = indexable(whereSkipCollate(x.X))
+				}
+			}
 			if !ok {
 				break
 			}
@@ -1240,7 +1281,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			// exprAnalyzeOrTerm turns into something this port CAN price are
 			// admitted here instead -- case 1's virtual IN (built below) and
 			// case 3's WHERE_MULTI_OR union of sub-scans.
-			if _, isOrIn := wherePlanOrToIn(jts, scopes, r.e); !isOrIn {
+			if _, isOrIn := wherePlanOrToIn(jts, scopes, r.e, ix); !isOrIn {
 				// An OR inside an ON clause is offered too, with that clause's join
 				// markings: sqlite3SetJoinExpr tags every node of the ON, disjuncts
 				// included. wherePlanOrTermInfo analyses the OR's own clause, holding
@@ -1293,7 +1334,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		// and whereLoopFindLesser discards it. A non-converting OR gets orInfo
 		// from wherePlanOrTermInfo, priced by addOr; so does one whose IN list
 		// holds a column, which keeps both.
-		orIn, isOrIn := wherePlanOrToIn(jts, scopes, r.e)
+		orIn, isOrIn := wherePlanOrToIn(jts, scopes, r.e, ix)
 		if !isOrIn && orInfos[ri] != nil && orInfos[ri].in != nil {
 			orIn, isOrIn = orInfos[ri].in, true
 		}
@@ -1412,7 +1453,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			orInfos[ri].otherIdx = append(orInfos[ri].otherIdx, j)
 		}
 	}
-	if subFailed {
+	if subFailed || ixFailed {
 		return nil, false
 	}
 	all := append(terms, virt...)
@@ -1700,20 +1741,29 @@ func whereLikeAnalyzable(e Expr) bool {
 // "x IN (SELECT ...)" answers K == -1: priced at a flat nIn of 46, "the SELECT
 // returns 25 rows" (where.c:3337).
 func wherePlanInShape(jts []joinedTable, scopes []tableScope, x InExpr) (int, int, int, bool) {
-	if x.Not || x.Sub == nil && len(x.List) == 0 {
-		return 0, 0, 0, false
-	}
-	if _, isRow := whereSkipCollate(x.X).(RowExpr); isRow {
+	n, ok := wherePlanInCount(x)
+	if !ok {
 		return 0, 0, 0, false
 	}
 	tab, col, ok := wherePlanColumnRef(jts, scopes, whereSkipCollate(x.X))
 	if !ok {
 		return 0, 0, 0, false
 	}
-	if x.Sub != nil {
-		return tab, col, -1, true
+	return tab, col, n, true
+}
+
+// wherePlanInCount is wherePlanInShape's K, whatever the left operand is.
+func wherePlanInCount(x InExpr) (int, bool) {
+	if x.Not || x.Sub == nil && len(x.List) == 0 {
+		return 0, false
 	}
-	return tab, col, len(x.List), true
+	if _, isRow := whereSkipCollate(x.X).(RowExpr); isRow {
+		return 0, false
+	}
+	if x.Sub != nil {
+		return -1, true
+	}
+	return len(x.List), true
 }
 
 // whereNotNullFolds reports "X IS NOT NULL" as resolve.c:1043 reduces it: X a
@@ -1777,7 +1827,7 @@ func whereInCollation(jts []joinedTable, scopes []tableScope, l Expr) string {
 // RHS (chngToIN's "2-bit case", whose second pass works on the commuted
 // copies) and a two-way OR that whereCombineDisjuncts (whereexpr.c:600) gets
 // first.
-func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool) {
+func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr, ix *whereIdxExprs) (Expr, bool) {
 	be, isBin := e.(BinaryExpr)
 	if !isBin || !whereIsPlainOr(be) {
 		return nil, false
@@ -1799,6 +1849,7 @@ func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool
 	}
 	tab, col := -1, 0
 	var lhs Expr
+	var lhsPx *pcx
 	var list []Expr
 	for _, s := range subs {
 		sb, ok := s.(BinaryExpr)
@@ -1814,12 +1865,22 @@ func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool
 			return nil, false
 		}
 		t, c, ok := wherePlanColumnRef(jts, scopes, sb.L)
+		var px *pcx
 		if !ok {
-			return nil, false
+			// An indexed expression is column XN_EXPR, and the subterms' must
+			// be one expression (whereexpr.c:872).
+			switch sb.L.(type) {
+			case ColumnExpr, whereFixedCol, RowExpr:
+				return nil, false
+			}
+			if t, px, ok = ix.match(sb.L); !ok || px == nil {
+				return nil, false
+			}
+			c = xnExpr
 		}
 		if tab < 0 {
-			tab, col, lhs = t, c, sb.L
-		} else if t != tab || c != col {
+			tab, col, lhs, lhsPx = t, c, sb.L, px
+		} else if t != tab || c != col || px != nil && pcxCompare(px, lhsPx, -1) != 0 {
 			return nil, false
 		}
 		list = append(list, sb.R)

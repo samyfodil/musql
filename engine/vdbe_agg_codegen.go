@@ -3411,11 +3411,35 @@ func groupsArriveOutOfKeyOrder(srcs []joinSource, scopes []tableScope, gp *group
 	// resolveColumnIndex gives an absolute index (rebased for a join), and a rowid
 	// or IPK maps to xnRowid.
 	gcol := make([]int, n)
+	// An expression key column stands for itself: one id per key position.
+	keyCol := func(j int) int {
+		if key.cols[j] == xnExpr {
+			return xnExpr - 1 - j
+		}
+		return keyColumnOf(src.tbl, key.cols[j])
+	}
+	var cv *pcxConv
 	for i, ge := range gp.groupExprs {
 		// The planner matched the term under its COLLATE (whereSortTerm.coll).
 		ce, ok := whereSkipCollate(ge).(ColumnExpr)
 		if !ok {
-			return false
+			// A term the walked index holds as an expression (where.c:5396).
+			if cv == nil {
+				cv = wherePlanTermConv(joinedTablesFor(srcs), scopes)
+			}
+			px := cv.conv(wherePlanSkipCollateAndLikely(ge))
+			at := -1
+			for j := range key.exprPcx {
+				if key.exprPcx[j] != nil && pcxCompareParse(px, key.exprPcx[j], outer, false) == 0 {
+					at = j
+					break
+				}
+			}
+			if at < 0 {
+				return false
+			}
+			gcol[i] = keyCol(at)
+			continue
 		}
 		idx, ok := resolveColumnIndex(scopes, ce)
 		if !ok {
@@ -3447,7 +3471,7 @@ func groupsArriveOutOfKeyOrder(srcs []joinSource, scopes []tableScope, gp *group
 	}
 	pinned := make(map[int]bool, nEq)
 	for j := 0; j < nEq; j++ {
-		pinned[keyColumnOf(src.tbl, key.cols[j])] = true
+		pinned[keyCol(j)] = true
 	}
 	inKeyOrder := true
 	next := 0 // the next unpinned GROUP BY term the ascending order expects
@@ -3463,7 +3487,7 @@ func groupsArriveOutOfKeyOrder(srcs []joinSource, scopes []tableScope, gp *group
 			break
 		}
 		if j >= len(key.cols) || j >= len(key.desc) || key.desc[j] ||
-			keyColumnOf(src.tbl, key.cols[j]) != c {
+			keyCol(j) != c {
 			inKeyOrder = false
 			break
 		}

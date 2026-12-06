@@ -511,6 +511,9 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 		if !iok || len(idxs) == 0 {
 			return nil, nil, 0, false
 		}
+		if !wherePlanExprIndexCover(jts, scopes, stmt, i, idxs, c.onePassPlan) {
+			return nil, nil, 0, false
+		}
 		nRowLogEst, szTabRow := wherePlanItemStats(p.forDB(srcs[i].dbIdx), srcs[i].tbl, idxs, szTabRow)
 		if !colUsedOK && len(idxs) > 1 {
 			// idxs[0] is the fake sPk, so len > 1 means this item has a REAL
@@ -952,6 +955,9 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	idxs, szTabRow, ok := wherePlanPartialIndexList(p, s.tbl, s.scope.tableName,
 		stmt.From[0].IndexedBy, stmt.From[0].NotIndexed, stmt)
 	if !ok || len(idxs) == 0 {
+		return nil, 0, false
+	}
+	if !wherePlanExprIndexCover(jts, scopes, stmt, 0, idxs, c.onePassPlan) {
 		return nil, 0, false
 	}
 	// colUsed is read only to ask whether a REAL index covers the statement
@@ -1669,6 +1675,13 @@ func wherePlanSortTermFromResolved(jts []joinedTable, scopes []tableScope, resol
 			return t, false
 		}
 		t.tab, t.col = tab, col
+	} else if _, fixed := bare.(whereFixedCol); !fixed && !hasSub {
+		// A term some index holds as a key column (where.c:5396).
+		xTab, xpr, ok := newWhereIdxExprs(jts, scopes).match(bare)
+		if !ok {
+			return t, false
+		}
+		t.xTab, t.xpr = xTab, xpr
 	}
 	// sqlite3ExprNNCollSeq: an explicit COLLATE on the term (the ORIGINAL, not
 	// the stripped one), else the column's declared collation, else BINARY.
@@ -3334,6 +3347,7 @@ func rightJoinSweepKey(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, r 
 		ipkIndex: s.tbl.ipkIndex, szTabRow: szTabRow, idxs: idxs,
 		nRowLogEst: nRowLogEst, nRowLogEstSet: true,
 		indexedBy: stmt.From[r].IndexedBy != "", notIndexed: stmt.From[r].NotIndexed,
+		right: true,
 	}
 	key, _, ok := wherePlanSingleIndexKey(wherePlanInput{
 		items: []whereItem{it}, sort: &whereSortCtl{}, noAutoIndex: true,

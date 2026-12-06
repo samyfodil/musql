@@ -114,6 +114,19 @@ type whereIndexInfo struct {
 	// whereLoopAddBtreeIndex needs -- see where_plan_exprindex_cover.go's
 	// package comment for the exact scope.
 	exprs []Expr
+	// exprPcx is parallel to exprs: the expression mirrored over the table's
+	// own columns, which a WHERE term's operand and an ORDER BY term are
+	// compared with (sqlite3ExprCompareSkip).
+	exprPcx []*pcx
+	// exprPcxFull is exprPcx with the expression's own COLLATE kept, as
+	// aColExpr holds it: what exprIsCoveredByIndex compares (where.c:3735).
+	exprPcxFull []*pcx
+	// schemaCovering is build.c's isCovering. For an index holding an
+	// expression, exprCovSet says whereIsCoveringIndex was asked for this
+	// statement and exprCov is its answer (wherePlanExprIndexCover).
+	schemaCovering bool
+	exprCovSet     bool
+	exprCov        uint8
 	// exprProgs is parallel to exprs: each XN_EXPR key column compiled against
 	// the table's own row, so a walk of this index can be put in its key order
 	// (autoIndexKey.exprs, autoIndexOrderCursor). nil for a plain-column entry.
@@ -593,6 +606,12 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				if k < len(colls) && colls[k] != "" {
 					coll = strings.ToUpper(colls[k])
 				}
+				if k < len(exprs) {
+					// "pListItem->pExpr->op==TK_COLLATE" (build.c).
+					if ce, isColl := exprs[k].(CollateExpr); isColl {
+						coll = strings.ToUpper(ce.Name)
+					}
+				}
 				d := k < len(desc) && desc[k]
 				idx.aiColumn = append(idx.aiColumn, xnExpr)
 				idx.azColl = append(idx.azColl, coll)
@@ -610,7 +629,24 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				if e == nil || prog.prog == nil {
 					return nil, 0, false
 				}
+				// An expression of no column is constant to C, which then
+				// never matches it to a term (whereexpr.c:1055).
+				hasCol := false
+				wherePlanWalkColumns(e, func(ColumnExpr) bool {
+					hasCol = true
+					return false
+				})
+				if !hasCol {
+					return nil, 0, false
+				}
 				idx.exprs = append(idx.exprs, e)
+				for len(idx.exprPcx) < len(idx.exprs)-1 {
+					idx.exprPcx = append(idx.exprPcx, nil)
+					idx.exprPcxFull = append(idx.exprPcxFull, nil)
+				}
+				tcv := wherePlanTableConv(tbl, tableName)
+				idx.exprPcx = append(idx.exprPcx, tcv.conv(wherePlanSkipCollateAndLikely(e)))
+				idx.exprPcxFull = append(idx.exprPcxFull, tcv.conv(e))
 				for len(idx.exprProgs) < len(idx.exprs)-1 {
 					idx.exprProgs = append(idx.exprProgs, nil)
 				}
@@ -670,6 +706,7 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				}
 			}
 		}
+		idx.schemaCovering = idx.isCovering
 		if !idx.isCovering && stmt != nil && len(stmt.From) == 1 {
 			// The build.c check above only looks at plain columns, so it can
 			// never mark an expression index covering. stmtCoveredByExprIndex
@@ -692,6 +729,9 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 			if hasExpr {
 				colIndexed := func(name string) bool {
 					if ci, ok := colIndexOf(name); ok {
+						if tbl.cols[ci].IsRowidAlias {
+							return true
+						}
 						for _, x := range idx.aiColumn {
 							if x == ci {
 								return true
@@ -772,6 +812,10 @@ type whereIdxTerm struct {
 	// a plain column, in which case op is 0 too.
 	cursor int
 	column int
+	// xpr mirrors the left operand when column is xnExpr: an expression some
+	// index holds as a key column, which whereScanNext compares with the
+	// index's own (sqlite3ExprCompareSkip).
+	xpr *pcx
 	// rCursor/rColumn are the same for the term's RIGHT operand after the
 	// commute -- whereRightSubexprIsColumn (where.c), which whereScanNext needs
 	// both to EXTEND the equivalence set and to skip a term that merely states
@@ -884,6 +928,7 @@ type whereIdxLoop struct {
 	// that makes up WHERE_CONSTRAINT.
 	oneRow   bool
 	idxOnly  bool
+	exprIdx  bool // WHERE_EXPRIDX
 	indexed  bool
 	autoIdx  bool
 	colEq    bool
@@ -995,6 +1040,7 @@ type whereIdxState struct {
 	nOut    logEst
 	prereq  whereMask
 	idxOnly bool // WHERE_IDX_ONLY
+	exprIdx bool // WHERE_EXPRIDX
 	btmLim  bool // WHERE_BTM_LIMIT
 	topLim  bool // WHERE_TOP_LIMIT
 	isRange bool // WHERE_COLUMN_RANGE
@@ -1028,6 +1074,8 @@ type whereScan struct {
 	idxaff   affinity
 	collName string
 	hasColl  bool
+	// idxExpr is pIdxExpr: the index's key expression, for column XN_EXPR.
+	idxExpr *pcx
 }
 
 // whereScanInitCol is whereScanInit with pIdx == 0: no affinity or collation
@@ -1053,6 +1101,12 @@ func (b *wherePlanIdxBuild) whereScanInitIdx(iTab, j int, opMask uint16, idx *wh
 		s.idxaff = b.items[iTab].cols[iColumn].Aff
 		s.collName = idx.azColl[j]
 		s.hasColl = true
+	} else if iColumn == xnExpr && j < len(idx.exprPcx) && idx.exprPcx[j] != nil {
+		// whereScanInitIndexExpr (where.c:461).
+		s.idxExpr = idx.exprPcx[j]
+		s.idxaff = whereIdxExprAffinity(idx.exprs[j])
+		s.collName = idx.azColl[j]
+		s.hasColl = true
 	}
 	s.aiColumn[0] = iColumn
 	return s
@@ -1068,6 +1122,9 @@ func (s *whereScan) next() int {
 		for ; s.k < len(b.terms); s.k++ {
 			t := &b.terms[s.k]
 			if t.cursor != iCur || t.column != iColumn {
+				continue
+			}
+			if iColumn == xnExpr && (s.idxExpr == nil || t.xpr == nil || pcxCompareParse(t.xpr, s.idxExpr, iCur, false) != 0) {
 				continue
 			}
 			// "pScan->iEquiv<=1 || !ExprHasProperty(pTerm->pExpr, EP_OuterON)":
@@ -1123,7 +1180,7 @@ func (b *wherePlanIdxBuild) whereIndexColumnNotNull(iTab int, idx *whereIndexInf
 	if j >= 0 {
 		return b.items[iTab].cols[j].NotNull
 	}
-	return true // XN_ROWID is never NULL
+	return j == xnRowid // never NULL; an expression may be
 }
 
 // whereIdxOutputAdjust ports whereLoopOutputAdjust (where.c): every WHERE term
@@ -1409,7 +1466,7 @@ func (b *wherePlanIdxBuild) addBtreeIndex(iTab int, idx *whereIndexInfo, st wher
 		}
 		rCostIdx = logEstAdd(rLogSize, rCostIdx)
 		rRun := rCostIdx
-		if !cur.idxOnly && !idx.ipk {
+		if !cur.idxOnly && !cur.exprIdx && !idx.ipk {
 			// Some data comes out of the main table, so add nOut row lookups.
 			rRun = logEstAdd(rRun, cur.nOut+16)
 		}
@@ -1425,7 +1482,7 @@ func (b *wherePlanIdxBuild) addBtreeIndex(iTab int, idx *whereIndexInfo, st wher
 			iTab: iTab, maskSelf: maskSelf, prereq: cur.prereq,
 			rRun: rRun, nOut: nOut, idx: idx,
 			nEq: cur.nEq, nSkip: cur.nSkip, lTerm: append([]int(nil), cur.lTerm...),
-			oneRow: cur.oneRow, idxOnly: cur.idxOnly, indexed: !idx.ipk,
+			oneRow: cur.oneRow, idxOnly: cur.idxOnly, exprIdx: cur.exprIdx, indexed: !idx.ipk,
 			colEq: cur.colEq, colNull: cur.colNull, colRange: cur.isRange,
 			colIn: cur.colIn, sortIdx: cur.sortIdx,
 		})
@@ -1558,12 +1615,17 @@ func (b *wherePlanIdxBuild) addBtree(iTab int, mPrereq whereMask) {
 			})
 		} else {
 			m := it.colUsed & idx.colNotIdxed
+			st.exprIdx = false
 			if idx.isCovering {
 				m = 0
 			} else if idx.partial != nil {
 				m = wherePartIdxMask(idx.partial, it.cols, m) // where.c:4195
+			} else if idx.exprCovSet && m != 0 && idx.exprCov != whereCovNone {
+				// whereIsCoveringIndex's answer (where.c:4201).
+				m = 0
+				st.exprIdx = idx.exprCov == whereCovExprIdx
 			}
-			st.idxOnly = m == 0
+			st.idxOnly = m == 0 && !st.exprIdx
 			// "Full scan via index" (where.c:4231-4241): b
 			// (indexMightHelpWithOrderBy), "!HasRowid(pTab)" -- a WITHOUT ROWID
 			// table's every index loop is this arm, because it has no sPk arm to
@@ -1621,7 +1683,7 @@ func (b *wherePlanIdxBuild) addBtree(iTab int, mPrereq whereMask) {
 					b.insertLoop(whereIdxLoop{
 						iTab: iTab, maskSelf: maskSelf, prereq: mPrereq,
 						rRun: rRun, nOut: scan.nOut, idx: idx,
-						idxOnly: st.idxOnly, indexed: true, sortIdx: st.sortIdx,
+						idxOnly: st.idxOnly, exprIdx: st.exprIdx, indexed: true, sortIdx: st.sortIdx,
 					})
 				}
 			}
@@ -1808,6 +1870,11 @@ type whereSortTerm struct {
 	// bare is "pOBExpr->op==TK_COLUMN" on the term as written: no COLLATE or
 	// likely() around the column (wherePathMatchSubqueryOB's limitation 1).
 	bare bool
+	// xTab/xpr are set on a term that is no column and that some index of
+	// item xTab holds as a key column: the term mirrored, to compare with that
+	// index's expression (sqlite3ExprCompareSkip). xpr is nil otherwise.
+	xTab int
+	xpr  *pcx
 }
 
 // whereSortCtl is pWInfo->pOrderBy plus the wctrlFlags bits that decide what
@@ -1860,6 +1927,13 @@ func (s *whereSortCtl) indexMightHelpWithOrderBy(idx *whereIndexInfo, iTab int) 
 	}
 	for i := range s.ob {
 		t := &s.ob[i]
+		if t.xpr != nil && t.xTab == iTab {
+			for j := 0; j < idx.nKeyCol && j < len(idx.exprPcx); j++ {
+				if idx.exprPcx[j] != nil && pcxCompareParse(t.xpr, idx.exprPcx[j], iTab, false) == 0 {
+					return true
+				}
+			}
+		}
 		if t.col == xnNoColumn || t.tab != iTab {
 			continue
 		}
@@ -2096,10 +2170,13 @@ func (b *wherePlanIdxBuild) wherePathSatisfiesOrderBy(
 				}
 
 				// tag-20210426-1: an unconstrained column that might be NULL
-				// means this loop is not well-ordered. (XN_EXPR is unreachable
-				// -- the gate declines an expression index.)
+				// means this loop is not well-ordered, and neither is one over
+				// an expression.
 				if isOrderDistinct && iColumn >= 0 && j >= l.nEq &&
 					!b.items[iTab].cols[iColumn].NotNull {
+					isOrderDistinct = false
+				}
+				if iColumn == xnExpr {
 					isOrderDistinct = false
 				}
 
@@ -2115,7 +2192,12 @@ func (b *wherePlanIdxBuild) wherePathSatisfiesOrderBy(
 						// only the FIRST unsatisfied term is ever a candidate.
 						bOnce = false
 					}
-					if t.col == xnNoColumn || t.tab != iTab || t.col != iColumn {
+					if iColumn == xnExpr {
+						if t.xpr == nil || t.xTab != iTab || j >= len(pIndex.exprPcx) || pIndex.exprPcx[j] == nil ||
+							pcxCompareParse(t.xpr, pIndex.exprPcx[j], iTab, false) != 0 {
+							continue
+						}
+					} else if t.col == xnNoColumn || t.tab != iTab || t.col != iColumn {
 						continue
 					}
 					if iColumn != xnRowid && !equalFoldName(t.coll, pIndex.azColl[j]) {
@@ -3248,6 +3330,9 @@ func wherePlanBigNullKey(k *autoIndexKey, w *whereIdxLoop, in wherePlanInput) (*
 		exprs = make([]*selfRowExpr, len(k.cols))
 	}
 	nk.exprs = slices.Insert(slices.Clone(exprs), j, prog)
+	if k.exprPcx != nil {
+		nk.exprPcx = slices.Insert(slices.Clone(k.exprPcx), j, nil)
+	}
 	nk.noNulls, nk.scanOrder = k, false
 	return &nk, true
 }
