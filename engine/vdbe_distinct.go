@@ -18,11 +18,11 @@ import (
 // cursor's own entries-as-a-slice representation).
 type vdbeDistinctSet struct {
 	seen [][]Value
-	// buckets[h] is one more than the index in seen of the newest key that
-	// hashes to h, and chain[i] the same for the one before seen[i]: 0 ends
-	// the list.
-	buckets map[uint64]int32
-	chain   []int32
+	// slots is an open-addressed table of one more than the index in seen of
+	// each key, 0 for an empty slot, probed from the key's hash onward, and
+	// hashes the hash of each key of seen.
+	slots  []int32
+	hashes []uint64
 
 	// colls is the per-output-column collating sequence this dedup compares
 	// under, or nil when every column is BINARY -- exactly OpGroup's own P4
@@ -35,7 +35,13 @@ type vdbeDistinctSet struct {
 	// two under a BINARY dedup.
 	colls []string
 	kinds []uint8 // distinctTextKind of each of colls
-	enc   TextEncoding
+
+	// spare is the record distinctRecord last made of a duplicate, in record
+	// register spareReg, which its next one fills again.
+	spare    []Value
+	spareReg int
+	chunk    []Value // what spare is carved from
+	enc      TextEncoding
 }
 
 // newDistinctSet creates an empty tracker for OpDistinctOpen.
@@ -58,12 +64,80 @@ func newDistinctSet(colls []string, enc TextEncoding) *vdbeDistinctSet {
 // entries), so it needs no defensive copy of its own here either.
 func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 	h := d.hash(key)
-	for i := d.buckets[h]; i != 0; i = d.chain[i-1] {
-		if keysEqualGrouping(d.seen[i-1], key, d.colls, d.enc) {
-			return true
-		}
+	if d.find(key, h) >= 0 {
+		return true
 	}
 	d.add(key, h)
+	return false
+}
+
+// find is the index in seen of the key equal to key, which hashes to h, or -1.
+func (d *vdbeDistinctSet) find(key []Value, h uint64) int {
+	if len(d.slots) == 0 {
+		return -1
+	}
+	mask := uint64(len(d.slots) - 1)
+	for at := h & mask; ; at = (at + 1) & mask {
+		i := d.slots[at]
+		if i == 0 {
+			return -1
+		}
+		if d.hashes[i-1] == h && d.equal(d.seen[i-1][:len(key)], key) {
+			return int(i - 1)
+		}
+	}
+}
+
+// equal is keysEqualGrouping under the set's collations, answering two
+// INTEGERs, two NULLs and two TEXTs of the same bytes itself: the same bytes
+// are equal under BINARY, NOCASE and RTRIM.
+func (d *vdbeDistinctSet) equal(a, b []Value) bool {
+	for i := range a {
+		x, y := &a[i], &b[i]
+		var kind uint8
+		if i < len(d.kinds) {
+			kind = d.kinds[i]
+		}
+		switch {
+		case x.Typ == Int && y.Typ == Int:
+			if x.I != y.I {
+				return false
+			}
+		case x.Typ == Null && y.Typ == Null:
+		case x.Typ == Text && y.Typ == Text && kind != distinctTextOther && bytes.Equal(x.S, y.S):
+		case kind == distinctTextBinary:
+			if compareValues(*x, *y) != 0 {
+				return false
+			}
+		default:
+			if compareValuesCollatedEnc(*x, *y, d.colls[i], d.enc) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// distinctRecord is an OpMakeRecord and the OpDistinct of d right after it,
+// which reads its record: it reports a duplicate. The record of a duplicate
+// is one the set keeps for the next, so only a new row allocates.
+func (m *vdbe) distinctRecord(d *vdbeDistinctSet, mk *Instruction) (found bool) {
+	if len(d.spare) != mk.P2 || d.spareReg != mk.P3 {
+		// Not the record arena, which native code carves its rows from.
+		if len(d.chunk) < mk.P2 {
+			d.chunk = make([]Value, 32*mk.P2)
+		}
+		d.spare, d.chunk, d.spareReg = d.chunk[:mk.P2:mk.P2], d.chunk[mk.P2:], mk.P3
+	}
+	rec := d.spare
+	recordRow(rec, m.regs[mk.P1:mk.P1+mk.P2], mk.P5&p5KeepReal != 0)
+	m.recRegs[mk.P3] = rec
+	h := d.hash(rec)
+	if d.find(rec, h) >= 0 {
+		return true
+	}
+	d.add(rec, h)
+	d.spare = nil
 	return false
 }
 
@@ -73,18 +147,14 @@ func (d *vdbeDistinctSet) checkAndAdd(key []Value) (found bool) {
 // the one remembered.
 func (d *vdbeDistinctSet) probeBest(row []Value, n int, best *distinctBestPlan) (at int, replace bool, h uint64) {
 	h = d.hash(row[:n])
-	for i := d.buckets[h]; i != 0; i = d.chain[i-1] {
-		i := i - 1
+	if i := d.find(row[:n], h); i >= 0 {
 		old := d.seen[i]
-		if !keysEqualGrouping(old[:n], row[:n], d.colls, d.enc) {
-			continue
-		}
 		replace = best.last
 		swept := false
 		if best.sweep {
 			swept = row[n].Typ == Null
 			if swept != (old[n].Typ == Null) {
-				return int(i), !swept, h
+				return i, !swept, h
 			}
 		}
 		for k := range best.cols {
@@ -104,19 +174,33 @@ func (d *vdbeDistinctSet) probeBest(row []Value, n int, best *distinctBestPlan) 
 			replace = (c < 0) != best.desc[k]
 			break
 		}
-		return int(i), replace, h
+		return i, replace, h
 	}
 	return -1, false, h
 }
 
 // add remembers row, which hashes to h and was not found.
 func (d *vdbeDistinctSet) add(row []Value, h uint64) {
-	if d.buckets == nil {
-		d.buckets = make(map[uint64]int32)
-	}
-	d.chain = append(d.chain, d.buckets[h])
 	d.seen = append(d.seen, row)
-	d.buckets[h] = int32(len(d.seen))
+	d.hashes = append(d.hashes, h)
+	if 2*len(d.seen) > len(d.slots) {
+		d.slots = make([]int32, max(16, 2*len(d.slots)))
+		for i, h := range d.hashes {
+			d.put(int32(i+1), h)
+		}
+		return
+	}
+	d.put(int32(len(d.seen)), h)
+}
+
+// put stores i in the first empty slot from h's.
+func (d *vdbeDistinctSet) put(i int32, h uint64) {
+	mask := uint64(len(d.slots) - 1)
+	at := h & mask
+	for d.slots[at] != 0 {
+		at = (at + 1) & mask
+	}
+	d.slots[at] = i
 }
 
 // hash combines distinctHash over the key's values under their collations.
@@ -129,7 +213,7 @@ func (d *vdbeDistinctSet) hash(key []Value) uint64 {
 		}
 		h = (h ^ distinctHashKind(v, kind)) * 1099511628211
 	}
-	return h
+	return mix64(h)
 }
 
 // The ways distinctHash folds a TEXT: as its bytes, by NOCASE, by RTRIM, or

@@ -42,6 +42,10 @@ type vdbeKept struct {
 
 	// jLive is the cursors native code holds (see jDefer).
 	jLive []int
+	// jResume is the pcs the entry now in native code was found able to go
+	// on at (jResumable), jResumeN of them.
+	jResume  [4]int32
+	jResumeN int
 
 	// vtKept is the streamed virtual-table scans a correlated source opens
 	// again for every outer row, kept filtered across the machine's runs
