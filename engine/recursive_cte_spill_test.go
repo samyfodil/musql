@@ -41,6 +41,9 @@ func TestRecursiveCTEQueueSpillMatchesMemory(t *testing.T) {
 	old := recQueueSpillBytes
 	recQueueSpillBytes = 256
 	defer func() { recQueueSpillBytes = old }()
+	oldBlock := recQueueBlockBytes
+	recQueueBlockBytes = 96
+	defer func() { recQueueBlockBytes = oldBlock }()
 	for i, q := range queries {
 		recQueueSpilled = 0
 		got, err := queryDB(t, path, q)
@@ -64,6 +67,9 @@ func TestRecQueueDiskKeepsFIFOOrder(t *testing.T) {
 	old := recQueueSpillBytes
 	recQueueSpillBytes = 256
 	defer func() { recQueueSpillBytes = old }()
+	oldBlock := recQueueBlockBytes
+	recQueueBlockBytes = 96
+	defer func() { recQueueBlockBytes = oldBlock }()
 	rng := rand.New(rand.NewSource(5))
 	q := newRecQueue(&recQueueSpec{name: "q", nCol: 2, unionAll: true}, UTF8)
 	var ref [][]Value
@@ -102,6 +108,51 @@ func TestRecQueueDiskKeepsFIFOOrder(t *testing.T) {
 	}
 	if recQueueSpilled == spilledBefore {
 		t.Fatal("nothing was spilled")
+	}
+}
+
+// TestRecQueueDiskReusesItsFile: a queue that stays long while rows pass
+// through it keeps its file as large as the queue, not as everything it ever
+// held, and gives the file back when it drains.
+func TestRecQueueDiskReusesItsFile(t *testing.T) {
+	old, oldBlock := recQueueSpillBytes, recQueueBlockBytes
+	recQueueSpillBytes, recQueueBlockBytes = 256, 512
+	defer func() { recQueueSpillBytes, recQueueBlockBytes = old, oldBlock }()
+	q := newRecQueue(&recQueueSpec{name: "q", nCol: 2, unionAll: true}, UTF8)
+	row := func(i int) []Value {
+		return []Value{{Typ: Int, I: int64(i)}, {Typ: Text, S: []byte(fmt.Sprintf("payload-%09d", i))}}
+	}
+	const pending = 2000
+	next, want := 0, 0
+	for ; next < pending; next++ {
+		q.push(row(next))
+	}
+	if q.disk == nil {
+		t.Fatal("nothing was spilled")
+	}
+	filled := q.disk.nfile
+	for range 100 * pending {
+		got, ok := q.pop()
+		if !ok || got[0].I != int64(want) || string(got[1].S) != string(row(want)[1].S) {
+			t.Fatalf("popped %v %v, want row %d (%v)", got, ok, want, q.disk.err)
+		}
+		want++
+		q.push(row(next))
+		next++
+	}
+	if q.disk.nfile > filled+filled/4 { // later rowids encode a byte longer
+		t.Errorf("the file grew from %d blocks to %d under a queue of constant length", filled, q.disk.nfile)
+	}
+	for ; want < next; want++ {
+		if got, ok := q.pop(); !ok || got[0].I != int64(want) {
+			t.Fatalf("drain: popped %v %v, want row %d (%v)", got, ok, want, q.disk.err)
+		}
+	}
+	if _, ok := q.pop(); ok {
+		t.Fatal("queue yields a row after draining")
+	}
+	if st, err := q.disk.f.f.Stat(); err != nil || st.Size() != 0 {
+		t.Errorf("drained queue file: size %d, err %v, want an empty file", st.Size(), err)
 	}
 }
 
