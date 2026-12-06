@@ -329,3 +329,52 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 		}
 	}
 }
+
+// TestWindowIntRealJoinOrdered holds a window query over a join with a
+// subquery C keeps, under an ORDER BY of the statement's own, to C's answers,
+// measured against C SQLite 3.53.3. The ORDER BY's columns join the innermost
+// sub-select's, whose plan says whether an automatic index stands between the
+// subquery and the operands: none here, so y/2 is 0.5 inside the window, and
+// y is the integer its record holds in the select list.
+func TestWindowIntRealJoinOrdered(t *testing.T) {
+	p := openWindowFixture(t, []string{
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3)`,
+		`CREATE TABLE t(a INT)`,
+		`INSERT INTO t VALUES (1),(2),(3),(4),(5)`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`CREATE INDEX ua ON u(a)`,
+	})
+	const c = `(SELECT k, coalesce(b,0) y, b z, p FROM g ORDER BY k LIMIT 10) c`
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT quote(z+0), quote(min(y/2) OVER (ORDER BY y/2)/2) FROM (SELECT a FROM t) t JOIN ` + c + ` ON t.a = c.y ORDER BY z`, `1.0|0.25 2.0|0.25 3.0|0.25 4.0|0.25`},
+		{`SELECT quote(z+0), quote(min(y/2) OVER (ORDER BY y/2)/2) FROM t JOIN ` + c + ` ON t.a = c.k ORDER BY z DESC, y`, `3.0|0 2.5|0 2.0|0 1.0|0 NULL|0`},
+		{`SELECT quote(first_value(y/2) OVER (PARTITION BY y ORDER BY z)), typeof(y) FROM (SELECT a FROM t) t JOIN ` + c + ` ON t.a = c.y ORDER BY p, z`, `0.5|integer 1.0|integer 1.5|integer 2.0|integer`},
+		{`SELECT quote(first_value(y/2) OVER (PARTITION BY y ORDER BY z)), typeof(y) FROM ` + c + ` JOIN t ON t.a = c.y ORDER BY 2 DESC, k`, `0.5|integer 1.0|integer 1.5|integer 2.0|integer`},
+		{`SELECT quote(first_value(y/2) OVER (PARTITION BY y ORDER BY z)), typeof(y) FROM t, ` + c + ` WHERE t.a = c.z ORDER BY y/2, k`, `0.5|integer 1.0|integer 1.5|integer 2.0|integer`},
+		{`SELECT quote(row_number() OVER (PARTITION BY y/2 ORDER BY z DESC)), quote(y/2), typeof(z) FROM t JOIN ` + c + ` ON t.a = c.y ORDER BY z DESC, y`, `1|2|real 1|1|real 1|1|real 1|0|real`},
+		{`SELECT quote(row_number() OVER (PARTITION BY y/2 ORDER BY z DESC)), quote(y/2), typeof(z) FROM t JOIN ` + c + ` ON t.a = c.k ORDER BY t.a, k`, `1|0|real 1|1|real 1|1|real 1|0|null 1|1.25|real`},
+		{`SELECT quote(max(z) OVER ()), quote(min(y/2) OVER (ORDER BY y/2)) FROM (SELECT a FROM t) t JOIN ` + c + ` ON t.a = c.y ORDER BY coalesce(z,y), k`, `4.0|0.5 4.0|0.5 4.0|0.5 4.0|0.5`},
+		{`SELECT quote(min(y/2) OVER (ORDER BY y/2)), typeof(y), u.d FROM t JOIN ` + c + ` ON t.a=c.y JOIN u ON u.a=c.k ORDER BY z DESC, u.id`, `0.5|integer|p 0.5|integer|q 0.5|integer|p 0.5|integer|r`},
+		{`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k LIMIT 10) SELECT quote(min(y/2) OVER (ORDER BY y/2)), typeof(y) FROM t JOIN c ON t.a=c.y ORDER BY z DESC`, `0.5|integer 0.5|integer 0.5|integer 0.5|integer`},
+		{`SELECT quote(min(y/2) OVER (ORDER BY y/2)), typeof(y) FROM t JOIN ` + c + ` ON t.a=c.y ORDER BY z DESC LIMIT 2`, `0.5|integer 0.5|integer`},
+	} {
+		_, rows, err := p.Query(tc.q)
+		if err != nil {
+			t.Errorf("%s: %v", tc.q, err)
+			continue
+		}
+		got := make([]string, len(rows))
+		for i, r := range rows {
+			cells := make([]string, len(r))
+			for j, v := range r {
+				cells[j] = string(v.S)
+			}
+			got[i] = strings.Join(cells, "|")
+		}
+		if g := strings.Join(got, " "); g != tc.want {
+			t.Errorf("%s:\n got  %s\n want %s", tc.q, g, tc.want)
+		}
+	}
+}
