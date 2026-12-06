@@ -193,6 +193,20 @@ type wherePlanInput struct {
 	// autoLevels, when non-nil, receives whether each level's winning loop is
 	// an automatic index (WHERE_AUTO_INDEX), by level.
 	autoLevels *[]bool
+	// orIn, when non-nil, receives the ORs whose virtual IN (exprAnalyzeOrTerm's
+	// case 1) the winning path seeks an index with.
+	orIn *[]whereOrInDriven
+}
+
+// whereOrInDriven is an OR term whose virtual "column IN (...)" child drives a
+// loop of the plan. codeEqualityTerm (wherecode.c) disables the IN once it is
+// coded, and disableTerm its parent with it, so the OR is never tested: the
+// rows are the IN's, compared under the IN's collation. kept is the one case
+// disableTerm refuses, a WHERE term on the right table of a LEFT JOIN.
+type whereOrInDriven struct {
+	or   Expr
+	in   InExpr
+	kept bool
 }
 
 type whereLoopCache struct {
@@ -307,6 +321,31 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 			auto[level] = b.loops[li].autoIdx
 		}
 		*in.autoLevels = auto
+	}
+	if in.orIn != nil {
+		var used []whereOrInDriven
+		for _, li := range path.loops {
+			l := &b.loops[li]
+			if l.multiOr {
+				continue
+			}
+			for _, ti := range l.lTerm {
+				if ti < 0 || ti >= len(b.terms) {
+					continue
+				}
+				t := &b.terms[ti]
+				x, isIn := t.expr.(InExpr)
+				if !t.virt || !isIn || t.parent < 0 || t.parent >= len(b.terms) {
+					continue
+				}
+				par := &b.terms[t.parent]
+				if !whereIsPlainOr(par.expr) {
+					continue
+				}
+				used = append(used, whereOrInDriven{or: par.expr, in: x, kept: in.items[l.iTab].outer && !par.outerON})
+			}
+		}
+		*in.orIn = used
 	}
 	for level, li := range path.loops {
 		l := &b.loops[li]
@@ -1244,8 +1283,13 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		// sqlite3LogEst(n) -- the IN loop's own "rRun += nIn". All subterms hit
 		// the same column, so the MULTI_OR candidate is always one unit dearer
 		// and whereLoopFindLesser discards it. A non-converting OR gets orInfo
-		// from wherePlanOrTermInfo, priced by addOr.
-		if orIn, isOrIn := wherePlanOrToIn(jts, scopes, r.e); isOrIn {
+		// from wherePlanOrTermInfo, priced by addOr; so does one whose IN list
+		// holds a column, which keeps both.
+		orIn, isOrIn := wherePlanOrToIn(jts, scopes, r.e)
+		if !isOrIn && orInfos[ri] != nil && orInfos[ri].in != nil {
+			orIn, isOrIn = orInfos[ri].in, true
+		}
+		if isOrIn {
 			self := len(raws) + len(virt)
 			c, ccopies := analyze(orIn, r.outerON, r.onItem, self)
 			c.virt = true
@@ -1717,18 +1761,14 @@ func whereInCollation(jts []joinedTable, scopes []tableScope, l Expr) string {
 // ok == false.
 //
 // C's chngToIN wants every subterm to be WO_EQ on one table and column, with a
-// column RHS matching the left's affinity (ticket #2249). This reproduces a
-// strict subset -- literal and bound-parameter RHSs only, which have no
-// affinity -- because the rest needs machinery the port lacks:
-//
-//   - a column RHS brings a second table into chngToIN (the "2-bit case"),
-//     whose second pass works on commuted copies inside the OR's sub-clause;
-//   - a COLLATE on a subterm's left makes the IN's collation depend on which
-//     subterm C kept pLeft from;
-//   - a two-way OR whose operands compare equal reaches whereCombineDisjuncts
-//     (whereexpr.c:600), which inserts another virtual term.
-//
-// A refused OR takes the statement out of the ported subset.
+// column RHS matching the left's affinity (ticket #2249). This is the subset
+// with the column on the left of every subterm and literal and
+// bound-parameter RHSs only, which have no affinity and name no table, so
+// the OR needs no clause of its own. Every other OR goes on to
+// wherePlanOrTermInfo, whose wherePlanOrChngToIn has the whole test: a column
+// RHS (chngToIN's "2-bit case", whose second pass works on the commuted
+// copies) and a two-way OR that whereCombineDisjuncts (whereexpr.c:600) gets
+// first.
 func wherePlanOrToIn(jts []joinedTable, scopes []tableScope, e Expr) (Expr, bool) {
 	be, isBin := e.(BinaryExpr)
 	if !isBin || !whereIsPlainOr(be) {

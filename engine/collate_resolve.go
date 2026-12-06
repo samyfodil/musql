@@ -269,6 +269,9 @@ func resolveCompareCollation(ctx *evalCtx, lexpr, rexpr Expr) string {
 // statements all follow a CREATE INDEX on the column, so narrowing on index
 // presence would close nothing and tie correctness to C's cost model.
 func riskyCrossTableDeclaredCollationOr(e Expr, ctx *evalCtx) bool {
+	// sqlite3WhereSplit reads through a COLLATE or a likelihood(), likely()
+	// or unlikely() at the root of every term it splits.
+	e, _, _ = whereSkipCollateAndLikely(e)
 	b, ok := e.(BinaryExpr)
 	if !ok {
 		return false
@@ -280,6 +283,7 @@ func riskyCrossTableDeclaredCollationOr(e Expr, ctx *evalCtx) bool {
 		var terms []Expr
 		var flatten func(Expr)
 		flatten = func(x Expr) {
+			x, _, _ = whereSkipCollateAndLikely(x)
 			if o, ok := x.(BinaryExpr); ok && o.Op == "OR" {
 				flatten(o.L)
 				flatten(o.R)
