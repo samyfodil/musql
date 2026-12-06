@@ -148,9 +148,11 @@ func TestCollationOrMixedTermsMatchC(t *testing.T) {
 	}
 }
 
-// TestCollationOrEqualityTermsMatchC: an OR C may turn into an IN is declined
-// or answered with C's rows. Their order without an ORDER BY is not compared:
-// C's is the IN loop's, and wherePlanOrToIn forms no IN over a column list.
+// TestCollationOrEqualityTermsMatchC: an OR C may turn into an IN, which
+// compares under its column's collation, is answered with C's rows in C's
+// order.
 func TestCollationOrEqualityTermsMatchC(t *testing.T) {
-	collationOrMatrix(t, collationOrQueries(collationOrEqualityWheres), false)
+	if _, declined, _ := collationOrMatrix(t, collationOrQueries(collationOrEqualityWheres), true); declined != 0 {
+		t.Errorf("%d statements declined where C answers", declined)
+	}
 }
