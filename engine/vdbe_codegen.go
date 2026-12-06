@@ -1641,11 +1641,21 @@ func (c *compiler) compileExpr(e Expr) (int, error) {
 	case whereFixedCol:
 		// The planner's view of a column propagateConstants fixed
 		// (where_plan_constprop.go), reaching code through a planner-built
-		// expression: a WHERE_MULTI_OR disjunct's sub-scan filter. It is the
-		// column it stands for; on every row the WHERE keeps, that column
-		// equals the constant C would code (expr.c:5025).
-		c.inWhereConjunct = top
-		return c.compileExpr(x.col)
+		// expression: a WHERE_MULTI_OR disjunct's sub-scan filter. C codes
+		// the constant under the column's affinity (expr.c:5025); the column
+		// itself may belong to a loop inside this one, with no row yet.
+		r, err := c.compileExpr(x.val)
+		if err != nil {
+			return 0, err
+		}
+		aff := exprAffinity(c.affCtx(), x.col)
+		if aff == affNone {
+			return r, nil
+		}
+		out := c.alloc()
+		c.emit(Instruction{Op: OpSCopy, P1: r, P2: out})
+		c.emit(Instruction{Op: OpAffinity, P1: out, P4: aff})
+		return out, nil
 	case LiteralExpr:
 		if x.deferredErr != "" {
 			// A trigger-body literal whose magnitude check parsePrimary held
