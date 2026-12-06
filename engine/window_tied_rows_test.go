@@ -14,9 +14,9 @@ import "testing"
 // result column computes it a second time one sub-select down.
 //
 // B: the same tables with indexes. One table is scanned through the index
-// C's plan of the sub-select walks (windowFollowScanPlan). A LIMIT under a
-// window with no keys counts the rows of that scan, and declines where the
-// subquery's own scan is not known to be it.
+// C's plan of the sub-select walks (windowFollowScanPlan), a subquery of it
+// taken into the statement first (windowFlattenScan). A LIMIT under a window
+// with no keys counts the rows of that scan.
 //
 // C: a REAL generated column. A UNION ALL subquery is flattened under a
 // window with keys, all but an integer one, and the window reads the column's
@@ -80,11 +80,11 @@ func TestWindowTiedRows(t *testing.T) {
 			{`SELECT k, z, q, row_number() OVER (ORDER BY q DESC) AS c2 FROM (SELECT t.id k, t.a w, u.a v, t.c s, t.b z, u.id q FROM t JOIN u ON u.a=t.a)`, `2|2|4|1 3|6|4|2 4|9|4|3 5|2|4|4 7|9|4|5 8|2|4|6 9|7|4|7 1|3|3|8 13|9|3|9 10|1|2|10 11|5|2|11 12|9|2|12 14|2|2|13 2|2|1|14 3|6|1|15 4|9|1|16 5|2|1|17 7|9|1|18 8|2|1|19 9|7|1|20`},
 			{`SELECT u.id, t.a, row_number() OVER (ORDER BY t.c DESC), first_value(u.id) OVER () FROM u JOIN t ON u.a=t.a`, `1|1|1|3 4|1|2|3 1|1|3|3 4|1|4|3 1|1|5|3 4|1|6|3 2|2|7|3 3|3|8|3 1|1|9|3 4|1|10|3 1|1|11|3 4|1|12|3 2|2|13|3 1|1|14|3 4|1|15|3 1|1|16|3 4|1|17|3 2|2|18|3 2|2|19|3 3|3|20|3`},
 			{`SELECT c, b, count(*) OVER (PARTITION BY c ROWS 1 PRECEDING), sum(b) OVER () FROM t`, `|9|1|68 X|1|1|68 X|2|2|68 X|2|2|68 X|6|2|68 w|2|1|68 w|3|2|68 w|5|2|68 w|9|2|68 x|7|1|68 x|9|2|68 y|2|1|68 y|2|2|68 y|9|2|68`},
+			{`SELECT rank() OVER () AS c0, v AS c1, s AS c2, count(*) OVER () AS c3 FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|9||2 1|1|X|2`},
+			{`SELECT v, s, row_number() OVER () FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 3)`, `9||1 1|X|2 2|X|3`},
+			{`SELECT k, row_number() OVER (ORDER BY v), row_number() OVER (ORDER BY v ROWS 1 PRECEDING) FROM (SELECT id k, b v FROM t)`, `10|1|1 2|2|2 14|3|3 5|4|4 6|5|5 8|6|6 1|7|7 11|8|8 3|9|9 9|10|10 13|11|11 7|12|12 12|13|13 4|14|14`},
 		}, []string{
-			`SELECT rank() OVER () AS c0, v AS c1, s AS c2, count(*) OVER () AS c3 FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`,
-			`SELECT v, s, row_number() OVER () FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 3)`,
 			`SELECT k, row_number() OVER () FROM (SELECT * FROM (SELECT id k, b v FROM t LIMIT 3))`,
-			`SELECT k, row_number() OVER (ORDER BY v), row_number() OVER (ORDER BY v ROWS 1 PRECEDING) FROM (SELECT id k, b v FROM t)`,
 		})
 	})
 	t.Run("C", func(t *testing.T) {

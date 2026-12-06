@@ -18,8 +18,10 @@ import (
 // an aggregate (9), an ORDER BY in the subquery under a keyed window (11), a
 // DISTINCT subquery (4), a MATERIALIZED CTE (28).
 //
-// Declined: rows of h that tie across the cut, where C reads h through its
-// index; a LIMIT that is not an integer literal; a CTE whose column list
+// Rows of h that tie across the cut are the ones C's walk of h's index
+// reaches first (windowFlattenScan, windowFollowScanPlan).
+//
+// Declined: a LIMIT that is not an integer literal; a CTE whose column list
 // renames a "*"; a WHERE whose push-down is not followed; an integer window
 // key over a compound.
 func TestWindowSubSelectLimit(t *testing.T) {
@@ -76,9 +78,9 @@ func TestWindowSubSelectLimit(t *testing.T) {
 		{`SELECT group_concat(k) FROM (SELECT k, w, sum(k) OVER (PARTITION BY w ORDER BY k DESC) r, count(*) OVER (PARTITION BY k) FROM (SELECT id k, a w FROM t LIMIT 4)) WHERE w=1`, `2`},
 		{`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM h LIMIT 5)`, `2|1 5|2 4|3 6|4 1|5`},
 		{`WITH x(q, w) AS (SELECT id, a FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`, `2|1 5|2 4|3 6|4 1|5`},
+		{`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 4)`, `9|6|9 8|4|8 7|5|7 3|3|3`},
+		{`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 5)`, `9|6|9 8|4|8 7|5|7 3|3|9 6|2|9`},
 	}, []string{
-		`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 4)`,
-		`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 5)`,
 		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 1+2)`,
 		`WITH x(q, w, e, f) AS (SELECT * FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`,
 		`SELECT group_concat(k) FROM (SELECT * FROM vw) WHERE w=1`,

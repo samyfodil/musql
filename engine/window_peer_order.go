@@ -414,6 +414,9 @@ func windowScanPathProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, sc
 	if windowSubSelectPlanProved(p, c, srcs, stmt, calls, levels[len(levels)-1]) {
 		return true
 	}
+	if windowUnflattenedBodyProved(p, srcs, stmt, calls[levels[len(levels)-1]].spec) {
+		return true
+	}
 	if windowWithoutRowidUnfollowed(p, srcs, stmt, calls[levels[len(levels)-1]].spec) {
 		return false
 	}
@@ -466,24 +469,51 @@ func windowWithoutRowidUnfollowed(p *ReadOnlyPager, srcs []joinSource, stmt *Sel
 			continue
 		}
 		if asked == nil {
-			cp := *stmt
-			cp.Columns, cp.OrderBy, cp.Windows = nil, nil, nil
-			cp.Distinct = false
-			cp.Limit, cp.LimitParam, cp.Offset, cp.OffsetParam = nil, nil, nil, nil
-			cp.winSubSelect = true
-			if inner != nil {
-				for _, e := range inner.PartitionBy {
-					cp.OrderBy = append(cp.OrderBy, OrderTerm{Expr: e})
-				}
-				cp.OrderBy = append(cp.OrderBy, inner.OrderBy...)
-			}
-			asked = &cp
+			asked = windowSubSelectShape(stmt, inner)
 		}
 		if flat, certain := p.cFlattens(asked, asked.From, i); flat || !certain {
 			return true
 		}
 	}
 	return false
+}
+
+// windowSubSelectShape is the sub-select a window query's FROM clause moves
+// into, as flattenSubquery's restrictions see it: ordered by the keys of
+// inner, the innermost window.
+func windowSubSelectShape(stmt *SelectStmt, inner *WindowSpec) *SelectStmt {
+	cp := *stmt
+	cp.Columns, cp.OrderBy, cp.Windows = nil, nil, nil
+	cp.Distinct = false
+	cp.Limit, cp.LimitParam, cp.Offset, cp.OffsetParam = nil, nil, nil, nil
+	cp.winSubSelect = true
+	if inner != nil {
+		for _, e := range inner.PartitionBy {
+			cp.OrderBy = append(cp.OrderBy, OrderTerm{Expr: e})
+		}
+		cp.OrderBy = append(cp.OrderBy, inner.OrderBy...)
+	}
+	return &cp
+}
+
+// windowUnflattenedBodyProved is whether the one FROM item of a window query
+// is a subquery or CTE that C leaves out of the sub-select and codes by a
+// plan of its own, which this engine's body follows (derivedOrderAlone): an
+// OFFSET (14), a MATERIALIZED CTE (28). The sub-select sorts those rows by
+// the window's keys and leaves the tied ones as they came. A WHERE may be
+// pushed into the body (pushDownWhereTerms) and plan it otherwise.
+func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, inner *WindowSpec) bool {
+	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.Where != nil || stmt.winOverGroups || stmt.winSubLimit != nil ||
+		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
+		return false
+	}
+	s := &srcs[0]
+	if !(s.derived != nil && s.derivedOrderAlone) && !(s.cteItem != nil && s.cteItem.orderAlone) {
+		return false
+	}
+	asked := windowSubSelectShape(stmt, inner)
+	flat, certain := p.cFlattens(asked, asked.From, 0)
+	return certain && !flat
 }
 
 // reachesWithoutRowid is whether a WITHOUT ROWID table is among items, or in
