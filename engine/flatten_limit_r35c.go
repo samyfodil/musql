@@ -28,6 +28,8 @@
 // see r37cFlattenTransparent.
 package engine
 
+import "slices"
+
 // r35cFlattenSubqueryLimit returns stmt with its single FROM-clause subquery's
 // LIMIT transferred onto stmt itself, when SQLite's flattener would do the
 // same. It returns stmt unchanged (the same pointer) in every other case, so a
@@ -271,6 +273,11 @@ func (p *ReadOnlyPager) r37cCompoundFlattenable(stmt, sub *SelectStmt) bool {
 type r37cRawAffinity struct {
 	isColumn bool
 	aff      affinity // meaningful only when isColumn
+	// none: SQLITE_AFF_NONE, which sqlite3SubqueryColumnTypes gives a
+	// subquery's or view's column whose expression has no affinity. It is
+	// neither the 0 of an expression nor the BLOB of an untyped table
+	// column.
+	none bool
 }
 
 // r37cArmAffinities is one compound arm's per-output r37cRawAffinity, or false
@@ -294,7 +301,7 @@ func (p *ReadOnlyPager) cArmAffinities(core *SelectStmt, funcs bool) ([]r37cRawA
 		// A column of a DERIVED table gets its affinity from
 		// sqlite3SubqueryColumnTypes rather than from a declaration; keep this
 		// to the case where both engines read one straight off the schema.
-		if it.Subquery != nil || it.TableFunc || it.Table == "" {
+		if it.Subquery != nil && !funcs || it.TableFunc || it.Subquery == nil && it.Table == "" {
 			return nil, false
 		}
 	}
@@ -312,6 +319,19 @@ func (p *ReadOnlyPager) cArmAffinities(core *SelectStmt, funcs bool) ([]r37cRawA
 	for i, oc := range outCols {
 		switch x := oc.expr.(type) {
 		case ColumnExpr:
+			out[i] = r37cRawAffinity{isColumn: true, aff: exprAffinity(ctx, oc.expr)}
+			if funcs && out[i].aff == affNone {
+				none, known := p.cColumnAffNone(core, scopes, ctx, x)
+				if !known {
+					return nil, false
+				}
+				out[i].none = none
+			}
+		case CastExpr:
+			// sqlite3ExprAffinity's TK_CAST arm: the type name's.
+			if !funcs {
+				return nil, false
+			}
 			out[i] = r37cRawAffinity{isColumn: true, aff: exprAffinity(ctx, oc.expr)}
 		case FuncExpr:
 			if !funcs || x.Over != nil || isAggregateCall(x) {
@@ -335,6 +355,69 @@ func (p *ReadOnlyPager) cArmAffinities(core *SelectStmt, funcs bool) ([]r37cRawA
 		}
 	}
 	return out, true
+}
+
+// cColumnAffNone is whether ce, a column of core's FROM clause that this
+// package gives no affinity, has SQLITE_AFF_NONE rather than BLOB: it is a
+// subquery's, view's or CTE's column, and the expression behind it is no
+// column, or a column that has SQLITE_AFF_NONE in turn.
+func (p *ReadOnlyPager) cColumnAffNone(core *SelectStmt, scopes []tableScope, ctx *evalCtx, ce ColumnExpr) (none, known bool) {
+	_, idx, _, rowidTableIdx, err := resolveColumn(ctx, ce.Qualifier, ce.Name)
+	if err != nil {
+		return false, false
+	}
+	if len(scopes) != len(core.From) {
+		for _, it := range core.From {
+			if _, _, _, sq := p.cSubqueryBody(it); sq {
+				return false, false
+			}
+		}
+		return false, true
+	}
+	si := rowidTableIdx
+	if si < 0 {
+		si = slices.IndexFunc(scopes, func(ts tableScope) bool { return idx >= ts.offset && idx < ts.offset+len(ts.cols) })
+	}
+	if si < 0 || si >= len(scopes) {
+		return false, false
+	}
+	it := core.From[si]
+	sb, cte, view, sq := p.cSubqueryBody(it)
+	if !sq {
+		return false, true
+	}
+	if rowidTableIdx >= 0 || sb == nil || len(sb.Compound) != 0 || len(sb.CTEs) != 0 || len(p.cteExpansion) > 8 || len(p.viewExpansion) > 8 {
+		return false, false
+	}
+	switch {
+	case cte != nil:
+		if cte.recursive != nil || cte.selfRef != nil || len(cte.colNames) != 0 {
+			return false, false
+		}
+		for _, seen := range p.cteExpansion {
+			if seen.b == cte {
+				return false, false
+			}
+		}
+		p.cteExpansion = append(p.cteExpansion, cteExpansionFrame{name: it.Table, b: cte})
+		defer func() { p.cteExpansion = p.cteExpansion[:len(p.cteExpansion)-1] }()
+		defer p.enterCTEBodyScope(it.Table, cte)()
+	case view:
+		for _, seen := range p.viewExpansion {
+			if equalFoldName(seen, it.Table) {
+				return false, false
+			}
+		}
+		p.viewExpansion = append(p.viewExpansion, it.Table)
+		defer func() { p.viewExpansion = p.viewExpansion[:len(p.viewExpansion)-1] }()
+		defer p.hideCTEScopes()()
+	}
+	inner, ok := p.cArmAffinities(sb, true)
+	j := idx - scopes[si].offset
+	if !ok || j < 0 || j >= len(inner) {
+		return false, false
+	}
+	return !inner[j].isColumn || inner[j].none, true
 }
 
 // r37cFlattenTransparent is the other observable half of flattenSubquery: row

@@ -579,6 +579,7 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		stmt.compoundArm, arm.compoundArm = true, true
 		stmt.Compound = append(stmt.Compound, CompoundArm{Op: op, Stmt: arm})
 		last = arm
 	}
@@ -4382,17 +4383,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		tok, noTok := "", p.pos == first
 		if p.pos > first {
 			// sqlite3ExprAlloc dequotes a type name that opens with a quote.
-			ft := p.toks[first]
-			from, to := ft.Start, p.toks[p.pos-1].End
-			switch {
-			case ft.kind == tkString && p.pos == first+1:
-				tok, noTok = ft.str, ft.str == ""
-			case ft.kind == tkString || ft.quoted:
-				if p.pos == first+1 {
-					tok = ft.text
-				}
-			case from < to && to <= len(p.src):
-				tok = p.src[from:to]
+			from, to := p.toks[first].Start, p.toks[p.pos-1].End
+			if from < to && to <= len(p.src) {
+				tok = cDequote(p.src[from:to])
+				noTok = tok == ""
 			}
 		}
 		if err := p.expectPunct(")"); err != nil {
@@ -6622,4 +6616,32 @@ func createTableNameOf(createSQL string) string {
 		name = toks[i+2].text
 	}
 	return name
+}
+
+// cDequote is sqlite3Dequote: text that opens with a quote character is cut
+// at its closing one, a doubled quote inside standing for one.
+func cDequote(s string) string {
+	if s == "" {
+		return s
+	}
+	q := s[0]
+	switch q {
+	case '[':
+		q = ']'
+	case '\'', '"', '`':
+	default:
+		return s
+	}
+	out := make([]byte, 0, len(s))
+	for i := 1; i < len(s); i++ {
+		if s[i] == q {
+			if i+1 < len(s) && s[i+1] == q {
+				i++
+			} else {
+				break
+			}
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
 }

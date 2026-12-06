@@ -387,7 +387,49 @@ func (p *ReadOnlyPager) windowBodyOmitsRefs(parent *SelectStmt, i int, body *Sel
 	if p == nil || parent == nil || body == nil || i != 0 || len(parent.From) != 1 || parent.From[0].Subquery != body {
 		return false
 	}
-	if len(body.OrderBy) == 0 || len(body.Compound) != 0 || !cHasWindow(body) || p.fromBodyDepth != 1 ||
+	return p.windowLoneBodyOmitsRefs(parent, body, 1)
+}
+
+// windowCTEOmitsRefs is windowBodyOmitsRefs for b, the CTE that parent's one
+// FROM item names, asked ahead of entering its body: each reference is a
+// subquery of its own to sqlite3Select, and one that runs as a co-routine
+// (fromClauseTermCanBeCoroutine) yields its rows as a subquery written there
+// would.
+func (p *ReadOnlyPager) windowCTEOmitsRefs(parent *SelectStmt, i int, b *cteBinding) bool {
+	if p == nil || parent == nil || b == nil || b.core == nil || i != 0 || len(parent.From) != 1 || parent.From[0].Subquery != nil {
+		return false
+	}
+	if _, cte, _, ok := p.cSubqueryBody(parent.From[0]); !ok || cte != b {
+		return false
+	}
+	return p.windowLoneBodyOmitsRefs(parent, b.core, 0)
+}
+
+// windowViewOmitsRefs is windowBodyOmitsRefs for body, the view that it,
+// parent's one FROM item, names.
+func (p *ReadOnlyPager) windowViewOmitsRefs(parent *SelectStmt, it FromItem, body *SelectStmt) bool {
+	if p == nil || parent == nil || body == nil || len(parent.From) != 1 {
+		return false
+	}
+	f := parent.From[0]
+	if f.Subquery != nil || f.Table != it.Table || f.Schema != it.Schema || f.Alias != it.Alias {
+		return false
+	}
+	if _, _, view, ok := p.cSubqueryBody(f); !ok || !view {
+		return false
+	}
+	return p.windowLoneBodyOmitsRefs(parent, body, 1)
+}
+
+// windowLoneBodyOmitsRefs is the rule the three share. It does not hold in
+// the right-hand side of an IN, which C codes from a copy
+// (sqlite3CodeRhsOfIN) whose windows sqlite3SelectDup links anew, the ORDER
+// BY term's among them.
+func (p *ReadOnlyPager) windowLoneBodyOmitsRefs(parent, body *SelectStmt, depth int) bool {
+	if p.inRHSCopies != 0 {
+		return false
+	}
+	if len(body.OrderBy) == 0 || len(body.Compound) != 0 || !cHasWindow(body) || p.fromBodyDepth != depth ||
 		len(parent.OrderBy) != 0 || len(parent.Compound) != 0 || parent.hasUpdateTarget() || !p.mayHoldIntReal() {
 		return false
 	}
@@ -1109,21 +1151,62 @@ func (p *ReadOnlyPager) windowCompoundFlat(sub *SelectStmt, entries []cFromEntry
 	for _, a := range body.Compound {
 		arms = append(arms, a.Stmt)
 	}
-	// An arm reads tables, or the one view C flattens into it in turn: a
-	// subquery it kept would be read through OP_RealAffinity.
-	for _, a := range arms {
-		for k, it := range a.From {
-			vb, _, _, isSub := p.cSubqueryBody(it)
-			if !isSub {
+	// An arm reads tables once C has flattened what it flattens into it, or
+	// the one subquery left, run as a co-routine: the arm's own compile
+	// reads that one's registers as C does, a REAL column through
+	// OP_RealAffinity. The arm C codes is a copy of the sub-select, an arm
+	// like any other (SF_Compound), that carries its ORDER BY
+	// (multiSelectOrderBy) and SF_OrderByReqd, which the arm compiled here
+	// does not: a body with an ORDER BY, which restriction (11) then keeps,
+	// is not followed, nor under that ORDER BY a compound, which (18) asks
+	// about.
+	var plain func(s *SelectStmt, depth int) bool
+	plain = func(s *SelectStmt, depth int) bool {
+		for _, it := range s.From {
+			b, _, _, sq := p.cSubqueryBody(it)
+			if !sq {
 				continue
 			}
-			if flat, certain := p.cFlattens(a, a.From, k); len(a.From) != 1 || !flat || !certain {
+			if b == nil || depth > 8 || len(b.OrderBy) != 0 || len(b.Compound) != 0 && len(sub.OrderBy) != 0 {
 				return false
 			}
-			for _, vit := range vb.From {
-				if _, _, _, nested := p.cSubqueryBody(vit); nested {
+			for _, ca := range b.Compound {
+				if ca.Stmt == nil || !plain(ca.Stmt, depth+1) {
 					return false
 				}
+			}
+			if !plain(b, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, a := range arms {
+		if !plain(a, 0) {
+			return false
+		}
+		arm := *a
+		arm.Compound = nil
+		arm.OrderBy = sub.OrderBy
+		es, ok := p.cEntries(arm.From)
+		if !ok {
+			return false
+		}
+		var deep cFlatDeep
+		post, ok := p.cPostFlattenDeep(&arm, es, &deep)
+		if !ok || slices.Contains(deep.ordered, true) {
+			return false
+		}
+		for k, e := range post {
+			if e.sub == nil {
+				continue
+			}
+			if k != 0 || len(post) != 1 || len(e.sub.OrderBy) != 0 || e.cte != nil {
+				return false
+			}
+			arm.From = cEntryItems(post)
+			if co, certain := p.cCoroutineVerdict(&arm, arm.From, 0, nil); !co || !certain {
+				return false
 			}
 		}
 	}

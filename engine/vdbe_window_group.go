@@ -298,7 +298,9 @@ var errWindowGroupResort = fmt.Errorf("%w: window over groups C sorts by its key
 // a TK_COLUMN lifted like any other, a REAL one read back as a REAL
 // (sqlite3ColumnDefault), as is the expression a flattened subquery's column
 // has become (cFlatLift). A subquery's column lifted whole is the integer the
-// record holds, the derived table's own reading.
+// record holds, the derived table's own reading, unless it is REAL: a
+// TK_COLUMN, or the TK_IF_NULL_ROW node of an outer join's side, which
+// sqlite3ExprAffinity looks through.
 func hoistedOuterLifts(p *ReadOnlyPager, enclosing *compiler, own []tableScope, exprs []Expr, srcs []joinSource) {
 	if enclosing == nil || len(srcs) != 1 || srcs[0].tbl == nil || !p.mayHoldIntReal() {
 		return
@@ -322,7 +324,8 @@ func hoistedOuterLifts(p *ReadOnlyPager, enclosing *compiler, own []tableScope, 
 		}
 		c := &srcs[0].tbl.cols[i]
 		switch real, other, derived := scopeColumnReads(found.tables, idx, ce.Name); {
-		case real && !other && (!scopeColumnDerived(found.tables, idx) || scopeColumnFlatLifted(found.tables, idx)):
+		case real && !other && (!scopeColumnDerived(found.tables, idx) || scopeColumnFlatLifted(found.tables, idx) ||
+			scopeColumnKeptLifted(found.tables, idx)):
 			c.liftsReal = true
 		case other && !real && !derived:
 		case other && !real && scopeColumnFlatLifted(found.tables, idx):
