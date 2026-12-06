@@ -8,12 +8,14 @@ import "testing"
 // and reads the table by rowid, as this engine reads the subquery. Measured
 // against C SQLite 3.53.2, with each index.
 //
-// Where C walks an index instead the statement declines: gp backwards for
-// "ORDER BY p DESC" and forwards for the windows keyed on p, ga for "ORDER BY
-// a", tb for the one column of t the statement reads. So does a subquery C
-// leaves unflattened: two bodies with an ORDER BY each, or one with an ORDER
-// BY under a window with keys (flattenSubquery's restriction (11), the
-// sub-select being SF_OrderByReqd). An outer WHERE is not followed.
+// Where C walks an index instead, a subquery with no ORDER BY is taken into
+// the statement (windowFlattenScan) and scanned through that index
+// (windowFollowScanPlan): gp for the windows partitioned by p, tb for the one
+// column of t the statement reads, under an outer WHERE too. One with an
+// ORDER BY declines: gp backwards for "ORDER BY p DESC", ga for "ORDER BY a".
+// So does a subquery C leaves unflattened: two bodies with an ORDER BY each,
+// or one with an ORDER BY under a window with keys (flattenSubquery's
+// restriction (11), the sub-select being SF_OrderByReqd).
 func TestWindowSubSelectPlan(t *testing.T) {
 	base := []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
@@ -45,19 +47,19 @@ func TestWindowSubSelectPlan(t *testing.T) {
 		{`SELECT quote(lag(a) OVER ()) FROM (SELECT a, c FROM t ORDER BY c DESC)`, `NULL 2 1 1 3 3`},
 		{`SELECT quote(lag(z) OVER ()) FROM (SELECT b z FROM t ORDER BY c)`, `NULL 9 1 3 8 2`},
 		{`SELECT quote(lag(z) OVER (ORDER BY b)) FROM (SELECT a z, b FROM t)`, `NULL 3 1 2 2 1`},
+		{`SELECT quote(lag(z) OVER ()) FROM (SELECT b z, c FROM t)`, `NULL 1 2 3 7 8`},
+		{`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t) WHERE z > 1`, `NULL 3 9 2 8`},
 	}
 	never := []string{
-		`SELECT quote(lag(z) OVER ()) FROM (SELECT b z, c FROM t)`,
 		`SELECT quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT a z, b, c FROM t ORDER BY z) ORDER BY c DESC)`,
 		`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t ORDER BY a)`,
-		`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t) WHERE z > 1`,
 	}
 	for _, tc := range []struct {
 		name, index string
 		answers     []intRealCase
 		declines    []string
 	}{
-		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byA, wantByA}}, []string{byPDesc, partP, orderP}},
+		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byA, wantByA}, {partP, wantPart}}, []string{byPDesc, orderP}},
 		{"ga", `CREATE INDEX ga ON g(a)`, []intRealCase{{byPDesc, wantDesc}, {partP, wantPart}, {orderP, wantOrdP}}, []string{byA}},
 		{"gka", `CREATE INDEX gka ON g(k,a)`, []intRealCase{{byPDesc, wantDesc}, {byA, wantByA}, {partP, wantPart}, {orderP, wantOrdP}}, nil},
 		{"gb", `CREATE INDEX gb ON g(b)`, []intRealCase{{byPDesc, wantDesc}, {byA, wantByA}, {partP, wantPart}, {orderP, wantOrdP}}, nil},

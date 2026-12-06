@@ -1,0 +1,86 @@
+package engine
+
+import "testing"
+
+// TestWindowBodyPlans holds a window over a subquery of an indexed table to
+// C's answers where the rows the window's keys leave tied, or the ones a
+// LIMIT counts, follow the plan C makes. Measured against C SQLite 3.53.3
+// (#542).
+//
+// C flattens a plain body into the sub-select the window makes of its FROM
+// clause and plans the table there, reading the columns the statement names:
+// the body is taken into the statement (windowFlattenScan) and scanned
+// through the index C walks (windowFollowScanPlan), a LIMIT the flattener
+// moved counting those rows.
+//
+// A body C does not flatten, one with an OFFSET or a MATERIALIZED CTE, is
+// coded by a plan of its own, which the body's own compile follows
+// (windowUnflattenedBodyProved).
+//
+// Declined: an unflattened body with a column the statement does not name,
+// which C plans as written; one under a WHERE, a second reference or a
+// subquery of its own; a DISTINCT body. With an index on an expression, a
+// body computing an expression is left a subquery, and its LIMIT declines.
+func TestWindowBodyPlans(t *testing.T) {
+	base := []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`CREATE INDEX ta ON t(a)`,
+		`CREATE INDEX tcb ON t(c,b)`,
+		`CREATE INDEX ub ON u(a)`,
+	}
+	t.Run("columns", func(t *testing.T) {
+		intRealAnswers(t, base, []intRealCase{
+			{`SELECT row_number() OVER (), v, s FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|9| 2|1|X`},
+			{`SELECT row_number() OVER (), k FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|2 2|3`},
+			{`SELECT row_number() OVER (), k, w FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|2|1 2|3|1`},
+			{`SELECT row_number() OVER (), z FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|18 2|2`},
+			{`SELECT lag(s) OVER (), v, s FROM (SELECT id k, a w, b v, c s FROM t LIMIT 5)`, `|9| |1|X X|2|X X|2|X X|6|X`},
+			{`SELECT k, w, sum(k) OVER (PARTITION BY s) FROM (SELECT id k, a w, c s FROM t LIMIT 5)`, `13|3|13 10|2|29 2|1|29 14|2|29 3|1|29`},
+			{`SELECT lag(z) OVER (), w FROM (SELECT z, w FROM (SELECT b z, c, a w FROM t))`, `|3 3|1 2|1 6|1 9|1 2|4 2|1 9|1 2|1 7|2 1|2 5|2 9|3 9|2`},
+			{`SELECT lag(v) OVER (ORDER BY a), s FROM (SELECT b v, c s, a FROM t WHERE a>1)`, `|X 1|w 5|x 9|X 2|w 3| 9|y`},
+			{`SELECT lag(s) OVER (ORDER BY s COLLATE NOCASE), s FROM (SELECT c s, a, b FROM t)`, `| |w w|w w|w w|w w|X X|X X|X X|X X|x x|x x|y y|y y|y`},
+			{`SELECT lag(s) OVER (), v, s FROM (SELECT id k, a w, b v, c s FROM t LIMIT 5 OFFSET 2)`, `|6|X X|9|y y|2|w w|2|y y|9|w`},
+			{`SELECT lag(s) OVER (), v, s FROM (SELECT b v, c s FROM t LIMIT 5 OFFSET 2)`, `|2|X X|2|X X|6|X X|2|w w|3|w`},
+			{`SELECT row_number() OVER (ORDER BY s), v, s FROM (SELECT id k, a w, b v, c s FROM t LIMIT 9 OFFSET 2)`, `1|6|X 2|1|X 3|2|w 4|9|w 5|5|w 6|7|x 7|9|y 8|2|y 9|2|y`},
+			{`SELECT row_number() OVER (ORDER BY v), v, s FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 2)`, `1|2|X 2|2|X 3|2|w 4|3|w 5|5|w 6|6|X 7|7|x 8|9|w 9|9|x`},
+			{`SELECT lag(v) OVER (PARTITION BY w), v, w FROM (SELECT a w, b v FROM t LIMIT 12 OFFSET 1)`, `|2|1 2|6|1 6|9|1 9|2|1 2|9|1 9|2|1 2|7|1 |1|2 1|5|2 5|9|2 |9|3 |2|4`},
+			{`SELECT lag(v) OVER (), v, s FROM (SELECT b v, c s FROM t WHERE c>'X' LIMIT 9 OFFSET 1)`, `|3|w 3|5|w 5|9|w 9|7|x 7|9|x 9|2|y 2|2|y 2|9|y`},
+			{`SELECT lag(z) OVER (), z FROM (SELECT b*2 z, a w FROM t LIMIT 9 OFFSET 1)`, `|4 4|12 12|18 18|4 4|4 4|18 18|4 4|14 14|2`},
+			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x`, `1|9| 2|1|X 3|2|X 4|2|X 5|6|X 6|2|w 7|3|w 8|5|w 9|9|w 10|7|x 11|9|x 12|2|y 13|2|y 14|9|y`},
+			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
+			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
+			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|6|X 6|9|`},
+		}, []string{
+			`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`,
+			`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`,
+			`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`,
+			`SELECT row_number() OVER (), w FROM (SELECT DISTINCT a w FROM t)`,
+		})
+	})
+	t.Run("expression index", func(t *testing.T) {
+		setup := append(append([]string{}, base...),
+			`CREATE VIEW vv AS SELECT b v, c s, a FROM t`,
+			`CREATE VIEW vlo AS SELECT b v, c s, a FROM t LIMIT 6 OFFSET 1`,
+			`CREATE TABLE w(k TEXT PRIMARY KEY, a INT, b INT) WITHOUT ROWID`,
+			`INSERT INTO w SELECT c||id, a, b FROM t WHERE c IS NOT NULL`,
+			`CREATE TABLE e(x INT, y TEXT COLLATE NOCASE)`,
+			`INSERT INTO e SELECT b, c FROM t`,
+			`CREATE INDEX ey ON e(y)`,
+			`CREATE INDEX tpart ON t(b) WHERE a>1`,
+			`CREATE INDEX texpr ON t(a+b)`,
+		)
+		intRealAnswers(t, setup, []intRealCase{
+			{`SELECT lag(z) OVER (), z FROM (SELECT a+b z FROM t)`, `|3 3|3 3|3 3|3 3|4 4|6 6|6 6|7 7|7 7|8 8|10 10|10 10|11 11|12`},
+			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6 OFFSET 1) SELECT lag(v) OVER (ORDER BY s), s FROM x`, `|X 1|X 2|X 2|X 6|w 2|w`},
+			{`WITH x AS MATERIALIZED (SELECT b v, a FROM t WHERE a>1) SELECT lag(v) OVER (), a FROM x`, `|2 1|2 5|2 9|2 2|3 3|3 9|4`},
+			{`SELECT u.id, lag(x.v) OVER (ORDER BY u.d), x.s FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`, `1||X 1|2|X 1|6|y 1|9|w 1|2|w 1|9|y 1|2|x 3|7|w 3|3| 2|9|X 2|1|w 2|5|x 2|9|X 4|2|X 4|2|X 4|6|y 4|9|w 4|2|w 4|9|y 4|2|x`},
+		}, []string{
+			`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t LIMIT 4)`,
+			`SELECT lag(v) OVER (), s FROM (SELECT * FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1))`,
+			`SELECT lag(v) OVER (), s FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1) WHERE s>'X'`,
+		})
+	})
+}
