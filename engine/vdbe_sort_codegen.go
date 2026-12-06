@@ -392,8 +392,9 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		}
 
 		bodyEnd := c.here()
+		nextRow := c.emitFirstMatchLeave()
 		for _, j := range whereJumps {
-			c.patch(j, bodyEnd)
+			c.patch(j, nextRow)
 		}
 		if distinctJump >= 0 {
 			c.patch(distinctJump, bodyEnd)
@@ -403,6 +404,17 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		}
 		return nil
 	}
+	firstMatchExprs := make([]Expr, 0, len(outCols)+len(orderKeys))
+	for _, oc := range outCols {
+		firstMatchExprs = append(firstMatchExprs, oc.expr)
+	}
+	for _, ok := range orderKeys {
+		if ok.outColIdx < 0 {
+			firstMatchExprs = append(firstMatchExprs, ok.expr)
+		}
+	}
+	c.firstMatch = c.distinctFirstMatch(stmt, srcs, plan, deferredWhere, firstMatchExprs)
+	defer func() { c.firstMatch = nil }()
 
 	// A virtual table offered the OFFSET zeroes its counter once filtered,
 	// so that counter is set before the loop, where computeLimitRegisters

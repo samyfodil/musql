@@ -3954,10 +3954,23 @@ func (c *compiler) emitJoinLevel(srcs []joinSource, plan joinPlan, level int, bo
 		if err != nil {
 			return err
 		}
+		// The body is coded once for each way an outer LEFT JOIN reaches this
+		// level, and each leaves the loop coded around it.
+		fm := c.firstMatch
+		var outerLeaves []int
+		if fm != nil && fm.level == level {
+			outerLeaves, fm.patches = fm.patches, nil
+		}
 		if err := c.emitJoinLevel(srcs, plan, level+1, body); err != nil {
 			return err
 		}
 		nextAddr := c.emit(Instruction{Op: OpNext, P1: cur, P2: loopAddr})
+		if fm != nil && fm.level == level {
+			for _, j := range fm.patches {
+				c.patch(j, nextAddr+1)
+			}
+			fm.patches = outerLeaves
+		}
 		if onJump >= 0 {
 			c.patch(onJump, nextAddr)
 		}

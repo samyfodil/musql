@@ -340,6 +340,9 @@ type compiler struct {
 	joinScopes *joinPrefixScopes
 	// joinLevelNow is the level whose terms emitJoinLevel is compiling.
 	joinLevelNow int
+	// firstMatch is the running emitJoinLoops' DISTINCT leave of its inner
+	// loops (distinctFirstMatch), nil without one.
+	firstMatch *joinFirstMatch
 
 	// correlated records that this compiler's program (or a subquery nested
 	// within it) bound at least one column of an ENCLOSING scope -- set by
