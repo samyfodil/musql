@@ -2877,7 +2877,7 @@ func wherePlanColUsed(p *ReadOnlyPager, c *compiler, jts []joinedTable, scopes [
 	if !crossDB {
 		cteDefs := r36dWithCTEDefs(p.r36dScopeCTEDefs(), stmt.CTEs)
 		sub = func(inner *SelectStmt) bool {
-			if !r36dSubColUsed(p, inner, nil, cteDefs, 0, mark) {
+			if !r36dSubColUsed(p, inner, nil, cteDefs, 0, mark, nil) {
 				ok = false
 				return false
 			}

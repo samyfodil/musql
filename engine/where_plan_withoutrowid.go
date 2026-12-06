@@ -182,11 +182,17 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 // stored columns is built.
 func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, r *SchemaRow, pk *whereIndexInfo) (whereIndexInfo, bool) {
 	ix, err := p.indexStmtOf(r.SQL)
-	if err != nil || len(ix.cols) == 0 || ix.exprOrPartial {
+	if err != nil || len(ix.cols) == 0 || ix.where != nil {
 		return whereIndexInfo{}, false
 	}
 	idx := whereIndexInfo{name: r.Name, root: r.RootPage, nKeyCol: len(ix.cols), onError: ix.unique, uniqNotNull: ix.unique}
 	for k, cn := range ix.cols {
+		if cn == "" && k < len(ix.exprs) && ix.exprs[k] != nil {
+			if !idx.addExprColumn(tbl, tbl.name, ix.exprs[k], k < len(ix.desc) && ix.desc[k]) {
+				return whereIndexInfo{}, false
+			}
+			continue
+		}
 		ci := slices.IndexFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, cn) })
 		if cn == "" || ci < 0 || tbl.cols[ci].IsGenerated() && !tbl.cols[ci].GeneratedStored {
 			return whereIndexInfo{}, false
@@ -223,5 +229,6 @@ func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, r *Sch
 	for j := range tbl.cols {
 		idx.isCovering = idx.isCovering && slices.Contains(idx.aiColumn, j)
 	}
+	idx.schemaCovering = idx.isCovering
 	return idx, true
 }

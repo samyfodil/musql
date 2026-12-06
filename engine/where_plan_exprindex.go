@@ -27,7 +27,7 @@ func (x *whereIdxExprs) load() {
 	}
 	x.byTab = make([][]*pcx, len(x.scopes))
 	for i := range x.scopes {
-		if i >= len(x.jts) || x.jts[i].tbl == nil || x.jts[i].tbl.name == "" || x.jts[i].tbl.root == 0 {
+		if i >= len(x.jts) || x.jts[i].tbl == nil || x.jts[i].tbl.name == "" {
 			continue
 		}
 		tbl := x.jts[i].tbl
@@ -181,6 +181,25 @@ func (ck *whereCoverCheck) column(ce ColumnExpr) {
 	ck.unidx = true
 }
 
+// indexed is exprIsCoveredByIndex (where.c:3735): px is one of the index's
+// expressions. A comparison with no answer also ends the descent.
+func (ck *whereCoverCheck) indexed(px *pcx) bool {
+	for j, ie := range ck.idx.exprPcxFull {
+		if ie == nil || ck.idx.aiColumn[j] != xnExpr {
+			continue
+		}
+		switch pcxCompareParse(px, ie, ck.iTab, false) {
+		case 0:
+			ck.expr = true
+			return true
+		case -1:
+			ck.unknown = true
+			return true
+		}
+	}
+	return false
+}
+
 // walk is whereIsCoveringIndexWalkCallback (where.c:3779) under
 // sqlite3WalkExpr. A column sqlite3ExprAnalyzeAggregates made TK_AGG_COLUMN
 // still equals the index's (sqlite3ExprCompare, expr.c:6588).
@@ -198,24 +217,33 @@ func (ck *whereCoverCheck) walk(e Expr) {
 		ck.column(x)
 		return
 	}
-	px := ck.cv.conv(e)
-	for j, ie := range ck.idx.exprPcxFull {
-		if ie == nil || ck.idx.aiColumn[j] != xnExpr {
-			continue
-		}
-		switch pcxCompareParse(px, ie, ck.iTab, false) {
-		case 0:
-			ck.expr = true
-			return // WRC_Prune
-		case -1:
+	if ck.indexed(ck.cv.conv(e)) {
+		return // WRC_Prune
+	}
+	sub := func(s Expr) {
+		// sqlite3WalkSelect descends: a name that leaves the subquery for
+		// this item is its column there too, and an indexed expression over
+		// such names is one here.
+		if len(ck.scopes) == 0 || ck.scopes[0].planPager == nil {
 			ck.unknown = true
 			return
 		}
-	}
-	sub := func(s Expr) {
-		// A subquery's names are other cursors' unless they reach this item.
-		m, ok := wherePlanSubqueryUsage(ck.jts, ck.scopes, s)
-		if !ok || m&(whereMask(1)<<uint(ck.iTab)) != 0 {
+		ok := wherePlanSubqueryNamesPruned(ck.scopes[0].planPager, s, func(ce ColumnExpr) bool {
+			ck.column(ce)
+			return true
+		}, func(n Expr, outward func(ColumnExpr) bool) bool {
+			cv := &pcxConv{
+				col: func(ce ColumnExpr) (int, int, pcxColKind) {
+					if outward(ce) {
+						return ck.cv.col(ce)
+					}
+					return 0, 0, pcxColOther
+				},
+				notNull: func(ColumnExpr) bool { return false },
+			}
+			return ck.indexed(cv.conv(n))
+		})
+		if !ok {
 			ck.unknown = true
 		}
 	}

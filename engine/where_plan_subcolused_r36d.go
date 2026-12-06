@@ -315,12 +315,16 @@ func (p *ReadOnlyPager) r36dScopeCTEDefs() map[string]*CTEDef {
 // clauses between sel and the enclosing statement, innermost first; mark is
 // wherePlanColUsed's visitor (false when a name cannot be resolved exactly);
 // cteDefs is the WITH definitions in scope. false declines the statement.
-func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteDefs map[string]*CTEDef, depth int, mark func(ColumnExpr) bool) bool {
+//
+// prune, when set, is asked of every expression node before its names are
+// walked, with outward telling which names leave the nested levels; true
+// skips the node, names and all (r36dWalkPruned).
+func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteDefs map[string]*CTEDef, depth int, mark func(ColumnExpr) bool, prune r36dPrune) bool {
 	if sel == nil || depth > 8 {
 		return false
 	}
 	if len(sel.Compound) > 0 {
-		return r36dCompoundColUsed(p, sel, shadow, cteDefs, depth, mark)
+		return r36dCompoundColUsed(p, sel, shadow, cteDefs, depth, mark, prune)
 	}
 	if len(sel.CTEs) > 0 {
 		cteDefs = r36dWithCTEDefs(cteDefs, sel.CTEs)
@@ -332,6 +336,34 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 	stack := append([]r36dShadow{sh}, shadow...)
 
 	good := true
+	// outward: the name resolves past every nested level.
+	outward := func(ce ColumnExpr) bool {
+		if ce.Schema != "" || ce.UsingRepr {
+			return false
+		}
+		lname := r33sFoldIdent(ce.Name)
+		rowidName := isRowidName(lname)
+		if ce.Qualifier != "" {
+			q := r33sFoldIdent(ce.Qualifier)
+			for _, s := range stack {
+				for _, it := range s.items {
+					if it.name != q {
+						continue
+					}
+					if _, has := it.cols[lname]; has || (rowidName && it.rowid) {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		for _, s := range stack {
+			if s.supplies(lname) || rowidName && s.rowid || s.aliases[lname] {
+				return false
+			}
+		}
+		return true
+	}
 	visit := func(ce ColumnExpr) bool {
 		if ce.Schema != "" || ce.UsingRepr {
 			good = false
@@ -392,7 +424,7 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 		return true
 	}
 	sub := func(inner *SelectStmt) bool {
-		if !r36dSubColUsed(p, inner, stack, cteDefs, depth, mark) {
+		if !r36dSubColUsed(p, inner, stack, cteDefs, depth, mark, prune) {
 			good = false
 			return false
 		}
@@ -400,6 +432,10 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 	}
 	walk := func(e Expr) {
 		if good && e != nil {
+			if prune != nil {
+				r36dWalkPruned(e, func(n Expr) bool { return prune(n, outward) }, visit, sub)
+				return
+			}
 			wherePlanWalkColumnsSub(e, visit, sub)
 		}
 	}
@@ -413,7 +449,7 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 	for i := range sel.From {
 		it := &sel.From[i]
 		if it.Subquery != nil {
-			if !r36dSubColUsed(p, it.Subquery, shadow, cteDefs, depth+1, mark) {
+			if !r36dSubColUsed(p, it.Subquery, shadow, cteDefs, depth+1, mark, prune) {
 				return false
 			}
 			continue
@@ -430,7 +466,7 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 		if it.Table != "" && it.Schema == "" {
 			if def, isCTE := cteDefs[r33sFoldIdent(it.Table)]; isCTE {
 				if def == nil || !r36dSubColUsed(p, def.Select, nil, cteDefs, depth+1,
-					func(ColumnExpr) bool { return false }) {
+					func(ColumnExpr) bool { return false }, nil) {
 					return false
 				}
 			}
@@ -485,7 +521,7 @@ func r36dSubColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteD
 // never climbs. Only integer ordinals are admitted, since they name no column;
 // alias and expression terms would need resolveOrderByTermToExprList's
 // compare. An arm with its own ORDER BY or nested compound declines.
-func r36dCompoundColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteDefs map[string]*CTEDef, depth int, mark func(ColumnExpr) bool) bool {
+func r36dCompoundColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow, cteDefs map[string]*CTEDef, depth int, mark func(ColumnExpr) bool, prune r36dPrune) bool {
 	for _, ot := range sel.OrderBy {
 		lit, isLit := ot.Expr.(LiteralExpr)
 		if !isLit || lit.Val.Typ != Int {
@@ -503,7 +539,7 @@ func r36dCompoundColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow,
 	lead.Compound = nil
 	lead.OrderBy = nil
 	lead.Limit, lead.Offset = nil, nil
-	if !r36dSubColUsed(p, &lead, shadow, cteDefs, depth, mark) {
+	if !r36dSubColUsed(p, &lead, shadow, cteDefs, depth, mark, prune) {
 		return false
 	}
 	for i := range sel.Compound {
@@ -511,9 +547,42 @@ func r36dCompoundColUsed(p *ReadOnlyPager, sel *SelectStmt, shadow []r36dShadow,
 		if arm == nil || len(arm.Compound) > 0 || len(arm.OrderBy) > 0 {
 			return false
 		}
-		if !r36dSubColUsed(p, arm, shadow, cteDefs, depth, mark) {
+		if !r36dSubColUsed(p, arm, shadow, cteDefs, depth, mark, prune) {
 			return false
 		}
 	}
 	return true
+}
+
+// r36dPrune is r36dSubColUsed's node hook.
+type r36dPrune func(e Expr, outward func(ColumnExpr) bool) bool
+
+// r36dWalkPruned is wherePlanWalkColumnsSub with prune asked of each node
+// above the leaves; a node it takes is not descended into. Only the plain
+// operator nodes are opened here: anything else is walked whole, as before.
+func r36dWalkPruned(e Expr, prune func(Expr) bool, visit func(ColumnExpr) bool, sub func(*SelectStmt) bool) bool {
+	open := false
+	switch x := e.(type) {
+	case nil:
+		return true
+	case UnaryExpr, IsNullExpr, CollateExpr, CastExpr, BetweenExpr, LikeExpr, GlobExpr, CaseExpr:
+		open = true
+	case BinaryExpr:
+		open = x.row == nil
+	case InExpr:
+		open = x.Sub == nil
+	case FuncExpr:
+		open = x.Over == nil
+	}
+	if !open {
+		return wherePlanWalkColumnsSub(e, visit, sub)
+	}
+	if prune(e) {
+		return true
+	}
+	ok := true
+	wherePlanWalkChildren(e, func(c Expr) {
+		ok = ok && r36dWalkPruned(c, prune, visit, sub)
+	})
+	return ok
 }

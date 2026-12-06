@@ -362,9 +362,8 @@ func whereRecomputeColumnsNotIndexed(idx *whereIndexInfo) {
 //     where_plan_partial.go mirrors.
 //   - a pure expression index only when stmt == nil, since isCovering needs a
 //     statement. Otherwise it is represented (XN_EXPR, whereIndexInfo.exprs)
-//     and its cost and order reproduced. A real expression seek
-//     (whereScanInitIndexExpr, where.c:461) is not, which costs only speed:
-//     WHERE is always applied per row from the row itself.
+//     and its cost and order reproduced, a term on the expression driving
+//     it as in whereScanInitIndexExpr (where.c:461).
 //   - an index whose CREATE INDEX text will not parse, or whose leading entry
 //     is not a declared column;
 //   - an automatic index (from UNIQUE or a non-INTEGER PRIMARY KEY) whose shape
@@ -555,14 +554,12 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				// provably irrelevant to it (where_plan_exprindex_skip.go) --
 				// unless partialOK, where one whose condition
 				// where_plan_partial.go mirrors is chained and addBtree runs
-				// whereUsablePartialIndex (where.c:3700) itself. An
-				// expression-keyed partial index is not mirrored: its
-				// isCovering would need whereIsCoveringIndex over the condition
-				// too. stmt is nil from callers not proven safe for any of this.
+				// whereUsablePartialIndex (where.c:3700) itself. stmt is nil
+				// from callers not proven safe for any of this.
 				if stmt == nil {
 					return nil, 0, false
 				}
-				if ixStmt.where != nil && partialOK && !slices.ContainsFunc(ixStmt.exprs, func(e Expr) bool { return e != nil }) {
+				if ixStmt.where != nil && partialOK {
 					partial = wherePlanPartialWhere(tbl, tableName, ixStmt.where)
 				}
 				if ixStmt.where != nil && partial == nil {
@@ -591,66 +588,15 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 		idx := whereIndexInfo{name: r.Name, root: r.RootPage, nKeyCol: len(cols), onError: unique, uniqNotNull: unique, partial: partial}
 		for k, cn := range cols {
 			if cn == "" {
-				// An expression key column (parseCreateIndexStmt leaves cols[k]
-				// empty and exprs[k] set for anything but a bare column name;
-				// only reachable here for a PURE expression index, since a
-				// partial one still returns/continues above). Represented as
-				// XN_EXPR: no table column to resolve, no uniqNotNull test (its
-				// NULL-ness is unknown, so it is left exactly as unique already
-				// set it -- matching build.c's own "expression is assumed to be
-				// already unique" non-treatment, since sqlite3CreateIndex never
-				// clears uniqNotNull for an expression term either), and its
-				// collation comes from the CREATE INDEX text alone (an
-				// expression has no underlying column to fall back to).
-				coll := "BINARY"
-				if k < len(colls) && colls[k] != "" {
-					coll = strings.ToUpper(colls[k])
-				}
-				if k < len(exprs) {
-					// "pListItem->pExpr->op==TK_COLLATE" (build.c).
-					if ce, isColl := exprs[k].(CollateExpr); isColl {
-						coll = strings.ToUpper(ce.Name)
-					}
-				}
-				d := k < len(desc) && desc[k]
-				idx.aiColumn = append(idx.aiColumn, xnExpr)
-				idx.azColl = append(idx.azColl, coll)
-				idx.aSortOrder = append(idx.aSortOrder, d)
+				// An expression key column: parseCreateIndexStmt leaves cols[k]
+				// empty and exprs[k] set for anything but a bare column name.
 				var e Expr
 				if k < len(exprs) {
 					e = exprs[k]
 				}
-				// The key the index stores is the expression over the table's
-				// own row (sqlite3ExprCodeCopy under iSelfTab, insert.c:2433),
-				// which is the order a walk of the b-tree visits. One that does
-				// not compile leaves the order unknown, so the chain is not
-				// reproduced.
-				prog := compileSelfRowExpr(tableScope{name: tableName, cols: tbl.cols, colIndex: buildColIndex(tbl.cols), noRowid: tbl.withoutRowid}, e, false, pureCtxIndex)
-				if e == nil || prog.prog == nil {
+				if !idx.addExprColumn(tbl, tableName, e, k < len(desc) && desc[k]) {
 					return nil, 0, false
 				}
-				// An expression of no column is constant to C, which then
-				// never matches it to a term (whereexpr.c:1055).
-				hasCol := false
-				wherePlanWalkColumns(e, func(ColumnExpr) bool {
-					hasCol = true
-					return false
-				})
-				if !hasCol {
-					return nil, 0, false
-				}
-				idx.exprs = append(idx.exprs, e)
-				for len(idx.exprPcx) < len(idx.exprs)-1 {
-					idx.exprPcx = append(idx.exprPcx, nil)
-					idx.exprPcxFull = append(idx.exprPcxFull, nil)
-				}
-				tcv := wherePlanTableConv(tbl, tableName)
-				idx.exprPcx = append(idx.exprPcx, tcv.conv(wherePlanSkipCollateAndLikely(e)))
-				idx.exprPcxFull = append(idx.exprPcxFull, tcv.conv(e))
-				for len(idx.exprProgs) < len(idx.exprs)-1 {
-					idx.exprProgs = append(idx.exprProgs, nil)
-				}
-				idx.exprProgs = append(idx.exprProgs, prog)
 				continue
 			}
 			ci, ok := colIndexOf(cn)
@@ -770,6 +716,57 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, szTabRow, true
+}
+
+// addExprColumn appends an expression key column (XN_EXPR, build.c:4221): no
+// table column, so its collation is the expression's own COLLATE or BINARY,
+// and the index is no longer known unique over non-NULL values. false for an
+// expression whose key, or whose every match, cannot be reproduced.
+func (idx *whereIndexInfo) addExprColumn(tbl *resolvedTable, tableName string, e Expr, desc bool) bool {
+	if e == nil {
+		return false
+	}
+	// The key the index stores is the expression over the table's own row
+	// (sqlite3ExprCodeCopy under iSelfTab, insert.c:2433), which is the order a
+	// walk of the b-tree visits.
+	prog := compileSelfRowExpr(tableScope{name: tableName, cols: tbl.cols, colIndex: buildColIndex(tbl.cols), noRowid: tbl.withoutRowid}, e, false, pureCtxIndex)
+	if prog.prog == nil {
+		return false
+	}
+	// An expression of no column is constant to C, which then never matches
+	// it to a term (whereexpr.c:1055).
+	hasCol := false
+	wherePlanWalkColumns(e, func(ColumnExpr) bool {
+		hasCol = true
+		return false
+	})
+	if !hasCol {
+		return false
+	}
+	coll := "BINARY"
+	if ce, isColl := e.(CollateExpr); isColl {
+		coll = strings.ToUpper(ce.Name) // "pListItem->pExpr->op==TK_COLLATE"
+	}
+	for len(idx.exprs) < len(idx.aiColumn) {
+		idx.exprs = append(idx.exprs, nil)
+	}
+	for len(idx.exprPcx) < len(idx.aiColumn) {
+		idx.exprPcx = append(idx.exprPcx, nil)
+		idx.exprPcxFull = append(idx.exprPcxFull, nil)
+	}
+	for len(idx.exprProgs) < len(idx.aiColumn) {
+		idx.exprProgs = append(idx.exprProgs, nil)
+	}
+	idx.aiColumn = append(idx.aiColumn, xnExpr)
+	idx.azColl = append(idx.azColl, coll)
+	idx.aSortOrder = append(idx.aSortOrder, desc)
+	idx.uniqNotNull = false
+	tcv := wherePlanTableConv(tbl, tableName)
+	idx.exprs = append(idx.exprs, e)
+	idx.exprPcx = append(idx.exprPcx, tcv.conv(wherePlanSkipCollateAndLikely(e)))
+	idx.exprPcxFull = append(idx.exprPcxFull, tcv.conv(e))
+	idx.exprProgs = append(idx.exprProgs, prog)
+	return true
 }
 
 // itoaSmall renders a small non-negative int without pulling in strconv, which
@@ -1058,9 +1055,6 @@ type whereIdxState struct {
 // That closure needs a second cursor and so was unreachable while this file
 // answered only for one table; with a join it is live, and omitting it would
 // hide loops SQLite builds.
-//
-// The index-expression arm (XN_EXPR) is not reproduced: wherePlanIndexList
-// declines an expression index outright.
 type whereScan struct {
 	b *wherePlanIdxBuild
 	// aiCur/aiColumn are the equivalence set, nEquiv of them; [0] is the
@@ -1618,12 +1612,17 @@ func (b *wherePlanIdxBuild) addBtree(iTab int, mPrereq whereMask) {
 			st.exprIdx = false
 			if idx.isCovering {
 				m = 0
-			} else if idx.partial != nil {
-				m = wherePartIdxMask(idx.partial, it.cols, m) // where.c:4195
-			} else if idx.exprCovSet && m != 0 && idx.exprCov != whereCovNone {
-				// whereIsCoveringIndex's answer (where.c:4201).
-				m = 0
-				st.exprIdx = idx.exprCov == whereCovExprIdx
+			} else {
+				if idx.partial != nil {
+					m = wherePartIdxMask(idx.partial, it.cols, m) // where.c:4195
+				}
+				if idx.exprCovSet && m != 0 && idx.exprCov != whereCovNone && !b.orSubclause {
+					// whereIsCoveringIndex's answer (where.c:4201), which is
+					// "not covering" for an OR's sub-scan: its WhereBegin is
+					// handed no pSelect (wherecode.c).
+					m = 0
+					st.exprIdx = idx.exprCov == whereCovExprIdx
+				}
 			}
 			st.idxOnly = m == 0 && !st.exprIdx
 			// "Full scan via index" (where.c:4231-4241): b

@@ -1677,6 +1677,12 @@ func wherePlanSubqueryUsage(jts []joinedTable, scopes []tableScope, e Expr) (whe
 // wherePlanSubqueryNames calls mark for every name in a subquery of e that
 // resolves outside it; false when a name cannot be resolved exactly.
 func wherePlanSubqueryNames(p *ReadOnlyPager, e Expr, mark func(ColumnExpr) bool) bool {
+	return wherePlanSubqueryNamesPruned(p, e, mark, nil)
+}
+
+// wherePlanSubqueryNamesPruned is wherePlanSubqueryNames under r36dSubColUsed's
+// prune hook.
+func wherePlanSubqueryNamesPruned(p *ReadOnlyPager, e Expr, mark func(ColumnExpr) bool, prune r36dPrune) bool {
 	ok := true
 	// The CTEs in scope where e is compiled: a subquery naming one reads its
 	// body's columns, as resolveFrom would bind it.
@@ -1694,7 +1700,7 @@ func wherePlanSubqueryNames(p *ReadOnlyPager, e Expr, mark func(ColumnExpr) bool
 		}
 	}
 	sub := func(inner *SelectStmt) bool {
-		if !r36dSubColUsed(p, inner, nil, cteDefs, 0, mark) {
+		if !r36dSubColUsed(p, inner, nil, cteDefs, 0, mark, prune) {
 			ok = false
 			return false
 		}

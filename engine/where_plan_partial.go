@@ -135,10 +135,16 @@ func (cv *pcxConv) conv(e Expr) *pcx {
 				return &pcx{op: pcxInteger, iv: x.Val.I, intVal: true}
 			}
 			if x.Val.I > 0 {
+				if x.tok != "" {
+					return &pcx{op: pcxInteger, tok: x.tok, tokOK: true}
+				}
 				return &pcx{op: pcxInteger, opaque: true}
 			}
 			return pcxUnknownNode
 		case Float:
+			if x.tok != "" {
+				return &pcx{op: pcxFloat, tok: x.tok, tokOK: true}
+			}
 			return &pcx{op: pcxFloat, opaque: true}
 		case Text:
 			if strings.IndexByte(string(x.Val.S), 0) >= 0 {
@@ -340,6 +346,9 @@ func (cv *pcxConv) conv(e Expr) *pcx {
 		}
 		return c
 	case CastExpr:
+		if x.tok != "" || x.noTok {
+			return &pcx{op: pcxCast, tok: x.tok, tokOK: true, l: cv.conv(x.X)}
+		}
 		return &pcx{op: pcxCast, opaque: true}
 	case SubqueryExpr:
 		return &pcx{op: pcxSelect, sel: true, opaque: true}
@@ -509,7 +518,8 @@ func pcxCompareParse(a, b *pcx, iTab int, parse bool) int {
 		if !strings.EqualFold(a.name, b.name) {
 			return 2
 		}
-	case pcxString:
+	case pcxString, pcxFloat, pcxInteger, pcxCast:
+		// strcmp of the two tokens (expr.c:6618).
 		if !a.tokOK || !b.tokOK {
 			return -1
 		}
