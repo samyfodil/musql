@@ -343,6 +343,9 @@ func blankColumns(sub *SelectStmt, cols []columnInfo, unused []bool) *SelectStmt
 			if cs == nil {
 				cs = append([]SelectColumn(nil), arm.Columns...)
 			}
+			if c.blanked == nil {
+				c.blanked = c.Expr
+			}
 			c.Expr = LiteralExpr{Val: Value{Typ: Null}}
 			if first && !c.HasAlias {
 				c.Alias, c.HasAlias = cols[j].Name, true

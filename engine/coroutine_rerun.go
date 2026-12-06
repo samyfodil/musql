@@ -1167,8 +1167,13 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		return true, nil
 	}
 	if flatPlan {
-		order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, stmt, flatKept, der, -1)
+		reordered := false
+		order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, stmt, flatKept, der, -1, &reordered)
 		if !ok {
+			if reordered && len(stmt.OrderBy) == 0 && len(stmt.GroupBy) == 0 && !stmt.Distinct && !selectIsAggregateQuery(stmt) {
+				// The rows would come out in this engine's order, not C's.
+				return fmt.Errorf("%w: a subquery C flattens and reads through an automatic index over columns it does not hand out", errVDBEUnsupported)
+			}
 			return nil
 		}
 		_, err := install(stmt, order, keys, auto, planNRow)
@@ -1244,7 +1249,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 						item.subOB = ob
 						kept[i] = item
 					}
-					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept, moved)
+					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept, moved, nil)
 					if !ok {
 						return false
 					}
@@ -1283,8 +1288,11 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 // follow where each such table is read by rowid, forward: a kept body scanned
 // that way hands over the same rows in the same order, whichever of them a
 // term then picks. cte[i] is item i's CTE, nil for a subquery or a view.
+// reordered, when given, is set where the plan is not followed because C's
+// automatic index orders a probe's rows by columns the kept body does not
+// hand out.
 func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []FromItem, sub *SelectStmt,
-	cte map[int]*cteBinding, kept map[int]wherePlanDerivedItem, moved int) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
+	cte map[int]*cteBinding, kept map[int]wherePlanDerivedItem, moved int, reordered *bool) (order []int, keys []*autoIndexKey, auto []bool, planNRow logEst, ok bool) {
 	fail := func() ([]int, []*autoIndexKey, []bool, logEst, bool) { return nil, nil, nil, 0, false }
 	if len(items) != len(srcs) || p.fullColumnNames || p.shortColumnNamesOff {
 		return fail()
@@ -1294,8 +1302,10 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	}
 	// Each kept body reads its table by rowid, or walks one index whole.
 	walks := map[int]*autoIndexKey{}
+	bodies := map[int]*SelectStmt{}
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
+		bodies[i] = body
 		if body != nil && (i == moved || cDeletesOrderBy(sub, body)) {
 			cp := *body
 			cp.OrderBy = nil
@@ -1396,15 +1406,88 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			return fail()
 		}
 		if k := keys[level]; k != nil && auto[level] {
-			// The key's order is the scan's; what it says of the groups stays.
 			kk := *k
-			kk.cols, kk.colls, kk.desc, kk.exprs = nil, nil, nil, nil
+			kk.exprs = nil
+			if len(k.cols) > k.autoEq+1 {
+				// The index carries the table's other columns the statement
+				// reads, between the columns a probe pins and the rowid
+				// (constructAutomaticIndex, where.c:1086): a probe's rows come
+				// in their order. The kept body's rows are sorted by the same
+				// columns, where it hands each out.
+				cols, ok := flatKeyOnBody(k.cols, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols))
+				if !ok {
+					if reordered != nil {
+						*reordered = true
+					}
+					return fail()
+				}
+				kk.cols = cols
+				keys[level] = &kk
+				srcs[iTab].cFlatPlain = plain
+				continue
+			}
+			// The key's order is the scan's; what it says of the groups stays.
+			kk.cols, kk.colls, kk.desc = nil, nil, nil
 			keys[level] = &kk
 		}
 		auto[level] = false
 		srcs[iTab].cFlatPlain = plain
 	}
 	return order, keys, auto, planNRow, true
+}
+
+// flatKeyOnBody is the key of an automatic index over tbl, the one table
+// body reads, as columns of body's n result columns: each key column is the
+// first result column that is that column of the table, the rowid staying the
+// order the body's scan hands its rows in. false where body hands out no such
+// column.
+func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int) ([]int, bool) {
+	if body == nil || tbl == nil {
+		return nil, false
+	}
+	at := map[int]int{}
+	pos := 0
+	for _, c := range body.Columns {
+		if c.Star {
+			for ci, col := range tbl.cols {
+				if col.Hidden {
+					continue
+				}
+				if _, seen := at[ci]; !seen {
+					at[ci] = pos
+				}
+				pos++
+			}
+			continue
+		}
+		if ce, isCol := c.Expr.(ColumnExpr); isCol && ce.Schema == "" {
+			for ci := range tbl.cols {
+				if equalFoldName(tbl.cols[ci].Name, ce.Name) {
+					if _, seen := at[ci]; !seen {
+						at[ci] = pos
+					}
+					break
+				}
+			}
+		}
+		pos++
+	}
+	if pos != n {
+		return nil, false
+	}
+	out := make([]int, len(key))
+	for i, c := range key {
+		if c < 0 {
+			out[i] = c
+			continue
+		}
+		d, ok := at[c]
+		if !ok {
+			return nil, false
+		}
+		out[i] = d
+	}
+	return out, true
 }
 
 // planStarsByItem spells a bare "*" over several FROM items as one star per
