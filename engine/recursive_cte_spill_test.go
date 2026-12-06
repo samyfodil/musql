@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,6 +217,9 @@ func TestRecursiveCTEStreamedQueueStaysOnDisk(t *testing.T) {
 	old := recQueueSpillBytes
 	recQueueSpillBytes = 1 << 20
 	defer func() { recQueueSpillBytes = old }()
+	// The heap the earlier tests leave behind lets garbage pile up to its own
+	// size before a collection; a low GOGC keeps the peak close to what is live.
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
