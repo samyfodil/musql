@@ -141,3 +141,45 @@ func cteReadOnce(owner *SelectStmt, name string, depth int) bool {
 	}
 	return direct && (encl == nil || cteReadOnce(owner, encl.Name, depth+1))
 }
+
+// cteDeclaredUses counts the references to owner's CTE name that C's expansion
+// of the statement resolves (resolveFromTermToCte, select.c:5767): those in
+// owner's own clauses, and those in another of its CTEs' bodies once for every
+// reference to that CTE, each of which gets a copy of the body. 0 when the
+// count is not followed: a WITH nested in the statement whose bodies name it.
+func cteDeclaredUses(owner *SelectStmt, name string, depth int) int {
+	if owner == nil || depth > len(owner.CTEs) {
+		return 0
+	}
+	key := r33sFoldIdent(name)
+	main := *owner
+	main.CTEs = nil
+	n, ok := cteRefsIn(&main, name)
+	nested := func(s *SelectStmt) {
+		nfWalkSelects(s, func(sel *SelectStmt) {
+			for _, d := range sel.CTEs {
+				if k, dok := cteRefsIn(d.Select, name); !dok || k != 0 {
+					ok = false
+				}
+			}
+		})
+	}
+	nested(&main)
+	for _, d := range owner.CTEs {
+		if r33sFoldIdent(d.Name) == key {
+			continue
+		}
+		k, dok := cteRefsIn(d.Select, name)
+		if !dok {
+			return 0
+		}
+		nested(d.Select)
+		if k > 0 {
+			n += k * cteDeclaredUses(owner, d.Name, depth+1)
+		}
+	}
+	if !ok {
+		return 0
+	}
+	return n
+}

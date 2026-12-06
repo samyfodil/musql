@@ -28,6 +28,10 @@ import (
 //     window sub-select lifts into its buffer;
 //   - a "*" arm is coded under the merge's ORDER BY with its columns'
 //     collating sequences.
+//   - an expression column of a LEFT JOIN's flattened right operand is a
+//     column of a GROUP BY query (TK_IF_NULL_ROW), read back from its sorter;
+//   - a CTE the statement names twice fills one table, whichever reference
+//     is coded first.
 //
 // Each query runs on the file and in a session over it, with the JIT and
 // without.
@@ -81,6 +85,10 @@ func TestIntRealReachesWindow(t *testing.T) {
 		{`SELECT quote(lag(y) OVER ()), quote(lag(z) OVER ()), quote(lag(y/2) OVER ()) FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10)`, `NULL|NULL|NULL 1|1|0.5 2|2|1.0 3|3|1.5 0|NULL|0 2.5|2.5|1.25`},
 		{`SELECT (SELECT quote(v.y/2) || '/' || count(*) OVER () FROM g LIMIT 1) FROM v GROUP BY k`, `0.5/6 1.0/6 1.5/6 0/6 1.25/6 2.0/6`},
 		{`SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`, `1/1 2/2 3/3 NULL/NULL 2.5/2.5 4/4`},
+		{`SELECT (SELECT quote(lag(v.y) OVER ()) FROM g g2 GROUP BY g2.p LIMIT 1 OFFSET 1), count(*) FROM g g0 LEFT JOIN v USING (k) GROUP BY v.k`, `1|1 2|1 3|1 0|1 2.5|1 4|1`},
+		{`SELECT quote(v.y), quote(sum(v.y)), quote(v.x) FROM g g0 LEFT JOIN v USING (k) GROUP BY v.k`, `1|1|1.0 2|2|2.0 3|3|3.0 0|0|NULL 2.5|2.5|2.5 4|4|4.0`},
+		{`WITH c AS (SELECT DISTINCT * FROM v) SELECT quote(y/2), quote(x) FROM c UNION ALL SELECT quote(y/2), quote(x) FROM c`, `0|1.0 1|2.0 1|3.0 0|NULL 1.25|2.5 2|4.0 0|1.0 1|2.0 1|3.0 0|NULL 1.25|2.5 2|4.0`},
+		{`WITH c AS (SELECT DISTINCT * FROM v) SELECT quote(y/2), quote(x) FROM c`, `0.5|1.0 1.0|2.0 1.5|3.0 0|NULL 1.25|2.5 2.0|4.0`},
 		{`SELECT k, b FROM g UNION SELECT k, b FROM g`, `1|1.0 2|2.0 3|3.0 4| 5|2.5 6|4.0`},
 		{`SELECT * FROM g UNION SELECT * FROM g`, `1|1|1.0|1 2|2|2.0|1 3|3|3.0|2 4|||2 5|2.5|2.5|2 6|4|4.0|3`},
 		{`SELECT k, b FROM g INTERSECT SELECT k, b FROM g`, `1|1.0 2|2.0 3|3.0 4| 5|2.5 6|4.0`},

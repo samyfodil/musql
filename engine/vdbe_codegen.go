@@ -175,6 +175,20 @@ type compiler struct {
 	// column of theirs as a REAL (OP_RealAffinity), a table's VIRTUAL
 	// generated one as the MEM_IntReal it computes.
 	realKeyCursors []int
+	// nullRowAgg is how this GROUP BY query's TK_IF_NULL_ROW expressions
+	// (CaseExpr.nullRow) are read: each is a column of the aggregate
+	// (analyzeAggregate, expr.c:7453), which C stores whole in the GROUP BY
+	// sorter's record and reads back from it (nullRowRecord), a MEM_IntReal
+	// as an integer, or evaluates where it stands when the loop delivers the
+	// groups. nullRowUnknown where which one is not followed.
+	nullRowAgg uint8
+	// nullRowRaw is set while such an expression is compiled for the record
+	// (compileNullRowColumn).
+	nullRowRaw bool
+	// nullRowReal is aggPlan.realCols of the aggregate whose item this
+	// compiles: the anchor row's columns such an expression reads again as
+	// the loop held them.
+	nullRowReal []int
 	// bufferedLeaves makes a read of a column it names the value a window
 	// sub-select's buffer gives back: a REAL column a REAL (OP_RealAffinity),
 	// any other the integer its record holds. A subquery compiled beneath
@@ -949,7 +963,7 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	// of its compile, since a CTE FROM item binds at compile time
 	// (resolveCTESource).
 	if len(stmt.CTEs) > 0 && pager != nil {
-		pop := pager.pushCTEScope(stmt.CTEs)
+		pop := pager.pushCTEScopeCounted(stmt)
 		defer pop()
 	}
 	// A subquery body's own FROM subqueries lose the result columns it never
@@ -1733,7 +1747,14 @@ func (c *compiler) compileExpr(e Expr) (int, error) {
 		return c.compileFunc(x)
 
 	case ColumnExpr:
-		return c.compileColumn(x)
+		r, err := c.compileColumn(x)
+		if err == nil && c.nullRowRaw && c.columnHoldsIntReal(x) {
+			d := c.alloc()
+			c.emit(Instruction{Op: OpSCopy, P1: r, P2: d})
+			c.emit(Instruction{Op: OpIntRealMark, P1: d})
+			return d, nil
+		}
+		return r, err
 
 	case SubqueryExpr:
 		return c.compileScalarSubquery(x)
@@ -1785,7 +1806,20 @@ func (c *compiler) compileExpr(e Expr) (int, error) {
 				return c.aggResultRegOrBuffer(aggRegKey, k, x, x.owner)
 			}
 		}
-		return c.aggResultRegOrBuffer(aggRegCol, x.idx, x, x.owner)
+		r, err := c.aggResultRegOrBuffer(aggRegCol, x.idx, x, x.owner)
+		if err == nil && c.nullRowRaw {
+			real := c.nullRowReal
+			if x.owner != nil {
+				real = x.owner.realCols
+			}
+			if slices.Contains(real, x.idx) {
+				d := c.alloc()
+				c.emit(Instruction{Op: OpSCopy, P1: r, P2: d})
+				c.emit(Instruction{Op: OpIntRealMark, P1: d})
+				return d, nil
+			}
+		}
+		return r, err
 
 	case RaiseExpr:
 		// RAISE(IGNORE) needs no message; RAISE(ABORT/FAIL/ROLLBACK, msg)
@@ -4423,6 +4457,82 @@ func (c *compiler) compileInSubquery(x InExpr) (int, error) {
 
 // compileCase compiles both CASE forms via a jump chain: only WHENs up to the
 // first match are evaluated, and only the matching THEN.
+const (
+	nullRowRecord uint8 = iota + 1
+	nullRowUnknown
+)
+
+var errNullRowAggregate = fmt.Errorf("%w: a REAL generated column's integer value in an expression of a LEFT JOIN's flattened right operand, under a GROUP BY whose sorter is not followed", errVDBEUnsupported)
+
+// nullRowAggOf is compiler.nullRowAgg of the query whose FROM clause holds
+// the row a TK_IF_NULL_ROW tests: this one, or the enclosing one a subquery
+// reads it from.
+func (c *compiler) nullRowAggOf(when Expr) uint8 {
+	test, ok := when.(IsNullExpr)
+	if !ok {
+		return c.nullRowAgg
+	}
+	if bare, ok := test.X.(groupBareColExpr); ok && bare.owner != nil {
+		return bare.owner.nullRowAgg
+	}
+	row, ok := test.X.(ColumnExpr)
+	if !ok {
+		return c.nullRowAgg
+	}
+	for oc := c; oc != nil; oc = oc.outer {
+		if _, ok, amb := oc.resolveRowReg(row); amb != nil {
+			return 0
+		} else if ok {
+			return oc.nullRowAgg
+		}
+		if _, _, _, found, _, hard := resolveInScopes(oc.scopes, row, oc.pager); hard != nil {
+			return 0
+		} else if found {
+			return oc.nullRowAgg
+		}
+	}
+	return c.nullRowAgg
+}
+
+// compileNullRowColumn compiles e, the expression under a TK_IF_NULL_ROW that
+// is a column of the aggregate, as C evaluates it for the sorter's record:
+// from the row the loop is on, where a REAL VIRTUAL generated column's
+// integral value is still a MEM_IntReal, whatever the reads around it make
+// of one read back from that record.
+func (c *compiler) compileNullRowColumn(e Expr) (int, error) {
+	defer func(raw, real bool, ints, keys []int) {
+		c.nullRowRaw, c.realRowLeaves, c.intRowCursors, c.realKeyCursors = raw, real, ints, keys
+	}(c.nullRowRaw, c.realRowLeaves, c.intRowCursors, c.realKeyCursors)
+	c.nullRowRaw, c.realRowLeaves, c.intRowCursors, c.realKeyCursors = true, false, nil, nil
+	return c.compileExpr(e)
+}
+
+// columnHoldsIntReal reports that x names a REAL column that can hold a
+// MEM_IntReal (columnInfo.readsIntRealAsReal), of this query or of an
+// enclosing one.
+func (c *compiler) columnHoldsIntReal(x ColumnExpr) bool {
+	for oc := c; oc != nil; oc = oc.outer {
+		if r, ok, amb := oc.resolveRowReg(x); amb != nil {
+			return false
+		} else if ok {
+			for _, rs := range oc.regScopes {
+				if j := slices.Index(rs.regs, r); j >= 0 && j < len(rs.scope.cols) {
+					return rs.scope.cols[j].readsIntRealAsReal(rs.scope.noRowid)
+				}
+			}
+			return false
+		}
+		cursor, colIdx, isRowid, found, fb, hard := resolveInScopes(oc.scopes, x, oc.pager)
+		if hard != nil {
+			return false
+		}
+		if found {
+			return !isRowid && !fb.has && oc.cursorColumnIsReal(cursor, colIdx)
+		}
+	}
+	return false
+}
+
 func (c *compiler) compileCase(x CaseExpr) (int, error) {
 	if operand, kw, ok := isBoolParts(x); ok {
 		isCol, err := c.boolKeywordIsColumn(kw)
@@ -4451,11 +4561,26 @@ func (c *compiler) compileCase(x CaseExpr) (int, error) {
 			// Skip this arm unless the condition is truthy (NULL is not truthy,
 			// so jumpIfNull=1 sends NULL to the next arm too).
 			jNext := c.emit(Instruction{Op: OpIfNot, P1: cond, P3: 1})
-			then, err := c.compileExpr(w.Then)
+			var mode uint8
+			if x.nullRow {
+				mode = c.nullRowAggOf(w.When)
+			}
+			var then int
+			if mode == nullRowRecord {
+				then, err = c.compileNullRowColumn(w.Then)
+			} else {
+				then, err = c.compileExpr(w.Then)
+			}
 			if err != nil {
 				return 0, err
 			}
 			c.emit(Instruction{Op: OpSCopy, P1: then, P2: d})
+			switch mode {
+			case nullRowRecord:
+				c.emit(Instruction{Op: OpIntRealInt, P1: d})
+			case nullRowUnknown:
+				c.emit(Instruction{Op: OpIntRealInt, P1: d, P2: 4})
+			}
 			endJumps = append(endJumps, c.emit(Instruction{Op: OpGoto}))
 			c.patch(jNext, c.here())
 		}

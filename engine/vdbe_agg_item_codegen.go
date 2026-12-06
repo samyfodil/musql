@@ -407,6 +407,7 @@ func compileAggItemProgram(pager *ReadOnlyPager, enclosing *compiler, plan *aggP
 		// then :8729-8748 for GROUP BY, :8904 then :8910 for a whole-table
 		// aggregate) -- which the caller hands over in enclosing's own fields.
 		c.nQueryLoop, c.nQueryLoopKnown = enclosing.nQueryLoop, enclosing.nQueryLoopKnown
+		c.nullRowAgg, c.nullRowReal = enclosing.nullRowAgg, plan.realCols
 	}
 	initAddr := c.emit(Instruction{Op: OpInit})
 	c.patch(initAddr, 1)

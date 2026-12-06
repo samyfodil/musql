@@ -102,6 +102,10 @@ type cteBinding struct {
 	// random() AS r) SELECT (SELECT r FROM t) = (SELECT r FROM t)" is 1.
 	nUse int
 
+	// declUse is how many references to this CTE its statement holds, counted
+	// as C does before it codes any of them (cteDeclaredUses); 0 when unknown.
+	declUse int
+
 	// recursive is non-nil iff core matches the one recursive shape this
 	// package recognizes (detectRecursiveShape) -- a compound whose TRAILING
 	// arms, one or more of them and all joined by the same UNION or UNION ALL,
@@ -284,9 +288,19 @@ func (p *ReadOnlyPager) pushCTEScope(defs []CTEDef) func() {
 // pushCTEScopeOf is pushCTEScope for stmt's own WITH, recording stmt as the
 // owner of each CTE it defines.
 func (p *ReadOnlyPager) pushCTEScopeOf(stmt *SelectStmt) func() {
-	pop := p.pushCTEScope(stmt.CTEs)
+	pop := p.pushCTEScopeCounted(stmt)
 	for _, b := range p.cteScopes[len(p.cteScopes)-1] {
 		b.owner = stmt
+	}
+	return pop
+}
+
+// pushCTEScopeCounted is pushCTEScope for stmt's own WITH, each CTE knowing
+// how many references stmt holds to it (cteBinding.declUse).
+func (p *ReadOnlyPager) pushCTEScopeCounted(stmt *SelectStmt) func() {
+	pop := p.pushCTEScope(stmt.CTEs)
+	for _, b := range p.cteScopes[len(p.cteScopes)-1] {
+		b.declUse = cteDeclaredUses(stmt, b.name, 0)
 	}
 	return pop
 }
@@ -352,7 +366,15 @@ func (p *ReadOnlyPager) snapshotCTEScopes() []map[string]*cteBinding {
 // sharedBody reports whether every reference to b reads one execution of its
 // body (see cteBinding.nUse).
 func (b *cteBinding) sharedBody() bool {
-	return b.m10d == cteM10dYes || (b.m10d == cteM10dAny && b.nUse >= 2)
+	return b.m10d == cteM10dYes || (b.m10d == cteM10dAny && b.uses() >= 2)
+}
+
+// uses is CteUse.nUse as C's code generator reads it: every reference in the
+// statement is counted while the statement is expanded (resolveFromTermToCte,
+// select.c:5767), ahead of the first one coded, and a copy the generator makes
+// counts again (sqlite3SrcListDup).
+func (b *cteBinding) uses() int {
+	return max(b.nUse, b.declUse)
 }
 
 func (p *ReadOnlyPager) resolveCTERows(name string, b *cteBinding, params []Value) ([]columnInfo, [][]Value, error) {

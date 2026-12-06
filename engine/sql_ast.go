@@ -492,6 +492,10 @@ type CaseExpr struct {
 	// authorizer is asked about as a function; authRef numbers its span.
 	iif     string
 	authRef int32
+	// nullRow marks the TK_IF_NULL_ROW a flattened right operand of a LEFT
+	// JOIN leaves ahead of an expression column (r41Flat.colExpr): the WHEN
+	// tests that operand's row.
+	nullRow bool
 }
 
 // ParamExpr is a bound-parameter reference: "?", "?NNN", ":name", "@name", or

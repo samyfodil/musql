@@ -591,7 +591,7 @@ func (m *vdbe) stmtRoot() *vdbe {
 // its body the first made (runCTEOnce).
 func (ds *derivedSource) cteShared() bool {
 	b := ds.cte.binding
-	return b.sharedBody() || b.m10d == cteM10dNo && b.nUse >= 2 && ds.cte.placement == cteRefMaterialized
+	return b.sharedBody() || b.m10d == cteM10dNo && b.uses() >= 2 && ds.cte.placement == cteRefMaterialized
 }
 
 // runCTEOnce is runSubOnce for an ordinary CTE row source (resolveCTESource):
@@ -617,8 +617,8 @@ func (m *vdbe) runCTEOnce(slot int, ds *derivedSource, pager *ReadOnlyPager) ([]
 	// that is not deterministic can tell the two apart, so only that one is
 	// declined when the placement is unknown.
 	shared := ds.cteShared()
-	if b.m10d == cteM10dNo && b.nUse >= 2 && ds.cte.placement == cteRefUnknown && selectCallsNondeterministicFunc(b.core) {
-		return nil, fmt.Errorf("%w: CTE %s is AS NOT MATERIALIZED, not deterministic and referenced %d times from a FROM clause whose coding is not known", errVDBEUnsupported, ds.cte.name, b.nUse)
+	if b.m10d == cteM10dNo && b.uses() >= 2 && ds.cte.placement == cteRefUnknown && selectCallsNondeterministicFunc(b.core) {
+		return nil, fmt.Errorf("%w: CTE %s is AS NOT MATERIALIZED, not deterministic and referenced %d times from a FROM clause whose coding is not known", errVDBEUnsupported, ds.cte.name, b.uses())
 	}
 	root := m.stmtRoot()
 	if shared {
@@ -2509,12 +2509,21 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					return nil, errGroupKeyFlattened
 				case 3:
 					return nil, errSortFlattened
+				case 4:
+					return nil, errNullRowAggregate
 				}
 				m.regs[op.P1] = recordValue(m.regs[op.P1])
 			}
 
 		case OpIntRealReal:
 			m.regs[op.P1].intReal = false
+
+		case OpIntRealMark:
+			if v := m.regs[op.P1]; v.Typ == Float {
+				if _, ok := intRealOf(v.F); ok {
+					m.regs[op.P1].intReal = true
+				}
+			}
 
 		case OpCast:
 			m.regs[op.P1] = castValueEnc(m.regs[op.P1], op.P4.(string), m.encoding())
@@ -2962,7 +2971,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				// reference in the statement, select.c:5767): two or more
 				// without AS NOT MATERIALIZED make C materialize it instead
 				// (fromClauseTermCanBeCoroutine's (2b)).
-				if b := ds.cte.binding; ds.rerun && (b.m10d == cteM10dNo || b.nUse < 2) {
+				if b := ds.cte.binding; ds.rerun && (b.m10d == cteM10dNo || b.uses() < 2) {
 					cur := openFillCursor(ds.tbl, func() ([][]Value, []int64, error) {
 						_, rows, err := dsPager.resolveCTERows(ds.cte.name, ds.cte.binding, m.params)
 						return rows, nil, err

@@ -1972,7 +1972,7 @@ func r41ReadsAsOrdinal(e Expr) bool {
 func (f *r41Flat) colExpr(k int) Expr {
 	if f.cols[k].expr != nil {
 		if f.outerRowid != "" {
-			return CaseExpr{Whens: []WhenClause{{
+			return CaseExpr{nullRow: true, Whens: []WhenClause{{
 				When: IsNullExpr{X: ColumnExpr{Qualifier: f.alias, Name: f.outerRowid}, Not: true},
 				Then: f.cols[k].expr,
 			}}}

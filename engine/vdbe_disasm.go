@@ -76,6 +76,7 @@ var opNames = [numOpCodes]string{
 	OpRealAffinity:         "RealAffinity",
 	OpIntRealInt:           "IntRealInt",
 	OpIntRealReal:          "IntRealReal",
+	OpIntRealMark:          "IntRealMark",
 	OpCast:                 "Cast",
 	OpFunction:             "Function",
 	OpConnState:            "ConnState",
