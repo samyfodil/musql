@@ -823,8 +823,9 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 		}
 
 		bodyEnd := c.here()
+		nextRow := c.emitFirstMatchLeave()
 		for _, j := range whereJumps {
-			c.patch(j, bodyEnd)
+			c.patch(j, nextRow)
 		}
 		if distinctJump >= 0 {
 			c.patch(distinctJump, bodyEnd)
@@ -835,7 +836,14 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 		return nil
 	}
 
-	if err := emitJoinLoops(c, srcs, plan, body); err != nil {
+	firstMatchExprs := make([]Expr, len(outCols))
+	for i, oc := range outCols {
+		firstMatchExprs[i] = oc.expr
+	}
+	c.firstMatch = c.distinctFirstMatch(stmt, srcs, plan, deferredWhere, firstMatchExprs)
+	err = emitJoinLoops(c, srcs, plan, body)
+	c.firstMatch = nil
+	if err != nil {
 		return nil, err
 	}
 	// The cursor passes over rows only where the OFFSET test is the very next
