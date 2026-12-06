@@ -696,6 +696,10 @@ type SelectColumn struct {
 	// expanded into there.
 	cName  string
 	nfStar bool
+	// blanked is the expression nullUnusedSubqueryColumns replaced with NULL.
+	// Its columns stay in the FROM items' colUsed, which C fills at name
+	// resolution, before the column is blanked.
+	blanked Expr
 	// authRef numbers a "*"'s span recorded by an authorizer's parse.
 	authRef int32
 

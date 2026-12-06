@@ -244,7 +244,16 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 		return stmt
 	}
 	cur := *p.r41ReducedJoins(stmt)
-	if !r41ParentOKOpt(&cur, true) {
+	// A LEFT JOIN the WHERE leaves in place is no bar: its right operand is
+	// flattened as r41FlattenItem takes it (isOuterJoin, select.c:4371).
+	asInner := cur
+	asInner.From = slices.Clone(cur.From)
+	for i := range asInner.From {
+		if asInner.From[i].Join == JoinLeft {
+			asInner.From[i].Join = JoinInner
+		}
+	}
+	if !r41ParentOKOpt(&asInner, true) {
 		return stmt
 	}
 	cur.winSubSelect = true
@@ -465,6 +474,9 @@ func matchGroupAsSubquery(stmt *SelectStmt, i, gl int) (*SelectStmt, bool) {
 				}
 			} else {
 				c.Expr = one(c.Expr)
+				if c.blanked != nil {
+					c.blanked = one(c.blanked)
+				}
 			}
 			out.Columns[k] = c
 		}
@@ -1639,6 +1651,11 @@ func (a *r41ArmFlat) parent(stmt *SelectStmt, i int, it FromItem) (*SelectStmt, 
 			}
 		}
 		c.Expr = e
+		if c.blanked != nil {
+			if c.blanked, ok = rewrite(c.blanked); !ok {
+				return nil, false
+			}
+		}
 		out.Columns = append(out.Columns, c)
 	}
 	out.From = append([]FromItem(nil), stmt.From...)
@@ -2245,6 +2262,9 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 				}
 			} else {
 				c.Expr = one(c.Expr)
+				if c.blanked != nil {
+					c.blanked = one(c.blanked)
+				}
 			}
 			out.Columns[k] = c
 		}
@@ -3245,6 +3265,9 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 	for k, c := range stmt.Columns {
 		if !c.Star {
 			c.Expr = rw(c.Expr)
+			if c.blanked != nil {
+				c.blanked = rw(c.blanked)
+			}
 		}
 		out.Columns[k] = c
 	}
