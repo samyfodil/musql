@@ -29,7 +29,7 @@ func TestRecInlineMatchesTheSubProgram(t *testing.T) {
 		`WITH RECURSIVE c(i, f) AS (SELECT 1, 1.5 UNION ALL SELECT i + 1, f * 2 / 3 FROM c WHERE i < 30) SELECT sum(f), max(i) FROM c`,
 		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?) SELECT count(*) FROM c`,
 		`WITH RECURSIVE c(i, n) AS (SELECT 1, NULL UNION ALL SELECT i + 1, CASE WHEN i % 3 = 0 THEN NULL ELSE i END FROM c WHERE i < 50) SELECT count(n), sum(n) FROM c`,
-		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c`, // runaway: the cap
+		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT length(group_concat(i)) FROM c`, // runaway into a reader that keeps every row: the cap
 		// A step that joins: its self cursor and a table scan on one pooled
 		// machine (with5.test, with2.test).
 		`WITH RECURSIVE closure(x) AS (VALUES(1) UNION SELECT aa FROM link, closure WHERE link.bb=closure.x UNION SELECT bb FROM closure, link WHERE link.aa=closure.x) SELECT group_concat(x) FROM (SELECT x FROM closure ORDER BY x)`,
@@ -98,7 +98,7 @@ func TestRecInlineMatchesTheSubProgram(t *testing.T) {
 	}
 	for _, q := range queries {
 		want, got := ask(q, false), ask(q, true)
-		if strings.HasPrefix(want, "error: ") && !strings.Contains(q, "runaway") && !strings.Contains(q, "FROM c) SELECT count(*)") {
+		if strings.HasPrefix(want, "error: ") && !strings.Contains(q, "runaway") && !strings.Contains(q, "FROM c) SELECT length(group_concat(i))") {
 			t.Errorf("%s: %s", q, want)
 		}
 		if got != want {
