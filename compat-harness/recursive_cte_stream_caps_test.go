@@ -7,7 +7,7 @@ import (
 
 // TestRecursiveCTEStreamedPastTheRowCap: recursions of more rows than the
 // engine's in-memory row cap, streamed into consumers that keep few of them,
-// answer as C does (#70).
+// answer as C does (#70), past any count of rows streamed (#577).
 func TestRecursiveCTEStreamedPastTheRowCap(t *testing.T) {
 	for _, q := range []string{
 		"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 400000) SELECT x FROM c WHERE x % 100000 = 0",
@@ -19,6 +19,7 @@ func TestRecursiveCTEStreamedPastTheRowCap(t *testing.T) {
 			"SELECT x, s FROM c WHERE x > 319998",
 		"SELECT * FROM (SELECT 0 AS x UNION ALL SELECT x FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 400000) " +
 			"SELECT x FROM c WHERE x % 100000 = 0))",
+		"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 3500000) SELECT count(*) FROM c WHERE x % 7 = 0",
 		"WITH RECURSIVE c(x, y) AS (VALUES(1, zeroblob(100000)) UNION ALL SELECT x+1, y FROM c WHERE x < 6000) " +
 			"SELECT max(x) + sum(length(y)) FROM c",
 		"WITH RECURSIVE c(x, y) AS (VALUES(1, zeroblob(100000)) UNION ALL SELECT x+1, y FROM c WHERE x < 6000), " +

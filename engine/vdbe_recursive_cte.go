@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sync/atomic"
 )
 
@@ -574,47 +575,53 @@ func (m *vdbe) recQueueFill(op *Instruction) error {
 }
 
 // recQueueCaps is the check after a recursive step: for an unbounded queue,
-// the caps cteRecursionRowCap and friends set, chosen by whether the rows end
-// in a bulk append. OpRecQueueFill runs it after a step's sub-program, and
-// OpRecQueueCheck after an inlined step (rec_inline.go).
+// the caps cteRecursionRowCap and friends set, chosen by where the rows end.
+// OpRecQueueFill runs it after a step's sub-program, and OpRecQueueCheck after
+// an inlined step (rec_inline.go).
 func (m *vdbe) recQueueCaps(q *recQueue) error {
 	if !q.spec.unbounded() {
 		return nil
 	}
-	streamed := m.sink != nil && m.sink.bounded
-	if !streamed && m.holder != nil {
-		// A read co-routine: its consumers drop or pass on what it yields, and
-		// only what reaches the holder's result rows stays in memory.
-		if m.holder.heldBytes > cteRecursionByteCap {
-			return fmt.Errorf("engine: unsupported: recursive CTE %s fed more than %d bytes of result rows with nothing bounding it", q.spec.name, int64(cteRecursionByteCap))
-		}
-		streamed = true
-	}
-	if streamed {
+	if m.sink != nil && m.sink.bounded {
 		// The rows leave memory as the INSERT they feed stores them
-		// (streamSink.bounded, row_store_spill.go) or as the read consuming
-		// them moves on: memory is bounded by what the queue itself holds, and
-		// the content produced only by time and disk. See
-		// cteRecursionStreamByteCap.
-		if q.residentBytes() > cteRecursionByteCap {
-			return fmt.Errorf("engine: unsupported: recursive CTE %s holds more than %d bytes of pending rows (this engine keeps a recursive CTE's queue in memory, where C SQLite spills it to a temp file -- select.c:2740)", q.spec.name, int64(cteRecursionByteCap))
+		// (streamSink.bounded, row_store_spill.go), but each one's change
+		// record stays until the commit, so what is produced is capped too.
+		if err := q.residentCap(); err != nil {
+			return err
 		}
 		if q.producedBytes > cteRecursionStreamByteCap {
 			return fmt.Errorf("engine: unsupported: recursive CTE %s produced more than %d bytes of row content with nothing bounding it", q.spec.name, int64(cteRecursionStreamByteCap))
 		}
-		// A row cap of its own: these rows are not held in memory, so it can
-		// be far above the in-memory one, but a runaway still has to stop
-		// in seconds (cteRecursionStreamRowCap).
 		if q.emitted+int64(q.len()) > cteRecursionStreamRowCap {
 			return fmt.Errorf("engine: unsupported: recursive CTE %s exceeded this engine's internal row limit of %d rows streamed to its consumer (possible non-terminating recursion)", q.spec.name, int64(cteRecursionStreamRowCap))
 		}
 		return nil
+	}
+	if m.holder != nil {
+		// A read co-routine: its consumers drop or pass on what it yields, so
+		// memory is what the queue keeps resident and what reaches the
+		// holder's result rows. Nothing else grows with the rows produced,
+		// and the recursion runs until it ends or is interrupted, as in C.
+		if m.holder.heldBytes > cteRecursionByteCap {
+			return fmt.Errorf("engine: unsupported: recursive CTE %s fed more than %d bytes of result rows with nothing bounding it", q.spec.name, int64(cteRecursionByteCap))
+		}
+		return q.residentCap()
 	}
 	if q.producedBytes > cteRecursionByteCap {
 		return fmt.Errorf("engine: unsupported: recursive CTE %s produced more than %d bytes of row content with nothing bounding it (this engine materializes a recursive CTE and everything that consumes it in memory, where C SQLite spills its queue to a temp file -- select.c:2740)", q.spec.name, int64(cteRecursionByteCap))
 	}
 	if q.emitted+int64(q.len()) > cteRecursionRowCap {
 		return fmt.Errorf("engine: unsupported: recursive CTE %s exceeded this engine's internal row limit (possible non-terminating recursion relying on an outer LIMIT, which this engine's eager evaluation cannot short-circuit)", q.spec.name)
+	}
+	return nil
+}
+
+// residentCap bounds what a streamed recursion's queue keeps in memory: the
+// rows no file took (an ORDER BY's priority queue, or a FIFO with no temp
+// file) and a UNION's set of every row queued.
+func (q *recQueue) residentCap() error {
+	if q.residentBytes() > cteRecursionByteCap {
+		return fmt.Errorf("engine: unsupported: recursive CTE %s holds more than %d bytes of pending rows in memory", q.spec.name, int64(cteRecursionByteCap))
 	}
 	return nil
 }
@@ -721,17 +728,28 @@ var recQueueSpilled int64
 // tail goes to disk. A variable so a test can force the spill.
 var recQueueSpillBytes int64 = 64 << 20
 
+// recQueueBlockBytes is the unit a queue file is written, read back and
+// reused in. A variable so a test can cross block boundaries with few rows.
+var recQueueBlockBytes = 1 << 20
+
 // recQueueDisk is a FIFO queue's tail in a temp file: records, each after its
-// length as a uvarint, written and read through 1MB buffers in order.
+// length as a uvarint, as one stream of bytes cut into blocks. A block read
+// back is free, and the next block written takes its place before the file
+// grows, so the file is as large as the queue was at its longest, not as
+// everything that passed through it -- what C's queue gets from its ephemeral
+// table's freelist (OP_Delete of each row it takes, select.c:2815).
 type recQueueDisk struct {
-	f    *spillFile
-	wbuf []byte // written next, at f.at
-	rbuf []byte // read from file offset rat, consumed up to rpos
-	rat  int64
-	rpos int
-	n    int // rows on disk or in wbuf, not yet popped
-	err  error
-	rec  []byte // one record being encoded, reused
+	f      *spillFile
+	wbuf   []byte // the stream's end, not yet a whole block
+	rbuf   []byte // the stream's start, consumed up to rpos
+	rpos   int
+	blocks []int64 // the stream between rbuf and wbuf: file blocks, in order
+	bhead  int     // blocks[:bhead] were read back
+	free   []int64 // blocks read back, to write again
+	nfile  int64   // blocks the file is long
+	n      int     // rows not yet popped
+	err    error
+	rec    []byte // one record being encoded, reused
 }
 
 func newRecQueueDisk() *recQueueDisk {
@@ -753,25 +771,33 @@ func (d *recQueueDisk) push(row []Value) {
 	d.wbuf = append(d.wbuf, lenBuf[:binary.PutUvarint(lenBuf[:], uint64(len(rec)))]...)
 	d.wbuf = append(d.wbuf, rec...)
 	d.n++
-	if len(d.wbuf) >= 1<<20 {
-		d.flush()
-	}
-}
-
-func (d *recQueueDisk) flush() {
-	if len(d.wbuf) == 0 || d.err != nil {
+	bs := recQueueBlockBytes
+	if len(d.wbuf) < bs {
 		return
 	}
-	if _, err := d.f.f.WriteAt(d.wbuf, d.f.at); err != nil {
+	done := 0
+	for ; len(d.wbuf)-done >= bs && d.err == nil; done += bs {
+		d.writeBlock(d.wbuf[done : done+bs])
+	}
+	d.wbuf = d.wbuf[:copy(d.wbuf, d.wbuf[done:])]
+}
+
+func (d *recQueueDisk) writeBlock(b []byte) {
+	var at int64
+	if k := len(d.free); k > 0 {
+		at, d.free = d.free[k-1], d.free[:k-1]
+	} else {
+		at = d.nfile
+		d.nfile++
+	}
+	if _, err := d.f.f.WriteAt(b, at*int64(len(b))); err != nil {
 		d.err = err
 		return
 	}
-	d.f.at += int64(len(d.wbuf))
-	d.wbuf = d.wbuf[:0]
+	d.blocks = append(d.blocks, at)
 }
 
-// pop reads the next record back. Rows still in wbuf are flushed first, so
-// the file holds every row in order.
+// pop reads the next record back.
 func (d *recQueueDisk) pop() ([]Value, bool) {
 	if d.err != nil || d.n == 0 {
 		return nil, false
@@ -790,35 +816,47 @@ func (d *recQueueDisk) pop() ([]Value, bool) {
 			d.rpos += k + int(l)
 			d.n--
 			if d.n == 0 {
-				// Drained: start the file over rather than let it grow.
-				d.f.at, d.rat, d.rbuf, d.rpos = 0, 0, d.rbuf[:0], 0
+				d.drained()
 			}
 			return row, true
 		}
-		// Not a whole record buffered: refill from the file.
-		d.flush()
-		if d.err != nil {
-			return nil, false
-		}
-		d.rat += int64(d.rpos)
+		// Not a whole record buffered: the next block, or what was never
+		// written to one.
 		rest := copy(d.rbuf, d.rbuf[d.rpos:])
 		d.rbuf, d.rpos = d.rbuf[:rest], 0
-		// 1MB, grown only when one record does not fit in what is left.
-		if cap(d.rbuf) < 1<<20 {
-			d.rbuf = append(make([]byte, 0, 1<<20), d.rbuf...)
-		} else if len(d.rbuf) == cap(d.rbuf) {
-			d.rbuf = append(make([]byte, 0, 2*cap(d.rbuf)), d.rbuf...)
-		}
-		from := d.rat + int64(len(d.rbuf))
-		if from >= d.f.at {
+		switch {
+		case d.bhead < len(d.blocks):
+			bs := recQueueBlockBytes
+			at := d.blocks[d.bhead]
+			d.bhead++
+			if d.bhead == len(d.blocks) {
+				d.blocks, d.bhead = d.blocks[:0], 0
+			} else if d.bhead >= 1024 && d.bhead*2 >= len(d.blocks) {
+				d.blocks, d.bhead = d.blocks[:copy(d.blocks, d.blocks[d.bhead:])], 0
+			}
+			d.rbuf = slices.Grow(d.rbuf, bs)[:rest+bs]
+			if _, err := d.f.f.ReadAt(d.rbuf[rest:], at*int64(bs)); err != nil {
+				d.err = err
+				return nil, false
+			}
+			d.free = append(d.free, at)
+		case len(d.wbuf) > 0:
+			d.rbuf = append(d.rbuf, d.wbuf...)
+			d.wbuf = d.wbuf[:0]
+		default:
 			d.err = fmt.Errorf("queue file ends with %d rows unread", d.n)
 			return nil, false
 		}
-		k, err := d.f.f.ReadAt(d.rbuf[len(d.rbuf):cap(d.rbuf)], from)
-		if k == 0 && err != nil {
-			d.err = err
-			return nil, false
-		}
-		d.rbuf = d.rbuf[:len(d.rbuf)+k]
+	}
+}
+
+// drained starts the file over once its last row is taken, and gives the disk
+// back.
+func (d *recQueueDisk) drained() {
+	d.rbuf, d.rpos = d.rbuf[:0], 0
+	d.free = d.free[:0]
+	if d.nfile > 0 {
+		d.nfile = 0
+		d.f.f.Truncate(0) // a file that stays long is written over
 	}
 }
