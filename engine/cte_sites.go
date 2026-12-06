@@ -87,3 +87,57 @@ func cteRefsIn(s *SelectStmt, name string) (int, bool) {
 	})
 	return n, ok
 }
+
+// cteCodedOnce reports that b is a co-routine of an enclosing statement: not
+// AS MATERIALIZED, and read once (cteReadOnce).
+func cteCodedOnce(b *cteBinding) bool {
+	if b == nil || b.owner == nil || b.m10d == cteM10dYes || b.multiSelfRef {
+		return false
+	}
+	return cteReadOnce(b.owner, b.name, 0)
+}
+
+// cteReadOnce reports that owner names its CTE name in one place, a FROM
+// clause that runs once: owner's own, or that of another of its CTEs' bodies
+// which is read once in turn. A reference inside a subquery does not count,
+// since an outer row may run it again and C's flattener may copy it, counting
+// it twice (sqlite3SrcListDup); nor does one in a compound, whose recursive
+// arm runs once for every row.
+func cteReadOnce(owner *SelectStmt, name string, depth int) bool {
+	if depth > len(owner.CTEs) {
+		return false
+	}
+	key := r33sFoldIdent(name)
+	main := *owner
+	main.CTEs = nil
+	n, ok := cteRefsIn(&main, name)
+	if !ok {
+		return false
+	}
+	site := &main
+	var encl *CTEDef
+	for i := range owner.CTEs {
+		d := &owner.CTEs[i]
+		if r33sFoldIdent(d.Name) == key {
+			continue
+		}
+		k, ok := cteRefsIn(d.Select, name)
+		if !ok {
+			return false
+		}
+		if k > 0 {
+			n += k
+			site, encl = d.Select, d
+		}
+	}
+	if n != 1 || len(site.Compound) > 0 {
+		return false
+	}
+	direct := false
+	for _, it := range site.From {
+		if it.Subquery == nil && !it.TableFunc && it.Schema == "" && r33sFoldIdent(it.Table) == key {
+			direct = true
+		}
+	}
+	return direct && (encl == nil || cteReadOnce(owner, encl.Name, depth+1))
+}
