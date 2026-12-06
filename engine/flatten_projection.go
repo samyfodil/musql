@@ -115,12 +115,14 @@ func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
 }
 
 // windowFlattenScan is windowFlattenJoin for each subquery, view or CTE
-// reading one WITHOUT ROWID table. where.c plans that table under the
-// window's keys, through its PRIMARY KEY either way or an index, which is the
-// loop windowFollowScanPlan or windowFollowJoinPlan follows; left a subquery,
-// it would be read in the order of a plan of its own, and the rows the keys
-// leave tied would differ. A body with an ORDER BY or a LIMIT is left alone:
-// the sub-select takes those, not this statement.
+// reading one table. where.c plans that table under the window's keys,
+// reading the columns the statement names: by rowid, through a WITHOUT ROWID
+// table's PRIMARY KEY, or through an index that orders or covers them, which
+// is the loop windowFollowScanPlan or windowFollowJoinPlan follows; left a
+// subquery, it would be read in the order of a plan of its own, and the rows
+// the keys leave tied would differ, as would the ones a LIMIT moved to the
+// sub-select counts. A body with an ORDER BY or a LIMIT is left alone: the
+// sub-select takes those, not this statement.
 func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 	if p == nil || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
 		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
@@ -160,7 +162,8 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 }
 
 // windowFlattenScanItem takes item i of stmt, whose body is plain, into
-// stmt where it reads one WITHOUT ROWID table. A subquery of a subquery is
+// stmt where it reads one table. A body of a rowid table that computes an
+// expression is left alone where some index holds an expression. A subquery of a subquery is
 // taken into that one first, which leaves the statement C ends with.
 func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *SelectStmt, plain func(*SelectStmt) bool) (*SelectStmt, bool) {
 	if stmt.From[i].Subquery != nil && body.From[0].Subquery != nil {
@@ -173,8 +176,19 @@ func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *Sel
 		cp.From[i].Subquery = in
 		stmt, body = &cp, in
 	}
-	if tbl, ok := p.r37cOrdinaryBase(body.From[0]); !ok || tbl == nil || !tbl.withoutRowid {
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil {
 		return nil, false
+	}
+	if !tbl.withoutRowid && !noExprIndexAnywhere(p) {
+		// The sub-select names an expression of the body whole, which an
+		// index on that expression covers; taken into this statement it
+		// names the expression's columns.
+		for _, sc := range body.Columns {
+			if _, isCol := sc.Expr.(ColumnExpr); !isCol && !sc.Star {
+				return nil, false
+			}
+		}
 	}
 	asked := *stmt
 	asked.Columns, asked.OrderBy = nil, nil

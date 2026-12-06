@@ -250,6 +250,10 @@ type joinSource struct {
 	// a predicate in.
 	derivedOrderProvable         bool
 	derivedOrderNeedsOuterSafety bool
+	// derivedOrderAlone is set where the body's rows come in the order C's
+	// plan of the body on its own delivers (derivedOrderAlone): the order of
+	// a subquery C does not flatten.
+	derivedOrderAlone bool
 
 	// derivedOneRow marks a subquery or view whose body returns at most one row
 	// (selectAtMostOneRow). However the loops nest, it cannot change the order the
@@ -1563,6 +1567,7 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 	}
 	cols := p.derivedColumnInfos(sub, prog.ColNames)
 	orderProvable, needsOuterSafety := p.derivedSubqueryScanOrderProvable(c, sub)
+	orderAlone := p.derivedOrderAlone(c, sub)
 	popSubCTEs()
 	name := it.Alias // "" for a derived table with no alias
 	onExpr, hidden, derr := desugarJoinItem(state, i, it, name, cols)
@@ -1589,6 +1594,7 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		steady:                       !p.cVolatile(it.Subquery),
 		derivedOrderProvable:         orderProvable,
 		derivedOrderNeedsOuterSafety: needsOuterSafety,
+		derivedOrderAlone:            orderAlone,
 		derivedOneRow:                selectAtMostOneRow(it.Subquery),
 		nthTail:                      it.Subquery.nthTail,
 	}, nil
@@ -1651,6 +1657,30 @@ func (p *ReadOnlyPager) derivedSubqueryScanOrderProvable(c *compiler, stmt *Sele
 }
 
 func (p *ReadOnlyPager) derivedPlainScanOrderProvable(c *compiler, stmt *SelectStmt) (orderProvable, needsOuterSafety bool) {
+	return p.derivedPlainScanOrder(c, stmt, false)
+}
+
+// derivedOrderAlone is whether stmt, the body of a subquery or CTE, reads one
+// table by the plan where.c makes of stmt on its own, LIMIT and OFFSET
+// included: the rows of a body C does not flatten. A NULL in the result list
+// may stand for a column nullUnusedSubqueryColumns blanked, which C plans
+// with the columns it read as written.
+func (p *ReadOnlyPager) derivedOrderAlone(c *compiler, stmt *SelectStmt) bool {
+	if stmt == nil || len(stmt.From) != 1 || stmt.LimitParam != nil || stmt.OffsetParam != nil {
+		return false
+	}
+	for _, sc := range stmt.Columns {
+		if lit, isLit := sc.Expr.(LiteralExpr); isLit && !sc.Star && lit.Val.Typ == Null {
+			return false
+		}
+	}
+	ok, _ := p.derivedPlainScanOrder(c, stmt, true)
+	return ok
+}
+
+// derivedPlainScanOrder is derivedPlainScanOrderProvable, of a body with a
+// LIMIT or OFFSET too where limited is set.
+func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, limited bool) (orderProvable, needsOuterSafety bool) {
 	if stmt == nil {
 		return false, false
 	}
@@ -1669,7 +1699,7 @@ func (p *ReadOnlyPager) derivedPlainScanOrderProvable(c *compiler, stmt *SelectS
 		return false, false
 	}
 	if stmt.Distinct || len(stmt.OrderBy) != 0 ||
-		stmt.Limit != nil || stmt.Offset != nil || selectIsAggregateQuery(stmt) {
+		!limited && (stmt.Limit != nil || stmt.Offset != nil) || selectIsAggregateQuery(stmt) {
 		return false, false
 	}
 	// A FROM-less select yields at most one row, so it is provable regardless. This
@@ -2058,6 +2088,9 @@ type cteRef struct {
 	// active.
 	orderProvable bool
 
+	// orderAlone is joinSource.derivedOrderAlone for a CTE reference.
+	orderAlone bool
+
 	// flatBody is the body compiled with its ORDER BY sorter deferred
 	// (Program.sortDeferred), which a window query reads where C flattens
 	// the reference into it (cteFlatBody); nil where that does not arise.
@@ -2388,7 +2421,7 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 		on:          onExpr,
 		cross:       it.CrossKeyword,
 		derivedSlot: slot,
-		cteItem:     &cteRef{name: cteName, binding: b, outerRowCapPlus1: outerCap, orderProvable: orderProvable, queue: queue, flatBody: p.cteFlatBody(c, cteName, b)},
+		cteItem:     &cteRef{name: cteName, binding: b, outerRowCapPlus1: outerCap, orderProvable: orderProvable, orderAlone: p.cteOrderAlone(c, cteName, b), queue: queue, flatBody: p.cteFlatBody(c, cteName, b)},
 	}, nil
 }
 
@@ -2614,6 +2647,18 @@ func (p *ReadOnlyPager) cteOrderProvable(c *compiler, name string, b *cteBinding
 		return false // the "real index" sub-case -- see this function's own doc comment
 	}
 	return orderProvable
+}
+
+// cteOrderAlone is derivedOrderAlone of a CTE's body, in the CTE's scope.
+func (p *ReadOnlyPager) cteOrderAlone(c *compiler, name string, b *cteBinding) bool {
+	if b.recursive != nil {
+		return false
+	}
+	defer p.enterCTEBodyScope(name, b)()
+	if len(b.core.CTEs) > 0 {
+		defer p.pushCTEScope(b.core.CTEs)()
+	}
+	return p.derivedOrderAlone(c, b.core)
 }
 
 // resolveGroupSource materializes one parenthesized join group span,
