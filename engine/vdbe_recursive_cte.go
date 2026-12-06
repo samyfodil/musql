@@ -575,47 +575,53 @@ func (m *vdbe) recQueueFill(op *Instruction) error {
 }
 
 // recQueueCaps is the check after a recursive step: for an unbounded queue,
-// the caps cteRecursionRowCap and friends set, chosen by whether the rows end
-// in a bulk append. OpRecQueueFill runs it after a step's sub-program, and
-// OpRecQueueCheck after an inlined step (rec_inline.go).
+// the caps cteRecursionRowCap and friends set, chosen by where the rows end.
+// OpRecQueueFill runs it after a step's sub-program, and OpRecQueueCheck after
+// an inlined step (rec_inline.go).
 func (m *vdbe) recQueueCaps(q *recQueue) error {
 	if !q.spec.unbounded() {
 		return nil
 	}
-	streamed := m.sink != nil && m.sink.bounded
-	if !streamed && m.holder != nil {
-		// A read co-routine: its consumers drop or pass on what it yields, and
-		// only what reaches the holder's result rows stays in memory.
-		if m.holder.heldBytes > cteRecursionByteCap {
-			return fmt.Errorf("engine: unsupported: recursive CTE %s fed more than %d bytes of result rows with nothing bounding it", q.spec.name, int64(cteRecursionByteCap))
-		}
-		streamed = true
-	}
-	if streamed {
+	if m.sink != nil && m.sink.bounded {
 		// The rows leave memory as the INSERT they feed stores them
-		// (streamSink.bounded, row_store_spill.go) or as the read consuming
-		// them moves on: memory is bounded by what the queue itself holds, and
-		// the content produced only by time and disk. See
-		// cteRecursionStreamByteCap.
-		if q.residentBytes() > cteRecursionByteCap {
-			return fmt.Errorf("engine: unsupported: recursive CTE %s holds more than %d bytes of pending rows (this engine keeps a recursive CTE's queue in memory, where C SQLite spills it to a temp file -- select.c:2740)", q.spec.name, int64(cteRecursionByteCap))
+		// (streamSink.bounded, row_store_spill.go), but each one's change
+		// record stays until the commit, so what is produced is capped too.
+		if err := q.residentCap(); err != nil {
+			return err
 		}
 		if q.producedBytes > cteRecursionStreamByteCap {
 			return fmt.Errorf("engine: unsupported: recursive CTE %s produced more than %d bytes of row content with nothing bounding it", q.spec.name, int64(cteRecursionStreamByteCap))
 		}
-		// A row cap of its own: these rows are not held in memory, so it can
-		// be far above the in-memory one, but a runaway still has to stop
-		// in seconds (cteRecursionStreamRowCap).
 		if q.emitted+int64(q.len()) > cteRecursionStreamRowCap {
 			return fmt.Errorf("engine: unsupported: recursive CTE %s exceeded this engine's internal row limit of %d rows streamed to its consumer (possible non-terminating recursion)", q.spec.name, int64(cteRecursionStreamRowCap))
 		}
 		return nil
+	}
+	if m.holder != nil {
+		// A read co-routine: its consumers drop or pass on what it yields, so
+		// memory is what the queue keeps resident and what reaches the
+		// holder's result rows. Nothing else grows with the rows produced,
+		// and the recursion runs until it ends or is interrupted, as in C.
+		if m.holder.heldBytes > cteRecursionByteCap {
+			return fmt.Errorf("engine: unsupported: recursive CTE %s fed more than %d bytes of result rows with nothing bounding it", q.spec.name, int64(cteRecursionByteCap))
+		}
+		return q.residentCap()
 	}
 	if q.producedBytes > cteRecursionByteCap {
 		return fmt.Errorf("engine: unsupported: recursive CTE %s produced more than %d bytes of row content with nothing bounding it (this engine materializes a recursive CTE and everything that consumes it in memory, where C SQLite spills its queue to a temp file -- select.c:2740)", q.spec.name, int64(cteRecursionByteCap))
 	}
 	if q.emitted+int64(q.len()) > cteRecursionRowCap {
 		return fmt.Errorf("engine: unsupported: recursive CTE %s exceeded this engine's internal row limit (possible non-terminating recursion relying on an outer LIMIT, which this engine's eager evaluation cannot short-circuit)", q.spec.name)
+	}
+	return nil
+}
+
+// residentCap bounds what a streamed recursion's queue keeps in memory: the
+// rows no file took (an ORDER BY's priority queue, or a FIFO with no temp
+// file) and a UNION's set of every row queued.
+func (q *recQueue) residentCap() error {
+	if q.residentBytes() > cteRecursionByteCap {
+		return fmt.Errorf("engine: unsupported: recursive CTE %s holds more than %d bytes of pending rows in memory", q.spec.name, int64(cteRecursionByteCap))
 	}
 	return nil
 }

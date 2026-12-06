@@ -564,14 +564,17 @@ func applyCTEColNames(name string, colNames []string, cols []columnInfo, rows []
 // A recursion feeding a bounded co-routine INSERT (streamSink.bounded,
 // insert_stream_bounded.go) streams into the table's spilling row store
 // (row_store_spill.go), so there cteRecursionByteCap bounds only what the queue
-// holds (frontier plus UNION seen set, recQueue.residentBytes), and
-// cteRecursionStreamByteCap the content produced (time and disk): bigsort.test
-// 1.0 produces 2.83 GiB at a 462 MiB heap peak. A recursion read as a
-// co-routine by consumers that gather nothing is capped the same way, with
-// cteRecursionByteCap also bounding what its holder's result rows keep
-// (vdbe.holder): a sudoku solver yields 374,729 rows there and keeps one.
-// An aggregate with no GROUP BY whose state does not grow is such a consumer
-// (programKeepsRows): min() over 2.5 GiB of rows keeps one value.
+// holds in memory (recQueue.residentBytes: a UNION's seen set, and the pending
+// rows no temp file took), and cteRecursionStreamByteCap the content produced
+// (time and disk): bigsort.test 1.0 produces 2.83 GiB at a 462 MiB heap peak.
+//
+// A recursion read as a co-routine by consumers that gather nothing has no cap
+// on what it produces, as in C: its FIFO's tail is in a temp file
+// (recQueueDisk), so it runs until it ends or the statement is interrupted.
+// cteRecursionByteCap still bounds what stays in memory there: the queue's
+// resident part and its holder's result rows (vdbe.holder). An aggregate with
+// no GROUP BY whose state does not grow is such a consumer (programKeepsRows):
+// min() over 2.5 GiB of rows keeps one value.
 const (
 	cteRecursionRowCap        = 3_000_000
 	cteRecursionByteCap       = 512 << 20

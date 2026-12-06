@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestRecursiveCTEQueueSpillMatchesMemory: a UNION ALL recursive CTE whose
@@ -201,5 +204,49 @@ func TestRecQueueFIFOCopiesTheRow(t *testing.T) {
 	}
 	if compacted == 0 {
 		t.Fatal("the slab was never compacted")
+	}
+}
+
+// TestRecursiveCTEStreamedQueueStaysOnDisk: a streamed recursion of more rows
+// than the row cap there was, whose frontier reaches two million rows, answers
+// with its queue in the temp file and a heap that does not grow with it.
+func TestRecursiveCTEStreamedQueueStaysOnDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.musq")
+	buildDB(t, path, `CREATE TABLE t(a)`)
+	old := recQueueSpillBytes
+	recQueueSpillBytes = 1 << 20
+	defer func() { recQueueSpillBytes = old }()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	base := ms.HeapAlloc
+	var peak atomic.Uint64
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			runtime.ReadMemStats(&ms)
+			peak.Store(max(peak.Load(), ms.HeapAlloc))
+		}
+	}()
+	got, err := queryDB(t, path, `WITH RECURSIVE x(v, i) AS (SELECT 0, 0
+		UNION ALL SELECT v*2, i+1 FROM x WHERE i < 21 UNION ALL SELECT v*2+1, i+1 FROM x WHERE i < 21)
+		SELECT count(*), max(v) FROM x`)
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := queryDB(t, path, `SELECT 4194303, 2097151`); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	if grew := int64(peak.Load()) - int64(base); grew > 64<<20 {
+		t.Errorf("heap grew by %d MiB over a queue of %d MiB", grew>>20, 2097152*120>>20)
 	}
 }
