@@ -82,12 +82,11 @@ func TestIntRealFilters(t *testing.T) {
 		{`SELECT quote(z/2), quote(max(y/2.0) OVER (PARTITION BY c.k)) FROM t JOIN (SELECT k, coalesce(b,0) y, b z, p FROM g ORDER BY k) c ON t.a = c.k WHERE c.y <> 1`, `1.0|1.0 1.5|1.5 NULL|0.0 1.25|1.25`},
 		{`SELECT quote(z/2), quote(max(y/2.0) OVER (PARTITION BY c.k)) FROM t JOIN (SELECT k, coalesce(b,0) y, b z, p FROM g ORDER BY k) c ON t.a = c.k WHERE c.z <> 1`, `1.0|1.0 1.5|1.5 1.25|1.25`},
 		{`SELECT quote(z/2), quote(max(y/2.0) OVER (PARTITION BY c.k)) FROM t JOIN (SELECT k, coalesce(b,0) y, b z, p FROM g WHERE b <> 1 ORDER BY k) c ON t.a = c.k`, `1.0|1.0 1.5|1.5 1.25|1.25`},
+		// The statement's ORDER BY names a column of the sub-select, whose
+		// plan puts no automatic index behind the co-routine.
+		{`SELECT z+0, quote(min(y/2) OVER (ORDER BY y/2)/2) FROM (SELECT a FROM t) t JOIN (SELECT k, coalesce(b,0) y, b z, p FROM g ORDER BY k LIMIT 10) c ON t.a = c.y ORDER BY z`, `1.0|0.25 2.0|0.25 3.0|0.25 4.0|0.25`},
 	}, []string{
-		// Whether an automatic index stands behind the co-routine is C's
-		// plan of the FROM clause it flattened the other subquery into,
-		// and a term over a "*" body is one whose push-down is not
-		// followed.
-		`SELECT z+0, quote(min(y/2) OVER (ORDER BY y/2)/2) FROM (SELECT a FROM t) t JOIN (SELECT k, coalesce(b,0) y, b z, p FROM g ORDER BY k LIMIT 10) c ON t.a = c.y ORDER BY z`,
+		// A term over a "*" body is one whose push-down is not followed.
 		`SELECT quote(y), lag(z) OVER (PARTITION BY z ORDER BY t.a DESC) FROM t JOIN (SELECT *, coalesce(b,0) y, b z FROM g ORDER BY k) c ON c.k = t.a WHERE y/2 <> 1`,
 	})
 }
