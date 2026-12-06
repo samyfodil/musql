@@ -12,10 +12,11 @@ import "slices"
 // keys (select.c:4640), and where.c plans what is left: one table. That
 // statement is built here by the same flattener and handed to the ported
 // planner, and so is the subquery this engine runs on its own. Where both read
-// the table by rowid the rows differ only by the sorts above the scan: the
-// subquery's own ORDER BY, which C keeps under a window with no keys and
-// deletes under one with keys (tag-select-0230), where this engine would still
-// sort by it.
+// the table by rowid, or by the same walk of an index where the subquery
+// follows the plan made of it alone (derivedOrderAlone), the rows differ only
+// by the sorts above the scan: the subquery's own ORDER BY and LIMIT, which
+// the flattener hands a sub-select with no keys (select.c:4640, 4695) and
+// which keep a subquery out of one with keys (restriction (11)).
 func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt, calls []windowCall, inner int) bool {
 	if p == nil || c == nil || c.outer != nil || c.rowOuter != nil || c.planWinner != nil ||
 		len(srcs) != 1 || len(stmt.From) != 1 || srcs[0].derived == nil && srcs[0].cteItem == nil ||
@@ -41,12 +42,14 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	}
 	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: stmt.From}
 
+	alone := srcs[0].derived != nil && srcs[0].derivedOrderAlone || srcs[0].cteItem != nil && srcs[0].cteItem.orderAlone
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
 		flat = p.r41Flatten(s, true)
 		if flat == s || len(flat.From) != 1 || len(flat.Compound) != 0 || len(flat.GroupBy) != 0 || flat.Distinct ||
-			flat.Limit != nil || flat.LimitParam != nil || flat.Offset != nil || flat.OffsetParam != nil {
+			flat.Limit != nil && (!alone || lim != nil) || flat.LimitParam != nil || flat.Offset != nil || flat.OffsetParam != nil ||
+			windowExprIndexOpen(p, flat) {
 			return nil, nil, nil, false
 		}
 		if lim != nil {
@@ -72,8 +75,9 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		}}
 		key, _, ok = wherePlanSingleTableIndexOrder(p, c, one, flat)
 		// A WITHOUT ROWID table's rows are in the order of any one walk
-		// (windowSameWalk).
-		return flat, tbl, key, ok && (key == nil || tbl.withoutRowid)
+		// (windowSameWalk), and so are those of a body that follows the
+		// plan made of it on its own.
+		return flat, tbl, key, ok && (key == nil || tbl.withoutRowid || alone)
 	}
 	cFlat, cTbl, cKey, ok := plan(&sub, stmt.winSubLimit)
 	if !ok {
@@ -85,9 +89,11 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		return false
 	}
 	if len(sub.OrderBy) != 0 {
-		return len(ownFlat.OrderBy) == 0
+		return len(ownFlat.OrderBy) == 0 && cFlat.Limit == stmt.winSubLimit && ownFlat.Limit == nil
 	}
-	if len(cFlat.OrderBy) != len(ownFlat.OrderBy) {
+	// A LIMIT the body keeps is one C's flattener hands the sub-select.
+	if len(cFlat.OrderBy) != len(ownFlat.OrderBy) ||
+		stmt.winSubLimit == nil && ((cFlat.Limit == nil) != (ownFlat.Limit == nil) || cFlat.Limit != nil && *cFlat.Limit != *ownFlat.Limit) {
 		return false
 	}
 	for i, ot := range cFlat.OrderBy {
@@ -227,6 +233,9 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
+	if windowExprIndexOpen(p, sub) {
+		return false
+	}
 	sub.Limit = stmt.winSubLimit
 	return markWherePlanJoin(p, c, srcs, sub)
 }
@@ -253,6 +262,9 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	}
 	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
+		return false
+	}
+	if windowExprIndexOpen(p, sub) {
 		return false
 	}
 	sub.Limit = stmt.winSubLimit
@@ -671,6 +683,9 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	}
 	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
+		return false
+	}
+	if windowExprIndexOpen(p, sub) {
 		return false
 	}
 	sub.Limit = stmt.winSubLimit

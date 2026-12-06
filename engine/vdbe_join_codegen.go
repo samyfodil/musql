@@ -1661,8 +1661,8 @@ func (p *ReadOnlyPager) derivedPlainScanOrderProvable(c *compiler, stmt *SelectS
 }
 
 // derivedOrderAlone is whether stmt, the body of a subquery or CTE, reads one
-// table by the plan where.c makes of stmt on its own, LIMIT and OFFSET
-// included: the rows of a body C does not flatten. A NULL in the result list
+// table by the plan where.c makes of stmt on its own, DISTINCT, ORDER BY,
+// LIMIT and OFFSET included: the rows of a body C does not flatten. A NULL in the result list
 // may stand for a column nullUnusedSubqueryColumns blanked, which C plans
 // with the columns it read as written.
 func (p *ReadOnlyPager) derivedOrderAlone(c *compiler, stmt *SelectStmt) bool {
@@ -1679,7 +1679,8 @@ func (p *ReadOnlyPager) derivedOrderAlone(c *compiler, stmt *SelectStmt) bool {
 }
 
 // derivedPlainScanOrder is derivedPlainScanOrderProvable, of a body with a
-// LIMIT or OFFSET too where limited is set.
+// DISTINCT, ORDER BY, LIMIT or OFFSET too where limited is set: the planner
+// is asked about the body whole.
 func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, limited bool) (orderProvable, needsOuterSafety bool) {
 	if stmt == nil {
 		return false, false
@@ -1698,8 +1699,8 @@ func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, lim
 		}
 		return false, false
 	}
-	if stmt.Distinct || len(stmt.OrderBy) != 0 ||
-		!limited && (stmt.Limit != nil || stmt.Offset != nil) || selectIsAggregateQuery(stmt) {
+	if !limited && (stmt.Distinct || len(stmt.OrderBy) != 0 || stmt.Limit != nil || stmt.Offset != nil) ||
+		selectIsAggregateQuery(stmt) {
 		return false, false
 	}
 	// A FROM-less select yields at most one row, so it is provable regardless. This
@@ -1775,6 +1776,9 @@ func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, lim
 			name: it.Table, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 		}},
 	}}
+	if limited && windowExprIndexOpen(p, stmt) {
+		return false, false
+	}
 	_, _, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	return ok, ok
 }
@@ -1898,13 +1902,13 @@ func viewBodyNoSuchTableRewrite(err error) error {
 // resolveGroupSource can use it for a view connector without resolveViewSource's
 // cursor allocation and desugarJoinItem call, which would double-register the
 // item index.
-func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsedCreateView) ([]columnInfo, *Program, bool, bool, error) {
+func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsedCreateView) (cols []columnInfo, prog *Program, orderProvable, needsOuterSafety, orderAlone bool, err error) {
 	sub := pcv.selectStmt
 	// An unknown COLLATE name in the view body is deferred until the view is used,
 	// which is here (build.c:3115 sqlite3ViewGetColumnNames; view_collate.go), and
 	// is errVDBESemantic.
 	if name := firstUnknownViewCollation(sub); name != "" {
-		return nil, nil, false, false, semanticf("%v", errUnknownViewCollation(name))
+		return nil, nil, false, false, false, semanticf("%v", errUnknownViewCollation(name))
 	}
 	// A view body is one of the two DDL-origin sites "PRAGMA trusted_schema=OFF"
 	// reaches, and this is the compile path that actually runs one (the VDBE is
@@ -1913,20 +1917,20 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	// instead of masking it behind "not compilable to bytecode".
 	if err := p.checkTrustedSchemaSelect(pcv.isTemp, sub); err != nil {
 		if errors.Is(err, errVDBEUnsupported) {
-			return nil, nil, false, false, err
+			return nil, nil, false, false, false, err
 		}
-		return nil, nil, false, false, semanticf("%v", err)
+		return nil, nil, false, false, false, semanticf("%v", err)
 	}
 	for _, seen := range p.viewExpansion {
 		if equalFoldName(seen, it.Table) {
-			return nil, nil, false, false, fmt.Errorf("engine: view %s is circularly defined", it.Table)
+			return nil, nil, false, false, false, fmt.Errorf("engine: view %s is circularly defined", it.Table)
 		}
 	}
 	// The FAN-OUT guard, which the cycle stack above structurally cannot cover:
 	// see countViewReference (view.go). This compile path is the one view3.test
 	// actually reaches, and without it a doubling view chain hangs the compiler.
 	if err := p.countViewReference(it.Table); err != nil {
-		return nil, nil, false, false, err
+		return nil, nil, false, false, false, err
 	}
 	p.viewExpansion = append(p.viewExpansion, it.Table)
 	// A view's body sees its OWN WITH clause and nothing else: the caller's
@@ -1940,7 +1944,6 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	}
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
-	var prog *Program
 	var parent *SelectStmt
 	if c != nil {
 		parent = c.flatOuter
@@ -1959,8 +1962,6 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	//	CREATE TABLE t1(x,y); INSERT INTO t1 VALUES(1,2);
 	//	CREATE VIEW v3 AS WITH t1(p,q) AS (SELECT 9,9) SELECT * FROM t1;
 	//	SELECT * FROM v3   ->  cgo p|q = 9,9; this engine x|y = 9,9
-	var cols []columnInfo
-	var orderProvable, needsOuterSafety bool
 	if perr == nil {
 		cols = p.derivedColumnInfos(sub, prog.ColNames)
 		// A VIEW's column list is built by sqlite3ResultSetOfSelect AFTER its
@@ -1979,6 +1980,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 		// SHADOWING a same-named base table inside the view's own body is
 		// detected correctly rather than re-derived later with no scope.
 		orderProvable, needsOuterSafety = p.derivedSubqueryScanOrderProvable(c, sub)
+		orderAlone = p.derivedOrderAlone(c, sub)
 	}
 	popBodyCTEs()
 	restoreCTEs()
@@ -1986,12 +1988,12 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	if perr != nil {
 		// Unsupported errors pass through; a semantic error from the view's own FROM
 		// ("no such table") gets the "main." rewrite, as for materialized views.
-		return nil, nil, false, false, viewBodyNoSuchTableRewrite(perr)
+		return nil, nil, false, false, false, viewBodyNoSuchTableRewrite(perr)
 	}
 	if pcv.colNames != nil {
 		if len(pcv.colNames) != len(cols) {
 			// C's own "expected N columns for '<view>' but got M", as errVDBESemantic.
-			return nil, nil, false, false, semanticf("expected %d columns for '%s' but got %d", len(pcv.colNames), it.Table, len(cols))
+			return nil, nil, false, false, false, semanticf("expected %d columns for '%s' but got %d", len(pcv.colNames), it.Table, len(cols))
 		}
 		renamed := make([]columnInfo, len(cols))
 		copy(renamed, cols)
@@ -2013,12 +2015,12 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 		for _, cinfo := range cols {
 			lname := r33sFoldIdent(cinfo.Name)
 			if seen[lname] {
-				return nil, nil, false, false, fmt.Errorf("%w: duplicate result-column name %q in view %s (SQLite's ':N' disambiguation is not reproduced)", errVDBEUnsupported, cinfo.Name, it.Table)
+				return nil, nil, false, false, false, fmt.Errorf("%w: duplicate result-column name %q in view %s (SQLite's ':N' disambiguation is not reproduced)", errVDBEUnsupported, cinfo.Name, it.Table)
 			}
 			seen[lname] = true
 		}
 	}
-	return cols, prog, orderProvable, needsOuterSafety, nil
+	return cols, prog, orderProvable, needsOuterSafety, orderAlone, nil
 }
 
 // resolveViewSource resolves a FROM item naming a view into a joinSource over a
@@ -2032,7 +2034,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 //  4. A circular view chain is caught here at compile time via
 //     p.viewExpansion, returning "circularly defined" instead of recursing.
 func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, i int, it FromItem, pcv *parsedCreateView, offset int) (joinSource, error) {
-	cols, prog, orderProvable, needsOuterSafety, err := p.resolveViewColumns(c, it, pcv)
+	cols, prog, orderProvable, needsOuterSafety, orderAlone, err := p.resolveViewColumns(c, it, pcv)
 	if err != nil {
 		return joinSource{}, err
 	}
@@ -2061,6 +2063,7 @@ func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, 
 		steady:                       pcv != nil && !p.cVolatile(pcv.selectStmt),
 		derivedOrderProvable:         orderProvable,
 		derivedOrderNeedsOuterSafety: needsOuterSafety,
+		derivedOrderAlone:            orderAlone,
 		derivedOneRow:                pcv != nil && selectAtMostOneRow(pcv.selectStmt),
 	}, nil
 }
@@ -2745,7 +2748,7 @@ func (p *ReadOnlyPager) resolveGroupSource(c *compiler, state *joinDesugarState,
 		for k, v := range rp.viewRefCount {
 			savedRefCount[k] = v
 		}
-		cols, _, _, _, cerr := rp.resolveViewColumns(c, it, pcv)
+		cols, _, _, _, _, cerr := rp.resolveViewColumns(c, it, pcv)
 		rp.viewRefCount = savedRefCount
 		if cerr != nil {
 			return joinSource{}, cerr

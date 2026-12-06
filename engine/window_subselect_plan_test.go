@@ -12,10 +12,11 @@ import "testing"
 // the statement (windowFlattenScan) and scanned through that index
 // (windowFollowScanPlan): gp for the windows partitioned by p, tb for the one
 // column of t the statement reads, under an outer WHERE too. One with an
-// ORDER BY declines: gp backwards for "ORDER BY p DESC", ga for "ORDER BY a".
-// So does a subquery C leaves unflattened: two bodies with an ORDER BY each,
-// or one with an ORDER BY under a window with keys (flattenSubquery's
-// restriction (11), the sub-select being SF_OrderByReqd).
+// ORDER BY stays a subquery, whose own plan walks the index C's does: gp
+// backwards for "ORDER BY p DESC", ga for "ORDER BY a". So does one C leaves
+// unflattened, with an ORDER BY under a window with keys (flattenSubquery's
+// restriction (11), the sub-select being SF_OrderByReqd). Two bodies with
+// an ORDER BY each decline.
 func TestWindowSubSelectPlan(t *testing.T) {
 	base := []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
@@ -33,6 +34,7 @@ func TestWindowSubSelectPlan(t *testing.T) {
 		orderP   = `SELECT quote(lag(z) OVER (ORDER BY p DESC)), k FROM (SELECT * FROM (SELECT k, p, b z FROM v2))`
 		wantByA  = `NULL NULL 1 2 2.5 3`
 		wantDesc = `NULL|1 4|2 3|3 NULL|4 2.5|5 1|6`
+		wantGpD  = `NULL|1 4|2 2.5|3 NULL|4 3|5 2|6`
 		wantPart = `NULL|1 1|1 NULL|3 3|3 4|3 NULL|4`
 		wantOrdP = `NULL|6 4|3 3|4 NULL|5 2.5|1 1|2`
 	)
@@ -49,20 +51,22 @@ func TestWindowSubSelectPlan(t *testing.T) {
 		{`SELECT quote(lag(z) OVER (ORDER BY b)) FROM (SELECT a z, b FROM t)`, `NULL 3 1 2 2 1`},
 		{`SELECT quote(lag(z) OVER ()) FROM (SELECT b z, c FROM t)`, `NULL 1 2 3 7 8`},
 		{`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t) WHERE z > 1`, `NULL 3 9 2 8`},
+		{`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t ORDER BY a)`, `NULL 3 9 1 8 2`},
+		{byA, wantByA},
+		{partP, wantPart},
 	}
 	never := []string{
 		`SELECT quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT a z, b, c FROM t ORDER BY z) ORDER BY c DESC)`,
-		`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t ORDER BY a)`,
 	}
 	for _, tc := range []struct {
 		name, index string
 		answers     []intRealCase
 		declines    []string
 	}{
-		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byA, wantByA}, {partP, wantPart}}, []string{byPDesc, orderP}},
-		{"ga", `CREATE INDEX ga ON g(a)`, []intRealCase{{byPDesc, wantDesc}, {partP, wantPart}, {orderP, wantOrdP}}, []string{byA}},
-		{"gka", `CREATE INDEX gka ON g(k,a)`, []intRealCase{{byPDesc, wantDesc}, {byA, wantByA}, {partP, wantPart}, {orderP, wantOrdP}}, nil},
-		{"gb", `CREATE INDEX gb ON g(b)`, []intRealCase{{byPDesc, wantDesc}, {byA, wantByA}, {partP, wantPart}, {orderP, wantOrdP}}, nil},
+		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byPDesc, wantGpD}}, []string{orderP}},
+		{"ga", `CREATE INDEX ga ON g(a)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},
+		{"gka", `CREATE INDEX gka ON g(k,a)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},
+		{"gb", `CREATE INDEX gb ON g(b)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := append(append([]string{}, base...), tc.index)

@@ -1408,6 +1408,11 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if k := keys[level]; auto[level] && !plain || k != nil && !auto[level] && (len(k.cols) != 0 || k.index != "" || k.root != 0 || k.multiOr != nil || k.scanOrder) {
 			return fail()
 		}
+		if k := keys[level]; auto[level] && (k == nil || len(k.cols) > k.autoEq+1) {
+			// The other columns the index carries order the matching rows
+			// ahead of the rowid.
+			return fail()
+		}
 		if k := keys[level]; k != nil && auto[level] {
 			kk := *k
 			kk.exprs = nil
