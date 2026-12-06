@@ -1,6 +1,9 @@
 package engine
 
-import "reflect"
+import (
+	"reflect"
+	"slices"
+)
 
 // nullUnusedSubqueryColumns is disableUnusedSubqueryResultColumns (select.c:5305),
 // applied from sqlite3Select before a FROM subquery's code is generated
@@ -334,6 +337,9 @@ func blankColumns(sub *SelectStmt, cols []columnInfo, unused []bool) *SelectStmt
 			case LiteralExpr, ColumnExpr, ParamExpr:
 				continue
 			}
+			if c.HasAlias && armNamesAlias(arm, c.Alias) {
+				continue
+			}
 			if cs == nil {
 				cs = append([]SelectColumn(nil), arm.Columns...)
 			}
@@ -506,4 +512,20 @@ func existsBlankedStmt(stmt *SelectStmt) *SelectStmt {
 	cp.Distinct = false
 	cp.OrderBy = nil
 	return &cp
+}
+
+// armNamesAlias reports whether a clause of arm other than its result list
+// may read the result column aliased name: lookupName resolves a bare name
+// that is no column of the FROM clause to the result expression under that
+// alias (resolve.c, NC_UEList), a copy made before the column is blanked.
+func armNamesAlias(arm *SelectStmt, name string) bool {
+	named := func(e Expr) bool {
+		return e != nil && !exprRefsOnly(e, func(ce ColumnExpr) bool {
+			return ce.Qualifier != "" || !equalFoldName(ce.Name, name)
+		})
+	}
+	if named(arm.Where) || named(arm.Having) || slices.ContainsFunc(arm.GroupBy, named) {
+		return true
+	}
+	return slices.ContainsFunc(arm.From, func(it FromItem) bool { return named(it.On) })
 }

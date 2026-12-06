@@ -393,6 +393,11 @@ func TestWindowIntRealSubSelectsParity(t *testing.T) {
 		`SELECT quote(sum(coalesce(b,0)) OVER ()), quote(lag(coalesce(b,0)) OVER (ORDER BY p)), quote(max(coalesce(b,0)) OVER ()), k, p FROM g GROUP BY coalesce(b,0)`,
 		`SELECT quote(lag(coalesce(b,0)) OVER w), quote(lead(coalesce(b,0)) OVER w), quote(first_value(coalesce(b,0)) OVER w), k, p FROM g GROUP BY coalesce(b,0), p WINDOW w AS (ORDER BY k)`,
 		`SELECT quote(lag(coalesce(b,0)) OVER (ORDER BY p)) x, k FROM g GROUP BY coalesce(b,0) ORDER BY quote(lag(coalesce(b,0)) OVER (ORDER BY p)) DESC, k`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb), g g2 WHERE g2.k=1`,
+		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) ORDER BY 1 DESC`,
+		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x, g g2 WHERE g2.k=1`,
+		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x ORDER BY 1`,
+		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c, c c2 WHERE c.mb=c2.mb`,
 	})
 }
 
@@ -410,12 +415,7 @@ func TestWindowIntRealSubSelectsStayDeclined(t *testing.T) {
 		`INSERT INTO h(k,a,p) VALUES (1,3,2),(2,1,1),(3,7,1),(4,2,3),(5,NULL,1),(6,1.5,2),(7,140737488355328,2),(8,-140737488355329,1)`,
 	}
 	for _, q := range []string{
-		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb), g g2 WHERE g2.k=1`,
-		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) ORDER BY 1 DESC`,
-		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x, g g2 WHERE g2.k=1`,
-		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x ORDER BY 1`,
 		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
-		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c, c c2 WHERE c.mb=c2.mb`,
 		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
 		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,

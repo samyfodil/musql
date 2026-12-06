@@ -231,6 +231,34 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	return markWherePlanJoin(p, c, srcs, sub)
 }
 
+// windowFollowSubqueryPlan is windowFollowJoinPlan for a join holding a
+// subquery, view or CTE that C flattens into neither the statement nor the
+// sub-select: placed by its row estimate, as a co-routine or a table of its
+// own (markCoroutineReruns). moved is the item whose ORDER BY the sub-select
+// took (windowMovedOrder), -1 for none.
+func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan, moved int) bool {
+	p := c.pager
+	if p == nil || c.winSubFollow == nil || len(srcs) < 2 || len(stmt.From) != len(srcs) || !plan.levelsKnown ||
+		len(plan.levelHeads) == 0 || stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 ||
+		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		return false
+	}
+	for i := range srcs {
+		if srcs[i].wherePlanOK || srcs[i].vtabItem != nil {
+			return false
+		}
+	}
+	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
+		return false
+	}
+	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	if !ok {
+		return false
+	}
+	sub.Limit = stmt.winSubLimit
+	return c.winSubFollow(srcs, sub, moved)
+}
+
 // windowAutoIndexPossible is anchorAutoIndexPossible for a window query's
 // FROM clause, asked of the items an automatic index would reorder. The left
 // operand of a two-item LEFT JOIN is the outer loop (whereLoopAddAll), which
@@ -241,7 +269,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 // left (windowItemPinned) has no rows to reorder.
 func windowAutoIndexPossible(c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
 	inner := append([]joinSource(nil), srcs...)
-	if len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
+	if leftJoinPinsOrder(srcs, scopes, stmt.Where) {
 		inner[0].tbl = nil
 		if s := &inner[1]; s.tbl != nil && s.vtabItem == nil && len(stmt.From) == 2 &&
 			(len(s.tbl.cols) == 1 && c.pager.windowItemOneColumn(stmt.From[1]) || windowItemPinned(c.pager, srcs, scopes, stmt, 1)) {
@@ -361,7 +389,7 @@ func joinArrivesPlanned(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *
 	if wherePlanIndexOrderDecided(p, c, srcs, stmt) {
 		return true
 	}
-	return len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter &&
+	return leftJoinPinsOrder(srcs, scopes, stmt.Where) &&
 		!anchorMultiOrInPlay(p, srcs, scopes, stmt) && anchorNoIndexInPlay(p, srcs, scopes, stmt)
 }
 
@@ -432,57 +460,70 @@ func (p *ReadOnlyPager) windowOrderedBelow(items []FromItem, depth int) bool {
 // sub-select (select.c:4695), which sorts the whole join by it. by is a
 // window ordered by those terms, written over the item's columns, for the
 // batch to be sorted by ahead of every window (windowPlan.subSort). open is
-// set where an ORDER BY may move and is not followed.
+// set where an ORDER BY may move and is not followed; item is the FROM item
+// the ORDER BY came from.
 //
 // The left operand of a two-item LEFT JOIN is the outer loop: its rows in
 // their order, each with its matches, are the join sorted by it.
-func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, open bool) {
+func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, item int, open bool) {
 	p := c.pager
 	if p == nil || len(stmt.From) < 2 || stmt.winOverGroups || !slices.ContainsFunc(stmt.From, p.windowItemOrdered) {
-		return nil, false
+		return nil, -1, false
 	}
 	if len(stmt.From) != len(srcs) || !plan.levelsKnown || len(plan.levelHeads) == 0 {
-		return nil, true
+		return nil, -1, true
 	}
 	if spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec; spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0 {
 		// Restriction (11): the sub-select has an ORDER BY of its own.
-		return nil, false
+		return nil, -1, false
 	}
 	asked := *stmt
 	asked.Columns, asked.OrderBy, asked.Windows = nil, nil, nil
 	asked.Distinct = false
 	asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
 	asked.winSubSelect = true
+	// A LEFT JOIN the WHERE turns into an inner join is one before the
+	// flattener looks at it (tag-select-0220).
+	asked.From = cReducedFrom(srcs, stmt)
 	for i, it := range stmt.From {
+		if body, _, _, isSub := p.cSubqueryBody(it); isSub && body != nil && len(body.Compound) != 0 {
+			// A compound C flattens makes the sub-select one (select.c:4490),
+			// and a later item's ORDER BY moves onto each arm, not onto the
+			// join. Not followed.
+			if flat, certain := p.cFlattens(&asked, asked.From, i); flat || !certain {
+				return nil, -1, true
+			}
+		}
 		if !p.windowItemOrdered(it) {
 			continue
 		}
 		flat, certain := p.cFlattens(&asked, asked.From, i)
 		if !certain {
-			return nil, true
+			return nil, -1, true
 		}
 		if !flat {
 			continue
 		}
-		if i == 0 && len(srcs) == 2 && !srcs[0].left && srcs[1].left && !srcs[0].rightOuter && !srcs[1].rightOuter {
-			return nil, false
+		if i == 0 && leftJoinPinsOrder(srcs, tableScopesOf(srcs), stmt.Where) {
+			return nil, -1, false
 		}
 		// Past two items the loops C nests under the moved ORDER BY are not
 		// followed.
-		terms, ok := p.windowMovedTerms(stmt, srcs, i)
+		terms, ok := p.windowMovedTerms(stmt, srcs, i, slices.ContainsFunc(asked.From, func(o FromItem) bool { return o.Join != JoinInner && o.Join != JoinCross }))
 		if !ok || len(srcs) != 2 {
-			return nil, true
+			return nil, -1, true
 		}
-		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, false
+		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, i, false
 	}
-	return nil, false
+	return nil, -1, false
 }
 
 // windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts
 // by it once C has flattened the item, written over the item's columns: each
 // column a term reads is one the body hands out as it is, so the term
-// computes the same on a row the join extends with NULLs.
-func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int) ([]OrderTerm, bool) {
+// computes the same on a row the join extends with NULLs. Where no join
+// does that to the item (nullRow is false), any column it hands out serves.
+func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int, nullRow bool) ([]OrderTerm, bool) {
 	it := stmt.From[i]
 	body, tbl := p.windowItemPlainBody(it)
 	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
@@ -526,7 +567,7 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 	}
 	cols := srcs[i].tbl.cols
 	out := func(j int) (Expr, bool) {
-		if j < 0 || j >= len(cols) || plain[j] < 0 {
+		if j < 0 || j >= len(cols) || plain[j] < 0 && nullRow {
 			return nil, false
 		}
 		for k := range cols {

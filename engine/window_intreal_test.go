@@ -309,18 +309,11 @@ func TestWindowIntRealSubSelects(t *testing.T) {
 	//   - a compound C flattens over a subquery an arm keeps, read there
 	//     through OP_RealAffinity;
 	//   - a window subquery's ORDER BY term standing for a result column,
-	//     where C deletes that ORDER BY (beside another FROM item, under an
-	//     ORDER BY) or the query around it is flattened into another, and
-	//     in a CTE;
+	//     in a CTE read alone;
 	//   - an enclosing outer join's column under windows over groups;
 	//   - a type name that is an empty quoted identifier.
 	for _, q := range []string{
-		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb), g g2 WHERE g2.k=1`,
-		`SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb) ORDER BY 1 DESC`,
-		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x, g g2 WHERE g2.k=1`,
-		`SELECT * FROM (SELECT * FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) FROM g ORDER BY mb)) x ORDER BY 1`,
 		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
-		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c, c c2 WHERE c.mb=c2.mb`,
 		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
 		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
 		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,

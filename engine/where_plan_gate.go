@@ -66,10 +66,13 @@ func markWherePlanEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 		// never resolve: C detaches the target before resolving (update.c:222-230). So it
 		// keeps the narrow position-scoped compileOn path, which cannot see the target
 		// (TestOnClauseUpdateFromTargetRefStaysDeclined).
-		scopes := tableScopesOf(srcs)
+		var scopes []tableScope
 		for i := range srcs {
 			if srcs[i].on == nil || srcs[i].left || srcs[i].rightOuter {
 				continue
+			}
+			if scopes == nil {
+				scopes = tableScopesOf(srcs)
 			}
 			refs := map[int]bool{}
 			collectTableRefs(srcs[i].on, scopes, refs)
@@ -319,6 +322,8 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 	if !wherePlanMultiTableSourcesWith(p, c, srcs, stmt, der) {
 		return nil, nil, 0, false
 	}
+	scopes := tableScopesOf(srcs)
+	stmt = wherePlanAliasWhere(stmt, scopes)
 	// The IN shapes sqlite3FindInIndex resolves to something other than an
 	// ephemeral sorted set -- see wherePlanHasRangeRewrite.
 	conjuncts := splitTopLevelAnd(stmt.Where)
@@ -331,7 +336,6 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 		}
 	}
 
-	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	// An ON naming a later FROM item is rejected by C (selectCheckOnClausesExpr,
 	// select.c:7409-7455) only when that ON is an outer join's, or an inner join's
@@ -351,6 +355,9 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 		}
 	}
 	for i := range srcs {
+		if srcs[i].on == nil {
+			continue
+		}
 		refs := map[int]bool{}
 		collectTableRefs(srcs[i].on, scopes, refs)
 		for r := range refs {
@@ -475,8 +482,8 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 				cols: srcs[i].tbl.cols, tabName: "\x00subquery" + itoaSmall(i),
 				colUsedOK: colUsedOK, ipkIndex: -1, szTabRow: 1,
 				idxs: []whereIndexInfo{{
-					name: "sqlite_rowid", aiColumn: []int{xnRowid}, azColl: []string{"BINARY"},
-					aSortOrder: []bool{false}, nKeyCol: 1, aiRowLogEst: []logEst{d.nRow, 0},
+					name: "sqlite_rowid", aiColumn: wherePkColumn, azColl: wherePkColl,
+					aSortOrder: wherePkSortOrder, nKeyCol: 1, aiRowLogEst: []logEst{d.nRow, 0},
 					szIdxRow: 3, onError: true, ipk: true,
 				}},
 				nRowLogEst: d.nRow, nRowLogEstSet: true,
@@ -903,13 +910,14 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	if len(stmt.Compound) > 0 {
 		return nil, 0, false
 	}
+	scopes := tableScopesOf(srcs)
+	stmt = wherePlanAliasWhere(stmt, scopes)
 	for _, cj := range splitTopLevelAnd(stmt.Where) {
 		if wherePlanHasRangeRewrite(cj) {
 			return nil, 0, false
 		}
 	}
 
-	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	jts := []joinedTable{{tbl: s.tbl}}
 	where := stmt.Where
@@ -993,6 +1001,37 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		in.nQueryLoop = c.nQueryLoop
 	}
 	return wherePlanSingleTableSolve(in, stmt, idxs, terms, sortCtl, reverseOrder)
+}
+
+// wherePlanAliasWhere is stmt as the resolver leaves its WHERE: a name there
+// that no FROM item has and a result column's alias gives is a copy of that
+// result expression (lookupName under NC_UEList, resolve.c), which is the
+// term the planner then prices and may drive an index by.
+func wherePlanAliasWhere(stmt *SelectStmt, scopes []tableScope) *SelectStmt {
+	if stmt.Where == nil || !slices.ContainsFunc(stmt.Columns, func(sc SelectColumn) bool { return sc.HasAlias }) {
+		return stmt
+	}
+	aliased := false
+	where, ok := r41Rewrite(stmt.Where, func(ce ColumnExpr) (Expr, bool) {
+		if ce.Qualifier != "" || ce.Schema != "" || isRowidName(r33sFoldIdent(ce.Name)) || anyScopeHasColumn(scopes, ce.Name) {
+			return ce, true
+		}
+		j := slices.IndexFunc(stmt.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) })
+		if j < 0 {
+			return ce, true
+		}
+		if e := stmt.Columns[j].Expr; containsAggregate(e) || exprHasWindow(e) || exprContainsSubquery(e) {
+			return nil, false
+		}
+		aliased = true
+		return stmt.Columns[j].Expr, true
+	})
+	if !ok || !aliased {
+		return stmt
+	}
+	cp := *stmt
+	cp.Where = where
+	return &cp
 }
 
 // wherePlanSeedInvariant runs solve for every seed-path row count C could plan
@@ -1508,6 +1547,10 @@ func wherePlanDistinctKeepsOrderBy(jts []joinedTable, scopes []tableScope, stmt 
 		oc, oIsCol := o.(ColumnExpr)
 		ec, eIsCol := outExprs[i].(ColumnExpr)
 		switch {
+		case exprTopDiffers(o, outExprs[i]):
+			differs = true
+		case exprTopDiffers(o, outExprs[i]):
+			differs = true
 		case oIsCol && eIsCol:
 			ot, ocol, ok1 := wherePlanColumnRef(jts, scopes, oc)
 			et, ecol, ok2 := wherePlanColumnRef(jts, scopes, ec)
@@ -1696,6 +1739,28 @@ func wherePlanResolveSortExpr(jts []joinedTable, scopes []tableScope, e Expr,
 		if _, _, found := wherePlanColumnRef(jts, scopes, ce); !found {
 			return nil, false
 		}
+		return e, true
+	}
+	// Inside a term a name is a column of the FROM clause first, and a
+	// result column's alias where no FROM item has it (lookupName,
+	// resolve.c): resolveAlias puts a copy of that result expression there.
+	aliased := false
+	out, ok := r41Rewrite(e, func(ce ColumnExpr) (Expr, bool) {
+		if ce.Qualifier != "" || ce.Schema != "" || isRowidName(r33sFoldIdent(ce.Name)) || anyScopeHasColumn(scopes, ce.Name) {
+			return ce, true
+		}
+		j := wherePlanAliasIndex(ce.Name, outAlias)
+		if j < 0 {
+			return ce, true
+		}
+		if containsAggregate(outExprs[j]) || exprHasWindow(outExprs[j]) || exprContainsSubquery(outExprs[j]) {
+			return nil, false
+		}
+		aliased = true
+		return outExprs[j], true
+	})
+	if ok && aliased {
+		return out, true
 	}
 	return e, true
 }
@@ -2158,6 +2223,17 @@ func wherePlanOuterJoinsReduced(jts []joinedTable, scopes []tableScope, srcs []j
 		}
 	}
 	return reduced
+}
+
+// leftJoinPinsOrder is whether the second of two FROM items is a LEFT JOIN
+// where.c nests inside the first whatever the cost (whereLoopAddAll's
+// mPrereq). Not one a WHERE term turns into an inner join before the plan
+// (tag-select-0220): that one is nested by cost like any other.
+func leftJoinPinsOrder(srcs []joinSource, scopes []tableScope, where Expr) bool {
+	if len(srcs) != 2 || srcs[0].left || !srcs[1].left || srcs[0].rightOuter || srcs[1].rightOuter {
+		return false
+	}
+	return !wherePlanOuterJoinsReduced(joinedTablesFor(srcs), scopes, srcs, where)[1]
 }
 
 // wherePlanImpliesNonNullRow ports sqlite3ExprImpliesNonNullRow (expr.c) for one

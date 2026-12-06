@@ -110,10 +110,10 @@ func TestIntRealOtherSources(t *testing.T) {
 		{`SELECT w.p, max(w.b), (SELECT b FROM g WHERE k=2) FROM g RIGHT JOIN w USING (k) GROUP BY w.p ORDER BY w.p`, `1|2.0|2.0 2|3.0|2.0 3|4.0|2.0`},
 		{`SELECT w.p, max(w.b), (SELECT b FROM g WHERE k=2) FROM g RIGHT JOIN w USING (k) GROUP BY w.p ORDER BY w.p DESC`, `3|4.0|2.0 2|3.0|2.0 1|2.0|2.0`},
 		{`SELECT w.p, max(w.b), (SELECT b FROM g WHERE k=2) FROM g RIGHT JOIN w USING (k) GROUP BY w.p ORDER BY 2`, `1|2.0|2 2|3.0|2 3|4.0|2`},
+		{`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 LEFT JOIN c c2 USING (k) GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
+		{`SELECT v.y, count(*) FROM h LEFT JOIN (SELECT k, coalesce(b,0) y FROM g) v USING (k) GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
 	}, []string{
 		`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 JOIN c c2 USING (k) JOIN c c3 USING (k) GROUP BY 1`,
-		`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 LEFT JOIN c c2 USING (k) GROUP BY 1`,
 		`SELECT v.y, count(*) FROM (SELECT k, coalesce(b,0) y FROM g) v NATURAL JOIN (SELECT k FROM h) u GROUP BY 1`,
-		`SELECT v.y, count(*) FROM h LEFT JOIN (SELECT k, coalesce(b,0) y FROM g) v USING (k) GROUP BY 1`,
 	})
 }

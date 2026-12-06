@@ -1300,6 +1300,9 @@ type SelectStmt struct {
 	// codes it under: still part of a compound, so a subquery's LIMIT does not
 	// move onto it (flattenSubquery's restriction (15)).
 	mergedArm bool
+	// flatOrderless marks a FROM-clause body C flattens into a parent that
+	// deletes the ORDER BY of each of its subqueries (cOrderBySuperfluous).
+	flatOrderless bool
 	// soleSelect marks a stand-in for a SELECT known to be no arm of a
 	// compound, which decides flattenSubquery's restriction (15).
 	soleSelect bool

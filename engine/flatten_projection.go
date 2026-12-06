@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -89,6 +90,9 @@ func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
 // columns the statement names, which is the plan windowFollowJoinPlan
 // follows; left a subquery, the join would run by a plan of its own.
 func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
+	if p != nil && len(stmt.From) > 1 {
+		return p.windowFlattenItems(stmt)
+	}
 	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
 		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
 		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
@@ -183,6 +187,110 @@ func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *Sel
 	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
 	p.r41WinParent = true
 	return p.r41FlattenItem(stmt, i, true)
+}
+
+// windowFlattenItems is windowFlattenJoin for a window query over several
+// FROM items: each subquery, view or CTE among them that C flattens into the
+// sub-select is taken into the query, after the LEFT JOINs the WHERE reduces
+// became inner joins (tag-select-0220), so the join where.c plans is the one
+// planned here. The statement is left as written unless every such item is
+// taken: C's FROM clause would hold tables this one does not.
+func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
+	if len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 || len(stmt.GroupBy) != 0 ||
+		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff ||
+		!p.r41HoldsSubquery(stmt) {
+		return stmt
+	}
+	// Reducing the joins resolves every item's columns; it is asked only
+	// where some body could be taken once every LEFT JOIN is reduced.
+	hopeful := *stmt
+	hopeful.Columns, hopeful.OrderBy = nil, nil
+	hopeful.Distinct, hopeful.winSubSelect = false, true
+	hopeful.Limit, hopeful.LimitParam, hopeful.Offset, hopeful.OffsetParam = nil, nil, nil, nil
+	hopeful.From = append([]FromItem(nil), stmt.From...)
+	for i := range hopeful.From {
+		if hopeful.From[i].Join == JoinLeft {
+			hopeful.From[i].Join = JoinInner
+		}
+	}
+	if !slices.ContainsFunc(hopeful.From, func(it FromItem) bool {
+		body, _, _, ok := p.cSubqueryBody(it)
+		return ok && body != nil && len(body.OrderBy) == 0 && len(body.Compound) == 0
+	}) {
+		return stmt
+	}
+	any := false
+	for i := range hopeful.From {
+		if flat, certain := p.cFlattens(&hopeful, hopeful.From, i); flat || !certain {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return stmt
+	}
+	cur := *p.r41ReducedJoins(stmt)
+	if !r41ParentOKOpt(&cur, true) {
+		return stmt
+	}
+	cur.winSubSelect = true
+	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
+	p.r41WinParent = true
+	defer func(was bool) { p.r41Written = was }(p.r41Written)
+	p.r41Written = true
+	mark := len(p.r41Counted)
+	intReal := p.mayHoldIntReal()
+	out, took := &cur, false
+	for range 4 * len(stmt.From) {
+		asked := *out
+		asked.Columns, asked.OrderBy = nil, nil
+		asked.Distinct = false
+		asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
+		at := -1
+		for i := range out.From {
+			// Whether an ordered or compound body is flattened turns on the
+			// window's keys, which order the sub-select: left in place, and
+			// the sub-select's plan is asked about it once they are known
+			// (windowFollowSubqueryPlan).
+			if body, _, _, ok := p.cSubqueryBody(out.From[i]); !ok || body == nil || len(body.OrderBy) != 0 || len(body.Compound) != 0 {
+				continue
+			}
+			flat, certain := p.cFlattens(&asked, asked.From, i)
+			if !certain {
+				p.r41Uncount(mark)
+				return stmt
+			}
+			if flat {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			if !took {
+				break
+			}
+			cp := *out
+			cp.winSubSelect = stmt.winSubSelect
+			return &cp
+		}
+		// A pass-through copies no expression: its subquery stays one.
+		f, ok := p.r41PassThroughUnder(out, &asked, at, true)
+		if !ok && intReal && !p.windowBareBody(out.From[at], 0) {
+			break
+		}
+		if !ok {
+			f, ok = p.r41FlattenItem(out, at, true)
+		}
+		if !ok {
+			f, ok = p.r41FlattenMultiItem(out, at, true)
+		}
+		if !ok || len(f.Compound) != 0 || len(f.OrderBy) != len(stmt.OrderBy) || f.Limit != stmt.Limit {
+			break
+		}
+		out, took = f, true
+	}
+	p.r41Uncount(mark)
+	return stmt
 }
 
 // r41CountView counts a view the flattener expands, as resolving it would
@@ -451,18 +559,36 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 	if !ok {
 		return stmt
 	}
+	holds := left && p.r41HoldsSubquery(stmt)
+	if holds {
+		// tag-select-0220 comes first (select.c:7742): a LEFT JOIN whose NULL
+		// row the WHERE rejects is flattened as the inner join it becomes.
+		if r := p.r41ReducedJoins(stmt); r != stmt {
+			if out := p.r41Flatten(r, expand); out != r {
+				return out
+			}
+			return stmt
+		}
+	}
 	if expand {
 		defer func(was bool) { p.r41Written = was }(p.r41Written)
 		p.r41Written = true
 	}
 	out := stmt
-	for range len(stmt.From) {
+	// A pass-through leaves its subquery to be looked at again, as many
+	// times as bodies are nested.
+	passes := 0
+	for n := 0; n < len(stmt.From); n++ {
 		merged := false
 		for i := range out.From {
-			if left && out.From[i].Join != JoinLeft {
-				// Beside a LEFT JOIN only that join's own right operand is
-				// flattened here, and only the one r41FlattenItem's outer arm
-				// takes; see r41ParentOKLeft.
+			if f, ok := p.r41PassThrough(out, i, expand); ok && passes < 16 {
+				out, merged = f, true
+				passes++
+				n--
+				break
+			}
+			if left && !holds && out.From[i].Join != JoinLeft {
+				// Tables alone beside the LEFT JOIN: nothing to flatten.
 				continue
 			}
 			mark := len(p.r41Counted)
@@ -481,6 +607,211 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 	}
 	return out
+}
+
+// r41PassThrough flattens FROM item i of stmt where its body does nothing but
+// hand out columns of its one subquery or view: C's flattener leaves that
+// subquery where the body stood (flattenSubquery, select.c:4549-4590), an item
+// of stmt like any other, so it is coded, placed and read as stmt's own. Where
+// the body renames, reorders or drops columns, the subquery's result list is
+// rewritten to the body's, which reads the same rows: a column C no longer
+// reads is one it computes as NULL (tag-select-0440).
+func (p *ReadOnlyPager) r41PassThrough(stmt *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
+	return p.r41PassThroughUnder(stmt, stmt, i, expand)
+}
+
+// r41PassThroughUnder is r41PassThrough where C flattens into parent, the
+// sub-select a window query's FROM clause moves into, rather than stmt.
+// expand takes a CTE reference too, as the subquery its body is.
+func (p *ReadOnlyPager) r41PassThroughUnder(stmt, parent *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
+	it := stmt.From[i]
+	if it.Subquery == nil && expand && len(stmt.Compound) == 0 {
+		ex, ok := p.r38cExpandCTERef(it)
+		if !ok || len(ex.Subquery.From) != 1 || ex.Subquery.From[0].Subquery == nil {
+			return nil, false
+		}
+		if flat, certain := p.cFlattens(parent, stmt.From, i); !flat || !certain {
+			return nil, false
+		}
+		defer func(was bool) { p.r41Written = was }(p.r41Written)
+		p.r41Written = false
+		cp := *stmt
+		cp.From = append([]FromItem(nil), stmt.From...)
+		cp.From[i] = ex
+		if parent == stmt {
+			parent = &cp
+		}
+		stmt, it = &cp, ex
+	}
+	body := it.Subquery
+	if body == nil || len(stmt.Compound) != 0 || len(body.From) != 1 {
+		return nil, false
+	}
+	if flat, certain := p.cFlattens(parent, stmt.From, i); !flat || !certain {
+		return nil, false
+	}
+	if cDeletesOrderBy(parent, body) {
+		cp := *body
+		cp.OrderBy = nil
+		body = &cp
+	}
+	if in, ok := cPassThroughItem(body); ok && !slices.ContainsFunc(body.Columns, func(c SelectColumn) bool {
+		return c.HasAlias && !equalFoldName(c.Alias, c.Expr.(ColumnExpr).Name)
+	}) {
+		cp := *stmt
+		cp.From = append([]FromItem(nil), stmt.From...)
+		cp.From[i].Subquery = in.Subquery
+		return &cp, true
+	}
+	if body.From[0].Subquery == nil && p.r41Written && len(body.CTEs) == 0 {
+		// A view the body reads is the subquery C expanded it to.
+		mark := len(p.r41Counted)
+		if ex, isView := p.r37cExpandViewRef(body.From[0]); isView && p.r41CountView(body.From[0].Table) {
+			cp := *body
+			cp.From = []FromItem{ex}
+			if in, ok := r41ComposedPassThrough(p, &cp); ok {
+				out := *stmt
+				out.From = append([]FromItem(nil), stmt.From...)
+				out.From[i].Subquery = in
+				return &out, true
+			}
+		}
+		p.r41Uncount(mark)
+		return nil, false
+	}
+	in, ok := r41ComposedPassThrough(p, body)
+	if !ok {
+		return nil, false
+	}
+	cp := *stmt
+	cp.From = append([]FromItem(nil), stmt.From...)
+	cp.From[i].Subquery = in
+	return &cp, true
+}
+
+// r41ComposedPassThrough is the one subquery of body, a select of nothing
+// but that subquery's columns, with its result list rewritten to body's:
+// each column under the name body gives it. Refused wherever a name of the
+// subquery could come to mean something else under the new list: an ordinal,
+// a name that is no column of its FROM clause, a compound, a DISTINCT, an
+// aggregate or a window.
+func r41ComposedPassThrough(p *ReadOnlyPager, body *SelectStmt) (*SelectStmt, bool) {
+	if len(body.Compound) != 0 || len(body.CTEs) != 0 || len(body.From) != 1 || body.Where != nil ||
+		len(body.GroupBy) != 0 || body.Having != nil || len(body.OrderBy) != 0 || body.Distinct ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
+		body.ValuesArms != 0 || cHasWindow(body) || cSelectIsAggregate(body) {
+		return nil, false
+	}
+	it := body.From[0]
+	in := it.Subquery
+	if in == nil || it.On != nil || len(it.Using) != 0 || it.Natural || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 ||
+		len(in.Compound) != 0 || in.Distinct || in.ValuesArms != 0 || len(in.GroupBy) != 0 || in.Having != nil ||
+		cHasWindow(in) || cSelectIsAggregate(in) || len(in.From) == 0 {
+		return nil, false
+	}
+	names, ok := cResultNames(in)
+	if !ok {
+		return nil, false
+	}
+	inName := it.Alias
+	if inName == "" {
+		inName = it.Table
+	}
+	cols := make([]SelectColumn, len(body.Columns))
+	for k, c := range body.Columns {
+		ce, isCol := c.Expr.(ColumnExpr)
+		if c.Star || !isCol || ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, inName) {
+			return nil, false
+		}
+		j := slices.IndexFunc(names, func(n string) bool { return equalFoldName(n, ce.Name) })
+		if j < 0 {
+			return nil, false
+		}
+		name := ce.Name
+		if c.HasAlias {
+			name = c.Alias
+		}
+		cols[k] = in.Columns[j]
+		cols[k].HasAlias, cols[k].Alias = true, name
+	}
+	// Every name the subquery's clauses spell must be a column of its FROM
+	// clause, which neither list's aliases then stand in for (lookupName).
+	from := map[string]bool{}
+	for _, o := range in.From {
+		_, fc, ok := p.r41ItemNames(o)
+		if !ok {
+			return nil, false
+		}
+		for _, n := range fc {
+			from[r33sFoldIdent(n)] = true
+		}
+	}
+	fromOnly := func(e Expr) bool {
+		ok := true
+		return r41Walk(e, func(x Expr) {
+			if ce, isCol := x.(ColumnExpr); isCol && ce.Qualifier == "" && !from[r33sFoldIdent(ce.Name)] {
+				ok = false
+			}
+		}) && ok
+	}
+	order := make([]OrderTerm, len(in.OrderBy))
+	for k, ot := range in.OrderBy {
+		bare := stripOrderCollate(ot.Expr)
+		if _, isLit := bare.(LiteralExpr); isLit {
+			return nil, false
+		}
+		// A term that is a result column's alias, or a name the new list
+		// gives another column, is matched to a result column before the
+		// FROM clause is asked (resolveOrderGroupBy).
+		// That column must be the one the FROM clause has under the name.
+		if ce, isCol := bare.(ColumnExpr); isCol && ce.Qualifier == "" {
+			other := func(c SelectColumn) bool {
+				src, same := c.Expr.(ColumnExpr)
+				return c.HasAlias && equalFoldName(c.Alias, ce.Name) && !(same && src.Qualifier == "" && equalFoldName(src.Name, ce.Name))
+			}
+			if slices.ContainsFunc(in.Columns, other) || slices.ContainsFunc(cols, other) {
+				return nil, false
+			}
+		}
+		if !fromOnly(ot.Expr) {
+			return nil, false
+		}
+		order[k] = ot
+	}
+	for _, o := range in.From {
+		if o.On != nil && !fromOnly(o.On) {
+			return nil, false
+		}
+	}
+	if in.Where != nil && !fromOnly(in.Where) {
+		return nil, false
+	}
+	for _, c := range cols {
+		if !fromOnly(c.Expr) {
+			return nil, false
+		}
+	}
+	cp := *in
+	cp.Columns, cp.OrderBy = cols, order
+	return &cp, true
+}
+
+// r41HoldsSubquery is whether a FROM item of stmt is a subquery, or names a
+// view or a CTE.
+func (p *ReadOnlyPager) r41HoldsSubquery(stmt *SelectStmt) bool {
+	for _, it := range stmt.From {
+		if it.Subquery != nil {
+			return true
+		}
+		if it.TableFunc || len(it.TableFuncArgs) != 0 {
+			continue
+		}
+		it.On = nil
+		if _, base := p.r37cOrdinaryBase(it); !base {
+			return true
+		}
+	}
+	return false
 }
 
 // r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
@@ -568,10 +899,11 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 
 // r41ParentOKLeft is r41ParentOK, except that a LEFT JOIN is let through
 // (left reports one): a subquery that is the right operand of a LEFT JOIN is
-// flattened by C too (flattenSubquery's isOuterJoin, select.c:4371), and
-// r41FlattenItem takes that one shape where its body is not deterministic and
-// keeping it unflattened would therefore be a wrong answer.
+// flattened by C too (flattenSubquery's isOuterJoin, select.c:4371).
 func r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
+	if !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) {
+		return r41ParentOK(stmt), false
+	}
 	cp := *stmt
 	cp.From = append([]FromItem(nil), stmt.From...)
 	for k := range cp.From {
@@ -712,8 +1044,16 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// is one item of a join -- is DELETED before flattening is even tried,
 	// unless a LIMIT needs it or the parent aggregates with something other
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
-	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1) &&
+	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+		if _, left := r41ParentOKLeft(stmt); left && !orderByResolves(body) {
+			// C resolves the ORDER BY before deleting it: a body that does
+			// not compile with it is left to raise what its terms raise
+			// (omitOrderBy).
+			if _, err := compileSubProgram(p, body, nil); err != nil {
+				return nil, false
+			}
+		}
 		cp := *body
 		cp.OrderBy = nil
 		body = &cp
@@ -727,7 +1067,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// rejects every NULL row, and the compiler reduces the flattened join
 		// itself (wherePlanReduceOuterJoins). An expression column's copy
 		// reads its value on every row that is not a NULL row either way.
-		if !p.cVolatile(body) || len(body.Compound) != 0 || stmt.Distinct ||
+		if len(body.Compound) != 0 || stmt.Distinct ||
 			len(it.Using) != 0 || it.Natural {
 			return nil, false
 		}
@@ -741,7 +1081,8 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// being flattened at all when the parent's result set is "complex"
 		// (select.c:7869-7876: SF_ComplexResult, a function or subquery anywhere
 		// in the result list, select.c:6342).
-		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
+		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 && !(p.r41PlanOnly && stmt.winSubSelect) ||
+			!stmt.winSubSelect && r41ComplexResult(stmt) {
 			return nil, false
 		}
 	}
@@ -762,6 +1103,15 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// only where the subquery was written here (r41Written).
 	if p.r41Written && len(body.CTEs) == 0 && len(body.From) == 1 && body.From[0].Subquery == nil {
 		if ex, ok := p.r37cExpandViewRef(body.From[0]); ok && p.r41CountView(body.From[0].Table) {
+			// The view is the parent's own item once the subquery is
+			// flattened, and loses its ORDER BY there (tag-select-0230).
+			if vb := ex.Subquery; vb != nil && len(vb.OrderBy) != 0 && len(vb.Compound) == 0 && !cSelectIsAggregate(vb) &&
+				(len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
+				vb.Limit == nil && vb.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+				vcp := *vb
+				vcp.OrderBy = nil
+				ex.Subquery = &vcp
+			}
 			cp := *body
 			cp.From = []FromItem{ex}
 			body = &cp
@@ -858,7 +1208,20 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 	// A body that reads a subquery of its own flattens that one first -- the
 	// same end state C reaches by flattening outermost-first and restarting.
 	if len(body.From) == 1 && body.From[0].Subquery != nil {
+		ordered := len(body.OrderBy) != 0
 		body = p.r41Flatten(body, false)
+		if !ordered && len(body.OrderBy) != 0 {
+			// The ORDER BY came up from that subquery, which C meets as an
+			// item of stmt: deleted there (tag-select-0230), or keeping the
+			// subquery out of stmt as r41FlattenItem keeps a body.
+			if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+				cp := *body
+				cp.OrderBy = nil
+				body = &cp
+			} else if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
+				return nil, false
+			}
+		}
 	}
 	if body.Distinct || len(body.GroupBy) != 0 || body.Having != nil || len(body.Compound) != 0 ||
 		body.Limit != nil || body.LimitParam != nil ||
@@ -902,7 +1265,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if j == i {
 			continue
 		}
-		name, cols, ok := p.r41ItemNames(o)
+		name, cols, ok := p.r41ItemNamesWith(o, true)
 		if !ok {
 			return nil, false
 		}
@@ -1094,7 +1457,27 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if containsAggregate(body.Where) {
 			return nil, false
 		}
-		w, ok := r41RewriteS(body.Where, inBody, f.bodySub(bName))
+		// A name no column of the table has and a result column's alias
+		// gives is a copy of that result expression (lookupName under
+		// NC_UEList, resolve.c), made before the flattener sees the WHERE.
+		inWhere := func(ce ColumnExpr) (Expr, bool) {
+			if e, ok := inBody(ce); ok || ce.Qualifier != "" || ce.Schema != "" || ce.UsingRepr || ce.UsingPinned ||
+				isRowidName(r33sFoldIdent(ce.Name)) {
+				return e, ok
+			}
+			j := slices.IndexFunc(body.Columns, func(sc SelectColumn) bool {
+				return !sc.Star && sc.HasAlias && equalFoldName(sc.Alias, ce.Name)
+			})
+			if j < 0 {
+				return nil, false
+			}
+			e := body.Columns[j].Expr
+			if containsAggregate(e) || exprHasWindow(e) || exprContainsSubquery(e) {
+				return nil, false
+			}
+			return r41Rewrite(e, inBody)
+		}
+		w, ok := r41RewriteS(body.Where, inWhere, f.bodySub(bName))
 		if !ok {
 			return nil, false
 		}
@@ -2302,6 +2685,12 @@ func r41BinaryOrNone(coll string) bool { return coll == "" || coll == "binary" }
 // the expression's text). false when the item is anything else, or its names
 // cannot be read without resolving it.
 func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
+	return p.r41ItemNamesWith(o, false)
+}
+
+// r41ItemNamesWith also names a MATERIALIZED CTE's columns when m10d is set:
+// for a caller that leaves the item where it is.
+func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []string, bool) {
 	name := o.Alias
 	if o.Subquery == nil {
 		if name == "" {
@@ -2320,7 +2709,7 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 			}
 			return name, cols, true
 		}
-		ex, ok := p.r38cExpandCTERef(o)
+		ex, ok := p.r38cExpandCTERefWith(o, m10d)
 		if !ok {
 			ex, ok = p.r37cExpandViewRef(o)
 		}
@@ -2337,7 +2726,7 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 			if c.StarQualifier != "" || len(body.From) != 1 {
 				return "", nil, false
 			}
-			_, inner, ok := p.r41ItemNames(body.From[0])
+			_, inner, ok := p.r41ItemNamesWith(body.From[0], m10d)
 			if !ok {
 				return "", nil, false
 			}

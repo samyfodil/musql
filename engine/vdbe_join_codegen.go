@@ -100,6 +100,14 @@ type joinSource struct {
 	// engine reads as a subquery: C plans another FROM clause, so whether
 	// its GROUP BY sorts is not known here. Set by markRecordRows.
 	cFlattened bool
+	// subDesc is the direction of each term of the ORDER BY this subquery's
+	// loop carries into C's plan, where that plan was followed (subOrdered)
+	// and no term puts its NULLs against its direction.
+	subDesc    []bool
+	subOrdered bool
+	// cFlatPlain is set on such a subquery whose table holds no MEM_IntReal,
+	// where C's plan of that FROM clause was followed (cPlanDecided).
+	cFlatPlain bool
 	// cFlatLone is cFlattened for the one item of a FROM clause, and
 	// cFlatLoneOpen that whether C flattens it is not known.
 	cFlatLone, cFlatLoneOpen bool
@@ -1511,7 +1519,13 @@ func appendUniqueFold(names []string, name string) []string {
 func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarState, i int, it FromItem, offset int) (joinSource, error) {
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
-	body := it.Subquery
+	body, oerr := p.omitOrderBy(c.flatOuter, it.Subquery, derivedOuterBarrier(c))
+	if oerr != nil {
+		leave()
+		return joinSource{}, oerr
+	}
+	body = p.flatOrderlessBody(c.flatOuter, i, it, body)
+	sub := body
 	if p.windowBodyOmitsRefs(c.flatOuter, i, body) {
 		co := *body
 		co.rowsOut = true
@@ -1547,8 +1561,8 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 	if it.Subquery != nil && len(it.Subquery.CTEs) > 0 {
 		popSubCTEs = p.pushCTEScope(it.Subquery.CTEs)
 	}
-	cols := p.derivedColumnInfos(it.Subquery, prog.ColNames)
-	orderProvable, needsOuterSafety := p.derivedSubqueryScanOrderProvable(c, it.Subquery)
+	cols := p.derivedColumnInfos(sub, prog.ColNames)
+	orderProvable, needsOuterSafety := p.derivedSubqueryScanOrderProvable(c, sub)
 	popSubCTEs()
 	name := it.Alias // "" for a derived table with no alias
 	onExpr, hidden, derr := desugarJoinItem(state, i, it, name, cols)
@@ -1896,7 +1910,15 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	}
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
-	prog, perr := compileSubProgram(p, sub, nil)
+	var prog *Program
+	var parent *SelectStmt
+	if c != nil {
+		parent = c.flatOuter
+	}
+	sub, perr := p.omitOrderBy(parent, sub, nil)
+	if perr == nil {
+		prog, perr = compileSubProgram(p, sub, nil)
+	}
 	leave()
 	// The view's column names and types are derived from the body's FROM too, so
 	// they must be computed while the body's WITH is still pushed: C pushes it
@@ -2178,7 +2200,54 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	// every enclosing row the first row's materialization built.
 	c.correlated = true
 	c.poisonSubSinks()
+	return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+}
 
+// resolveOrderOmittedCTESource resolves a reference to a CTE whose ORDER BY C
+// deletes under this FROM clause (cDeletesOrderBy), or the ORDER BY of a
+// subquery of its own (flatOrderlessBody), as a derived table over the body
+// without it: each reference is a subquery of its own to sqlite3Select, and
+// the materialization the references share was sorted.
+// Not a body whose rows differ from one run to the next, which C still runs
+// once for all of them.
+func (p *ReadOnlyPager) resolveOrderOmittedCTESource(c *compiler, state *joinDesugarState, i int, it FromItem, b *cteBinding, offset int) (joinSource, bool, error) {
+	if c == nil || b.m10d == cteM10dYes || p.cVolatile(b.core) {
+		return joinSource{}, false, nil
+	}
+	core := p.flatOrderlessBody(c.flatOuter, i, it, b.core)
+	if core == b.core && !cDeletesOrderBy(c.flatOuter, b.core) {
+		return joinSource{}, false, nil
+	}
+	for _, seen := range p.cteExpansion {
+		if seen.b == b {
+			return joinSource{}, false, nil
+		}
+	}
+	p.cteExpansion = append(p.cteExpansion, cteExpansionFrame{name: it.Table, b: b})
+	defer func() { p.cteExpansion = p.cteExpansion[:len(p.cteExpansion)-1] }()
+	defer p.enterCTEBodyScope(it.Table, b)()
+	leave := p.enterFromBody()
+	barrier := derivedOuterBarrier(c)
+	var prog *Program
+	body, err := p.omitOrderBy(c.flatOuter, core, barrier)
+	if err == nil {
+		prog, err = compileSubProgram(p, body, barrier)
+	}
+	leave()
+	if err != nil {
+		return joinSource{}, false, nil // the shared path reports it
+	}
+	if prog.Correlated {
+		c.correlated = true
+		c.poisonSubSinks()
+	}
+	return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+}
+
+// cteDerivedSource is the source of a CTE reference run as a derived table
+// over prog, the body compiled for this reference.
+func (p *ReadOnlyPager) cteDerivedSource(c *compiler, state *joinDesugarState, i int, it FromItem, b *cteBinding, prog *Program, offset int) (joinSource, bool, error) {
+	cteName := it.Table
 	// cols exactly mirrors cteSchemaCols' own tail: derivedColumnInfos under
 	// the body's own nested WITH (if any) pushed for the length of the call
 	// (see resolveDerivedSource's identical step for the wrong-VALUE bug this
@@ -2253,6 +2322,11 @@ func (p *ReadOnlyPager) resolveCTESource(c *compiler, state *joinDesugarState, i
 	// enclosing select-list alias still declines, as it does without the CTE.
 	if b.recursive == nil {
 		if ds, ok, cerr := p.resolveCorrelatedCTESource(c, state, i, it, b, offset); cerr != nil {
+			return joinSource{}, cerr
+		} else if ok {
+			return ds, nil
+		}
+		if ds, ok, cerr := p.resolveOrderOmittedCTESource(c, state, i, it, b, offset); cerr != nil {
 			return joinSource{}, cerr
 		} else if ok {
 			return ds, nil

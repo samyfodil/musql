@@ -563,6 +563,12 @@ func (p *ReadOnlyPager) r38cFlattenedArmFrom(whole, core *SelectStmt) ([]FromIte
 // caller declines rather than risk binding the body's FROM to the wrong
 // same-named CTE.
 func (p *ReadOnlyPager) r38cExpandCTERef(it FromItem) (FromItem, bool) {
+	return p.r38cExpandCTERefWith(it, false)
+}
+
+// r38cExpandCTERefWith lets a MATERIALIZED CTE through when m10dToo is set,
+// for a caller reading the body for its column names alone.
+func (p *ReadOnlyPager) r38cExpandCTERefWith(it FromItem, m10dToo bool) (FromItem, bool) {
 	if p == nil || it.Subquery != nil || it.Table == "" || it.TableFunc {
 		return FromItem{}, false
 	}
@@ -581,7 +587,7 @@ func (p *ReadOnlyPager) r38cExpandCTERef(it FromItem) (FromItem, bool) {
 	if !ok || b.core == nil {
 		return FromItem{}, false
 	}
-	if b.m10d == cteM10dYes { // (28)
+	if b.m10d == cteM10dYes && !m10dToo { // (28)
 		return FromItem{}, false
 	}
 	if b.recursive != nil || b.selfRef != nil { // (22)

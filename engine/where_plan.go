@@ -853,8 +853,12 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 	}
 
 	subFailed := false
+	var set map[int]bool
 	maskOf := func(e Expr) whereMask {
-		set := map[int]bool{}
+		if set == nil {
+			set = map[int]bool{}
+		}
+		clear(set)
 		collectTableRefs(e, scopes, set)
 		var m whereMask
 		for i := range set {
@@ -1166,10 +1170,14 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 			}
 			t.coll = whereInCollation(jts, scopes, x.X)
 		}
+		// The term itself takes extraRight last (whereexpr.c:1574), after its
+		// operator was chosen: no ON term of a LEFT JOIN drives an index for
+		// a table to the join's left.
+		t.prereqRight |= extraRight
 		return t, virt
 	}
 
-	terms := make([]whereIdxTerm, len(raws))
+	terms := make([]whereIdxTerm, len(raws), 2*len(raws))
 	virt := make([]whereIdxTerm, 0, len(raws))
 	orInfos := make([]*whereOrInfo, len(raws))
 	// The BACKWARDS analysis walk. Each base term lands at its own clause

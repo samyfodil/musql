@@ -82,10 +82,19 @@ func (p *ReadOnlyPager) r41PushDown(stmt *SelectStmt) *SelectStmt {
 // NULL row the WHERE rejects is an inner join, whose right operand takes the
 // WHERE's terms. Only what is pushed depends on it, so it is asked only where
 // a pushed term can change a row (r41PushesCopy), and the statement compiled
-// keeps its joins as written.
+// keeps its joins as written. Nothing is pushed into a FROM clause of tables.
 func (p *ReadOnlyPager) r41ReduceOuterJoins(stmt *SelectStmt) *SelectStmt {
-	if stmt.Where == nil || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) ||
-		!p.mayHoldIntReal() {
+	if !p.mayHoldIntReal() || stmt.Where == nil ||
+		!slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) || !p.r41HoldsSubquery(stmt) {
+		return stmt
+	}
+	return p.r41ReducedJoins(stmt)
+}
+
+// r41ReducedJoins is stmt with each LEFT JOIN that tag-select-0220 reduces
+// spelled as the inner join it becomes, or stmt itself where there is none.
+func (p *ReadOnlyPager) r41ReducedJoins(stmt *SelectStmt) *SelectStmt {
+	if stmt.Where == nil || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) {
 		return stmt
 	}
 	for _, it := range stmt.From {
@@ -174,11 +183,13 @@ func (p *ReadOnlyPager) r41PushInto(stmt *SelectStmt, i int, conj []Expr) (FromI
 			return FromItem{}, false
 		}
 	case len(arms) > 1:
-		if len(body.OrderBy) != 0 || len(body.CTEs) != 0 {
+		if len(body.CTEs) != 0 {
 			return FromItem{}, false
 		}
-		// (17f): a compound is never flattened into an outer join.
-		if !left && !p.r41CompoundNotFlattened(stmt, arms) {
+		// (17f): a compound is never flattened into an outer join, and (20)
+		// none that keeps an ORDER BY is flattened at all.
+		ordered := len(body.OrderBy) != 0 && !cDeletesOrderBy(stmt, body)
+		if !left && !ordered && !p.r41CompoundNotFlattened(stmt, arms) {
 			return FromItem{}, false
 		}
 	case body.Distinct:

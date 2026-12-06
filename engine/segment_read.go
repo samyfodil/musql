@@ -288,7 +288,7 @@ func (src *segSource) scanSegmentsCols(rootPage uint32, cols columnMask) (iter.S
 					k := min(chunkRows, s.nRows-i0)
 					block := make([]Value, k*nCols)
 					if len(rids) < k {
-						rids = make([]uint64, chunkRows)
+						rids = make([]uint64, k)
 					}
 					for c := range nCols {
 						if cols != allColumns && !cols.has(c) {
