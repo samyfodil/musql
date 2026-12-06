@@ -146,15 +146,15 @@ func (m *vdbe) newSubStream(ds *derivedSource, pager *ReadOnlyPager, insns []Ins
 
 // streamHolder is the machine whose result rows keep what a co-routine opened
 // by m yields: m when it is a read that does not yield, m's own holder when it
-// yields, and none when m writes or gathers every row it reads
-// (programAccumulates), since then those rows are held elsewhere.
+// yields, and none when m writes or keeps something of every row it reads
+// (programKeepsRows), since then those rows are held elsewhere.
 func (m *vdbe) streamHolder(insns []Instruction) *vdbe {
-	if !m.accumChecked {
-		m.accumulates = programAccumulates(insns)
-		m.accumChecked = true
+	if !m.keepsChecked {
+		m.keepsRows = programKeepsRows(insns)
+		m.keepsChecked = true
 	}
 	switch {
-	case m.wctx != nil || m.accumulates:
+	case m.wctx != nil || m.keepsRows:
 		return nil
 	case m.yield:
 		return m.holder
@@ -295,6 +295,36 @@ func programAccumulates(insns []Instruction) bool {
 	return false
 }
 
+// programKeepsRows is programAccumulates, less the aggregates of a query with
+// no GROUP BY whose state does not grow with the rows stepped into it: such a
+// program reads its whole source and keeps one row's worth of it.
+func programKeepsRows(insns []Instruction) bool {
+	for i := range insns {
+		switch insns[i].Op {
+		case OpSorterInsert, OpDistinct, OpHashAggStep, OpGroupBatchAppend, OpWindowAppend:
+			return true
+		case OpAggStep:
+			plan, ok := insns[i].P4.(*aggPlan)
+			if !ok || insns[i].P3 != 0 || aggStateGrows(plan) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// aggStateGrows reports whether one of plan's aggregates keeps every value it
+// is given: a concatenation, a DISTINCT set, an ORDER BY of its own, or a
+// state this cannot see into.
+func aggStateGrows(plan *aggPlan) bool {
+	for _, it := range aggPlanTemplates(plan) {
+		if it.kind > aggMax || it.distinct || len(it.orderBy) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // programReadsTable is readsTable (insert.c:232-264) for this engine's
 // programs: whether prog, or anything it runs, could read the table named
 // target. A virtual table counts only when it is the target, as there, and a
@@ -403,7 +433,9 @@ func aggPlanReadsTable(plan *aggPlan, target string, seen map[*Program]bool) boo
 // when it is a recursive CTE C would run as a co-routine: defined by stmt's own
 // WITH, not AS MATERIALIZED, and named once in the whole statement, its own
 // body aside (fromClauseTermCanBeCoroutine's (2a)/(2b); nUse counts the
-// references to it). A RIGHT JOIN anywhere stops it, as (3) does.
+// references to it). A RIGHT JOIN anywhere stops it, as (3) does. A CTE of an
+// enclosing statement, read here from another CTE's body, is one too when
+// that statement reads it once (cteCodedOnce).
 func markCTECoroutine(stmt *SelectStmt, srcs []joinSource) {
 	if stmt == nil || len(srcs) == 0 {
 		return
@@ -434,7 +466,11 @@ func markCTECoroutine(stmt *SelectStmt, srcs []joinSource) {
 			own = i
 		}
 	}
-	if own < 0 || stmt.CTEs[own].Materialized == cteM10dYes {
+	if own < 0 {
+		srcs[0].cteCoroutine = cteCodedOnce(srcs[0].cteItem.binding)
+		return
+	}
+	if stmt.CTEs[own].Materialized == cteM10dYes {
 		return
 	}
 	rest := *stmt

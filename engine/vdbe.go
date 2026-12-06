@@ -435,6 +435,9 @@ type vdbeRun struct {
 	// which disqualifies its outermost derived source from streaming.
 	accumChecked bool
 	accumulates  bool
+	// keepsChecked/keepsRows memoize programKeepsRows for streamHolder.
+	keepsChecked bool
+	keepsRows    bool
 
 	// sink is the INSERT a streamed source's rows ultimately feed, shared down
 	// the whole chain of co-routines that produce them. nil outside such a

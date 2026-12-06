@@ -570,6 +570,8 @@ func applyCTEColNames(name string, colNames []string, cols []columnInfo, rows []
 // co-routine by consumers that gather nothing is capped the same way, with
 // cteRecursionByteCap also bounding what its holder's result rows keep
 // (vdbe.holder): a sudoku solver yields 374,729 rows there and keeps one.
+// An aggregate with no GROUP BY whose state does not grow is such a consumer
+// (programKeepsRows): min() over 2.5 GiB of rows keeps one value.
 const (
 	cteRecursionRowCap        = 3_000_000
 	cteRecursionByteCap       = 512 << 20

@@ -46,6 +46,8 @@ func TestRecursiveCTEStreamedPastTheRowCap(t *testing.T) {
 		{"WITH RECURSIVE c(x, y) AS (VALUES(1, zeroblob(100000)) UNION ALL SELECT x+1, y FROM c) SELECT x, y FROM c",
 			"bytes of result rows"},
 		{"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c",
+			"rows streamed to its consumer"},
+		{"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT group_concat(x) FROM c",
 			"internal row limit (possible non-terminating recursion relying on an outer LIMIT"},
 	} {
 		rows, err := db.Query(c.q)
@@ -65,6 +67,14 @@ func TestRecursiveCTEStreamedPastTheRowCap(t *testing.T) {
 // whose consumers keep few of them; compat-harness checks the same answers
 // against C SQLite.
 var recursiveStreamAnswers = []struct{ q, want string }{
+	// More content than cteRecursionByteCap, read by aggregates that keep one
+	// value: straight from the statement, and from another CTE's body (#578).
+	{"WITH RECURSIVE c(x, y) AS (VALUES(1, zeroblob(100000)) UNION ALL SELECT x+1, y FROM c WHERE x < 6000) " +
+		"SELECT max(x) + sum(length(y)) FROM c",
+		"600006000"},
+	{"WITH RECURSIVE c(x, y) AS (VALUES(1, zeroblob(100000)) UNION ALL SELECT x+1, y FROM c WHERE x < 6000), " +
+		"k(n) AS (VALUES(6000)), r(m) AS (SELECT min(x) FROM c, k WHERE x * 2 > n) SELECT m FROM r",
+		"3001"},
 	{"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 400000) SELECT x FROM c WHERE x % 100000 = 0",
 		"100000 200000 300000 400000"},
 	{"SELECT * FROM (WITH RECURSIVE c(x) AS (VALUES(1) UNION SELECT x+1 FROM c WHERE x < 350000) SELECT x FROM c WHERE x = 350000)",
