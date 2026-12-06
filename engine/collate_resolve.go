@@ -246,17 +246,24 @@ func resolveCompareCollation(ctx *evalCtx, lexpr, rexpr Expr) string {
 }
 
 // riskyCrossTableDeclaredCollationOr reports whether e (a WHERE/ON clause) has
-// an OR containing a cross-table "col = col" equality where a column's
-// declared non-BINARY collation is involved. That is the trigger;
-// applyRiskyCollationOrPlan (collation_or_plan.go) decides whether to rewrite
-// with an explicit COLLATE, serve as written, or decline.
+// an OR that C SQLite may turn into an IN (exprAnalyzeOrTerm's case 1) over a
+// cross-table "col = col" equality where a column's declared non-BINARY
+// collation is involved. That is the trigger; applyRiskyCollationOrPlan
+// (collation_or_plan.go) decides whether to rewrite with an explicit COLLATE,
+// serve as written, or decline.
 //
-// The divergence is SQLite's OR-to-IN transform, which compares every disjunct
-// under the shared column's declared collation (see collation_or_plan.go). e.g.
-// with ta(a,b) and tb(c TEXT COLLATE NOCASE) holding 'aaa'/'AAA', "SELECT c FROM
+// The divergence is the IN itself, which compares every disjunct under the
+// shared column's declared collation (see collation_or_plan.go). e.g. with
+// ta(a,b) and tb(c TEXT COLLATE NOCASE) holding 'aaa'/'AAA', "SELECT c FROM
 // ta,tb WHERE a=c OR b=c" is one row with "CREATE INDEX itb ON tb(c)" and none
 // without: the answer depends on the plan. An automatic index cannot stand in
 // (whereLoopAddBtree skips it under an OR set, "!pBuilder->pOrSet").
+//
+// exprAnalyzeOrTerm forms the IN only when every disjunct is an equality
+// (chngToIN is cleared by any other operator and by an AND disjunct) and one
+// column of one table sits on a side of each of them. An OR outside that is
+// evaluated term by term whatever the plan: the multi-index OR drives a
+// disjunct through an index only under the disjunct's own collation.
 //
 // The check ignores whether an index exists: where2.test's t614/t615/t616
 // statements all follow a CREATE INDEX on the column, so narrowing on index
@@ -270,10 +277,71 @@ func riskyCrossTableDeclaredCollationOr(e Expr, ctx *evalCtx) bool {
 	case "AND":
 		return riskyCrossTableDeclaredCollationOr(b.L, ctx) || riskyCrossTableDeclaredCollationOr(b.R, ctx)
 	case "OR":
-		return subtreeHasCrossTableDeclaredCollationEq(b.L, ctx) ||
-			subtreeHasCrossTableDeclaredCollationEq(b.R, ctx) ||
-			riskyCrossTableDeclaredCollationOr(b.L, ctx) ||
-			riskyCrossTableDeclaredCollationOr(b.R, ctx)
+		var terms []Expr
+		var flatten func(Expr)
+		flatten = func(x Expr) {
+			if o, ok := x.(BinaryExpr); ok && o.Op == "OR" {
+				flatten(o.L)
+				flatten(o.R)
+				return
+			}
+			terms = append(terms, x)
+		}
+		flatten(e)
+		allEq, hit, unknown := true, false, false
+		var shared map[string]bool
+		for i, t := range terms {
+			eq, isEq := whereOneElementIn(t).(BinaryExpr)
+			if isEq && eq.Op != "=" && eq.Op != "==" {
+				isEq = false
+			}
+			if !isEq {
+				if riskyCrossTableDeclaredCollationOr(t, ctx) {
+					return true
+				}
+				allEq = false
+				continue
+			}
+			hit = hit || subtreeHasCrossTableDeclaredCollationEq(t, ctx)
+			cur := map[string]bool{}
+			for _, side := range []Expr{eq.L, eq.R} {
+				for {
+					if ce, ok := side.(CollateExpr); ok {
+						side = ce.X
+					} else if u, ok := side.(UnaryExpr); ok && u.Op == "+" {
+						side = u.X
+					} else {
+						break
+					}
+				}
+				if col, ok := side.(ColumnExpr); ok {
+					if tn, ok := resolveColumnScopeName(ctx, col); ok {
+						cur[r33sFoldIdent(tn)+"."+r33sFoldIdent(col.Name)] = true
+					} else if col.Qualifier != "" && isRowidName(r33sFoldIdent(col.Name)) {
+						cur[r33sFoldIdent(col.Qualifier)+".rowid"] = true
+					} else {
+						unknown = true
+					}
+				} else if !exprIsConstantValue(side) {
+					// It may be an indexed expression, which stands for a
+					// column in the IN (XN_EXPR).
+					unknown = true
+				}
+			}
+			if i == 0 {
+				shared = cur
+				continue
+			}
+			for k := range shared {
+				if !cur[k] {
+					delete(shared, k)
+				}
+			}
+		}
+		if !allEq || !hit {
+			return false
+		}
+		return unknown || len(shared) > 0
 	}
 	return false
 }
