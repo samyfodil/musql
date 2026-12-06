@@ -606,11 +606,30 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		case in.Op == jit.VExit && cursorFreeOp(&prog.Insns[pc]):
 			q = cursorFreeRun(prog.Insns, entry, pc+1)
 		}
-		if q >= 0 && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt {
-			if resumeOnly == nil {
-				resumeOnly = make([]bool, len(vp))
+		resumeAt := func(q int) {
+			if q >= 0 && q < len(vp) && !entry[q] && vp[q].Op != jit.VExit && q != updAt && !slices.Contains(idxInner, q) {
+				if resumeOnly == nil {
+					resumeOnly = make([]bool, len(vp))
+				}
+				entry[q], resumeOnly[q] = true, true
 			}
-			entry[q], resumeOnly[q] = true, true
+		}
+		resumeAt(q)
+		// And both ways out of a stop an entry runs itself (serviceCall): one
+		// native code has no form for, or a comparison under a collation,
+		// whose TEXTs its integer form stops at. Any other comparison keeps
+		// its run whole; an entry would cut down what the run knows there.
+		if in.Op == jit.VExit || collatedCompare(&prog.Insns[pc]) {
+			if next, jump, ok := servicedStop(prog.Insns, pc); ok {
+				resumeAt(next)
+				resumeAt(jump)
+				// A test fused to the stop is entered alone, and exits unless
+				// what follows it is an entry too.
+				if next < len(vp) && vp[next].Op == jit.VIf {
+					resumeAt(next + 1)
+					resumeAt(vp[next].T)
+				}
+			}
 		}
 	}
 	code, err := jit.MapVMFused(vp, prog.NReg+nParams+len(outer), valueLayout, entry, fusable)
@@ -657,7 +676,7 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		jx.updPlan, _ = prog.Insns[updAt].P4.(*updatePlan)
 	}
 	if slices.ContainsFunc(vp, func(in jit.VInsn) bool { return in.Op == jit.VResultRow }) {
-		jx.rows = jit.VReachesResultRow(vp)
+		jx.rows = jit.VReachesResultRow(throughServiced(prog.Insns, vp))
 	}
 	jx.gate = make([]int16, len(vp))
 	jx.fill = make([][]curCols, len(vp))
@@ -1927,7 +1946,7 @@ var (
 	vmJITSegWalks, vmJITTabSeeks atomic.Int64
 	// vmJITStreamWalks counts the entries that walked a co-routine's batch.
 	vmJITStreamWalks atomic.Int64
-	// vmJITCallsServiced counts the scalar calls an entry ran itself (serviceCall).
+	// vmJITCallsServiced counts the stops an entry ran itself (serviceCall).
 	vmJITCallsServiced atomic.Int64
 	// vmJITSeriesSyncs counts the entries after which the engine took back a
 	// generate_series cursor native code had moved (syncSeries).
@@ -2877,6 +2896,7 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 		args.Cur = &m.jcur[0]
 	}
 	m.jDefer = false
+	m.jResumeN = 0
 	jx.code.Call2(args)
 	for jx.serviceCall(m, pc, args) {
 		jx.code.Call2(args)
@@ -2945,44 +2965,172 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 	return int(args.PC), -1
 }
 
-// serviceCall runs the scalar function native code entered at pc stopped at
-// when native code goes on at the next instruction, keeping its cursors, and
-// points args there: what the VDBE would run between the two entries,
-// without leaving this one. The next entry must need no cursor this one has
-// not handed over and gather what this one gathers, as args were set for
-// this one. The run's gathered rows go on gathering. It reports false, with
-// args as native code left them, for any other stop.
+// serviceCall runs the instruction native code entered at pc stopped at -- a
+// scalar function, or a comparison or DISTINCT test it has no form for
+// (servicedStop) -- when native code goes on wherever that leads, keeping its
+// cursors, and points args there: what the VDBE would run between the two
+// entries, without leaving this one. An entry it may go on at must need no
+// cursor this one has not handed over and gather what this one gathers, as
+// args were set for this one. The run's gathered rows go on gathering. It
+// reports false, with args as native code left them, for any other stop.
 func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
 	exit := int(args.PC)
-	if exit < 0 || exit+1 >= len(jx.safeExit) || jx.safeExit[exit] != int32(exit+1) || args.Yield > 0 && args.RowsBuf == nil {
+	if exit < 0 || exit+1 >= jx.n || args.Yield > 0 && args.RowsBuf == nil {
 		return false
 	}
-	if jx.gatherFor(exit+1) != jx.gatherFor(pc) || jx.rows != nil && jx.rows[exit+1] != jx.rows[pc] {
-		return false
+	insns := unsafe.Slice(jx.insns, jx.n)
+	op := &insns[exit]
+	next, jump, ok := exit+1, -1, false
+	if op.Op == OpFunction {
+		f, isName := op.P4.(string)
+		ok = isName && f != "rtreecheck" && f != "vec1_config" && jx.safeExit[exit] == int32(exit+1)
+	} else {
+		next, jump, ok = servicedStop(insns, exit)
 	}
-	if jx.entryCurs != nil {
-		for _, c := range jx.entryCurs[exit+1] {
-			if !slices.Contains(m.jLive, c) {
-				return false
-			}
-		}
-	}
-	op := &unsafe.Slice(jx.insns, jx.n)[exit]
-	if f, ok := op.P4.(string); op.Op != OpFunction || !ok || f == "rtreecheck" || f == "vec1_config" {
+	if !ok || !m.jResumable(jx, pc, next) || jump >= 0 && !m.jResumable(jx, pc, jump) {
 		return false
 	}
 	if m.intr != nil && m.intr.Load() {
 		return false
 	}
-	if err := m.opFunction(op); err != nil {
-		m.jitErr = err
-		return false
+	switch op.Op {
+	case OpFunction:
+		if err := m.opFunction(op); err != nil {
+			m.jitErr = err
+			return false
+		}
+	case OpMakeRecord:
+		d := m.distinctSets[insns[exit+1].P1]
+		if d == nil {
+			return false
+		}
+		if m.distinctRecord(d, op) {
+			next = jump
+		}
+	case OpDistinct:
+		d := m.distinctSets[op.P1]
+		if d == nil || op.P3 < 0 || op.P3 >= len(m.recRegs) {
+			return false
+		}
+		if d.checkAndAdd(m.recRegs[op.P3]) {
+			next = jump
+		}
+	default:
+		if taken, _ := m.compareOp(op); taken {
+			next = jump
+		}
 	}
 	if vmJITCountSyncs {
 		vmJITCallsServiced.Add(1)
 	}
-	args.PC, args.TextPtr = int64(exit+1), 0
+	args.PC, args.TextPtr = int64(next), 0
 	return true
+}
+
+// collatedCompare reports whether in compares under a collating sequence
+// other than BINARY.
+func collatedCompare(in *Instruction) bool {
+	switch in.Op {
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		coll, _ := in.P4.(string)
+		return coll != "" && !strings.EqualFold(coll, "BINARY")
+	}
+	return false
+}
+
+// throughServiced is vp with each stop an entry runs itself (servicedStop)
+// as the jump native code makes of it by going on: what a walk of the
+// instructions an entry reaches reads.
+func throughServiced(insns []Instruction, vp []jit.VInsn) []jit.VInsn {
+	var out []jit.VInsn
+	for pc, in := range vp {
+		if in.Op != jit.VExit {
+			continue
+		}
+		next, jump, ok := servicedStop(insns, pc)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(vp)
+		}
+		switch {
+		case next != pc+1:
+			out[pc] = jit.VInsn{Op: jit.VGoto, T: pc + 1}
+		case jump >= 0:
+			out[pc] = jit.VInsn{Op: jit.VIf, T: jump}
+		default:
+			out[pc] = jit.VInsn{Op: jit.VGoto, T: next}
+		}
+	}
+	if out == nil {
+		return vp
+	}
+	return out
+}
+
+// jResumable is jx.resumable(m, pc, q), remembered for the entry at pc: its
+// cursors stay the ones it handed over until it returns.
+func (m *vdbe) jResumable(jx *vmJIT, pc, q int) bool {
+	for _, at := range m.jResume[:m.jResumeN] {
+		if at == int32(q) {
+			return true
+		}
+	}
+	if !jx.resumable(m, pc, q) {
+		return false
+	}
+	if m.jResumeN < len(m.jResume) {
+		m.jResume[m.jResumeN] = int32(q)
+		m.jResumeN++
+	}
+	return true
+}
+
+// resumable reports whether native code entered at pc may go on at q without
+// leaving: q is an entry that needs no cursor this one has not handed over
+// and gathers what this one gathers.
+func (jx *vmJIT) resumable(m *vdbe, pc, q int) bool {
+	if q < 0 || q >= jx.n || !jx.entry[q] {
+		return false
+	}
+	if jx.gatherFor(q) != jx.gatherFor(pc) || jx.rows != nil && jx.rows[q] != jx.rows[pc] {
+		return false
+	}
+	if jx.entryCurs != nil {
+		for _, c := range jx.entryCurs[q] {
+			if !slices.Contains(m.jLive, c) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// servicedStop reports whether the instruction at pc, which native code
+// exits at, is one an entry runs itself besides a scalar call: a comparison
+// native code has no form for, or a DISTINCT test with or without the
+// OpMakeRecord of its key. They read and write registers only. next is where
+// the run goes on, and jump its other way out, or -1.
+func servicedStop(insns []Instruction, pc int) (next, jump int, ok bool) {
+	switch in := &insns[pc]; in.Op {
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		if in.P5&p5StoreP2 != 0 {
+			return pc + 1, -1, true
+		}
+		return pc + 1, in.P2, true
+	case OpMakeRecord:
+		if pc+1 < len(insns) && in.P4 == nil {
+			if d := &insns[pc+1]; d.Op == OpDistinct && d.P4 == nil && d.P3 == in.P3 {
+				return pc + 2, d.P2, true
+			}
+		}
+	case OpDistinct:
+		if in.P4 == nil {
+			return pc + 1, in.P2, true
+		}
+	}
+	return 0, 0, false
 }
 
 // fillIntTexts is the numbers and texts the TEXT compares read at this entry

@@ -76,10 +76,14 @@ func TestVMJITTextIntConst(t *testing.T) {
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.GC()
 		VMJITCursorEntersForTest()
+		// A compare native code stops at is run by the entry, which goes
+		// on: a stop all the same.
+		countSyncs(t)
+		vmJITCallsServiced.Store(0)
 		if _, _, err := p.QueryArgs("SELECT id FROM t WHERE p BETWEEN 8 AND 8+10 ORDER BY id", nil); err != nil {
 			t.Fatal(err)
 		}
-		return VMJITCursorEntersForTest()
+		return VMJITCursorEntersForTest() + vmJITCallsServiced.Load()
 	}
 	if off, on := enters(true), enters(false); off < 300 || on*4 > off {
 		t.Fatalf("native entries: %d reading the literal's text, %d not: the scan still leaves native code", on, off)
@@ -143,10 +147,14 @@ func TestVMJITTextRealConst(t *testing.T) {
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.GC()
 		VMJITCursorEntersForTest()
+		// A compare native code stops at is run by the entry, which goes
+		// on: a stop all the same.
+		countSyncs(t)
+		vmJITCallsServiced.Store(0)
 		if _, _, err := p.QueryArgs("SELECT id FROM t WHERE p BETWEEN 0.99 AND 1.49 ORDER BY id", nil); err != nil {
 			t.Fatal(err)
 		}
-		return VMJITCursorEntersForTest()
+		return VMJITCursorEntersForTest() + vmJITCallsServiced.Load()
 	}
 	if off, on := enters(true), enters(false); off < 300 || on*4 > off {
 		t.Fatalf("native entries: %d reading the literals' text, %d not: the scan still leaves native code", on, off)
