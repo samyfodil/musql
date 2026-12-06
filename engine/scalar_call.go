@@ -716,11 +716,7 @@ func fnLength(v Value) Value {
 		if i := bytes.IndexByte(s, 0); i >= 0 {
 			s = s[:i]
 		}
-		n := 0
-		for i := 0; i < len(s); n++ {
-			i += sqliteUTF8Skip(s[i:])
-		}
-		return Value{Typ: Int, I: int64(n)}
+		return Value{Typ: Int, I: int64(sqliteUTF8Len(s))}
 	default:
 		// Int/Float render without NULs, so no truncation is needed here.
 		return Value{Typ: Int, I: int64(utf8.RuneCountInString(valueToText(v)))}

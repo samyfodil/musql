@@ -21,6 +21,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"strings"
 )
@@ -117,6 +118,27 @@ func sqliteUTF8Skip(s []byte) int {
 	if s[0] >= 0xc0 {
 		for n < len(s) && s[n]&0xc0 == 0x80 {
 			n++
+		}
+	}
+	return n
+}
+
+// sqliteUTF8Len is how many sqliteUTF8Skip steps cover s: every byte but the
+// continuation bytes behind a lead byte. Eight ASCII bytes are passed at once.
+func sqliteUTF8Len(s []byte) int {
+	n := len(s)
+	for i := 0; i < len(s); {
+		if i+8 <= len(s) && binary.LittleEndian.Uint64(s[i:])&0x8080808080808080 == 0 {
+			i += 8
+			continue
+		}
+		c := s[i]
+		i++
+		if c >= 0xc0 {
+			for i < len(s) && s[i]&0xc0 == 0x80 {
+				i++
+				n--
+			}
 		}
 	}
 	return n
