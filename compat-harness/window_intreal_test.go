@@ -401,6 +401,29 @@ func TestWindowIntRealSubSelectsParity(t *testing.T) {
 	})
 }
 
+// TestWindowIntRealFormerDeclinesParity holds to C's answers the seven queries
+// that declined a row holding a MEM_IntReal until #594: a compound C flattens
+// over a subquery an arm keeps, or keeps for its arms' affinities; a window
+// subquery's ORDER BY term standing for a result column in a CTE read alone;
+// an enclosing outer join's column under windows over groups; and a type name
+// that is an empty quoted identifier.
+func TestWindowIntRealFormerDeclinesParity(t *testing.T) {
+	driverParity(t, "window-intreal-594", []string{
+		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
+		`INSERT INTO g(k,a,p) VALUES (1,1,1),(2,2,1),(3,3,2),(4,NULL,2),(5,2.5,2),(6,4,3),(9,-140737488355328,4)`,
+		`CREATE VIEW v AS SELECT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW vd AS SELECT DISTINCT k, b x, coalesce(b,0) y, p FROM g`,
+		`CREATE VIEW vl AS SELECT k, b x, coalesce(b,0) y, p FROM g LIMIT 10`,
+		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
+		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
+		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vd UNION ALL SELECT k, y, x FROM vd)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vl UNION ALL SELECT k, y, x FROM vl)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM v UNION ALL SELECT k, y, x FROM vd)`,
+	})
+}
+
 // TestWindowIntRealSubSelectsStayDeclined pins the neighbours that still
 // decline a row holding a MEM_IntReal: C answers each.
 func TestWindowIntRealSubSelectsStayDeclined(t *testing.T) {
@@ -415,13 +438,12 @@ func TestWindowIntRealSubSelectsStayDeclined(t *testing.T) {
 		`INSERT INTO h(k,a,p) VALUES (1,3,2),(2,1,1),(3,7,1),(4,2,3),(5,NULL,1),(6,1.5,2),(7,140737488355328,2),(8,-140737488355329,1)`,
 	}
 	for _, q := range []string{
-		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
-		`SELECT (SELECT quote(lag(v.x) OVER ()) || '/' || quote(lag(v.y) OVER (ORDER BY g2.p)) || count(*) FROM g g2 GROUP BY g2.p, g2.k LIMIT 1 OFFSET 1) FROM g g0 LEFT JOIN v USING (k)`,
-		`SELECT quote(lag(y/2) OVER ()), quote(y) FROM (SELECT k, y FROM (SELECT * FROM v) UNION ALL SELECT k+10, y FROM (SELECT DISTINCT * FROM v))`,
-		`SELECT quote(max(b) OVER (ORDER BY CAST(k AS ""))), quote(min(b) OVER (ORDER BY CAST(k AS))) FROM g`,
-		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vd UNION ALL SELECT k, y, x FROM vd)`,
-		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM vl UNION ALL SELECT k, y, x FROM vl)`,
-		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(z), quote(y) FROM (SELECT k, y, x z FROM v UNION ALL SELECT k, y, x FROM vd)`,
+		`WITH c AS MATERIALIZED (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c`,
+		`WITH c AS (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb) SELECT * FROM c UNION ALL SELECT * FROM c`,
+		`SELECT k, CAST(k AS TEXT) IN (SELECT mb FROM (SELECT quote(max(b) OVER (ORDER BY k)) mb, quote(min(b) OVER ()) mn FROM g ORDER BY mb)) FROM g`,
+		`WITH c AS (SELECT k, y, x FROM v UNION ALL SELECT k, y, x FROM vd) SELECT quote(lag(y/2) OVER ()), quote(lag(x) OVER ()) FROM c`,
+		`SELECT quote(lag(x) OVER (ORDER BY x)), typeof(y) FROM (SELECT k, y, x FROM (SELECT k, x, y, p FROM v ORDER BY k DESC) UNION ALL SELECT k, y, x FROM v)`,
+		`SELECT quote(lag(y/2) OVER ()), quote(lag(x) OVER ()) FROM (SELECT g.k, vd.y, vd.x FROM g LEFT JOIN vd USING (k) UNION ALL SELECT k, y, x FROM v)`,
 	} {
 		assertStaysDeclined(t, ddl, q)
 	}
