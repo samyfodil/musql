@@ -1175,11 +1175,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 		return err
 	}
 	if cHasWindow(stmt) {
-		c.winSubPlan = func(sub *SelectStmt) ([]bool, bool) {
+		c.winSubPlan = func(sub *SelectStmt, takenOnly bool) ([]bool, bool) {
 			if subAuto != nil && slices.EqualFunc(sub.OrderBy, subOrder, func(a, b OrderTerm) bool {
 				return a.Desc == b.Desc && a.Nulls == b.Nulls && exprEqual(a.Expr, b.Expr)
 			}) {
 				return subAuto, true
+			}
+			if takenOnly {
+				return nil, false
 			}
 			d, ok := derUnder(sub)
 			if !ok {

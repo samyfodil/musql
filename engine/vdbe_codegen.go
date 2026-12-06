@@ -469,7 +469,8 @@ type compiler struct {
 	// winSubPlan is which of a window query's FROM items C's plan of the
 	// innermost window sub-select reads through an automatic index
 	// (markCoroutineReruns). ok is false where that plan is not followed.
-	winSubPlan func(sub *SelectStmt) (auto []bool, ok bool)
+	// takenOnly asks for the plan the sources took and no other.
+	winSubPlan func(sub *SelectStmt, takenOnly bool) (auto []bool, ok bool)
 
 	// winSubFollow hands a window query's sources C's plan of the innermost
 	// window sub-select, where the FROM clause holds a subquery, view or CTE

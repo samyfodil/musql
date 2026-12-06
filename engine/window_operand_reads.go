@@ -992,12 +992,14 @@ func windowInnerReads(c *compiler, stmt *SelectStmt, srcs []joinSource, spec *Wi
 // (parent's FROM and ORDER BY) reads it through an automatic index; nil where
 // the plan is not followed. The sub-select names every column the statement's
 // select list does (selectWindowRewriteExprCb), so it is planned over that
-// list; one whose own ORDER BY would add columns to it is not followed, nor
-// one whose result set may be long enough to weigh on a sort's cost as that
-// list does not (whereSortingCost counts its columns by thirties).
+// list; one whose result set may be long enough to weigh on a sort's cost as
+// that list does not (whereSortingCost counts its columns by thirties) is not
+// followed. The statement's own ORDER BY adds the columns it names, so under
+// one only the plan the sources took, made over the sub-select itself
+// (windowFollowSubqueryPlan), answers.
 func windowSubSelectAuto(c *compiler, stmt, parent *SelectStmt, entries, post []cFromEntry, srcs []joinSource) []bool {
 	if c.winSubPlan == nil || len(post) != len(entries) || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
-		len(stmt.Windows) != 0 || len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) {
+		len(stmt.Windows) != 0 || selectIsAggregateQuery(stmt) {
 		return nil
 	}
 	n := 4*len(stmt.Columns) + len(parent.OrderBy)
@@ -1020,7 +1022,7 @@ func windowSubSelectAuto(c *compiler, stmt, parent *SelectStmt, entries, post []
 	sub.Limit, sub.LimitParam, sub.Offset, sub.OffsetParam = nil, nil, nil, nil
 	sub.OrderBy = parent.OrderBy
 	sub.winSubSelect = true
-	auto, ok := c.winSubPlan(&sub)
+	auto, ok := c.winSubPlan(&sub, len(stmt.OrderBy) != 0)
 	if !ok {
 		return nil
 	}
