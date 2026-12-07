@@ -216,8 +216,7 @@ func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*Sele
 func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
 	p := c.pager
 	if p == nil || len(srcs) < 2 || !plan.levelsKnown || len(plan.levelHeads) == 0 || stmt.winOverGroups ||
-		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
-		p.ReverseUnorderedSelects() {
+		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
 		return false
 	}
 	for i := range srcs {
@@ -664,7 +663,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	p := c.pager
 	if p == nil || len(srcs) != 1 || len(stmt.From) != 1 || !plan.levelsKnown || len(plan.levelHeads) == 0 ||
 		stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
-		selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		selectIsAggregateQuery(stmt) {
 		return false
 	}
 	s := &srcs[0]

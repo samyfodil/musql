@@ -8,13 +8,25 @@ import (
 
 // windowIndexedBodyDeclines is how many queries of
 // TestWindowIndexedBodyMatrix the engine declines where C answers.
-const windowIndexedBodyDeclines = 201
+const windowIndexedBodyDeclines = 153
 
 // TestWindowIndexedBodyMatrix holds windows over a DISTINCT, ORDER BY or
 // LIMIT subquery of a table to C's rows in C's order, with and without
 // indexes and statistics (#593). A query may decline; none may differ.
 func TestWindowIndexedBodyMatrix(t *testing.T) {
-	base := []string{
+	base, configs, queries := windowIndexedBodyCases()
+	if declined := windowIndexedBodyRun(t, base, configs, queries); declined != windowIndexedBodyDeclines {
+		t.Errorf("declined %d queries, recorded %d", declined, windowIndexedBodyDeclines)
+	}
+}
+
+type windowIndexedBodyConfig struct {
+	name  string
+	extra []string
+}
+
+func windowIndexedBodyCases() (base []string, configs []windowIndexedBodyConfig, queries []string) {
+	base = []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
 		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
 		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
@@ -24,10 +36,7 @@ func TestWindowIndexedBodyMatrix(t *testing.T) {
 		`CREATE VIEW vs AS SELECT b v, c s FROM t ORDER BY a`,
 	}
 	indexes := []string{`CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`}
-	configs := []struct {
-		name  string
-		extra []string
-	}{
+	configs = []windowIndexedBodyConfig{
 		{"plain", nil},
 		{"indexed", indexes},
 		{"analyzed", append(append([]string(nil), indexes...), `ANALYZE`)},
@@ -105,7 +114,6 @@ func TestWindowIndexedBodyMatrix(t *testing.T) {
 		`first_value(v) OVER (PARTITION BY s ORDER BY v), s`,
 		`sum(v) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), v`,
 	}
-	var queries []string
 	for _, b := range one {
 		for _, w := range oneWin {
 			queries = append(queries, `SELECT `+w+` FROM (`+b+`)`)
@@ -177,7 +185,12 @@ func TestWindowIndexedBodyMatrix(t *testing.T) {
 		`SELECT lag(v) OVER (PARTITION BY s), v FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 9)`,
 		`PRAGMA reverse_unordered_selects=0`,
 	)
+	return base, configs, queries
+}
 
+// windowIndexedBodyRun compares every query under every config with C and
+// returns how many the engine declined.
+func windowIndexedBodyRun(t *testing.T, base []string, configs []windowIndexedBodyConfig, queries []string) int {
 	same, declined, wrong := 0, 0, 0
 	for _, cfg := range configs {
 		steps := append(append(append([]string(nil), base...), cfg.extra...), queries...)
@@ -216,7 +229,28 @@ func TestWindowIndexedBodyMatrix(t *testing.T) {
 		same, declined, wrong = same+cs, declined+cd, wrong+cw
 	}
 	t.Logf("total same=%d declined=%d wrong=%d", same, declined, wrong)
-	if declined != windowIndexedBodyDeclines {
-		t.Errorf("declined %d queries, recorded %d", declined, windowIndexedBodyDeclines)
+	return declined
+}
+
+// windowIndexedBodyReverseDeclines is how many queries of
+// TestWindowIndexedBodyMatrixReverse the engine declines where C answers.
+const windowIndexedBodyReverseDeclines = 234
+
+// TestWindowIndexedBodyMatrixReverse is TestWindowIndexedBodyMatrix under
+// PRAGMA reverse_unordered_selects, which walks every loop of a statement
+// that asks no order backwards (whereReverseScanOrder): the window's
+// sub-select where the window has no keys, and a body C codes by a plan of
+// its own where that body has no ORDER BY.
+func TestWindowIndexedBodyMatrixReverse(t *testing.T) {
+	base, configs, queries := windowIndexedBodyCases()
+	base = append(base, `PRAGMA reverse_unordered_selects=1`)
+	var kept []string
+	for _, q := range queries {
+		if q != `PRAGMA reverse_unordered_selects=0` {
+			kept = append(kept, q)
+		}
+	}
+	if declined := windowIndexedBodyRun(t, base, configs, kept); declined != windowIndexedBodyReverseDeclines {
+		t.Errorf("declined %d queries, recorded %d", declined, windowIndexedBodyReverseDeclines)
 	}
 }
