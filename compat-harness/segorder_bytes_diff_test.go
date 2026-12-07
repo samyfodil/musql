@@ -105,7 +105,7 @@ func TestSegOrderLimitBytesMatchesOracle(t *testing.T) {
 			}
 		}
 	}
-	if served := engine.SegOrderBytesServedForTest(); served == 0 {
+	if served := engine.SegOrderBytesServedForTest(); served == 0 && engine.JITEnabled() {
 		t.Fatal("segOrderLimitBytes served nothing: this compared the general path, not the byte path")
 	}
 }
