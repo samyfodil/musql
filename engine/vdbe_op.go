@@ -915,6 +915,12 @@ type multiOrOrder struct {
 	// keys[i] is the key of the index disjunct i's own sub-scan walks, or nil for
 	// that sub-scan's plain ascending-rowid table scan.
 	keys []*autoIndexKey
+	// exprs[i] is disjunct i as written, and subPlans[i]/subAccess[i] the
+	// loop its sub-scan runs, from which planMultiOrSeek builds the union of
+	// seeks and EXPLAIN QUERY PLAN words each sub-scan.
+	exprs     []Expr
+	subPlans  []wherePlanExplain
+	subAccess []wherePlanAccess
 
 	// passes, when set, makes this the MULTI-TABLE form, and disjuncts/scopes are
 	// then unused: passes[i] is sub-scan i's entry of the OR's own clause, which

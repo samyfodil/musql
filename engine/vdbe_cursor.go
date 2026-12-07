@@ -1702,15 +1702,11 @@ func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
 		return
 	}
 	grp := make([]int, len(cur.rows))
+	rowid := []Value{{Typ: Int}}
+	ctx := &evalCtx{tables: mo.scopes, rowids: rowid, pager: cur.pager, params: cur.params}
 	for i, row := range cur.rows {
 		grp[i] = len(mo.disjuncts)
-		ctx := &evalCtx{
-			tables: mo.scopes,
-			vals:   row,
-			rowids: []Value{{Typ: Int, I: int64(cur.rowids[i])}},
-			pager:  cur.pager,
-			params: cur.params,
-		}
+		ctx.vals, rowid[0].I = row, int64(cur.rowids[i])
 		for d, prog := range mo.disjuncts {
 			v, err := prog.eval(ctx)
 			if err == nil && isTruthy(v) {
@@ -1734,20 +1730,99 @@ func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
 		}
 		ats[g] = at
 	}
-	slices.SortStableFunc(perm, func(x, y int) int {
+	// Each row's key, read once rather than on every comparison.
+	n := 0
+	for _, g := range grp {
+		if g < len(mo.keys) && mo.keys[g] != nil {
+			n += len(mo.keys[g].cols)
+		}
+	}
+	keyOf := make([][]Value, len(cur.rows))
+	flat := make([]Value, 0, n)
+	for i, g := range grp {
+		if g >= len(mo.keys) || mo.keys[g] == nil {
+			continue
+		}
+		start := len(flat)
+		for k := range mo.keys[g].cols {
+			flat = append(flat, ats[g](i, k))
+		}
+		keyOf[i] = flat[start:]
+	}
+	if !multiOrSortInts(perm, grp, keyOf, mo.keys) {
+		multiOrSortValues(perm, grp, keyOf, mo.keys, enc)
+	}
+	rows := make([][]Value, len(perm))
+	rowids := make([]uint64, len(perm))
+	for i, p := range perm {
+		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
+	}
+	cur.rows, cur.rowids = rows, rowids
+}
+
+// multiOrSortInts is multiOrSortValues where every key is at most two
+// INTEGERs, as an index on one INTEGER column and its trailing rowid is: the
+// rows sort by plain fields, with no Value compared. false otherwise.
+func multiOrSortInts(perm, grp []int, keyOf [][]Value, keys []*autoIndexKey) bool {
+	for _, kv := range keyOf {
+		if len(kv) > 2 {
+			return false
+		}
+		for _, v := range kv {
+			if v.Typ != Int {
+				return false
+			}
+		}
+	}
+	type moRow struct {
+		grp, i int
+		k      [2]int64
+	}
+	rs := make([]moRow, len(perm))
+	for i, g := range grp {
+		rs[i] = moRow{grp: g, i: i}
+		for k, v := range keyOf[i] {
+			rs[i].k[k] = v.I
+			if d := keys[g].desc; k < len(d) && d[k] {
+				rs[i].k[k] = ^v.I
+			}
+		}
+	}
+	slices.SortFunc(rs, func(a, b moRow) int {
+		if a.grp != b.grp {
+			return a.grp - b.grp
+		}
+		if a.k[0] != b.k[0] {
+			return cmp.Compare(a.k[0], b.k[0])
+		}
+		if a.k[1] != b.k[1] {
+			return cmp.Compare(a.k[1], b.k[1])
+		}
+		return a.i - b.i
+	})
+	for j, r := range rs {
+		perm[j] = r.i
+	}
+	return true
+}
+
+// multiOrSortValues sorts the rows by disjunct, then by that disjunct's
+// sub-scan key, ties and keyless sub-scans in arrival order.
+func multiOrSortValues(perm, grp []int, keyOf [][]Value, keys []*autoIndexKey, enc TextEncoding) {
+	slices.SortFunc(perm, func(x, y int) int {
 		if grp[x] != grp[y] {
 			return grp[x] - grp[y]
 		}
-		if grp[x] >= len(mo.keys) {
-			return 0 // unmatched rows: order unobservable, keep arrival order
+		if grp[x] >= len(keys) {
+			return x - y // unmatched rows: order unobservable, keep arrival order
 		}
-		key := mo.keys[grp[x]]
+		key := keys[grp[x]]
 		if key == nil {
-			return 0 // that sub-scan is the ascending-rowid table scan
+			return x - y // that sub-scan is the ascending-rowid table scan
 		}
-		at := ats[grp[x]]
+		kx, ky := keyOf[x], keyOf[y]
 		for k := range key.cols {
-			c := compareValuesCollatedEnc(at(x, k), at(y, k), key.colls[k], enc)
+			c := compareValuesCollatedEnc(kx[k], ky[k], key.colls[k], enc)
 			if c == 0 {
 				continue
 			}
@@ -1756,14 +1831,8 @@ func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
 			}
 			return c
 		}
-		return 0
+		return x - y
 	})
-	rows := make([][]Value, len(perm))
-	rowids := make([]uint64, len(perm))
-	for i, p := range perm {
-		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
-	}
-	cur.rows, cur.rowids = rows, rowids
 }
 
 // multiOrSortTagged is multiOrOrderCursor for the MULTI-TABLE form of a

@@ -2714,6 +2714,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if cursorHasNoBtree(m.cursors[op.P1]) {
 				break
 			}
+			if h, ok := op.P4.(*indexUnionHint); ok {
+				m.execSeekIndexUnion(op, h)
+				break
+			}
 			// C's IN loop over the rowid seeks each value of its ephemeral
 			// index once, in order; a value no integer equals no rowid.
 			cur := m.cursors[op.P1]
@@ -4819,33 +4823,7 @@ func (m *vdbe) execSeekIndexHint(op *Instruction) error {
 	cur := m.cursors[op.P1]
 	switch h := op.P4.(type) {
 	case *indexSeekHint:
-		probe := applyAffinityToValue(m.regs[op.P2], h.aff)
-		// An IN list's values, each coerced as the one key is: a NULL
-		// equals nothing, so it is no probe.
-		var set []Value
-		textKey := probe.Typ == Text
-		if h.in > 0 {
-			set = make([]Value, 0, h.in)
-			textKey = false
-			for _, v := range m.regs[op.P2 : op.P2+h.in] {
-				if v = applyAffinityToValue(v, h.aff); v.Typ != Null {
-					set = append(set, v)
-					textKey = textKey || v.Typ == Text
-				}
-			}
-		}
-		// A range's bounds, each coerced as its comparison coerces it.
-		var rng *idxSeekRange
-		if r := h.rng; r != nil {
-			rng = &idxSeekRange{loIncl: r.loIncl, hiIncl: r.hiIncl}
-			if r.hasLo {
-				rng.lo = applyAffinityToValue(m.regs[op.P2], r.loAff)
-			}
-			if r.hasHi {
-				rng.hi = applyAffinityToValue(m.regs[op.P2+1], r.hiAff)
-			}
-			probe, textKey = Value{}, false
-		}
+		probe, set, rng, textKey := h.keyFrom(m.regs[op.P2:])
 		if h.slot == 0 {
 			cur.idxSeekConfigured, cur.idxSeekMore, cur.idxSeekNext, cur.idxSeekSet = false, cur.idxSeekMore[:0], 0, nil
 			cur.idxSeekRange = nil
