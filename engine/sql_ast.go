@@ -507,6 +507,8 @@ type CaseExpr struct {
 type ParamExpr struct {
 	Index int
 	Name  string // "" for an anonymous ?/?NNN parameter
+	// tok is the parameter's token as written, "" for a shape's hidden one.
+	tok string
 	// shapeLit is the literal a shape's hidden parameter stands for, which
 	// the planner compares as it would the literal (shapeOperand), and
 	// shapeTok its token where C compares by it (LiteralExpr.tok).
