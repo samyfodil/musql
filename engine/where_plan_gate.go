@@ -2871,6 +2871,7 @@ func wherePlanColUsed(p *ReadOnlyPager, c *compiler, jts []joinedTable, scopes [
 			continue
 		}
 		walk(sc.Expr)
+		walk(sc.blanked)
 	}
 	walk(stmt.Where)
 	walk(stmt.Having)
