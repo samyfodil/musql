@@ -155,8 +155,8 @@ musql>
 ```
 
 `musql --help` lists the rest (organizations, groups, tokens, import and
-export). [cloud/DESIGN.md](cloud/DESIGN.md) describes the server and how to run
-it.
+export). [cloud/README.md](cloud/README.md) shows how to run the server, alone
+or as a cluster, and [cloud/DESIGN.md](cloud/DESIGN.md) how it works.
 
 `musql backup` copies a local database to S3-compatible storage (AWS S3, MinIO,
 Cloudflare R2), once or, with `--stream`, as each commit lands. `musql restore`
