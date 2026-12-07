@@ -370,6 +370,9 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 			keys[level] = wherePlanAutoIndexKey(in, order, level)
 		default:
 			keys[level] = wherePlanIndexOrderKey(l.idx, path.rev[level])
+			if k := keys[level]; k != nil && k.index != "" && !l.colIn && l.nSkip == 0 {
+				k.probeEq = l.nEq
+			}
 		}
 	}
 	// autoIndexKey.groupsSorted for a join: select.c:8545's
@@ -639,6 +642,11 @@ type autoIndexKey struct {
 	// autoEq is how many leading key columns an automatic index's equalities
 	// constrain (constructAutomaticIndex's nKeyCol).
 	autoEq int
+
+	// probeEq is how many leading key columns of a join level's real index
+	// each probe pins by ==, IS or IS NULL, with no IN and no skip-scan
+	// among them: a probe's rows come in the order of the columns after them.
+	probeEq int
 
 	// noNulls is this key without the "IS NULL" column wherePlanBigNullKey put
 	// before a column whose NULLs sort against its direction: the same order

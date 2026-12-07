@@ -492,6 +492,10 @@ type compiler struct {
 	// is the item whose ORDER BY C's flattener hands the sub-select
 	// (windowMovedOrder), -1 for none.
 	winSubFollow func(srcs []joinSource, sub *SelectStmt, moved int) bool
+	// winSubReordered is set where winSubFollow did not hand over C's plan
+	// because C reads a subquery it flattens through an automatic index
+	// ordered by a column the kept body does not hand out (windowFlatPlan).
+	winSubReordered bool
 
 	// groupSpanRecursion is true only for the throwaway compiler
 	// resolveGroupSource builds to resolve a parenthesized join group's span with
