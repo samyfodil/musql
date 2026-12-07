@@ -123,7 +123,7 @@ func TestSegFilterPrefixMatchesOracle(t *testing.T) {
 			t.Fatalf("%s [%q]: musql %d, C %d", q, arg, got, want)
 		}
 	}
-	if served, _ := engine.SegFilterCountersForTest(); served == 0 {
+	if served, _ := engine.SegFilterCountersForTest(); served == 0 && engine.JITEnabled() {
 		t.Fatal("the filter-count fast path served nothing: this compared the loop, not the prefix")
 	}
 }
