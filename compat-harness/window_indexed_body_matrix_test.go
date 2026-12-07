@@ -8,7 +8,7 @@ import (
 
 // windowIndexedBodyDeclines is how many queries of
 // TestWindowIndexedBodyMatrix the engine declines where C answers.
-const windowIndexedBodyDeclines = 111
+const windowIndexedBodyDeclines = 97
 
 // TestWindowIndexedBodyMatrix holds windows over a DISTINCT, ORDER BY or
 // LIMIT subquery of a table to C's rows in C's order, with and without
@@ -234,7 +234,7 @@ func windowIndexedBodyRun(t *testing.T, base []string, configs []windowIndexedBo
 
 // windowIndexedBodyReverseDeclines is how many queries of
 // TestWindowIndexedBodyMatrixReverse the engine declines where C answers.
-const windowIndexedBodyReverseDeclines = 186
+const windowIndexedBodyReverseDeclines = 178
 
 // TestWindowIndexedBodyMatrixReverse is TestWindowIndexedBodyMatrix under
 // PRAGMA reverse_unordered_selects, which walks every loop of a statement

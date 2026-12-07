@@ -499,18 +499,24 @@ func windowSubSelectShape(stmt *SelectStmt, inner *WindowSpec) *SelectStmt {
 // a DISTINCT (4), an ORDER BY under a window with keys (11), an OFFSET (14),
 // a MATERIALIZED CTE (28). The sub-select sorts those rows by
 // the window's keys and leaves the tied ones as they came. A WHERE may be
-// pushed into the body (pushDownWhereTerms) and plan it otherwise.
+// pushed into the body (pushDownWhereTerms) and plan it otherwise, except
+// into a MATERIALIZED CTE (tag-select-0420), whose table the sub-select
+// filters as it was filled; an automatic index on it is ruled out by the
+// caller (windowAutoIndexPossible).
 //
 // Under reverse_unordered_selects a sub-select with no keys walks the table
 // a CTE was materialized into backwards (whereReverseScanOrder), where a
 // subquery is a co-routine whose rows come as the body makes them.
 func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, inner *WindowSpec) bool {
-	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.Where != nil || stmt.winOverGroups || stmt.winSubLimit != nil ||
+	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.winOverGroups || stmt.winSubLimit != nil ||
 		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
 		return false
 	}
 	s := &srcs[0]
 	if !(s.derived != nil && s.derivedOrderAlone) && !(s.cteItem != nil && s.cteItem.orderAlone) {
+		return false
+	}
+	if stmt.Where != nil && (s.cteItem == nil || s.cteItem.binding == nil || s.cteItem.binding.m10d != cteM10dYes) {
 		return false
 	}
 	if s.cteItem != nil && p.ReverseUnorderedSelects() && (inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0) {
