@@ -1950,6 +1950,11 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	}
 	sub, perr := p.omitOrderBy(parent, sub, nil)
 	if perr == nil {
+		if sub == pcv.selectStmt && p.windowViewOmitsRefs(parent, it, sub) {
+			co := *sub
+			co.rowsOut = true
+			sub = &co
+		}
 		prog, perr = compileSubProgram(p, sub, nil)
 	}
 	leave()
@@ -2251,7 +2256,8 @@ func (p *ReadOnlyPager) resolveOrderOmittedCTESource(c *compiler, state *joinDes
 		return joinSource{}, false, nil
 	}
 	core := p.flatOrderlessBody(c.flatOuter, i, it, b.core)
-	if core == b.core && !cDeletesOrderBy(c.flatOuter, b.core) {
+	omitsRefs := core == b.core && p.windowCTEOmitsRefs(c.flatOuter, i, b)
+	if core == b.core && !cDeletesOrderBy(c.flatOuter, b.core) && !omitsRefs {
 		return joinSource{}, false, nil
 	}
 	for _, seen := range p.cteExpansion {
@@ -2267,6 +2273,11 @@ func (p *ReadOnlyPager) resolveOrderOmittedCTESource(c *compiler, state *joinDes
 	var prog *Program
 	body, err := p.omitOrderBy(c.flatOuter, core, barrier)
 	if err == nil {
+		if omitsRefs && body == core {
+			co := *body
+			co.rowsOut = true
+			body = &co
+		}
 		prog, err = compileSubProgram(p, body, barrier)
 	}
 	leave()

@@ -199,20 +199,24 @@ func TestIntRealReachesWindow(t *testing.T) {
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT DISTINCT k, coalesce(b,0) y, b z FROM g) ORDER BY k+10)`, `NULL|NULL 0.5|1.0 1.0|2.0 1.5|3.0 0|NULL 1.25|2.5`},
 		{`SELECT quote(lag(y/2) OVER (ORDER BY k)), quote(lag(z) OVER (ORDER BY k)) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10))`, `NULL|NULL 0|1.0 1|2.0 1|3.0 0|NULL 1.25|2.5`},
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g LIMIT 5) LIMIT 4)`, `NULL|NULL 0.5|1.0 1.0|2.0 1.5|3.0`},
+		// Restriction (15) keeps a subquery's LIMIT in an arm of a compound
+		// the parser read (SF_Compound): the arm reads the subquery's
+		// registers, a REAL column as a REAL.
+		{`SELECT 'x' UNION ALL SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`, `x 1.0/1.0 2.0/2.0 3.0/3.0 NULL/NULL 2.5/2.5 4.0/4.0`},
+		{`SELECT 'x', 0.5 UNION ALL SELECT x, y FROM (SELECT * FROM v LIMIT 3) ORDER BY 2`, `x|0.5 1.0|1 2.0|2 3.0|3`},
 	}
 	// What C reads there is not followed, so a row holding a MEM_IntReal
 	// declines:
 	//   - a subquery under a keyless window whose ORDER BY or LIMIT and its
 	//     own FROM clause's cannot both move onto the window sub-select, or
 	//     whose ORDER BY from below is not the one its own sorter took;
-	//   - an enclosing subquery's LIMIT in an arm of a compound, which
-	//     restriction (15) keeps where it is;
+	//   - an enclosing subquery's LIMIT in the setup arm of a recursive CTE,
+	//     which restriction (15) keeps where it is;
 	//   - a "*" arm under a collating sequence over a subquery, or a view in
 	//     a join.
 	declines := []string{
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC LIMIT 4) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()), quote(lag(y) OVER ()) FROM c`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10) ORDER BY k DESC)`,
-		`SELECT 'x' UNION ALL SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1) FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w`,
 		`WITH RECURSIVE r(x, n) AS (SELECT (SELECT quote(max(w.s) OVER ()) || '/' || quote(min(w.s) OVER (ORDER BY k)) FROM g LIMIT 1), 1 FROM (SELECT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g LIMIT 10) w UNION ALL SELECT x, n+1 FROM r WHERE n < 1) SELECT x FROM r`,
 		`SELECT * FROM (SELECT * FROM gn) UNION SELECT * FROM gn`,
 		`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT * FROM (SELECT * FROM (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k DESC) ORDER BY k+10))`,

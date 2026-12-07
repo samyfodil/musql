@@ -140,7 +140,7 @@ func countOfViewRewrite(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 		armCopy := *arms[i]
 		armCopy.Columns = []SelectColumn{{Expr: FuncExpr{Name: "count", Star: true}, Text: "count(*)"}}
 		armCopy.Compound = nil
-		armCopy.r35dCompoundOf = nil
+		armCopy.r35dCompoundOf, armCopy.compoundArm = nil, false
 		term := Expr(SubqueryExpr{Stmt: &armCopy})
 		if sum == nil {
 			sum = term

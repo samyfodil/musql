@@ -456,8 +456,8 @@ type CastExpr struct {
 	Type string
 	// tok is the type name as written, which C compares byte for byte
 	// (sqlite3ExprCompare); "" where it is not kept. noTok: none is
-	// written, "CAST(x AS)" or "CAST(x AS '')", and the name C keeps is the
-	// empty one.
+	// written, "CAST(x AS)", "CAST(x AS '')" or "CAST(x AS "")", and the
+	// name C keeps is the empty one.
 	tok   string
 	noTok bool
 }
@@ -1310,6 +1310,9 @@ type SelectStmt struct {
 	// soleSelect marks a stand-in for a SELECT known to be no arm of a
 	// compound, which decides flattenSubquery's restriction (15).
 	soleSelect bool
+	// compoundArm is SF_Compound, which the parser sets on every arm of a
+	// compound it reads.
+	compoundArm bool
 
 	// orderNotC marks a statement a rewrite built (eager_agg.go) whose rows
 	// reach its aggregates in an order of its own rather than the one the

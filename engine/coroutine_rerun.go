@@ -126,10 +126,17 @@ func (p *ReadOnlyPager) cFlattensBody(parent *SelectStmt, items []FromItem, i in
 	if sub.Offset != nil || sub.OffsetParam != nil { // (14)
 		return false, true
 	}
-	// (15) needs to know whether parent is an arm of a compound; it only
-	// matters with a LIMIT, which (8) refuses in a join anyway. Every
-	// restriction refuses alike, so it is asked only once none of the others
-	// has.
+	// (15). The sub-select sqlite3WindowRewrite makes of an arm is a new
+	// SELECT, no arm itself. A CTE is left to the callers: one kept is a
+	// co-routine or a table by how many references the statement makes to
+	// it, which they count as they meet them.
+	if subLimit && parent.compoundArm && !parent.winSubSelect && cte == nil {
+		return false, true
+	}
+	// (15) needs to know whether parent is an arm of a compound, which only
+	// a statement the parser read says (compoundArm); it only matters with a
+	// LIMIT, which (8) refuses in a join anyway. Every restriction refuses
+	// alike, so it is asked only once none of the others has.
 	unknown15 := subLimit && len(items) == 1 && !isAgg && !parent.winSubSelect && !parent.soleSelect
 	if len(last.From) == 0 { // (7)
 		return false, true
