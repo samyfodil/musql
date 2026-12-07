@@ -1901,7 +1901,7 @@ func multiOrIntKeys(key *autoIndexKey, at func(i, k int) Value, lo, hi int) ([]m
 // under 2^32, each key packs with its position into one integer, and the
 // sort compares those.
 func multiOrSortedInts(ks []multiOrIntKey, perm []int) bool {
-	packs := len(ks) < 1<<32
+	packs := int64(len(ks)) < 1<<32
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
 	for j, r := range ks {
 		lo, hi = min(lo, r.k[0]), max(hi, r.k[0])
