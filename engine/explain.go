@@ -355,7 +355,7 @@ func (p *ReadOnlyPager) explainCompile(stmt *SelectStmt) (*Program, error) {
 	nCTE := len(stmt.CTEs)
 	stmt = p.r41FlattenProjection(stmt)
 	if len(stmt.CTEs) > nCTE {
-		defer p.pushCTEScope(stmt.CTEs[nCTE:])()
+		defer p.pushLiftedCTEs(stmt, nCTE)()
 	}
 	if len(stmt.Compound) > 0 {
 		return nil, fmt.Errorf("%w: EXPLAIN of a SELECT whose subquery flattened into a compound", errVDBEUnsupported)

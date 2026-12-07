@@ -183,3 +183,83 @@ func cteDeclaredUses(owner *SelectStmt, name string, depth int) int {
 	}
 	return n
 }
+
+// codingArm is an arm of a compound being compiled (ReadOnlyPager.codingArm).
+type codingArm struct {
+	arms []CompoundArm
+	idx  int
+}
+
+// cteArmEarlierFill reports whether an arm of b's statement coded ahead of
+// the one compiling (multiSelect codes them left to right, select.c:3005)
+// fills b's table, so that each of the inList references to b in this arm's
+// FROM clause reuses it and keeps the table's own estimate (select.c:8086).
+// known is false unless b's statement is a UNION ALL compound, every
+// reference to b is an item of one of its arms' FROM clauses, and an earlier
+// arm's is one whose flattening is followed.
+func (p *ReadOnlyPager) cteArmEarlierFill(b *cteBinding, inList int) (fill, known bool) {
+	// AS NOT MATERIALIZED leaves an earlier reference a co-routine where it
+	// may be one, which this does not ask.
+	if b == nil || b.owner == nil || b.recursive != nil || b.multiSelfRef || b.m10d == cteM10dNo {
+		return false, false
+	}
+	o, ca := b.owner, p.codingArm
+	if len(o.Compound) == 0 || len(ca.arms) != len(o.Compound) || &ca.arms[0] != &o.Compound[0] || !r41SequentialCompound(o) {
+		return false, false
+	}
+	for _, d := range o.CTEs {
+		if r33sFoldIdent(d.Name) == r33sFoldIdent(b.name) {
+			continue
+		}
+		if k, ok := cteRefsIn(d.Select, b.name); !ok || k != 0 {
+			return false, false
+		}
+	}
+	main := *o
+	main.CTEs = nil
+	total, ok := cteRefsIn(&main, b.name)
+	if !ok {
+		return false, false
+	}
+	first := *o
+	first.Compound, first.OrderBy, first.CTEs = nil, nil, nil
+	first.Limit, first.LimitParam, first.Offset, first.OffsetParam = nil, nil, nil, nil
+	arms := []*SelectStmt{&first}
+	for _, a := range o.Compound {
+		if a.Stmt == nil {
+			return false, false
+		}
+		arms = append(arms, a.Stmt)
+	}
+	direct := func(s *SelectStmt) []int {
+		var at []int
+		for j, it := range s.From {
+			if it.Subquery == nil && !it.TableFunc && it.Schema == "" && it.GroupLen == 0 && equalFoldName(it.Table, b.name) {
+				at = append(at, j)
+			}
+		}
+		return at
+	}
+	sum := 0
+	for _, a := range arms {
+		sum += len(direct(a))
+	}
+	if sum != total || ca.idx >= len(arms) || len(direct(arms[ca.idx])) != inList {
+		return false, false
+	}
+	for _, a := range arms[:ca.idx] {
+		for _, j := range direct(a) {
+			if b.m10d == cteM10dYes {
+				return true, true
+			}
+			flat, certain := p.cFlattens(a, a.From, j)
+			if !certain {
+				return false, false
+			}
+			if !flat {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}

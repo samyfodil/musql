@@ -229,6 +229,10 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	mergeOrder := compoundMergeOrderOf(mergeStmt, arms)
 
 	compileArm := func(i int, arm *SelectStmt) (*Program, error) {
+		if pager != nil {
+			defer func(was codingArm) { pager.codingArm = was }(pager.codingArm)
+			pager.codingArm = codingArm{arms: stmt.Compound, idx: i}
+		}
 		// An arm coded on its own, after the merge, runs as written.
 		asMerged[i] = i >= seqFrom
 		if i < seqFrom && mergeOrder != nil {

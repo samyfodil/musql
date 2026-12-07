@@ -681,6 +681,14 @@ func (p *ReadOnlyPager) r41PassThroughUnder(stmt, parent *SelectStmt, i int, exp
 		cp.OrderBy = nil
 		body = &cp
 	}
+	if expand && p.r41Written {
+		if ref, ok := p.r41CTEPassThrough(stmt, i, body); ok {
+			cp := *stmt
+			cp.From = append([]FromItem(nil), stmt.From...)
+			cp.From[i] = ref
+			return &cp, true
+		}
+	}
 	if in, ok := cPassThroughItem(body); ok && !slices.ContainsFunc(body.Columns, func(c SelectColumn) bool {
 		return c.HasAlias && !equalFoldName(c.Alias, c.Expr.(ColumnExpr).Name)
 	}) {
@@ -713,6 +721,71 @@ func (p *ReadOnlyPager) r41PassThroughUnder(stmt, parent *SelectStmt, i int, exp
 	cp.From = append([]FromItem(nil), stmt.From...)
 	cp.From[i].Subquery = in
 	return &cp, true
+}
+
+// r41CTEPassThrough is FROM item i of stmt, whose subquery body is
+// "SELECT * FROM <cte>", as the reference to that CTE it leaves in stmt once
+// flattened (flattenSubquery moves the body's FROM item up, select.c:4593):
+// the same reference, counted once (CteUse.nUse), which stmt's FROM loop then
+// takes as its own item, under stmt's result list. Refused where the item's
+// name could come to mean something else in stmt.
+func (p *ReadOnlyPager) r41CTEPassThrough(stmt *SelectStmt, i int, body *SelectStmt) (FromItem, bool) {
+	if len(body.Compound) != 0 || len(body.CTEs) != 0 || len(body.From) != 1 || body.Where != nil ||
+		len(body.GroupBy) != 0 || body.Having != nil || len(body.OrderBy) != 0 || body.Distinct ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
+		body.ValuesArms != 0 || len(body.Windows) != 0 || body.FromNestedParenJoin || len(body.Columns) != 1 {
+		return FromItem{}, false
+	}
+	in := body.From[0]
+	if in.Subquery != nil || in.TableFunc || in.Schema != "" || in.IndexedBy != "" || in.NotIndexed ||
+		in.On != nil || len(in.Using) != 0 || in.Natural || in.GroupLen != 0 || len(in.NestedGroupSpan) != 0 {
+		return FromItem{}, false
+	}
+	b, ok := p.lookupCTE(in.Table)
+	if !ok || b.core == nil || b.recursive != nil || b.selfRef != nil {
+		return FromItem{}, false
+	}
+	inName := in.Alias
+	if inName == "" {
+		inName = in.Table
+	}
+	if c := body.Columns[0]; !c.Star || c.StarQualifier != "" && !equalFoldName(c.StarQualifier, inName) {
+		return FromItem{}, false
+	}
+	_, names, ok := p.r41ItemNamesWith(in, true)
+	if !ok {
+		return FromItem{}, false
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		if f := r33sFoldIdent(n); seen[f] {
+			return FromItem{}, false
+		} else {
+			seen[f] = true
+		}
+	}
+	it := stmt.From[i]
+	ref := it
+	ref.Subquery, ref.Table, ref.Alias = nil, in.Table, it.Alias
+	if it.Alias == "" {
+		// The subquery had no name; the reference takes the CTE's, which
+		// nothing else in stmt may already mean.
+		ref.Alias = in.Alias
+		for j, o := range stmt.From {
+			if j == i {
+				continue
+			}
+			name, _, ok := p.r41ItemNamesWith(o, true)
+			if !ok || equalFoldName(name, inName) {
+				return FromItem{}, false
+			}
+		}
+		if !r41WalkStmt(stmt, func(c ColumnExpr) bool { return !equalFoldName(c.Qualifier, inName) },
+			func(q string) bool { return !equalFoldName(q, inName) }) {
+			return FromItem{}, false
+		}
+	}
+	return ref, true
 }
 
 // r41ComposedPassThrough is the one subquery of body, a select of nothing
@@ -1847,6 +1920,9 @@ func r41OrderAgg(stmt *SelectStmt) bool {
 // function calls to the parser (sqlite3ExprFunction), so they count; so does
 // any node r41Walk does not know.
 func r41ComplexResult(stmt *SelectStmt) bool {
+	if stmt.plainResult {
+		return false
+	}
 	for _, c := range stmt.Columns {
 		if c.Star {
 			continue
@@ -2548,14 +2624,23 @@ func (p *ReadOnlyPager) r41FlattenCompound(stmt *SelectStmt, i int, it FromItem,
 	}
 	if len(body.OrderBy) != 0 || body.Limit != nil || body.LimitParam != nil || // (20), (15)
 		body.Offset != nil || body.OffsetParam != nil || body.ValuesArms != 0 ||
-		len(body.CTEs) != 0 || len(body.Windows) != 0 {
+		len(body.Windows) != 0 {
 		return nil, false
 	}
 	if len(p.cteExpansion) != 0 { // (23), as r37cCompoundFlattenable reads it
 		return nil, false
 	}
+	// A WITH on the body moves up with its arms, its references still naming
+	// the definitions they named (r41StarCompound).
+	withBody := len(body.CTEs) != 0
+	if withBody {
+		if !r41CTEsLiftable(stmt, body) {
+			return nil, false
+		}
+		defer p.pushCTEScope(body.CTEs)()
+	}
 	first := *body
-	first.Compound = nil
+	first.Compound, first.CTEs = nil, nil
 	arms := []*SelectStmt{&first}
 	for _, c := range body.Compound {
 		if c.Op != "UNION ALL" || c.Stmt == nil { // (17a)
@@ -2604,13 +2689,114 @@ func (p *ReadOnlyPager) r41FlattenCompound(stmt *SelectStmt, i int, it FromItem,
 			}
 		}
 	}
-	if out, ok := p.r41SubstCompound(stmt, i, it, arms); ok {
+	if !withBody {
+		if out, ok := p.r41SubstCompound(stmt, i, it, arms); ok {
+			return out, true
+		}
+	}
+	if out, ok := p.r41StarCompound(stmt, i, body, arms); ok {
 		return out, true
 	}
-	if !funcs || stmt.From[i].Subquery != body {
+	if withBody || !funcs || stmt.From[i].Subquery != body {
 		return nil, false
 	}
 	return p.r41SplitCompound(stmt, i, body, arms)
+}
+
+// r41CTEsLiftable reports whether body's WITH can move up onto stmt, whose
+// FROM item body is: no definition is recursive, and none takes a name stmt's
+// own WITH defines or one of its bodies names.
+func r41CTEsLiftable(stmt, body *SelectStmt) bool {
+	for _, d := range body.CTEs {
+		if d.Select == nil || cteSelfReferences(d) {
+			return false
+		}
+		for _, o := range stmt.CTEs {
+			if equalFoldName(o.Name, d.Name) || selectNamesFromItem(o.Select, d.Name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// r41StarCompound is the compound-subquery flattening (select.c:4470-4538)
+// of a parent that is nothing but "SELECT * FROM (<compound>)": one copy of
+// the parent per arm, the arm substituted into it, which is the arm under
+// the parent's flags, so a result list the parent did not make complex is
+// not (SF_ComplexResult): each copy's own FROM items are flattened by that.
+// Taken where an arm reads a CTE, which r41SubstCompound does not
+// substitute, or the body carries the WITH, which moves up onto the parent.
+func (p *ReadOnlyPager) r41StarCompound(stmt *SelectStmt, i int, body *SelectStmt, arms []*SelectStmt) (*SelectStmt, bool) {
+	if i != 0 || len(stmt.From) != 1 || len(stmt.Columns) != 1 || !stmt.Columns[0].Star || stmt.Columns[0].StarQualifier != "" ||
+		stmt.Where != nil || len(stmt.GroupBy) != 0 || stmt.Having != nil || len(stmt.OrderBy) != 0 || stmt.Distinct ||
+		stmt.Limit != nil || stmt.LimitParam != nil || stmt.Offset != nil || stmt.OffsetParam != nil ||
+		len(stmt.Compound) != 0 || stmt.ValuesArms != 0 || len(stmt.Windows) != 0 || stmt.winSubSelect {
+		return nil, false
+	}
+	it := stmt.From[0]
+	if it.On != nil || len(it.Using) != 0 || it.Natural || it.IndexedBy != "" || it.NotIndexed || it.GroupLen != 0 {
+		return nil, false
+	}
+	readsCTE := len(body.CTEs) != 0
+	for _, a := range arms {
+		if a.Distinct || cSelectIsAggregate(a) || cHasWindow(a) || len(a.From) == 0 || a.ValuesArms != 0 ||
+			len(a.OrderBy) != 0 || a.Limit != nil || a.LimitParam != nil || len(a.CTEs) != 0 {
+			return nil, false
+		}
+		for _, o := range a.From {
+			if o.Subquery == nil && !o.TableFunc && o.Schema == "" && p.cteVisible(o.Table) {
+				readsCTE = true
+			}
+		}
+	}
+	if !readsCTE {
+		return nil, false
+	}
+	// The names are the subquery's columns (sqlite3GenerateColumnNames runs
+	// before the flattener), which the first arm's give unless two clash.
+	seen := map[string]bool{}
+	for _, c := range arms[0].Columns {
+		ce, bare := c.Expr.(ColumnExpr)
+		var n string
+		switch {
+		case c.Star:
+			return nil, false
+		case c.HasAlias:
+			n = c.Alias
+		case c.cName != "":
+			n = c.cName
+		case bare:
+			n = ce.Name
+		case c.Text != "":
+			n = c.Text
+		default:
+			return nil, false
+		}
+		if f := r33sFoldIdent(n); seen[f] {
+			return nil, false
+		} else {
+			seen[f] = true
+		}
+	}
+	plain := !r41ComplexResult(stmt)
+	var out *SelectStmt
+	for _, a := range arms {
+		ck := *stmt
+		ck.Columns, ck.From, ck.Where, ck.Windows = a.Columns, a.From, a.Where, a.Windows
+		ck.cFrom, ck.nfBound = a.cFrom, a.nfBound
+		ck.FromParenthesized, ck.FromNestedParenJoin = a.FromParenthesized, a.FromNestedParenJoin
+		ck.compoundArm, ck.plainResult = true, plain
+		ck.Compound = nil
+		if out == nil {
+			ck.CTEs = append(append([]CTEDef(nil), stmt.CTEs...), body.CTEs...)
+			out = &ck
+			continue
+		}
+		ck.CTEs = nil
+		out.Compound = append(out.Compound, CompoundArm{Op: "UNION ALL", Stmt: &ck})
+	}
+	return out, true
 }
 
 // r41SubstCompound is r41FlattenCompound once C is known to flatten: each
