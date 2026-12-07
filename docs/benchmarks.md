@@ -24,34 +24,58 @@ tables leave it out rather than show numbers measured through its Go driver.
 
 ## 100,000 rows
 
+Each table has 100,000 rows. The benchmark creates one secondary index and runs
+without `ANALYZE`. Both timing tables show the `EXPLAIN QUERY PLAN` output captured
+on macOS with the native C SQLite 3.53.3 benchmark. The published Apple M4
+run has no timing for the join that projects rows.
+
+```sql
+CREATE TABLE t (id INTEGER PRIMARY KEY, sec INTEGER, k INTEGER, v INTEGER, bid INTEGER, payload TEXT);
+CREATE TABLE b (id INTEGER PRIMARY KEY, label TEXT);
+CREATE INDEX idx_t_sec ON t(sec);
+```
+
 **Apple M4** (arm64, macOS)
 
-| Query | musql | C native | C via Go | vs C native |
-| --- | ---: | ---: | ---: | ---: |
-| Filtered count, one predicate | 25 µs | 2.77 ms | 2.19 ms | **111× faster** |
-| Filtered count, two predicates | 25 µs | 2.61 ms | 2.61 ms | **104× faster** |
-| Rowid lookup | <1 µs | 3.1 µs | 5 µs | **9× faster** |
-| Secondary-index equality | <1 µs | 2.9 µs | 6 µs | **6× faster** |
-| Indexed equi-join | 2 µs | 4.4 µs | 8 µs | **2.2× faster** |
-| Sum over a filter | 25 µs | 2.44 ms | 2.43 ms | **98× faster** |
-| Grouped aggregate | 169 µs | 14.0 ms | 13.8 ms | **83× faster** |
-| `ORDER BY v DESC LIMIT 20` | 100 µs | 2.58 ms | 2.56 ms | **26× faster** |
-| Whole-table count | <1 µs | 8.2 µs | 10 µs | **25× faster** |
+| Query | musql | C native | C via Go | vs C native | C SQLite plan |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Filtered count, one predicate | 25 µs | 2.77 ms | 2.19 ms | **111× faster** | `SCAN t` |
+| Filtered count, two predicates | 25 µs | 2.61 ms | 2.61 ms | **104× faster** | `SCAN t` |
+| Rowid lookup | <1 µs | 3.1 µs | 5 µs | **9× faster** | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| Secondary-index equality | <1 µs | 2.9 µs | 6 µs | **6× faster** | `SEARCH t USING COVERING INDEX idx_t_sec (sec=?)` |
+| Indexed equi-join | 2 µs | 4.4 µs | 8 µs | **2.2× faster** | `SEARCH t USING INDEX idx_t_sec (sec=?)`<br>`SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` |
+| Sum over a filter | 25 µs | 2.44 ms | 2.43 ms | **98× faster** | `SCAN t` |
+| Grouped aggregate | 169 µs | 14.0 ms | 13.8 ms | **83× faster** | `SCAN t`<br>`USE TEMP B-TREE FOR GROUP BY` |
+| `ORDER BY v DESC LIMIT 20` | 100 µs | 2.58 ms | 2.56 ms | **26× faster** | `SCAN t`<br>`USE TEMP B-TREE FOR ORDER BY` |
+| Whole-table count | <1 µs | 8.2 µs | 10 µs | **25× faster** | `SCAN t USING COVERING INDEX idx_t_sec` |
 
 **Intel Xeon D-2123IT** (amd64, Linux)
 
-| Query | musql | C native | C via Go | Turso native | vs C native | vs Turso |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Filtered count, one predicate | 20 µs | 6.22 ms | 7.89 ms | 18.7 ms | **312× faster** | 938× faster |
-| Filtered count, two predicates | 81 µs | 7.21 ms | 8.58 ms | 23.1 ms | **89× faster** | 286× faster |
-| Rowid lookup | 1 µs | 11.2 µs | 22 µs | 2.7 µs | **9× faster** | 2.7× faster |
-| Secondary-index equality | 2 µs | 10.4 µs | 25 µs | 4.2 µs | **5× faster** | 2.1× faster |
-| Indexed equi-join | 7 µs | 15.7 µs | 33 µs | 8 µs | **2.2× faster** | 1.1× faster |
-| Sum over a filter | 36 µs | 6.76 ms | 8.12 ms | 22.3 ms | **186× faster** | 615× faster |
-| Grouped aggregate | 440 µs | 39.9 ms | 48.8 ms | 104 ms | **91× faster** | 236× faster |
-| `ORDER BY v DESC LIMIT 20` | 337 µs | 9.09 ms | 11.3 ms | 90.6 ms | **27× faster** | 269× faster |
-| Whole-table count | 1 µs | 23.4 µs | 32 µs | 119 µs | **17× faster** | 89× faster |
-| Join projecting rows | 3 µs | 14.8 µs | 33 µs | 8 µs | **4.9× faster** | 2.7× faster |
+| Query | musql | C native | C via Go | Turso native | vs C native | vs Turso | C SQLite plan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Filtered count, one predicate | 20 µs | 6.22 ms | 7.89 ms | 18.7 ms | **312× faster** | 938× faster | `SCAN t` |
+| Filtered count, two predicates | 81 µs | 7.21 ms | 8.58 ms | 23.1 ms | **89× faster** | 286× faster | `SCAN t` |
+| Rowid lookup | 1 µs | 11.2 µs | 22 µs | 2.7 µs | **9× faster** | 2.7× faster | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| Secondary-index equality | 2 µs | 10.4 µs | 25 µs | 4.2 µs | **5× faster** | 2.1× faster | `SEARCH t USING COVERING INDEX idx_t_sec (sec=?)` |
+| Indexed equi-join | 7 µs | 15.7 µs | 33 µs | 8 µs | **2.2× faster** | 1.1× faster | `SEARCH t USING INDEX idx_t_sec (sec=?)`<br>`SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` |
+| Sum over a filter | 36 µs | 6.76 ms | 8.12 ms | 22.3 ms | **186× faster** | 615× faster | `SCAN t` |
+| Grouped aggregate | 440 µs | 39.9 ms | 48.8 ms | 104 ms | **91× faster** | 236× faster | `SCAN t`<br>`USE TEMP B-TREE FOR GROUP BY` |
+| `ORDER BY v DESC LIMIT 20` | 337 µs | 9.09 ms | 11.3 ms | 90.6 ms | **27× faster** | 269× faster | `SCAN t`<br>`USE TEMP B-TREE FOR ORDER BY` |
+| Whole-table count | 1 µs | 23.4 µs | 32 µs | 119 µs | **17× faster** | 89× faster | `SCAN t USING COVERING INDEX idx_t_sec` |
+| Join projecting rows | 3 µs | 14.8 µs | 33 µs | 8 µs | **4.9× faster** | 2.7× faster | `SEARCH t USING INDEX idx_t_sec (sec=?)`<br>`SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` |
+
+| Workload | SQL |
+| --- | --- |
+| Filtered count, one predicate | `SELECT count(*) FROM t WHERE v > ?` |
+| Filtered count, two predicates | `SELECT count(*) FROM t WHERE v > ? AND k <> ?` |
+| Rowid lookup | `SELECT sec FROM t WHERE id = ?` |
+| Secondary-index equality | `SELECT count(*) FROM t WHERE sec = ?` |
+| Indexed equi-join | `SELECT count(*) FROM t JOIN b ON t.bid = b.id WHERE t.sec = ?` |
+| Sum over a filter | `SELECT sum(v) FROM t WHERE v > ?` |
+| Grouped aggregate | `SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k` |
+| `ORDER BY v DESC LIMIT 20` | `SELECT id, v FROM t ORDER BY v DESC, id DESC LIMIT 20` |
+| Whole-table count | `SELECT count(*) FROM t` |
+| Join projecting rows | `SELECT t.id, b.id FROM t JOIN b ON t.bid = b.id WHERE t.sec = ?` |
 
 ## 1,000,000 rows
 
@@ -361,8 +385,8 @@ From the repository root (requires CGo and a C compiler):
 ```sh
 cd compat-harness
 BENCH_ROWS=100000 \
-BENCH_SKIP='min/max,GROUP BY with HAVING,OR predicate,BETWEEN,IN list,IS NULL,LIKE,ORDER BY text,group_concat,DISTINCT,subquery,EXISTS,UNION,OFFSET,join projecting,UPDATE,INSERT,DELETE' \
-  go test -run '^TestBenchColumnarVsC$' -count=1 -v -timeout 2h .
+BENCH_SKIP='min/max,GROUP BY with HAVING,OR predicate,BETWEEN,IN list,IS NULL,LIKE,ORDER BY text,group_concat,DISTINCT,subquery,EXISTS,UNION,OFFSET,UPDATE,INSERT,DELETE' \
+  go test -tags sqlite_math_functions -run '^TestBenchColumnarVsC$' -count=1 -v -timeout 2h .
 ```
 
 `BENCH_ROWS` sets the table size (default 100,000), and `MUSQL_WORKERS` the
