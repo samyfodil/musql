@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"reflect"
 	"slices"
 	"sync/atomic"
 )
@@ -21,9 +22,11 @@ type multiOrSeek struct {
 }
 
 // multiOrSeekKey is one sub-scan's seek: rowid values, or an index key.
+// exact marks a disjunct that is the key's own comparison (multiOrExact).
 type multiOrSeekKey struct {
 	rowid []Expr
 	idx   *indexSeekPlan
+	exact bool
 }
 
 // indexUnionHint is OpSeekRowidSetHint's P4 for a multiOrSeek: its registers
@@ -39,6 +42,40 @@ type indexUnionHint struct {
 type indexUnionKey struct {
 	rowids int
 	hint   *indexSeekHint
+	exact  bool
+}
+
+// unionCheck tells a row a union's sub-scan found satisfies that sub-scan's
+// disjunct, a comparison of column col with probe (or within rng) under
+// coll, without running the disjunct; ok is false where it has to run.
+type unionCheck struct {
+	ok    bool
+	col   int
+	probe Value
+	rng   *idxSeekRange
+	coll  string
+}
+
+// holds reports whether v satisfies k's comparison. A value of another class
+// than the probe's is not decided here, and reports false.
+func (k *unionCheck) holds(v Value, enc TextEncoding) bool {
+	if r := k.rng; r != nil {
+		if v.Typ != Int && v.Typ != Float {
+			return false
+		}
+		if r.lo.Typ != Null {
+			if c := compareValuesCollatedEnc(v, r.lo, k.coll, enc); c < 0 || c == 0 && !r.loIncl {
+				return false
+			}
+		}
+		if r.hi.Typ != Null {
+			if c := compareValuesCollatedEnc(v, r.hi, k.coll, enc); c > 0 || c == 0 && !r.hiIncl {
+				return false
+			}
+		}
+		return true
+	}
+	return v.Typ != Null && compareValuesCollatedEnc(v, k.probe, k.coll, enc) == 0
 }
 
 // regs is how many registers the key's values take.
@@ -89,10 +126,49 @@ func planMultiOrSeek(c *compiler, srcs []joinSource, where Expr, scanRows bool) 
 		if !ok {
 			return nil
 		}
+		key.exact = key.idx != nil && multiOrExact(c, *s, d, key.idx)
 		out.keys = append(out.keys, key)
 		out.plans = append(out.plans, pl)
 	}
 	return out
+}
+
+// multiOrExact reports whether disjunct d is the one comparison between a
+// column and a literal or parameter that k seeks: an equality, or a range
+// with the one bound. A row then satisfies d exactly when its column compares
+// so with k's key, the comparison's affinity applied to the key alone.
+func multiOrExact(c *compiler, s joinSource, d Expr, k *indexSeekPlan) bool {
+	e, ok := d.(BinaryExpr)
+	if !ok || k.is || k.keySet != nil || k.leadingCol < 0 {
+		return false
+	}
+	lit := func(x Expr) bool {
+		switch x.(type) {
+		case LiteralExpr, ParamExpr:
+			return true
+		}
+		return false
+	}
+	flip := map[string]string{"=": "=", "==": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+	for _, side := range []bool{false, true} {
+		col, key, op := e.L, e.R, e.Op
+		if side {
+			col, key, op = e.R, e.L, flip[e.Op]
+		}
+		if i, ok := scopeColumnIndex(c, s, col); !ok || i != k.leadingCol || !lit(key) {
+			continue
+		}
+		switch r := k.rng; {
+		case op == "=" || op == "==":
+			return r == nil && reflect.DeepEqual(key, k.keyExpr)
+		case r == nil:
+		case op == ">" || op == ">=":
+			return r.hi == nil && r.loIncl == (op == ">=") && reflect.DeepEqual(key, r.lo)
+		case op == "<" || op == "<=":
+			return r.lo == nil && r.hiIncl == (op == "<=") && reflect.DeepEqual(key, r.hi)
+		}
+	}
+	return false
 }
 
 // multiOrSubKey is the seek of one sub-scan whose loop is acc.
@@ -166,7 +242,7 @@ func (c *compiler) emitMultiOrSeek(cursor int, ms *multiOrSeek) error {
 		}
 		p := k.idx
 		es, rh := seekKeyExprs(p)
-		h.keys = append(h.keys, indexUnionKey{hint: &indexSeekHint{root: p.root, aff: p.aff, coll: p.coll, leadingCol: p.leadingCol, index: p.index, in: len(p.keySet), rng: rh}})
+		h.keys = append(h.keys, indexUnionKey{hint: &indexSeekHint{root: p.root, aff: p.aff, coll: p.coll, leadingCol: p.leadingCol, index: p.index, in: len(p.keySet), rng: rh}, exact: k.exact})
 		exprs = append(exprs, es...)
 	}
 	base, err := c.compileExprBlock(exprs)
@@ -208,47 +284,81 @@ func (h *indexSeekHint) keyFrom(regs []Value) (probe Value, set []Value, rng *id
 }
 
 // execSeekIndexUnion configures cur to read the rows of h's union of seeks,
-// as a rowid IN list. A key the segments cannot answer leaves the scan, as
-// does a union a streaming scan reads faster than it fetches.
+// as a rowid IN list. As the RowSet of wherecode.c's MULTI_OR arm keeps them,
+// the rows are listed sub-scan by sub-scan, each under the first to find it,
+// so multiOrOrderCursor need only check them and sort a sub-scan whose index
+// order is not the rowid's. A key the segments cannot answer leaves the scan,
+// as does a union a streaming scan reads faster than it fetches.
 func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 	cur := m.cursors[op.P1]
-	cur.seekSetConfigured = false
+	cur.seekSetConfigured, cur.seekGroups, cur.seekChecks = false, nil, nil
 	if cur.rowStore != nil || cur.tbl == nil || cur.tbl.withoutRowid || cur.pager == nil {
 		return
 	}
-	var rids []int64
+	// Each sub-scan's rowids, ascending.
+	lists := make([][]int64, len(h.keys))
+	var checks []unionCheck
 	at := op.P2
-	for _, k := range h.keys {
+	for g, k := range h.keys {
 		regs := m.regs[at : at+k.regs()]
 		at += k.regs()
+		var got []int64
 		if k.hint == nil {
 			for _, v := range regs {
 				if key, ok := seekRowidKey(v); ok {
-					rids = append(rids, key)
+					got = append(got, key)
 				}
 			}
-			continue
+		} else {
+			probe, set, rng, _ := k.hint.keyFrom(regs)
+			key := idxSeekKey{col: k.hint.leadingCol, probe: probe, coll: k.hint.coll, strict: k.hint.aff == affNone, set: set, rng: rng}
+			if rng == nil && set == nil && probe.Typ == Null {
+				continue // equals no row
+			}
+			if !cur.idxSeekKeyServed(key) {
+				return
+			}
+			var ok bool
+			if got, ok = cur.pager.seekIndexKeyRowids(cur.tbl.root, key); !ok {
+				return
+			}
+			// A NULL bound compares true with nothing: the disjunct runs.
+			if k.exact && set == nil && (rng == nil || (rng.lo.Typ != Null) == k.hint.rng.hasLo && (rng.hi.Typ != Null) == k.hint.rng.hasHi) {
+				if checks == nil {
+					checks = make([]unionCheck, len(h.keys))
+				}
+				checks[g] = unionCheck{ok: true, col: key.col, probe: probe, rng: rng, coll: key.coll}
+			}
 		}
-		probe, set, rng, _ := k.hint.keyFrom(regs)
-		key := idxSeekKey{col: k.hint.leadingCol, probe: probe, coll: k.hint.coll, strict: k.hint.aff == affNone, set: set, rng: rng}
-		if rng == nil && set == nil && probe.Typ == Null {
-			continue // equals no row
+		if !slices.IsSorted(got) {
+			got = slices.Sorted(slices.Values(got)) // a copy: the list may be the index's own
 		}
-		if !cur.idxSeekKeyServed(key) {
-			return
-		}
-		got, ok := cur.pager.seekIndexKeyRowids(cur.tbl.root, key)
-		if !ok {
-			return
-		}
-		rids = append(rids, got...)
+		lists[g] = got
 	}
-	slices.Sort(rids)
-	rids = slices.Compact(rids)
+	n := 0
+	for _, l := range lists {
+		n += len(l)
+	}
+	rids, groups := make([]int64, 0, n), make([]int32, 0, n)
+	for g, l := range lists {
+	rows:
+		for i, rid := range l {
+			if i > 0 && l[i-1] == rid {
+				continue
+			}
+			for _, prev := range lists[:g] {
+				if _, dup := slices.BinarySearch(prev, rid); dup {
+					continue rows
+				}
+			}
+			rids = append(rids, rid)
+			groups = append(groups, int32(g))
+		}
+	}
 	if cur.streamable && cur.rowidsAreWide(len(rids)) {
 		return
 	}
-	cur.seekSet, cur.seekSetConfigured = rids, true
+	cur.seekSet, cur.seekGroups, cur.seekChecks, cur.seekSetConfigured = rids, groups, checks, true
 	multiOrSeeksServed.Add(1)
 }
 

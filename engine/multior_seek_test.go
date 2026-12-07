@@ -23,7 +23,15 @@ func TestOrSeeksAnswerAsTheScan(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		stmts = append(stmts, fmt.Sprintf(`INSERT INTO t VALUES(%d, %d, 'c%d', %d.5, %d)`, i, i%50, i%40, i%30, i%7))
 	}
-	stmts = append(stmts, `INSERT INTO t VALUES(-1, NULL, NULL, 7.5, NULL)`, `INSERT INTO t VALUES(-2, 2.5, 'x', 2, '2')`)
+	stmts = append(stmts, `INSERT INTO t VALUES(-1, NULL, NULL, 7.5, NULL)`, `INSERT INTO t VALUES(-2, 2.5, 'x', 2, '2')`,
+		`CREATE TABLE u(a INTEGER, b INTEGER, c TEXT)`,
+		`CREATE INDEX uba ON u(b, a DESC)`,
+		`CREATE INDEX ucb ON u(c, b)`,
+		`INSERT INTO u SELECT a, b, c FROM t`,
+		`CREATE TABLE v(a INTEGER, b INTEGER, c TEXT)`,
+		`CREATE INDEX vb ON v(b)`,
+		`CREATE INDEX vc ON v(c)`,
+		`INSERT INTO v SELECT a, b, c FROM t WHERE a >= 0`)
 	buildDB(t, path, stmts...)
 	execDB(t, path, `VACUUM`)
 
@@ -56,6 +64,16 @@ func TestOrSeeksAnswerAsTheScan(t *testing.T) {
 		{`SELECT a FROM t WHERE rowid = 3 OR b = 2`, multi("SEARCH t USING INTEGER PRIMARY KEY (rowid=?)", "SEARCH t USING INDEX tb (b=?)"), true},
 		{`SELECT a FROM t WHERE e = 3 AND (b = 2 OR c = 'c3')`, multi("SEARCH t USING INDEX tb (b=?)", "SEARCH t USING INDEX tc (c=?)"), true},
 		{`SELECT a, c FROM t WHERE b = 2 OR c = 'c3' ORDER BY a DESC`, nil, true},
+		{`SELECT a FROM t WHERE (b = 2 AND a > 100) OR c = 'c3'`, nil, true},
+		{`SELECT a FROM t WHERE (b = 2 AND a > 100) OR d = 2.5`, nil, true},
+		{`SELECT a FROM t WHERE d > 28 OR b = 2 OR c = 'c3'`, nil, true},
+		{`SELECT a FROM t WHERE b = 2 OR c = 'c3' OR b = 3`, nil, true},
+		{`SELECT a FROM t WHERE b = '2' OR c = 'c3'`, nil, true},
+		{`SELECT a FROM t WHERE d >= 28.5 OR 2 = b`, nil, true},
+		{`SELECT a FROM t WHERE 28 < d OR c = 'x'`, nil, true},
+		{`SELECT a FROM v WHERE c = 'c3' OR b > 46`, nil, true},
+		{`SELECT a FROM u WHERE b = 2 OR c = 'c3'`, multi("SEARCH u USING INDEX uba (b=?)", "SEARCH u USING INDEX ucb (c=?)"), true},
+		{`SELECT a FROM u WHERE c = 'c3' OR b > 47`, nil, false},
 	}
 	check := func(stage string, query func(string, []Value) ([]string, [][]Value, error)) {
 		t.Helper()
