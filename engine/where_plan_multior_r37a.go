@@ -34,6 +34,8 @@ type whereOrInfo struct {
 	indexable whereMask
 	// combined are case 2's virtual conjuncts (wherePlanCombineDisjuncts).
 	combined []Expr
+	// in is case 1's virtual "column IN (...)" (wherePlanOrChngToIn), or nil.
+	in Expr
 	// subs is pOrInfo->wc.a[]: one term per disjunct in clause order, then
 	// the virtual terms derived from them (a commuted column comparison, the
 	// "x>NULL" child of "x IS NOT NULL") in reverse disjunct order, since
@@ -323,53 +325,133 @@ func wherePlanOrTermInfo(jts []joinedTable, scopes []tableScope, e Expr, outerON
 		}
 		info.combined = combined
 	}
-	if wherePlanOrMayChangeToIn(info, copied, parentCur) {
+	in, ok := wherePlanOrChngToIn(info, copied, parentCur)
+	if !ok {
 		return nil, false, false
 	}
+	info.in = in
 	return info, true, false
 }
 
-// wherePlanOrMayChangeToIn reports an OR whose case 1 (whereexpr.c:809-900)
-// might still rewrite it into an IN that wherePlanOrToIn -- which runs first,
-// and serves only literal right-hand sides -- did not build. chngToIN is the
-// AND, over every single-operator entry of pOrWc that is not TERM_COPIED, of
-// the tables it names, and is 0 once any entry is WO_AND or not WO_EQ
-// (whereexpr.c:765-786); the C then converts when some table in it has every
-// one of its entries on ONE column. Answered conservatively -- the affinity
-// test of ticket #2249 that can still refuse the rewrite is not asked -- so
-// the error is only ever a decline: "a=c OR b=c" is the IN "c IN (a,b)" to
-// the C (EXPLAIN QUERY PLAN: SEARCH tb USING COVERING INDEX tb_c (c=?)), never
-// a MULTI-INDEX OR.
-func wherePlanOrMayChangeToIn(info *whereOrInfo, copied []bool, parentCur []int) bool {
+// wherePlanOrChngToIn ports exprAnalyzeOrTerm's case 1 (whereexpr.c:809-900)
+// over the OR's own clause: the "column IN (rhs, ...)" C inserts as a virtual
+// child of the OR, or nil when it inserts none. chngToIN is the AND, over every
+// single-operator entry that is not TERM_COPIED, of the tables it names, and 0
+// once any entry is WO_AND or not WO_EQ. With a column on both sides of the
+// equalities it holds two tables, and the second pass finds the column among
+// the commuted copies.
+//
+// ok == false declines the statement: an entry on an indexed expression, or a
+// right side whose affinity sqlite3ExprAffinity reads through a wrapper.
+func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in Expr, ok bool) {
+	bit := func(cur int) whereMask { return whereMask(1) << uint(cur) }
 	chngToIN := ^whereMask(0)
 	for k := range info.subs {
 		switch {
-		case info.and[k] != nil || info.subs[k].op&woEq == 0:
-			return false
+		case info.and[k] != nil || info.subs[k].op&woSingle == 0:
+			return nil, true
 		case copied[k]:
 		default:
-			b := whereMask(1) << uint(info.subs[k].cursor)
+			if info.subs[k].op&woEq == 0 {
+				return nil, true
+			}
+			b := bit(info.subs[k].cursor)
 			if parentCur[k] >= 0 {
-				b |= whereMask(1) << uint(parentCur[k])
+				b |= bit(parentCur[k])
 			}
 			chngToIN &= b
 		}
 	}
-	for k := range info.subs {
-		t := info.subs[k].cursor
-		if chngToIN&(whereMask(1)<<uint(t)) == 0 {
-			continue
+	if chngToIN == 0 {
+		return nil, true
+	}
+	// sides is the entry's pExpr->pLeft and pRight: the column it constrains
+	// and the other operand.
+	sides := func(k int) (l, r Expr, ok bool) {
+		t := &info.subs[k]
+		be, isBin := t.expr.(BinaryExpr)
+		if !isBin || t.column == xnExpr {
+			return nil, nil, false
 		}
-		same := true
-		for j := range info.subs {
-			if info.subs[j].cursor == t && info.subs[j].column != info.subs[k].column {
-				same = false
-				break
+		tab, col, isCol := wherePlanColumnRef(info.jts, info.scopes, whereSkipCollate(be.L))
+		if !isCol || tab != t.cursor || col != t.column {
+			return nil, nil, false
+		}
+		return be.L, be.R, true
+	}
+	n := len(info.subs)
+	okToChngToIN := false
+	iColumn, iCursor := xnRowid, -1
+	termOK := make([]bool, n)
+	for j := 0; j < 2 && !okToChngToIN; j++ {
+		k := 0
+		for ; k < n; k++ {
+			termOK[k] = false
+			if info.subs[k].cursor == iCursor {
+				continue // the second pass, over an entry of the first
+			}
+			if chngToIN&bit(info.subs[k].cursor) == 0 {
+				continue // "t1.a==t2.b" with t1 outside chngToIN: its copy is used
+			}
+			iColumn, iCursor = info.subs[k].column, info.subs[k].cursor
+			break
+		}
+		if k == n {
+			break
+		}
+		okToChngToIN = true
+		for ; k < n && okToChngToIN; k++ {
+			t := &info.subs[k]
+			switch {
+			case t.cursor != iCursor:
+				termOK[k] = false
+			case t.column != iColumn:
+				okToChngToIN = false
+			default:
+				// "If the right-hand side is also a column, then the
+				// affinities of both right and left sides must be such that
+				// no type conversions are required on the right. (Ticket
+				// #2249)"
+				l, r, ok := sides(k)
+				if !ok || wherePlanIsLikelyCall(r) {
+					return nil, false
+				}
+				affRight, hasRight := whereStaticAffinityOf(info.jts, info.scopes, r)
+				if hasRight && affRight != whereStaticAffinity(info.jts, info.scopes, l) {
+					okToChngToIN = false
+				} else {
+					termOK[k] = true
+				}
 			}
 		}
-		if same {
-			return true
+	}
+	if !okToChngToIN {
+		return nil, true
+	}
+	var lhs Expr
+	var list []Expr
+	for k := range info.subs {
+		if !termOK[k] {
+			continue
 		}
+		l, r, _ := sides(k)
+		list = append(list, r)
+		lhs = l
+	}
+	return InExpr{X: lhs, List: list}, true
+}
+
+// wherePlanIsLikelyCall reports likelihood(), likely() or unlikely() at e's
+// root: EP_Skip nodes sqlite3ExprAffinity looks inside, where
+// whereStaticAffinityOf answers none.
+func wherePlanIsLikelyCall(e Expr) bool {
+	f, isFunc := whereSkipCollate(e).(FuncExpr)
+	if !isFunc {
+		return false
+	}
+	switch r33sFoldIdent(f.Name) {
+	case "likelihood", "likely", "unlikely":
+		return true
 	}
 	return false
 }

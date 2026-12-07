@@ -308,7 +308,7 @@ func wherePlanMultiTableSourcesWith(p *ReadOnlyPager, c *compiler, srcs []joinSo
 // nRow is wherePlanResult.nRow for the whole multi-table plan, meaningless
 // when ok is false. See wherePlanOrder's identical return.
 func wherePlanMultiTableOrder(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) ([]int, []*autoIndexKey, logEst, bool) {
-	return wherePlanMultiTableOrderWith(p, c, srcs, stmt, nil, nil)
+	return wherePlanMultiTableOrderIn(p, c, srcs, stmt, nil, nil, nil)
 }
 
 // wherePlanMultiTableOrderWith is wherePlanMultiTableOrder with the subqueries
@@ -316,6 +316,14 @@ func wherePlanMultiTableOrder(p *ReadOnlyPager, c *compiler, srcs []joinSource, 
 // automatic index won.
 func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt,
 	der map[int]wherePlanDerivedItem, autoLevels *[]bool) ([]int, []*autoIndexKey, logEst, bool) {
+	return wherePlanMultiTableOrderIn(p, c, srcs, stmt, der, autoLevels, nil)
+}
+
+// wherePlanMultiTableOrderIn is wherePlanMultiTableOrderWith that also tells
+// orIn (when non-nil) which ORs the plan seeks through their virtual IN. With
+// C's nQueryLoop unknown that is not asked, and the plan is declined.
+func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt,
+	der map[int]wherePlanDerivedItem, autoLevels *[]bool, orIn *[]whereOrInDriven) ([]int, []*autoIndexKey, logEst, bool) {
 	if p == nil || c == nil || stmt == nil {
 		return nil, nil, 0, false
 	}
@@ -531,12 +539,15 @@ func wherePlanMultiTableOrderWith(p *ReadOnlyPager, c *compiler, srcs []joinSour
 	in := wherePlanInput{
 		items: items, terms: terms, sort: sortCtl,
 		noAutoIndex: !p.AutomaticIndex(), nQueryLoop: c.nQueryLoop,
-		reverseOrder: p.ReverseUnorderedSelects(), autoLevels: autoLevels,
+		reverseOrder: p.ReverseUnorderedSelects(), autoLevels: autoLevels, orIn: orIn,
 	}
 	var order []int
 	var keys []*autoIndexKey
 	var planNRow logEst
 	if c.outer != nil && !c.nQueryLoopKnown {
+		if orIn != nil {
+			return nil, nil, 0, false
+		}
 		// C's nQueryLoop here is not known -- see wherePlanSeedInvariant, which
 		// the single-table path shares: the join is taken only if every seed
 		// orders and walks it the same way.

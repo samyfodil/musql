@@ -1,71 +1,33 @@
-// This file decides what to DO about the one WHERE/ON shape
-// riskyCrossTableDeclaredCollationOr flags: an OR of
-// cross-table "col = col" equalities where a bare column's DECLARED
-// non-BINARY collation is in play. That shape used to be declined outright
-// (and only on the plain/sorted scan path); it is now classified into three
-// outcomes -- serve with a collation override, serve as written, or decline
-// -- from the rule pinned against mattn/go-sqlite3 3.53.3:
+// This file decides what to do about the WHERE/ON shape
+// riskyCrossTableDeclaredCollationOr flags: an OR of equalities, one of them
+// between columns of two tables with a declared non-BINARY collation in play.
 //
-// The ONLY plan that makes C SQLite's answer diverge from the ordinary
-// per-comparison collation rule (resolveCompareCollation's left-wins
-// resolution, applied term by term) is the OR-to-IN transform: when EVERY
-// disjunct of the OR is an equality against ONE shared column c, and c's
-// table carries an index whose leading column is c under c's own DECLARED
-// collation, SQLite rewrites the OR as "c IN (x, y, ...)" and probes that
-// index -- and an IN's comparisons all use the LEFT operand c's collation,
-// regardless of which side each equality was written with. Everything else
-// -- a plain scan, or the multi-index OR (which only accepts a disjunct
-// whose own per-term resolved collation EQUALS the index's) -- is
-// observationally identical to per-term evaluation. Evidence:
+// The only plan that makes C SQLite's answer differ from comparing each term
+// under its own collation is the OR-to-IN transform (exprAnalyzeOrTerm's case
+// 1): when every disjunct is an equality on one shared column c, C adds a
+// virtual "c IN (x, y, ...)", and when a loop seeks an index with it, the OR
+// itself is never tested. An IN compares under its left operand's collation,
+// c's, whichever side of each equality c was written on. Everything else -- a
+// scan, or the multi-index OR, which takes a disjunct only under the
+// disjunct's own collation -- equals term-by-term evaluation. E.g. with
+// t614a(a NOCASE, b NOCASE) and t614b(c TEXT, indexed), all four operand
+// orders of "a=c OR b=c" compare under c's BINARY; without the index each
+// follows its own term.
 //
-//   - t614a(a NOCASE, b NOCASE) x t614b(c TEXT, indexed): all four operand
-//     orders of "a=c OR b=c" answer 0 rows (c's BINARY governs every
-//     branch), where per-term predicts {aaa,bbb}/{}/{bbb}/{aaa}. With c
-//     NOCASE instead (t615b), all four orders answer BOTH rows. Without the
-//     index, all four orders follow per-term exactly. EXPLAIN QUERY PLAN
-//     shows a single "SEARCH ... (c=?)" -- the IN probe, not MULTI-INDEX OR.
-//   - the index's collation must MATCH c's declared collation for the
-//     transform: "CREATE INDEX tf_c ON tf(c COLLATE NOCASE)" over a BINARY c
-//     does NOT transform -- "a=c OR b=c" (terms resolving NOCASE) runs as a
-//     MULTI-INDEX OR whose probes equal the per-term collation, and
-//     "c=a OR c=b" (terms resolving BINARY, mismatching the NOCASE index)
-//     falls all the way to a SCAN; both spellings equal per-term evaluation.
-//   - the transform fires with the shared column leftmost in a multi-column
-//     index, with a UNIQUE or DESC index, with a WITHOUT ROWID inner table,
-//     with three disjuncts, under GROUP BY / count(*) / DISTINCT / ORDER BY,
-//     in an INNER JOIN's ON, in a LEFT JOIN's ON (probing the right table;
-//     the unmatched left row still NULL-completes), in UPDATE ... FROM, and
-//     regardless of FROM order (the planner probes the indexed side either
-//     way). It does NOT fire when the shared column is only a NON-leading
-//     index column (plain SCAN, per-term), nor when the disjuncts have no
-//     shared column at all ("a=c OR b=d", indexes on both c and d: SCAN,
-//     because each term's NOCASE per-term collation mismatches its BINARY
-//     index -- the multi-index OR's collation gate again).
-//   - a PARTIAL index on c (WHERE c IS NOT NULL) IS chosen for the probe
-//     when the disjunct implies its predicate -- reproducing SQLite's
-//     implication analysis is out of scope, so any expression/partial index
-//     on the probed table keeps the DECLINE.
-//   - ANALYZE with these tiny tables did not flip the plan (still SEARCH),
-//     and neither did a hand-hostile sqlite_stat1 row ('1000000 500000');
-//     but the transform's cost gate under statistics is C SQLite's cost
-//     model, which this engine does not reproduce, so ANY sqlite_stat1
-//     table present keeps the DECLINE rather than betting on it.
-//
-// The override itself is a WHERE/ON rewrite, not a plan: each disjunct's
-// shared-column operand is wrapped in an explicit COLLATE <c's declared
-// collation>, which resolveCompareCollation then obeys on every downstream
-// path (plain, sorted, grouped, aggregate, window, UPDATE ... FROM). That
-// wrap IS the IN-transform's semantics -- same rows, same NULL handling --
-// without adopting any plan machinery.
-//
-// serve-as-written (no rewrite, no decline) is returned when NO transform
-// can fire: the disjuncts share no column, or the shared column has no
-// leading-column index under its own declared collation. Per the multi-index
-// OR collation gate above, every plan then equals per-term evaluation.
+// Whether the IN is sought with is the planner's choice: it needs an index on
+// c under c's collation, and still loses to another plan under an ORDER BY the
+// other loop order satisfies, a competing term, or statistics. So the answer
+// is read off the ported planner (collationOrByPlan): an OR whose IN the plan
+// seeks with has c wrapped in an explicit COLLATE of c's collation in every
+// disjunct, which is the IN's semantics, and any other OR is served as
+// written. Where the planner did not decide, the OR is served as written if no
+// index could take the IN or no disjunct would compare differently under it,
+// and declined otherwise.
 package engine
 
 import (
 	"fmt"
+	"reflect"
 )
 
 // collationOrDecline is the historical decline for this shape, kept verbatim
@@ -75,34 +37,33 @@ func collationOrDecline() error {
 }
 
 // applyRiskyCollationOrPlan classifies stmt's constraints per this file's
-// package comment. It returns (nil, nil, nil) when nothing risky is present
-// OR the risky shape is provably per-term (serve as written); a non-nil
-// newWhere/newOns[i] when the matching constraint must be served with the
-// collation override; and a non-nil error to decline. Called by
-// compileScanAttempt AFTER scopes/alias substitution and BEFORE any dispatch,
-// so every downstream compile path (grouped, aggregate, window, plain,
-// sorted -- and through them UPDATE ... FROM) inherits one decision;
-// previously the decline lived only on the plain/sorted path and only read
-// stmt.Where, which let the GROUP BY / aggregate paths and every JOIN ON
-// spelling of the same shape run per-term -- a measured WRONG (0 rows from
-// the oracle vs 2 from this engine on the t614 shape spelled "JOIN ... ON",
-// "GROUP BY c", or "count(*)").
+// comment. It returns (nil, nil, nil) when nothing risky is present or the
+// risky shape is served as written; a non-nil newWhere/newOns[i] when a
+// constraint is served with the collation override; and a non-nil error to
+// decline. Called by compileScanAttempt after scopes/alias substitution and
+// before any dispatch, so every downstream compile path (grouped, aggregate,
+// window, plain, sorted, and through them UPDATE ... FROM) inherits one
+// decision.
 func applyRiskyCollationOrPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []joinSource) (Expr, []Expr, error) {
 	ctx := c.affCtx()
 	riskyWhere := riskyCrossTableDeclaredCollationOr(stmt.Where, ctx)
-	riskyOn := -1
+	riskyOn, several := -1, false
 	for i := range srcs {
 		if riskyCrossTableDeclaredCollationOr(srcs[i].on, ctx) {
-			if riskyOn >= 0 || riskyWhere {
-				// Two independent risky constraints: each would need its own
-				// analysis against a shared planner choice. Not attempted.
-				return nil, nil, collationOrDecline()
-			}
+			several = several || riskyOn >= 0 || riskyWhere
 			riskyOn = i
 		}
 	}
 	if !riskyWhere && riskyOn < 0 {
 		return nil, nil, nil
+	}
+	if nw, nons, decided, err := collationOrByPlan(p, c, stmt, srcs); decided {
+		return nw, nons, err
+	}
+	if several {
+		// Two independent risky constraints: each would need its own
+		// analysis against a shared planner choice. Not attempted.
+		return nil, nil, collationOrDecline()
 	}
 
 	// Statement-level preconditions for EITHER serve outcome. Anything
@@ -227,7 +188,7 @@ func applyRiskyCollationOrPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 	}
 	if len(shared) == 0 {
 		// No shared column -- no IN transform possible; every remaining plan
-		// equals per-term evaluation (see package comment). Serve as written.
+		// equals per-term evaluation. Serve as written.
 		return nil, nil, nil
 	}
 	if len(shared) > 1 {
@@ -295,7 +256,7 @@ func applyRiskyCollationOrPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 			return nil, nil, collationOrDecline()
 		}
 		if pci.exprOrPartial {
-			// See package comment: a partial index CAN be chosen for the
+			// A partial index can be chosen for the
 			// probe (implication analysis); declined wholesale.
 			return nil, nil, collationOrDecline()
 		}
@@ -316,27 +277,157 @@ func applyRiskyCollationOrPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 		return nil, nil, nil // no probe target -- per-term everywhere
 	}
 
-	// Override: wrap each disjunct's shared-column operand in an explicit
-	// COLLATE, pinning every comparison to the IN transform's collation.
-	li := 0
-	var rewrite func(Expr) Expr
-	rewrite = func(x Expr) Expr {
-		b := x.(BinaryExpr) // collect validated the tree's shape
-		if b.Op == "OR" {
-			return BinaryExpr{Op: "OR", L: rewrite(b.L), R: rewrite(b.R)}
+	// Whether C seeks that index with the IN is its planner's to say
+	// (collationOrByPlan), and it did not. The rows are the IN's either way
+	// only if every disjunct already compares under the IN's collation, which
+	// is its left column's.
+	for i := range leaves {
+		l := refs[i][0]
+		if !equalFoldName(effectiveCollation(scopes[l.scope].cols[l.col].Collation), collName) {
+			return nil, nil, collationOrDecline()
 		}
-		wrapL := refs[li][0] == yRef
-		li++
-		if wrapL {
-			return BinaryExpr{Op: b.Op, L: CollateExpr{X: b.L, Name: collName}, R: b.R}
+	}
+	return nil, nil, nil
+}
+
+// collationOrByPlan answers the risky ORs of stmt from C SQLite's own plan,
+// where the ported planner decided it (decided == false otherwise, and the
+// classification above stands in). An OR whose virtual IN the plan seeks an
+// index with is never tested itself (whereOrInDriven): its rows are the IN's,
+// so each disjunct is pinned to the IN's collation. Every other OR is tested
+// term by term whatever the plan, and is served as written.
+//
+// Left to the classification: a risky OR nested in another OR's disjunct,
+// whose IN a WHERE_MULTI_OR sub-scan may seek with, and a window query, whose
+// FROM clause C plans inside a sub-select.
+func collationOrByPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []joinSource) (newWhere Expr, newOns []Expr, decided bool, err error) {
+	if len(srcs) < 2 || selectHasWindow(stmt) || orderByHasWindow(stmt) {
+		return nil, nil, false, nil
+	}
+	ctx := c.affCtx()
+	clauses := []Expr{stmt.Where}
+	for i := range srcs {
+		if !srcs[i].wherePlanOK {
+			return nil, nil, false, nil
 		}
-		return BinaryExpr{Op: b.Op, L: b.L, R: CollateExpr{X: b.R, Name: collName}}
+		clauses = append(clauses, srcs[i].on)
 	}
-	ne := rewrite(e)
-	if riskyOn >= 0 {
-		ons := make([]Expr, len(srcs))
-		ons[riskyOn] = ne
-		return nil, ons, nil
+	for _, cl := range clauses {
+		for _, cj := range whereSplitAnd(cl) {
+			if riskyCrossTableDeclaredCollationOr(cj, ctx) && collationOrLeaves(cj) == nil {
+				return nil, nil, false, nil
+			}
+		}
 	}
-	return ne, nil, nil
+	var used []whereOrInDriven
+	if _, _, _, ok := wherePlanMultiTableOrderIn(p, c, srcs, stmt, nil, nil, &used); !ok {
+		return nil, nil, false, nil
+	}
+	scopes := tableScopesOf(srcs)
+	jts := make([]joinedTable, len(srcs))
+	for i := range srcs {
+		jts[i] = joinedTable{tbl: srcs[i].tbl}
+	}
+	changed := false
+	for _, u := range used {
+		pinned, differs, ok := collationOrPin(jts, scopes, u)
+		if !ok {
+			return nil, nil, true, collationOrDecline()
+		}
+		if !differs {
+			continue
+		}
+		// One copy of the OR per IN the plan seeks with: any other copy is
+		// tested term by term next to it.
+		n := 0
+		var replace func(Expr) Expr
+		replace = func(e Expr) Expr {
+			if b, isBin := e.(BinaryExpr); isBin && equalFoldName(b.Op, "AND") && b.row == nil {
+				b.L, b.R = replace(b.L), replace(b.R)
+				return b
+			}
+			if e == nil {
+				return e
+			}
+			if inner, _, _ := whereSkipCollateAndLikely(e); n == 0 && reflect.DeepEqual(inner, u.or) {
+				n++
+				return pinned
+			}
+			return e
+		}
+		for ci, cl := range clauses {
+			clauses[ci] = replace(cl)
+		}
+		if n != 1 || u.kept {
+			return nil, nil, true, collationOrDecline()
+		}
+		changed = true
+	}
+	if !changed {
+		return nil, nil, true, nil
+	}
+	return clauses[0], clauses[1:], true, nil
+}
+
+// collationOrLeaves is the disjuncts of an OR of equalities, as
+// sqlite3WhereSplit leaves them, or nil for anything else.
+func collationOrLeaves(e Expr) []BinaryExpr {
+	e, _, _ = whereSkipCollateAndLikely(e)
+	if !whereIsPlainOr(e) {
+		return nil
+	}
+	var leaves []BinaryExpr
+	var split func(Expr) bool
+	split = func(x Expr) bool {
+		x, _, _ = whereSkipCollateAndLikely(x)
+		if whereIsPlainOr(x) {
+			b := x.(BinaryExpr)
+			return split(b.L) && split(b.R)
+		}
+		b, isBin := whereOneElementIn(x).(BinaryExpr)
+		if !isBin || (b.Op != "=" && b.Op != "==") || b.row != nil {
+			return false
+		}
+		leaves = append(leaves, b)
+		return true
+	}
+	if !split(e) {
+		return nil
+	}
+	return leaves
+}
+
+// collationOrPin is u.or with the IN's column wrapped, in every disjunct, in
+// an explicit COLLATE of the IN's collating sequence: sqlite3ExprCompareCollSeq
+// of a TK_IN is its left operand's alone. differs reports that some disjunct
+// compares under another one as written.
+func collationOrPin(jts []joinedTable, scopes []tableScope, u whereOrInDriven) (pinned Expr, differs, ok bool) {
+	tab, col, isCol := wherePlanColumnRef(jts, scopes, u.in.X)
+	leaves := collationOrLeaves(u.or)
+	if !isCol || leaves == nil {
+		return nil, false, false
+	}
+	coll := whereInCollation(jts, scopes, u.in.X)
+	is := func(e Expr) bool {
+		t, c, ok := wherePlanColumnRef(jts, scopes, e)
+		return ok && t == tab && c == col
+	}
+	for i, b := range leaves {
+		l, r := is(b.L), is(b.R)
+		if l == r {
+			return nil, false, false
+		}
+		differs = differs || !equalFoldName(whereCompareCollation(jts, scopes, b.L, b.R), coll)
+		if l {
+			b.L = CollateExpr{X: b.L, Name: coll}
+		} else {
+			b.R = CollateExpr{X: b.R, Name: coll}
+		}
+		if i == 0 {
+			pinned = b
+		} else {
+			pinned = BinaryExpr{Op: "OR", L: pinned, R: b}
+		}
+	}
+	return pinned, differs, true
 }
