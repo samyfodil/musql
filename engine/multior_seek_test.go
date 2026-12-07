@@ -74,6 +74,12 @@ func TestOrSeeksAnswerAsTheScan(t *testing.T) {
 		{`SELECT a FROM v WHERE c = 'c3' OR b > 46`, nil, true},
 		{`SELECT a FROM u WHERE b = 2 OR c = 'c3'`, multi("SEARCH u USING INDEX uba (b=?)", "SEARCH u USING INDEX ucb (c=?)"), true},
 		{`SELECT a FROM u WHERE c = 'c3' OR b > 47`, nil, false},
+		// A count reads the union only where it is narrow, as it would one seek.
+		{`SELECT count(*) FROM t WHERE b = 2 OR c = 'c3'`, multi("SEARCH t USING INDEX tb (b=?)", "SEARCH t USING INDEX tc (c=?)"), false},
+		{`SELECT count(*), sum(a) FROM t WHERE c = 'x' OR b = 2.5`, multi("SEARCH t USING INDEX tc (c=?)", "SEARCH t USING INDEX tb (b=?)"), true},
+		{`SELECT group_concat(a) FROM t WHERE c = 'c3' OR d > 28 OR b = 2`, nil, true},
+		{`SELECT group_concat(a) FROM u WHERE b = 2 OR c = 'c3'`, nil, true},
+		{`SELECT b, count(*), group_concat(a) FROM t WHERE b = 2 OR c = 'c3' GROUP BY b`, nil, true},
 	}
 	check := func(stage string, query func(string, []Value) ([]string, [][]Value, error)) {
 		t.Helper()

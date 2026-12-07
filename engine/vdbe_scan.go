@@ -1285,7 +1285,7 @@ func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange
 		srcs[idx].seekKeyExpr, seeked = key, idx
 	} else if idx, keys, ok := detectRowidInKeys(c, srcs, where); ok {
 		srcs[idx].seekSet, seeked = keys, idx
-	} else if ms := planMultiOrSeek(c, srcs, where, scanRanges); ms != nil {
+	} else if ms := planMultiOrSeek(c, srcs, where); ms != nil {
 		srcs[0].orSeek, seeked = ms, 0
 	} else if idx, plan, ok := detectIndexSeekKey(c, srcs, where, scanRanges && len(srcs) == 1); ok {
 		plan.plan = srcs[idx].planExplain

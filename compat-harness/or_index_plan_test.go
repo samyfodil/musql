@@ -95,6 +95,20 @@ func TestOrIndexPlansMatchC(t *testing.T) {
 			"SELECT a, b FROM t WHERE "+w.where+" ORDER BY a DESC",
 			"SELECT count(*), sum(a) FROM t WHERE "+w.where)
 	}
+	// An aggregate over a MULTI-INDEX OR seeks it too, group_concat seeing
+	// the sub-scans' order.
+	for _, q := range []string{
+		"SELECT count(*) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'x' OR d = 1.5",
+		"SELECT count(*) FROM t WHERE d > 5 OR c = 'c3'",
+		"SELECT group_concat(a) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT group_concat(a) FROM t WHERE c = 'c3' OR b > 11",
+	} {
+		queries = append(queries, q)
+		plans = append(plans, q)
+	}
+	// musql prints no USE TEMP B-TREE line, here as for any GROUP BY.
+	queries = append(queries, "SELECT b, count(*) FROM t WHERE b = 2 OR c = 'c3' GROUP BY b")
 	if _, declined, _ := compareWithC(t, "or-index", setup, queries); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
 	}

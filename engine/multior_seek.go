@@ -96,10 +96,12 @@ func (k indexUnionKey) regs() int {
 // sub-scan's index leads on, sought from "<disjunct> AND <WHERE>". Every row the
 // WHERE keeps satisfies some disjunct, so the union holds it. nil where a
 // sub-scan seeks nothing this engine can seek the same way, or where a term
-// tested on the rows can raise (a row the union skips would not raise). Only
-// for a scan of rows (scanRows), as an index range seek is.
-func planMultiOrSeek(c *compiler, srcs []joinSource, where Expr, scanRows bool) *multiOrSeek {
-	if !scanRows || len(srcs) != 1 || where == nil || indexSeeksOffForTest {
+// tested on the rows can raise (a row the union skips would not raise). An
+// aggregate takes it too, as C's MULTI-INDEX OR serves one: unlike a lone
+// range, which the segment kernels answer faster, the union is weighed at run
+// time (execSeekIndexUnion).
+func planMultiOrSeek(c *compiler, srcs []joinSource, where Expr) *multiOrSeek {
+	if len(srcs) != 1 || where == nil || indexSeeksOffForTest {
 		return nil
 	}
 	s := &srcs[0]
