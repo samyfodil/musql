@@ -1510,7 +1510,7 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 			return ctl, true
 		}
 		ctl.wantDistinct = stmt.Distinct
-		if stmt.Limit != nil && *stmt.Limit > 0 {
+		if stmt.Limit != nil && *stmt.Limit > 0 && !stmt.limitUnfixed {
 			// computeLimitRegisters (select.c): an integer LIMIT n sets
 			// SF_FixedLimit and drops nSelectRow -- which sqlite3WhereBegin then
 			// stores as pWInfo->iLimit -- to sqlite3LogEst(n). n == 0 short-

@@ -55,7 +55,7 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 			// The LIMIT the flattener brought with the subquery, which C plans
 			// the sub-select under (select.c:4695).
 			cp := *flat
-			cp.Limit = lim
+			cp.Limit, cp.limitUnfixed = lim, stmt.winSubLimitUnfixed
 			flat = &cp
 		}
 		it := flat.From[0]
@@ -92,7 +92,8 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	}
 	// A LIMIT the body keeps is one C's flattener hands the sub-select.
 	if len(cFlat.OrderBy) != len(ownFlat.OrderBy) ||
-		stmt.winSubLimit == nil && ((cFlat.Limit == nil) != (ownFlat.Limit == nil) || cFlat.Limit != nil && *cFlat.Limit != *ownFlat.Limit) {
+		stmt.winSubLimit == nil && ((cFlat.Limit == nil) != (ownFlat.Limit == nil) || cFlat.limitUnfixed != ownFlat.limitUnfixed ||
+			cFlat.Limit != nil && *cFlat.Limit != *ownFlat.Limit) {
 		return false
 	}
 	for i, ot := range cFlat.OrderBy {
@@ -231,7 +232,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	return markWherePlanJoin(p, c, srcs, sub)
 }
 
@@ -259,7 +260,7 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	return c.winSubFollow(srcs, sub, moved)
 }
 
@@ -677,7 +678,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	markWherePlanIndexEligibility(p, c, srcs, sub)
 	return s.singlePlanOK
 }

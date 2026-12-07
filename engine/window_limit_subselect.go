@@ -34,6 +34,7 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 		stmt.Where != nil || len(stmt.GroupBy) != 0 || stmt.Having != nil || !cHasWindow(stmt) {
 		return stmt, nil
 	}
+	stmt = p.windowFoldLimits(stmt)
 	var keys []OrderTerm
 	agg, intKey, ok := false, false, true
 	inKey := false
@@ -99,8 +100,56 @@ func (p *ReadOnlyPager) windowSubSelectLimit(stmt *SelectStmt) (*SelectStmt, err
 	}
 	out := *stmt
 	out.From = []FromItem{it}
-	out.winSubLimit = lim
+	out.winSubLimit, out.winSubLimitUnfixed = lim, parent.winSubLimitUnfixed
 	return &out, nil
+}
+
+// windowFoldLimits is stmt with the LIMIT and OFFSET of each subquery down
+// its one FROM item evaluated, where one is a constant expression naming no
+// parameter and evaluates to an integer: "LIMIT 1+2". C codes it into the
+// counter when the sub-select runs (computeLimitRegisters), which reads the
+// same value, but plans the sub-select without SF_FixedLimit (limitUnfixed).
+func (p *ReadOnlyPager) windowFoldLimits(stmt *SelectStmt) *SelectStmt {
+	folded := func(e Expr) (*int64, bool) {
+		if e == nil || exprHasParam(e) || !exprIsConstantValue(e) {
+			return nil, false
+		}
+		n, err := foldLimitOffsetExpr(p, e, nil)
+		return &n, err == nil
+	}
+	var walk func(body *SelectStmt, depth int) *SelectStmt
+	walk = func(body *SelectStmt, depth int) *SelectStmt {
+		if body == nil || depth > 8 || len(body.Compound) != 0 || len(body.From) != 1 {
+			return body
+		}
+		out := body
+		if in := walk(body.From[0].Subquery, depth+1); in != body.From[0].Subquery {
+			cp := *out
+			cp.From = []FromItem{body.From[0]}
+			cp.From[0].Subquery = in
+			out = &cp
+		}
+		lim, limOK := folded(out.LimitParam)
+		off, offOK := folded(out.OffsetParam)
+		if limOK || offOK {
+			cp := *out
+			if limOK {
+				cp.Limit, cp.LimitParam, cp.limitUnfixed = lim, nil, true
+			}
+			if offOK {
+				cp.Offset, cp.OffsetParam = off, nil
+			}
+			out = &cp
+		}
+		return out
+	}
+	if in := walk(stmt.From[0].Subquery, 0); in != stmt.From[0].Subquery {
+		cp := *stmt
+		cp.From = []FromItem{stmt.From[0]}
+		cp.From[0].Subquery = in
+		return &cp
+	}
+	return stmt
 }
 
 // windowLimitOverTables is whether item is a subquery with a LIMIT, no ORDER
@@ -185,7 +234,8 @@ func (p *ReadOnlyPager) windowLiftLimit(parent *SelectStmt, item FromItem, intKe
 		}
 		cp := *ex.Subquery
 		lim := cp.Limit
-		cp.Limit = nil
+		parent.winSubLimitUnfixed = cp.limitUnfixed
+		cp.Limit, cp.limitUnfixed = nil, false
 		ex.Subquery = &cp
 		return ex, lim, winLimitMoves
 	}

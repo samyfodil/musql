@@ -1226,7 +1226,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 			return nil, false
 		}
 		cp := *out
-		cp.Limit = limit
+		cp.Limit, cp.limitUnfixed = limit, body.limitUnfixed
 		return &cp, true
 	}
 	if it.Join == JoinLeft {

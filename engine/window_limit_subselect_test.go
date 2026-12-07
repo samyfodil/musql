@@ -80,8 +80,8 @@ func TestWindowSubSelectLimit(t *testing.T) {
 		{`WITH x(q, w) AS (SELECT id, a FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`, `2|1 5|2 4|3 6|4 1|5`},
 		{`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 4)`, `9|6|9 8|4|8 7|5|7 3|3|3`},
 		{`SELECT k, w, sum(k) OVER (PARTITION BY c) FROM (SELECT id k, a w, c FROM h LIMIT 5)`, `9|6|9 8|4|8 7|5|7 3|3|9 6|2|9`},
+		{`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 1+2)`, `2|1 5|2 4|3`},
 	}, []string{
-		`SELECT k, row_number() OVER (ORDER BY w) FROM (SELECT id k, a w FROM t LIMIT 1+2)`,
 		`WITH x(q, w, e, f) AS (SELECT * FROM t LIMIT 5) SELECT q, row_number() OVER (ORDER BY w) FROM x`,
 		`SELECT group_concat(k) FROM (SELECT * FROM vw) WHERE w=1`,
 		`SELECT group_concat(k) FROM vw WHERE abs(w)=1`,

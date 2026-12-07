@@ -78,6 +78,7 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (), v, s FROM (SELECT DISTINCT b v, c s FROM t)`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|2|X 2|6|X 3|9|y 4|2|w 5|9|w 6|2|y 7|7|x 8|1|X 9|5|w 10|9|x 11|2|X 12|3|w 13|9| 14|2|y`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 3)`, `1|2|X 2|6|X 3|9|y`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 1+2)`, `1|2|X 2|6|X 3|9|y`},
 			{`SELECT row_number() OVER (), s FROM (SELECT b v, c s FROM t ORDER BY a DESC)`, `1|y 2| 3|w 4|X 5|x 6|w 7|X 8|x 9|y 10|w 11|w 12|y 13|X 14|X`},
 			{`SELECT lag(s) OVER (), v FROM (SELECT b v, c s FROM t ORDER BY c DESC, b)`, `|2 y|2 y|9 y|7 x|9 x|2 w|3 w|5 w|9 w|1 X|2 X|2 X|6 X|9`},
 			{`SELECT row_number() OVER (ORDER BY s), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|9| 2|2|X 3|6|X 4|1|X 5|2|X 6|2|w 7|9|w 8|5|w 9|3|w 10|7|x 11|9|x 12|9|y 13|2|y 14|2|y`},
@@ -91,7 +92,6 @@ func TestWindowBodyPlans(t *testing.T) {
 		}, []string{
 			`SELECT row_number() OVER (), v FROM (SELECT DISTINCT a v FROM t ORDER BY a DESC)`,
 			`SELECT row_number() OVER (), v, s FROM (SELECT * FROM (SELECT DISTINCT b v, c s FROM t))`,
-			`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 1+2)`,
 		})
 	})
 	t.Run("no index", func(t *testing.T) {

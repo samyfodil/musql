@@ -1276,6 +1276,12 @@ type SelectStmt struct {
 	// winSubLimit is the LIMIT of a window query's subquery, counted after
 	// the innermost window's sort (windowSubSelectLimit).
 	winSubLimit *int64
+	// limitUnfixed marks a Limit evaluated from an expression that is not
+	// an integer literal (windowFoldLimits). C codes such a LIMIT into its
+	// counter at run time, which leaves the statement without SF_FixedLimit
+	// (computeLimitRegisters), so the planner does not plan for it.
+	// winSubLimitUnfixed is the same of winSubLimit.
+	limitUnfixed, winSubLimitUnfixed bool
 	// winLimitStays marks a window query a term of the enclosing WHERE is
 	// pushed into, whose subquery keeps its LIMIT (windowWherePushDown).
 	winLimitStays bool
