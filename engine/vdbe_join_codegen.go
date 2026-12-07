@@ -1776,9 +1776,6 @@ func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, lim
 			name: it.Table, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 		}},
 	}}
-	if limited && windowExprIndexOpen(p, stmt) {
-		return false, false
-	}
 	_, _, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
 	return ok, ok
 }

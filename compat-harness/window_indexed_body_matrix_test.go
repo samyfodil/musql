@@ -8,7 +8,7 @@ import (
 
 // windowIndexedBodyDeclines is how many queries of
 // TestWindowIndexedBodyMatrix the engine declines where C answers.
-const windowIndexedBodyDeclines = 243
+const windowIndexedBodyDeclines = 201
 
 // TestWindowIndexedBodyMatrix holds windows over a DISTINCT, ORDER BY or
 // LIMIT subquery of a table to C's rows in C's order, with and without

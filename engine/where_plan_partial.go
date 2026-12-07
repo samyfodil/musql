@@ -135,10 +135,16 @@ func (cv *pcxConv) conv(e Expr) *pcx {
 				return &pcx{op: pcxInteger, iv: x.Val.I, intVal: true}
 			}
 			if x.Val.I > 0 {
+				if x.tok != "" {
+					return &pcx{op: pcxInteger, tok: x.tok, tokOK: true}
+				}
 				return &pcx{op: pcxInteger, opaque: true}
 			}
 			return pcxUnknownNode
 		case Float:
+			if x.tok != "" {
+				return &pcx{op: pcxFloat, tok: x.tok, tokOK: true}
+			}
 			return &pcx{op: pcxFloat, opaque: true}
 		case Text:
 			if strings.IndexByte(string(x.Val.S), 0) >= 0 {
@@ -340,6 +346,9 @@ func (cv *pcxConv) conv(e Expr) *pcx {
 		}
 		return c
 	case CastExpr:
+		if x.tok != "" || x.noTok {
+			return &pcx{op: pcxCast, tok: x.tok, tokOK: true, l: cv.conv(x.X)}
+		}
 		return &pcx{op: pcxCast, opaque: true}
 	case SubqueryExpr:
 		return &pcx{op: pcxSelect, sel: true, opaque: true}
@@ -448,6 +457,12 @@ func (e *pcx) commute(toggle bool) *pcx {
 // tell. b is always the partial index's condition, which pcxPartialOK has
 // confined to shapes whose every node is known.
 func pcxCompare(a, b *pcx, iTab int) int {
+	return pcxCompareParse(a, b, iTab, true)
+}
+
+// pcxCompareParse is pcxCompare, and with parse false sqlite3ExprCompare
+// handed no pParse: a bound variable is compared as any other node.
+func pcxCompareParse(a, b *pcx, iTab int, parse bool) int {
 	if a == nil || b == nil {
 		if a == b {
 			return 0
@@ -457,7 +472,7 @@ func pcxCompare(a, b *pcx, iTab int) int {
 	if a.op == pcxUnknown || b.op == pcxUnknown {
 		return -1
 	}
-	if a.op == pcxVariable {
+	if a.op == pcxVariable && parse {
 		// exprCompareVariable (expr.c:6508): against a value, the answer is the
 		// BOUND value's -- which also makes the statement re-prepare on every
 		// rebind. Against anything else sqlite3ValueFromExpr has no value.
@@ -477,14 +492,14 @@ func pcxCompare(a, b *pcx, iTab int) int {
 			if a.opaque {
 				return -1
 			}
-			if c := pcxCompare(a.l, b, iTab); c < 0 {
+			if c := pcxCompareParse(a.l, b, iTab, parse); c < 0 {
 				return -1
 			} else if c < 2 {
 				return 1
 			}
 		}
 		if b.op == pcxCollate {
-			if c := pcxCompare(a, b.l, iTab); c < 0 {
+			if c := pcxCompareParse(a, b.l, iTab, parse); c < 0 {
 				return -1
 			} else if c < 2 {
 				return 1
@@ -503,7 +518,8 @@ func pcxCompare(a, b *pcx, iTab int) int {
 		if !strings.EqualFold(a.name, b.name) {
 			return 2
 		}
-	case pcxString:
+	case pcxString, pcxFloat, pcxInteger, pcxCast:
+		// strcmp of the two tokens (expr.c:6618).
 		if !a.tokOK || !b.tokOK {
 			return -1
 		}
@@ -522,7 +538,7 @@ func pcxCompare(a, b *pcx, iTab int) int {
 	}
 	unknown := false
 	child := func(x, y *pcx) bool {
-		switch pcxCompare(x, y, iTab) {
+		switch pcxCompareParse(x, y, iTab, parse) {
 		case 0:
 			return false
 		case -1:
@@ -883,7 +899,18 @@ func wherePartIdxMask(pw *pcx, cols []columnInfo, m uint64) uint64 {
 // wherePlanPartialWhere mirrors a CREATE INDEX's WHERE over its own table, or
 // answers nil when pcxPartialOK refuses it.
 func wherePlanPartialWhere(tbl *resolvedTable, tableName string, where Expr) *pcx {
-	cv := &pcxConv{
+	pw := wherePlanTableConv(tbl, tableName).conv(where)
+	if !pcxPartialOK(pw) {
+		return nil
+	}
+	return pw
+}
+
+// wherePlanTableConv is pcxConv over a table's own columns, for what a CREATE
+// INDEX on it says: a column's cursor is -1, which sqlite3ExprCompare takes
+// for its iTab.
+func wherePlanTableConv(tbl *resolvedTable, tableName string) *pcxConv {
+	return &pcxConv{
 		col: func(ce ColumnExpr) (int, int, pcxColKind) {
 			if ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, tableName) {
 				return 0, 0, pcxColNone
@@ -901,11 +928,6 @@ func wherePlanPartialWhere(tbl *resolvedTable, tableName string, where Expr) *pc
 		// NC_PartIdx is not NC_Where: resolve.c:1075 never reduces the condition.
 		notNull: func(ColumnExpr) bool { return false },
 	}
-	pw := cv.conv(where)
-	if !pcxPartialOK(pw) {
-		return nil
-	}
-	return pw
 }
 
 // wherePlanTermConv is pcxConv over one FROM clause, for a WHERE term.

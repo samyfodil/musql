@@ -187,10 +187,10 @@ func shapeClassValue(t token) (byte, Value) {
 func (p *parser) shapeArith(op string, l Expr, lt int, r Expr, rt int) Expr {
 	if s := p.shape; s != nil && s.result > 0 && p.coreDepth == s.depth {
 		if lt >= 0 {
-			l = s.param(lt, l.(LiteralExpr).Val)
+			l = s.param(lt, l.(LiteralExpr))
 		}
 		if rt >= 0 {
-			r = s.param(rt, r.(LiteralExpr).Val)
+			r = s.param(rt, r.(LiteralExpr))
 		}
 	}
 	return BinaryExpr{Op: op, L: l, R: r}
@@ -201,7 +201,7 @@ func (p *parser) shapeArith(op string, l Expr, lt int, r Expr, rt int) Expr {
 // never reaches here: parseUnary folds it into one literal.
 func (p *parser) shapeSign(x Expr, xt int) Expr {
 	if s := p.shape; s != nil && s.result > 0 && p.coreDepth == s.depth && xt >= 0 {
-		return s.param(xt, x.(LiteralExpr).Val)
+		return s.param(xt, x.(LiteralExpr))
 	}
 	return x
 }
@@ -232,7 +232,7 @@ func (p *parser) shapeBareColumns(cols []SelectColumn, bare []shapeBare) {
 	s := p.shape
 	for _, b := range bare {
 		s.result++
-		cols[b.col].Expr = s.param(b.tok, cols[b.col].Expr.(LiteralExpr).Val)
+		cols[b.col].Expr = s.param(b.tok, cols[b.col].Expr.(LiteralExpr))
 		s.result--
 		if !b.alias {
 			s.names = append(s.names, shapeName{col: b.col, from: b.from, next: b.next})
@@ -246,9 +246,9 @@ func (p *parser) shapeCompare(op string, l Expr, lt int, r Expr, rt int) Expr {
 	if s := p.shape; s != nil && s.active > 0 && p.coreDepth == s.depth {
 		switch {
 		case lt >= 0 && rt < 0 && readsColumn(r):
-			l = s.param(lt, l.(LiteralExpr).Val)
+			l = s.param(lt, l.(LiteralExpr))
 		case rt >= 0 && lt < 0 && readsColumn(l):
-			r = s.param(rt, r.(LiteralExpr).Val)
+			r = s.param(rt, r.(LiteralExpr))
 		}
 	}
 	return rowOrBinary(op, l, r)
@@ -272,7 +272,7 @@ func (p *parser) shapeInList(x Expr, list []Expr) []Expr {
 		if out == nil {
 			out = slices.Clone(list)
 		}
-		out[i] = s.param(tok, list[i].(LiteralExpr).Val)
+		out[i] = s.param(tok, list[i].(LiteralExpr))
 	}
 	if out == nil {
 		return list
@@ -291,13 +291,14 @@ func (p *parser) shapeBetween(x, lo, hi Expr) (Expr, Expr) {
 	bounds := [2]Expr{lo, hi}
 	for i, tok := range p.betweenLits {
 		if tok >= 0 && p.toks[tok].kind == tkNumber {
-			bounds[i] = s.param(tok, bounds[i].(LiteralExpr).Val)
+			bounds[i] = s.param(tok, bounds[i].(LiteralExpr))
 		}
 	}
 	return bounds[0], bounds[1]
 }
 
-func (s *shapeRecorder) param(tok int, v Value) Expr {
+func (s *shapeRecorder) param(tok int, lit LiteralExpr) Expr {
+	v := lit.Val
 	if s.result > 0 {
 		s.resultMade = true
 	}
@@ -307,7 +308,7 @@ func (s *shapeRecorder) param(tok int, v Value) Expr {
 	if s.plain > 0 {
 		return ParamExpr{Index: s.base + len(s.toks)}
 	}
-	return ParamExpr{Index: s.base + len(s.toks), shapeLit: &v}
+	return ParamExpr{Index: s.base + len(s.toks), shapeLit: &v, shapeTok: lit.tok}
 }
 
 // rewind forgets the parameters made after the first n, for a parser that
@@ -349,7 +350,7 @@ func (p *parser) shapeWriteValue(start int, v Expr) Expr {
 	}
 	s.plain++
 	defer func() { s.plain-- }()
-	return s.param(tok, v.(LiteralExpr).Val)
+	return s.param(tok, v.(LiteralExpr))
 }
 
 // shapeOperand is e as the planner's comparisons of operands see it: a
@@ -358,7 +359,7 @@ func (p *parser) shapeWriteValue(start int, v Expr) Expr {
 // which of their literals are equal (shapeKey).
 func shapeOperand(e Expr) Expr {
 	if p, ok := e.(ParamExpr); ok && p.shapeLit != nil {
-		return LiteralExpr{Val: *p.shapeLit}
+		return LiteralExpr{Val: *p.shapeLit, tok: p.shapeTok}
 	}
 	return e
 }
@@ -506,7 +507,8 @@ func hasOr(toks []token) bool {
 // shapeEqualLiterals is, for each of lits, the first other literal of the
 // same type and value (same) and the first equal to it with ASCII case folded
 // (fold), as whereLiteralsMayCompareEqual compares them; -1 for none. Both nil
-// when no two are equal.
+// when no two are equal. A number is also written the same, as
+// sqlite3ExprCompare compares a REAL or a wide integer by its token.
 func shapeEqualLiterals(lits []shapeLit) (same, fold []int) {
 	if len(lits) < 2 {
 		return nil, nil
@@ -515,7 +517,7 @@ func shapeEqualLiterals(lits []shapeLit) (same, fold []int) {
 	for i, t := range lits {
 		keys[i] = string(t.class) + t.str
 		if t.kind == tkNumber {
-			keys[i] = fmt.Sprintf("%c%d %x", t.class, t.v.I, math.Float64bits(t.v.F))
+			keys[i] = fmt.Sprintf("%c%d %x %s", t.class, t.v.I, math.Float64bits(t.v.F), t.text)
 		}
 	}
 	first := func(key func(string) string) ([]int, bool) {

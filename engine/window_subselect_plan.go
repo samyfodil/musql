@@ -48,8 +48,7 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
 		flat = p.r41Flatten(s, true)
 		if flat == s || len(flat.From) != 1 || len(flat.Compound) != 0 || len(flat.GroupBy) != 0 || flat.Distinct ||
-			flat.Limit != nil && (!alone || lim != nil) || flat.LimitParam != nil || flat.Offset != nil || flat.OffsetParam != nil ||
-			windowExprIndexOpen(p, flat) {
+			flat.Limit != nil && (!alone || lim != nil) || flat.LimitParam != nil || flat.Offset != nil || flat.OffsetParam != nil {
 			return nil, nil, nil, false
 		}
 		if lim != nil {
@@ -233,9 +232,6 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
-	if windowExprIndexOpen(p, sub) {
-		return false
-	}
 	sub.Limit = stmt.winSubLimit
 	return markWherePlanJoin(p, c, srcs, sub)
 }
@@ -262,9 +258,6 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	}
 	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
-		return false
-	}
-	if windowExprIndexOpen(p, sub) {
 		return false
 	}
 	sub.Limit = stmt.winSubLimit
@@ -683,9 +676,6 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	}
 	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
-		return false
-	}
-	if windowExprIndexOpen(p, sub) {
 		return false
 	}
 	sub.Limit = stmt.winSubLimit

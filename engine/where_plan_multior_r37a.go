@@ -341,8 +341,9 @@ func wherePlanOrTermInfo(jts []joinedTable, scopes []tableScope, e Expr, outerON
 // equalities it holds two tables, and the second pass finds the column among
 // the commuted copies.
 //
-// ok == false declines the statement: an entry on an indexed expression, or a
-// right side whose affinity sqlite3ExprAffinity reads through a wrapper.
+// ok == false declines the statement: two indexed expressions the port cannot
+// compare, or a right side whose affinity sqlite3ExprAffinity reads through a
+// wrapper.
 func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in Expr, ok bool) {
 	bit := func(cur int) whereMask { return whereMask(1) << uint(cur) }
 	chngToIN := ^whereMask(0)
@@ -370,8 +371,11 @@ func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in 
 	sides := func(k int) (l, r Expr, ok bool) {
 		t := &info.subs[k]
 		be, isBin := t.expr.(BinaryExpr)
-		if !isBin || t.column == xnExpr {
+		if !isBin {
 			return nil, nil, false
+		}
+		if t.column == xnExpr {
+			return be.L, be.R, t.xpr != nil
 		}
 		tab, col, isCol := wherePlanColumnRef(info.jts, info.scopes, whereSkipCollate(be.L))
 		if !isCol || tab != t.cursor || col != t.column {
@@ -382,6 +386,7 @@ func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in 
 	n := len(info.subs)
 	okToChngToIN := false
 	iColumn, iCursor := xnRowid, -1
+	var iPx *pcx
 	termOK := make([]bool, n)
 	for j := 0; j < 2 && !okToChngToIN; j++ {
 		k := 0
@@ -393,7 +398,7 @@ func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in 
 			if chngToIN&bit(info.subs[k].cursor) == 0 {
 				continue // "t1.a==t2.b" with t1 outside chngToIN: its copy is used
 			}
-			iColumn, iCursor = info.subs[k].column, info.subs[k].cursor
+			iColumn, iCursor, iPx = info.subs[k].column, info.subs[k].cursor, info.subs[k].xpr
 			break
 		}
 		if k == n {
@@ -406,6 +411,12 @@ func wherePlanOrChngToIn(info *whereOrInfo, copied []bool, parentCur []int) (in 
 			case t.cursor != iCursor:
 				termOK[k] = false
 			case t.column != iColumn:
+				okToChngToIN = false
+			case iColumn == xnExpr && pcxCompare(t.xpr, iPx, -1) < 0:
+				return nil, false
+			case iColumn == xnExpr && pcxCompare(t.xpr, iPx, -1) != 0:
+				// Two indexed expressions are one column only when they are
+				// one expression (whereexpr.c:872).
 				okToChngToIN = false
 			default:
 				// "If the right-hand side is also a column, then the
