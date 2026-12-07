@@ -162,6 +162,8 @@ func TestPlanShapeSharesPrograms(t *testing.T) {
 		`SELECT a FROM t WHERE b = 3000000000 OR b > 3000000000`,
 		`SELECT a FROM t WHERE b = 2.5 OR b > 2.5`,
 		`SELECT a FROM t WHERE b = 3.5 OR b > 4.5`,
+		`SELECT a FROM t WHERE b = 2.5 OR b > 2.50`,
+		`SELECT a FROM t WHERE b = 3.5 OR b > 3.5`,
 		`SELECT a FROM t WHERE b = '3' OR b = 3`,
 		`SELECT a FROM t WHERE b = '4' OR b = 4`,
 		`SELECT a FROM t WHERE b = (5) OR b > 5`,

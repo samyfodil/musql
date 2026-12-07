@@ -508,8 +508,10 @@ type ParamExpr struct {
 	Index int
 	Name  string // "" for an anonymous ?/?NNN parameter
 	// shapeLit is the literal a shape's hidden parameter stands for, which
-	// the planner compares as it would the literal (shapeOperand).
+	// the planner compares as it would the literal (shapeOperand), and
+	// shapeTok its token where C compares by it (LiteralExpr.tok).
 	shapeLit *Value
+	shapeTok string
 }
 
 // SubqueryExpr is a parenthesized SELECT used as a scalar expression: it
