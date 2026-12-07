@@ -27,7 +27,7 @@ import "testing"
 // expression is left a subquery, and its LIMIT declines; so does a sort or
 // WHERE term that may be the indexed expression, which the planner does not
 // match (windowExprIndexOpen). The right operand of a LEFT JOIN that C reads
-// through an automatic index carrying another column declines
+// through an automatic index carrying another column is sorted by that column
 // (windowFlatPlan).
 func TestWindowBodyPlans(t *testing.T) {
 	base := []string{
@@ -97,9 +97,8 @@ func TestWindowBodyPlans(t *testing.T) {
 	t.Run("no index", func(t *testing.T) {
 		intRealAnswers(t, base[:4], []intRealCase{
 			{`SELECT row_number() OVER (), u.id, x.a FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`, `1|1|1 2|1|1 3|1|1 4|1|1 5|1|1 6|1|1 7|1|1 8|2|2 9|2|2 10|2|2 11|2|2 12|3|3 13|3|3 14|4|1 15|4|1 16|4|1 17|4|1 18|4|1 19|4|1 20|4|1`},
-		}, []string{
-			`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`,
-		})
+			{`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`, `1|1|2 2|1|2 3|1|2 4|1|6 5|1|7 6|1|9 7|1|9 8|2|1 9|2|2 10|2|5 11|2|9 12|3|3 13|3|9 14|4|2 15|4|2 16|4|2 17|4|6 18|4|7 19|4|9 20|4|9`},
+		}, nil)
 	})
 	t.Run("descending expression index", func(t *testing.T) {
 		setup := append(append([]string{}, base[:4]...), `CREATE INDEX ted ON t(b*2 DESC)`)
