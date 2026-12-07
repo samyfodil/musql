@@ -2,7 +2,6 @@ package compat
 
 import (
 	"fmt"
-	"slices"
 	"testing"
 )
 
@@ -65,18 +64,6 @@ func TestIntRealCTEUsesMatrix(t *testing.T) {
 			}
 		}
 	}
-	// Answered otherwise than C, and left out until they are followed: a body
-	// with an ORDER BY that C keeps under a complex result list, where the
-	// reference was copied out of a flattened subquery or the compound is
-	// itself flattened into a parent; and the join order of an arm over a
-	// table and a materialized CTE.
-	const ordered = `(SELECT * FROM v ORDER BY k DESC) `
-	open := map[string]bool{
-		`WITH c AS ` + ordered + shapes[13]:                     true,
-		`SELECT * FROM (WITH c AS ` + ordered + shapes[1] + `)`: true,
-		`WITH c AS MATERIALIZED ` + ordered + shapes[14]:        true,
-	}
-	queries = slices.DeleteFunc(queries, func(q string) bool { return open[q] })
 	intRealMatrix(t, "cte-uses", intRealMatrixDDL, queries)
 }
 
