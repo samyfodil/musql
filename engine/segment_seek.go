@@ -56,6 +56,98 @@ func (src *segSource) seekRowidCols(rootPage uint32, rid int64, cols columnMask)
 	return nil, false, true
 }
 
+// storedRow is a row as stored: a written one, or one of a segment.
+type storedRow struct {
+	row   []Value
+	sg    *segment
+	at, w int
+}
+
+// col is column c of the row, false where the row is narrower: a row written
+// before an ALTER TABLE ADD COLUMN reads that column's default.
+func (r *storedRow) col(c int) (Value, bool) {
+	if r.sg == nil {
+		if c >= len(r.row) {
+			return Value{}, false
+		}
+		return r.row[c], true
+	}
+	if c >= r.w {
+		return Value{}, false
+	}
+	return r.sg.Value(c, r.at), true
+}
+
+// eachStoredRow calls fn with each row of rids the pager holds, as stored, i
+// the rowid's place in rids, and reports false when the pager cannot answer
+// for them all or fn returns false.
+func (p *ReadOnlyPager) eachStoredRow(rootPage uint32, rids []int64, fn func(i int, r *storedRow) bool) bool {
+	if p == nil || p.segs == nil {
+		return false
+	}
+	rows, live, err := p.segs.liveRows(rootPage)
+	if err != nil {
+		return false
+	}
+	src, root := p.segs, rootPage
+	if live {
+		// A session's store: its own rows, else its base's unless dropped.
+		if rows.seg == nil || rows.seg.rp == nil || rows.seg.rp.segs == nil || rows.seg.rp.segs.isLive(rows.seg.root) {
+			return false
+		}
+		src, root = rows.seg.rp.segs, rows.seg.root
+	}
+	var r storedRow
+	segs, ok := src.byRoot[root]
+	if !ok {
+		return false
+	}
+	var dlive map[int64][]Value
+	var dead map[int64]bool
+	if src.delta != nil {
+		if ti, known := src.tableOf[root]; known && !src.delta.emptyFor(ti) {
+			dlive, dead = src.delta.live[ti], src.delta.dead[ti]
+		}
+	}
+next:
+	for i, rid := range rids {
+		if live {
+			if row, ok := rows.m[uint64(rid)]; ok {
+				r = storedRow{row: rows.resolve(row)}
+				if !fn(i, &r) {
+					return false
+				}
+				continue
+			}
+			if rows.baseGone || rows.isGone(uint64(rid)) {
+				continue
+			}
+		}
+		if row, ok := dlive[rid]; ok {
+			r = storedRow{row: row}
+			if !fn(i, &r) {
+				return false
+			}
+			continue
+		}
+		if dead[rid] {
+			continue
+		}
+		for _, sg := range segs {
+			at, hit := sg.findRowid(rid)
+			if !hit {
+				continue
+			}
+			r = storedRow{sg: sg, at: at, w: min(sg.Width(at), len(sg.cols))}
+			if !fn(i, &r) {
+				return false
+			}
+			continue next
+		}
+	}
+	return true
+}
+
 // findRowid is the binary search: the index of rid in this segment's ascending
 // rowid array, or false.
 func (s *segment) findRowid(rid int64) (int, bool) {

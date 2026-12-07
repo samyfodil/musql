@@ -810,6 +810,13 @@ const (
 	// counterpart: C steps its index onto each of those rows.
 	OpSegSkip
 
+	// OpSegUnionCount counts a MULTI-INDEX OR's rows (unionCount) into r[P1],
+	// P2 its cursor, and jumps to P3 when it serves; otherwise it falls
+	// through to the loop. P4(*segUnionCountPlan): the union the cursor seeks,
+	// and the column a count(col) counts. A guard like OpSegFilterCount
+	// (segment_union_count.go).
+	OpSegUnionCount
+
 	numOpCodes // sentinel: count of opcodes, for the disassembler's name table.
 )
 

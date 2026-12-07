@@ -228,7 +228,7 @@ func explainJumpsP2(in Instruction) bool {
 
 func explainJumpsP3(op OpCode) bool {
 	switch op {
-	case OpSegDistinct, OpSegFilterCount, OpSegOrderLimit, OpSegProgram, OpSegVectorTopK:
+	case OpSegDistinct, OpSegFilterCount, OpSegOrderLimit, OpSegProgram, OpSegUnionCount, OpSegVectorTopK:
 		return true
 	}
 	return false

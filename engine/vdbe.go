@@ -3490,6 +3490,12 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.aggAccs = reuseAggAccs(m.aggSpare, plan)
 			m.aggSpare = nil
 
+		case OpSegUnionCount:
+			if m.segUnionCount(insns, op) {
+				pc = op.P3
+				continue
+			}
+
 		case OpSegFilterCount:
 			// The JITted VDBE's filter. The cursor's table is columnar, so the
 			// count comes from the segments' own blocks -- four rows per

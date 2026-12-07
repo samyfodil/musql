@@ -14,11 +14,13 @@ import (
 // them in the sub-scans' order, and the WHERE is tested on each as before.
 
 // multiOrSeek is the union planMultiOrSeek found for a source: each sub-scan's
-// key and the line EXPLAIN QUERY PLAN prints for it.
+// key and the line EXPLAIN QUERY PLAN prints for it. whole marks a WHERE that
+// is the OR of the disjuncts alone, each exactly its key (multiOrWhole).
 type multiOrSeek struct {
 	keys  []multiOrSeekKey
 	plans []wherePlanExplain
 	name  string
+	whole bool
 }
 
 // multiOrSeekKey is one sub-scan's seek: rowid values, or an index key.
@@ -35,6 +37,7 @@ type indexUnionHint struct {
 	keys  []indexUnionKey
 	plans []wherePlanExplain
 	name  string
+	whole bool
 }
 
 // indexUnionKey is one key of an indexUnionHint: rowids values when hint is
@@ -46,12 +49,13 @@ type indexUnionKey struct {
 }
 
 // unionCheck tells a row a union's sub-scan found satisfies that sub-scan's
-// disjunct, a comparison of column col with probe (or within rng) under
-// coll, without running the disjunct; ok is false where it has to run.
+// disjunct, a comparison of column col with probe (one of set, or within rng)
+// under coll, without running the disjunct; ok is false where it has to run.
 type unionCheck struct {
 	ok    bool
 	col   int
 	probe Value
+	set   []Value
 	rng   *idxSeekRange
 	coll  string
 }
@@ -75,7 +79,13 @@ func (k *unionCheck) holds(v Value, enc TextEncoding) bool {
 		}
 		return true
 	}
-	return v.Typ != Null && compareValuesCollatedEnc(v, k.probe, k.coll, enc) == 0
+	if v.Typ == Null {
+		return false
+	}
+	if k.set != nil {
+		return slices.ContainsFunc(k.set, func(p Value) bool { return compareValuesCollatedEnc(v, p, k.coll, enc) == 0 })
+	}
+	return compareValuesCollatedEnc(v, k.probe, k.coll, enc) == 0
 }
 
 // regs is how many registers the key's values take.
@@ -132,14 +142,36 @@ func planMultiOrSeek(c *compiler, srcs []joinSource, where Expr) *multiOrSeek {
 		out.keys = append(out.keys, key)
 		out.plans = append(out.plans, pl)
 	}
+	out.whole = multiOrWhole(where, mo.exprs, out.keys)
 	return out
 }
 
+// multiOrWhole reports whether where is the OR of exprs and nothing else, each
+// exactly its key's comparison: a row then satisfies where exactly when some
+// key's comparison holds of it (unionCount).
+func multiOrWhole(where Expr, exprs []Expr, keys []multiOrSeekKey) bool {
+	terms := splitTopLevelOr(where)
+	if len(terms) < 2 || !sameExprs(terms, exprs) {
+		return false
+	}
+	for _, k := range keys {
+		if !k.exact {
+			return false
+		}
+	}
+	return true
+}
+
 // multiOrExact reports whether disjunct d is the one comparison between a
-// column and a literal or parameter that k seeks: an equality, or a range
-// with the one bound. A row then satisfies d exactly when its column compares
-// so with k's key, the comparison's affinity applied to the key alone.
+// column and literals or parameters that k seeks: an equality, an IN list, or
+// a range with the one bound. A row then satisfies d exactly when its column
+// compares so with k's key, the comparison's affinity applied to the key alone.
 func multiOrExact(c *compiler, s joinSource, d Expr, k *indexSeekPlan) bool {
+	if in, ok := d.(InExpr); ok {
+		i, ok := scopeColumnIndex(c, s, in.X)
+		return ok && i == k.leadingCol && !k.is && k.rng == nil && k.keySet != nil && !in.Not && in.Sub == nil &&
+			isSeekInList(in) && sameExprs(in.List, k.keySet)
+	}
 	e, ok := d.(BinaryExpr)
 	if !ok || k.is || k.keySet != nil || k.leadingCol < 0 {
 		return false
@@ -171,6 +203,24 @@ func multiOrExact(c *compiler, s joinSource, d Expr, k *indexSeekPlan) bool {
 		}
 	}
 	return false
+}
+
+// sameExprs reports whether a and b hold the same expressions, in any order.
+func sameExprs(a, b []Expr) bool {
+	in := func(e Expr, list []Expr) bool {
+		return slices.ContainsFunc(list, func(x Expr) bool { return reflect.DeepEqual(e, x) })
+	}
+	for _, e := range a {
+		if !in(e, b) {
+			return false
+		}
+	}
+	for _, e := range b {
+		if !in(e, a) {
+			return false
+		}
+	}
+	return true
 }
 
 // multiOrSubKey is the seek of one sub-scan whose loop is acc.
@@ -234,7 +284,7 @@ func seekKeyExprs(k *indexSeekPlan) ([]Expr, *indexSeekRangeHint) {
 
 // emitMultiOrSeek loads every key of ms and hands the union to cursor.
 func (c *compiler) emitMultiOrSeek(cursor int, ms *multiOrSeek) error {
-	h := &indexUnionHint{plans: ms.plans, name: ms.name}
+	h := &indexUnionHint{plans: ms.plans, name: ms.name, whole: ms.whole}
 	var exprs []Expr
 	for _, k := range ms.keys {
 		if k.idx == nil {
@@ -325,11 +375,11 @@ func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 				return
 			}
 			// A NULL bound compares true with nothing: the disjunct runs.
-			if k.exact && set == nil && (rng == nil || (rng.lo.Typ != Null) == k.hint.rng.hasLo && (rng.hi.Typ != Null) == k.hint.rng.hasHi) {
+			if k.exact && (rng == nil || (rng.lo.Typ != Null) == k.hint.rng.hasLo && (rng.hi.Typ != Null) == k.hint.rng.hasHi) {
 				if checks == nil {
 					checks = make([]unionCheck, len(h.keys))
 				}
-				checks[g] = unionCheck{ok: true, col: key.col, probe: probe, rng: rng, coll: key.coll}
+				checks[g] = unionCheck{ok: true, col: key.col, probe: probe, set: set, rng: rng, coll: key.coll}
 			}
 		}
 		if !slices.IsSorted(got) {
@@ -342,14 +392,21 @@ func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 		n += len(l)
 	}
 	rids, groups := make([]int64, 0, n), make([]int32, 0, n)
+	// Each list is ascending, so one forward walk of every earlier list finds
+	// the rowids an earlier sub-scan already has.
+	next := make([]int, len(lists))
 	for g, l := range lists {
+		clear(next)
 	rows:
 		for i, rid := range l {
 			if i > 0 && l[i-1] == rid {
 				continue
 			}
-			for _, prev := range lists[:g] {
-				if _, dup := slices.BinarySearch(prev, rid); dup {
+			for p, prev := range lists[:g] {
+				for next[p] < len(prev) && prev[next[p]] < rid {
+					next[p]++
+				}
+				if next[p] < len(prev) && prev[next[p]] == rid {
 					continue rows
 				}
 			}
