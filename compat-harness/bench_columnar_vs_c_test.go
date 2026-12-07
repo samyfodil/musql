@@ -808,9 +808,6 @@ func seedBenchSoft(t *testing.T, e *benchEngine) *sql.DB {
 	return db
 }
 
-// speedup renders "how many times faster than other" for a pair of durations,
-// as a multiple rather than a ratio of one to the other. A raw ratio prints
-// 0.00x at these magnitudes, which says nothing.
 // benchPlan is the EXPLAIN QUERY PLAN detail lines of q, joined with " | ".
 func benchPlan(t *testing.T, db *sql.DB, q string, args []any) string {
 	t.Helper()
@@ -834,6 +831,9 @@ func benchPlan(t *testing.T, db *sql.DB, q string, args []any) string {
 	return strings.Join(lines, " | ")
 }
 
+// speedup renders "how many times faster than other" for a pair of durations,
+// as a multiple rather than a ratio of one to the other. A raw ratio prints
+// 0.00x at these magnitudes, which says nothing.
 func speedup(other, ours time.Duration) string {
 	if ours <= 0 {
 		return "n/a"
