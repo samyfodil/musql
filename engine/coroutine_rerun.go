@@ -756,8 +756,11 @@ func (p *ReadOnlyPager) cCoroutineVerdict(parent *SelectStmt, items []FromItem, 
 		if cte.m10d == cteM10dYes { // (2a)
 			return false, true
 		}
-		if cte.nUse >= 2 && cte.m10d != cteM10dNo { // (2b)
-			return false, true
+		if cte.uses() >= 2 && cte.m10d != cteM10dNo { // (2b)
+			// A count this compile ran up past the statement's own, by
+			// compiling a body again, is not C's: only a MEM_IntReal tells a
+			// table from the co-routine C runs.
+			return false, cte.declUse != 1 || !p.mayHoldIntReal()
 		}
 		switch p.cteRefPlacementIn(parent, items, i, cte) {
 		case cteRefCoroutine:

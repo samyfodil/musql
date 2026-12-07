@@ -118,8 +118,9 @@ const (
 	// byte. OpCast likewise mutates r[P1] in place (SQLite's OP_Cast).
 	OpAffinity     // P1, P4(affinity): r[P1] = applyAffinity(r[P1], P4). With P4 a []affinity, r[P1+i] takes P4[i] for each of P2.
 	OpRealAffinity // P1: if r[P1] is an integer, convert it to REAL in place.
-	OpIntRealInt   // P1: if r[P1] is a MEM_IntReal, it becomes the integer a record holds for it (recordValue), or with P2 the statement declines (1: errGroupKeyIntReal, 2: errGroupKeyFlattened, 3: errSortFlattened).
+	OpIntRealInt   // P1: if r[P1] is a MEM_IntReal, it becomes the integer a record holds for it (recordValue), or with P2 the statement declines (1: errGroupKeyIntReal, 2: errGroupKeyFlattened, 3: errSortFlattened, 4: errNullRowAggregate).
 	OpIntRealReal  // P1: if r[P1] is a MEM_IntReal, it becomes a plain REAL; an integer stays one.
+	OpIntRealMark  // P1: if r[P1] is a REAL holding an integral value, it becomes the MEM_IntReal a REAL VIRTUAL generated column computes (intRealOf).
 	OpCast         // P1, P4(string type): r[P1] = CAST(r[P1] AS P4).
 
 	// Function call. P1: first argument register; P2: argument count; P3:

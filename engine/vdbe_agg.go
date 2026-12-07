@@ -43,6 +43,8 @@ type aggPlan struct {
 	// intCols are that row block's other columns of a subquery, which hand a
 	// MEM_IntReal on as it is: the record stores it as an integer.
 	intCols []int
+	// nullRowAgg is compiler.nullRowAgg of the aggregate's own compile.
+	nullRowAgg uint8
 	// keySrcs, set with them, is where GROUP BY key i can take a MEM_IntReal
 	// from (keySrcsOf); nil where no key can.
 	keySrcs []uint8

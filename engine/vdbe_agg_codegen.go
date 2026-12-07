@@ -2051,6 +2051,13 @@ func validateOrderByFuncResolves(c *compiler, x FuncExpr) error {
 // so it is faithful for any join. DISTINCT + GROUP BY collects all groups and
 // resolves them in groupBatchFinal (vdbe_group_distinct.go).
 func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []joinSource, scopes []tableScope) (*Program, error) {
+	defer func(prev uint8) { c.nullRowAgg = prev }(c.nullRowAgg)
+	switch {
+	case cGroupBySorts(srcs):
+		c.nullRowAgg = nullRowRecord
+	case !cGroupsDelivered(srcs):
+		c.nullRowAgg = nullRowUnknown
+	}
 	// Same as compileScanAggregate: the select list and HAVING run in the drain
 	// after sqlite3WhereEnd restored nQueryLoop, so distrust it for children; the
 	// saved values serve withFromPlanTrust below.
@@ -2152,6 +2159,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		groupExprs:  gp.groupExprs,
 		cStreams:    cStreams,
 	}
+	plan.nullRowAgg = c.nullRowAgg
 	if cGroupBySorts(srcs) {
 		plan.realCols = groupRealCols(srcs, scopes, nCols)
 		plan.intCols = groupIntCols(srcs, nCols)

@@ -1940,7 +1940,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	restoreCTEs := p.hideCTEScopes()
 	popBodyCTEs := func() {}
 	if len(sub.CTEs) > 0 {
-		popBodyCTEs = p.pushCTEScope(sub.CTEs)
+		popBodyCTEs = p.pushCTEScopeCounted(sub)
 	}
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true

@@ -862,7 +862,7 @@ func slotSource(ds *derivedSource) bool {
 	}
 	if ds.cte != nil {
 		b := ds.cte.binding
-		return !ds.rerun || b.m10d != cteM10dNo && b.nUse >= 2
+		return !ds.rerun || b.m10d != cteM10dNo && b.uses() >= 2
 	}
 	return ds.prog != nil && !ds.prog.Correlated && !ds.rerun && ds.stream == streamNever && ds.upfrom == nil && ds.viewUpfrom == nil
 }

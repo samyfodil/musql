@@ -120,6 +120,24 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 	}
 
 	h := &groupWindowHoist{noOwnFrom: len(baseSrcs) == 0}
+	if enclosing != nil && p.mayHoldIntReal() {
+		ownCtx := &evalCtx{tables: scopes}
+		h.aggNullRow = func(x CaseExpr) bool {
+			if !x.nullRow || len(x.Whens) != 1 {
+				return false
+			}
+			test, ok := x.Whens[0].When.(IsNullExpr)
+			if !ok {
+				return false
+			}
+			if row, ok := test.X.(ColumnExpr); ok {
+				if found, _, _, _, err := resolveColumnEx(ownCtx, row); err != nil || found == ownCtx {
+					return false
+				}
+			}
+			return enclosing.nullRowAggOf(test) != 0
+		}
+	}
 	h.keyArgs, h.keyCalls = windowKeyArgs(p, stmt, outCols)
 	winCols := make([]outputColumn, len(outCols))
 	for i, oc := range outCols {
@@ -521,6 +539,10 @@ type groupWindowHoist struct {
 	// whole as, where the function is one of keyCalls (windowKeyArgs).
 	keyArgs  []Expr
 	keyCalls []windowCall
+	// aggNullRow reports a TK_IF_NULL_ROW that is a column of an enclosing
+	// GROUP BY query (compiler.nullRowAgg): selectWindowRewriteExprCb lifts
+	// the node whole (window.c:788), and the sub-select reads that column.
+	aggNullRow func(CaseExpr) bool
 	// specTerm is set while rewriteSpec is lifting a window SPECIFICATION's
 	// own PARTITION BY / ORDER BY term, and it changes exactly one thing: a
 	// subquery met there is lifted WHOLE instead of being refused.
@@ -602,6 +624,9 @@ func (h *groupWindowHoist) ref(e Expr) Expr {
 // passed through: passing one through would leave a reference to a table the
 // outer query no longer has in its FROM.
 func (h *groupWindowHoist) rewrite(e Expr) (Expr, error) {
+	if x, ok := e.(CaseExpr); ok && h.aggNullRow != nil && h.aggNullRow(x) {
+		return h.ref(x), nil
+	}
 	switch x := e.(type) {
 	case nil:
 		return nil, nil
