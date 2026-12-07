@@ -22,6 +22,9 @@ func BenchmarkOrIndex(b *testing.B) {
 		{"multi", "SELECT a FROM t WHERE b = 2 OR c = 'c3'"},
 		{"multi_range", "SELECT a FROM t WHERE c = 'c3' OR b > 4990"},
 		{"multi_count", "SELECT count(*) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_count3", "SELECT count(*) FROM t WHERE b = 2 OR c = 'c3' OR c = 'c7'"},
+		{"multi_count_range", "SELECT count(*) FROM t WHERE c = 'c3' OR b > 4990"},
+		{"multi_count_in", "SELECT count(*) FROM t WHERE b IN (2, 3) OR c = 'c3'"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {
 		db, err := sql.Open(eng.driver, filepath.Join(b.TempDir(), "or.db"))
