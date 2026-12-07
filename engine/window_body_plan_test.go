@@ -13,14 +13,22 @@ import "testing"
 // through the index C walks (windowFollowScanPlan), a LIMIT the flattener
 // moved counting those rows.
 //
-// A body C does not flatten, one with an OFFSET or a MATERIALIZED CTE, is
-// coded by a plan of its own, which the body's own compile follows
-// (windowUnflattenedBodyProved).
+// A body C does not flatten, one with an OFFSET, a DISTINCT, an ORDER BY
+// under a window with keys or a MATERIALIZED CTE, is coded by a plan of its
+// own, which the body's own compile follows (windowUnflattenedBodyProved).
+// An ORDER BY body under a window with no keys is flattened with its ORDER
+// BY and LIMIT (select.c:4640), and answers where that plan walks the table
+// as the body's own does (windowSubSelectPlanProved). Measured against C
+// SQLite 3.53.3 (#593).
 //
 // Declined: an unflattened body with a column the statement does not name,
 // which C plans as written; one under a WHERE, a second reference or a
-// subquery of its own; a DISTINCT body. With an index on an expression, a
-// body computing an expression is left a subquery, and its LIMIT declines.
+// subquery of its own. With an index on an expression, a body computing an
+// expression is left a subquery, and its LIMIT declines; so does a sort or
+// WHERE term that may be the indexed expression, which the planner does not
+// match (windowExprIndexOpen). The right operand of a LEFT JOIN that C reads
+// through an automatic index carrying another column is sorted by that column
+// (windowFlatPlan).
 func TestWindowBodyPlans(t *testing.T) {
 	base := []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
@@ -57,7 +65,53 @@ func TestWindowBodyPlans(t *testing.T) {
 			`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`,
 			`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`,
 			`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`,
-			`SELECT row_number() OVER (), w FROM (SELECT DISTINCT a w FROM t)`,
+		})
+	})
+	t.Run("distinct and ordered", func(t *testing.T) {
+		setup := append(append([]string{}, base...),
+			`CREATE VIEW vd AS SELECT DISTINCT b v, c s FROM t`,
+			`CREATE VIEW vs AS SELECT b v, c s FROM t ORDER BY a`,
+			`CREATE VIEW vo AS SELECT b v, c s FROM t LIMIT 6 OFFSET 2`,
+		)
+		intRealAnswers(t, setup, []intRealCase{
+			{`SELECT row_number() OVER (), w FROM (SELECT DISTINCT a w FROM t)`, `1|1 2|2 3|3 4|4`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT DISTINCT b v, c s FROM t)`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|2|X 2|6|X 3|9|y 4|2|w 5|9|w 6|2|y 7|7|x 8|1|X 9|5|w 10|9|x 11|2|X 12|3|w 13|9| 14|2|y`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 3)`, `1|2|X 2|6|X 3|9|y`},
+			{`SELECT row_number() OVER (), s FROM (SELECT b v, c s FROM t ORDER BY a DESC)`, `1|y 2| 3|w 4|X 5|x 6|w 7|X 8|x 9|y 10|w 11|w 12|y 13|X 14|X`},
+			{`SELECT lag(s) OVER (), v FROM (SELECT b v, c s FROM t ORDER BY c DESC, b)`, `|2 y|2 y|9 y|7 x|9 x|2 w|3 w|5 w|9 w|1 X|2 X|2 X|6 X|9`},
+			{`SELECT row_number() OVER (ORDER BY s), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|9| 2|2|X 3|6|X 4|1|X 5|2|X 6|2|w 7|9|w 8|5|w 9|3|w 10|7|x 11|9|x 12|9|y 13|2|y 14|2|y`},
+			{`SELECT lag(v) OVER (PARTITION BY s), v, s FROM (SELECT DISTINCT a v, c s FROM t LIMIT 6 OFFSET 2)`, `|2|X |1|w 1|2|w |1|x |1|y 1|4|y`},
+			{`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT DISTINCT b v, c s FROM t WHERE a=1)`, `1|9|y 2|9|w 3|7|x 4|6|X 5|2|X 6|2|w 7|2|y`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 5 OFFSET 3)`, `1|2|w 2|9|w 3|2|y 4|7|x 5|1|X`},
+			{`SELECT row_number() OVER (), v, s FROM vd`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
+			{`SELECT row_number() OVER (), v, s FROM vs`, `1|2|X 2|6|X 3|9|y 4|2|w 5|9|w 6|2|y 7|7|x 8|1|X 9|5|w 10|9|x 11|2|X 12|3|w 13|9| 14|2|y`},
+			{`SELECT row_number() OVER (ORDER BY s), v, s FROM vo`, `1|2|X 2|2|X 3|6|X 4|2|w 5|3|w 6|5|w`},
+			{`WITH x AS (SELECT b v, c s FROM t ORDER BY a LIMIT 4) SELECT lag(s) OVER (), v FROM x`, `|2 X|6 X|9 y|2`},
+		}, []string{
+			`SELECT row_number() OVER (), v FROM (SELECT DISTINCT a v FROM t ORDER BY a DESC)`,
+			`SELECT row_number() OVER (), v, s FROM (SELECT * FROM (SELECT DISTINCT b v, c s FROM t))`,
+			`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 1+2)`,
+		})
+	})
+	t.Run("no index", func(t *testing.T) {
+		intRealAnswers(t, base[:4], []intRealCase{
+			{`SELECT row_number() OVER (), u.id, x.a FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`, `1|1|1 2|1|1 3|1|1 4|1|1 5|1|1 6|1|1 7|1|1 8|2|2 9|2|2 10|2|2 11|2|2 12|3|3 13|3|3 14|4|1 15|4|1 16|4|1 17|4|1 18|4|1 19|4|1 20|4|1`},
+			{`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`, `1|1|2 2|1|2 3|1|2 4|1|6 5|1|7 6|1|9 7|1|9 8|2|1 9|2|2 10|2|5 11|2|9 12|3|3 13|3|9 14|4|2 15|4|2 16|4|2 17|4|6 18|4|7 19|4|9 20|4|9`},
+		}, nil)
+	})
+	t.Run("descending expression index", func(t *testing.T) {
+		setup := append(append([]string{}, base[:4]...), `CREATE INDEX ted ON t(b*2 DESC)`)
+		intRealAnswers(t, setup, []intRealCase{
+			{`SELECT row_number() OVER (ORDER BY a), a, c FROM t WHERE a>1`, `1|2|X 2|2|w 3|2|x 4|2|X 5|3|w 6|3| 7|4|y`},
+			{`SELECT row_number() OVER (), s FROM (SELECT b v, c s FROM t ORDER BY a+0)`, `1|X 2|X 3|y 4|w 5|w 6|y 7|x 8|X 9|w 10|x 11|X 12|w 13| 14|y`},
+		}, []string{
+			`SELECT row_number() OVER (ORDER BY b*2), b, c FROM t`,
+			`SELECT lag(c) OVER (), b FROM t WHERE b*2>3`,
+			`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t)`,
+			`SELECT row_number() OVER (), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`,
+			`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`,
+			`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`,
 		})
 	})
 	t.Run("expression index", func(t *testing.T) {

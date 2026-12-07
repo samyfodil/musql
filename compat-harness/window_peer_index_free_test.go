@@ -54,8 +54,7 @@ func TestWindowSubSelectPlanParity(t *testing.T) {
 		`CREATE INDEX tb ON t(b)`,
 		`INSERT INTO t VALUES (1,3,9,'x'),(2,1,8,'y'),(3,3,1,'x'),(4,2,7,'z'),(5,1,2,'y'),(6,2,3,'x')`,
 	}
-	// Under "gp" and "ga": what answers beside that index; beside the other
-	// two indexes both sets do.
+	// Under "ga": what answers beside every index but gp.
 	queries := map[string][]string{
 		"": {
 			`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, x z FROM v ORDER BY k+10)`,
@@ -67,13 +66,12 @@ func TestWindowSubSelectPlanParity(t *testing.T) {
 			`SELECT quote(lag(a) OVER ()) FROM (SELECT a, c FROM t ORDER BY c DESC)`,
 			`SELECT quote(lag(z) OVER ()) FROM (SELECT b z FROM t ORDER BY c)`,
 			`SELECT quote(lag(z) OVER (ORDER BY b)) FROM (SELECT a z, b FROM t)`,
-		},
-		"gp": {
 			`SELECT quote(lag(z) OVER ()) FROM (SELECT a, b z FROM g ORDER BY a)`,
-		},
-		"ga": {
 			`SELECT quote(lag(z) OVER ()), quote(row_number() OVER ()) FROM (SELECT k, p, b z FROM g ORDER BY p DESC)`,
 			`SELECT quote(lag(k) OVER (PARTITION BY p)), quote(first_value(z) OVER (PARTITION BY p)) FROM (SELECT k, p, b z FROM g)`,
+			`SELECT quote(lag(z) OVER (ORDER BY c)) FROM (SELECT b z, c FROM t ORDER BY a)`,
+		},
+		"ga": {
 			`SELECT quote(lag(z) OVER (ORDER BY p DESC)), k FROM (SELECT * FROM (SELECT k, p, b z FROM v2))`,
 		},
 	}
@@ -85,10 +83,8 @@ func TestWindowSubSelectPlanParity(t *testing.T) {
 	} {
 		stmts := append(append([]string{}, base...), idx.sql)
 		stmts = append(stmts, queries[""]...)
-		for _, set := range []string{"gp", "ga"} {
-			if idx.name != "gp" && idx.name != "ga" || idx.name == set {
-				stmts = append(stmts, queries[set]...)
-			}
+		if idx.name != "gp" {
+			stmts = append(stmts, queries["ga"]...)
 		}
 		driverParity(t, "window-sub-select-plan-"+idx.name, stmts)
 	}
