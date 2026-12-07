@@ -1,0 +1,48 @@
+package engine
+
+import "testing"
+
+// TestWindowJoinScanOrder holds a window over a join to C's rows in C's
+// order where the window's keys leave rows tied: the sort keeps them in the
+// order the join loop delivers them, and C plans that loop in the sub-select
+// sqlite3WindowRewrite makes, the subquery flattened into it. Measured
+// against C SQLite 3.53.3 (#589).
+//
+// With the indexes C walks the outer table through the covering index tcb
+// and probes the subquery's table through ub, whose rows each probe hands
+// over by rowid. Without them, and with an index covering the outer table's
+// columns, C reads the subquery's table through an automatic index ordered
+// by d, a column the subquery does not hand out: the subquery is flattened
+// here too, its column copied into the window's key. A body that serves its
+// own ORDER BY by walking an index hands its tied rows over in that order
+// and declines.
+func TestWindowJoinScanOrder(t *testing.T) {
+	base := []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+	}
+	const partitioned = `SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k) FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`
+	t.Run("issue indexes", func(t *testing.T) {
+		setup := append(append([]string{}, base...), `CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`)
+		intRealAnswers(t, setup, []intRealCase{
+			{partitioned, `13||7 3||7 11||7 7||7 9||7 12||7 4||7 10|p|2 1|p|2 2|q|5 14|q|5 5|q|5 6|q|5 8|q|5 10|r|1`},
+			{`SELECT u.id, lag(x.k) OVER (), x.k FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
+				`13|| 10||p 10|p|r 2|r|q 14|q|q 3|q| 5||q 1|q|p 11|p| 7|| 9|| 12|| 6||q 8|q|q 4|q|`},
+		}, []string{
+			`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
+		})
+	})
+	t.Run("no index", func(t *testing.T) {
+		intRealAnswers(t, base, []intRealCase{
+			{partitioned, `3||7 4||7 7||7 9||7 11||7 12||7 13||7 1|p|2 10|p|2 2|q|5 5|q|5 6|q|5 8|q|5 14|q|5 10|r|1`},
+		}, nil)
+	})
+	t.Run("covering index", func(t *testing.T) {
+		setup := append(append([]string{}, base...), `CREATE INDEX tb ON t(b)`, `CREATE INDEX tc ON t(c)`)
+		intRealAnswers(t, setup, []intRealCase{
+			{partitioned, `11||7 3||7 9||7 4||7 7||7 12||7 13||7 10|p|2 1|p|2 2|q|5 5|q|5 6|q|5 8|q|5 14|q|5 10|r|1`},
+		}, nil)
+	})
+}

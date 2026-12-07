@@ -1659,6 +1659,69 @@ func (a *r41ArmFlat) collOf(stmt *SelectStmt, i int) func(Expr) bool {
 	}
 }
 
+// keyCopy is a window key that is a reference to an expression column alone,
+// as substExpr leaves it: the copy under an explicit COLLATE of the sequence
+// sqlite3ExprCollSeq gives the expression in the body (select.c:3858-3866),
+// which is all a key's sort and peer tests read of it. false for any other
+// reference, and where that sequence is not known.
+func (a *r41ArmFlat) keyCopy(ce ColumnExpr) (Expr, bool) {
+	f := a.f
+	k, ok := f.derivedCol(ce)
+	if !ok || f.cols[k].expr == nil || ce.Schema != "" || ce.UsingRepr || ce.UsingPinned {
+		return nil, false
+	}
+	n, ok := f.parentRef(ce)
+	if !ok {
+		return nil, false
+	}
+	if _, isCol := n.(ColumnExpr); isCol {
+		return nil, false
+	}
+	coll, ok := a.copyCollation(f.cols[k].expr)
+	if !ok {
+		return nil, false
+	}
+	return CollateExpr{X: n, Name: coll}, true
+}
+
+// copyCollation is sqlite3ExprCollSeq of an expression column's copy: through
+// CAST and unary plus to a COLLATE or a column of the base table, BINARY for
+// anything else with no COLLATE in it.
+func (a *r41ArmFlat) copyCollation(e Expr) (string, bool) {
+	for {
+		switch x := e.(type) {
+		case CastExpr:
+			e = x.X
+			continue
+		case UnaryExpr:
+			if x.Op == "+" {
+				e = x.X
+				continue
+			}
+		case CollateExpr:
+			return x.Name, true
+		case ColumnExpr:
+			if a.baseTbl == nil || x.Schema != "" || x.Qualifier != "" && !equalFoldName(x.Qualifier, a.f.alias) {
+				return "", false
+			}
+			for _, c := range a.baseTbl.cols {
+				if equalFoldName(c.Name, x.Name) {
+					if c.NoCollation || c.Collation == "" {
+						return "BINARY", true
+					}
+					return c.Collation, true
+				}
+			}
+			return "", false
+		}
+		break
+	}
+	if exprHasCollate(e) {
+		return "", false
+	}
+	return "BINARY", true
+}
+
 // parent is stmt with FROM item i (it) replaced by the arm's base table and
 // every reference to the derived table substituted -- substSelect over the
 // parent (select.c:4672-4682).
@@ -1680,7 +1743,9 @@ func (a *r41ArmFlat) parent(stmt *SelectStmt, i int, it FromItem) (*SelectStmt, 
 	}
 	f.aliasExpr, f.aliasOn = map[string]Expr{}, false
 	sub := func(ce ColumnExpr) (Expr, bool) { return f.parentRef(ce) }
-	rewrite := func(e Expr) (Expr, bool) { return r41RewriteW(e, sub, f.substSub, a.p != nil && a.p.r41WinParent) }
+	rewrite := func(e Expr) (Expr, bool) {
+		return r41RewriteWK(e, sub, a.keyCopy, f.substSub, a.p != nil && a.p.r41WinParent)
+	}
 	out := *stmt
 	out.Columns = nil
 	for _, c := range stmt.Columns {
@@ -2450,6 +2515,13 @@ func r41RewriteS(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 // frame offsets where none is, since any other copy there would bring a
 // collating sequence of its own.
 func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStmt) (*SelectStmt, bool), winOK bool) (Expr, bool) {
+	return r41RewriteWK(e, fn, nil, subRW, winOK)
+}
+
+// r41RewriteWK is r41RewriteW where keyCopy, when given, may replace a
+// PARTITION BY or ORDER BY term that is a reference alone by a copy that is
+// not a column, carrying the reference's collating sequence explicitly.
+func r41RewriteWK(e Expr, fn, keyCopy func(ColumnExpr) (Expr, bool), subRW func(*SelectStmt) (*SelectStmt, bool), winOK bool) (Expr, bool) {
 	var ok = true
 	kept := func(e Expr) {
 		if _, kok := r41RewriteS(e, func(ce ColumnExpr) (Expr, bool) {
@@ -2463,6 +2535,11 @@ func r41RewriteW(e Expr, fn func(ColumnExpr) (Expr, bool), subRW func(*SelectStm
 	// A PARTITION BY or ORDER BY term: a reference replaced by a column
 	// keeps that column's collating sequence.
 	key := func(e Expr) Expr {
+		if ce, isCol := e.(ColumnExpr); isCol && keyCopy != nil {
+			if n, kok := keyCopy(ce); kok {
+				return n
+			}
+		}
 		n, kok := r41RewriteS(e, func(ce ColumnExpr) (Expr, bool) {
 			n, cok := fn(ce)
 			_, isCol := n.(ColumnExpr)

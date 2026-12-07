@@ -199,22 +199,18 @@ var subqueryReadOrderOpenPlain = map[string]bool{}
 // subqueryReadOrderDeclinedIndexed are the shapes still declined with the indexes; C SQLite
 // answers each.
 var subqueryReadOrderDeclinedIndexed = map[string]bool{
-	`SELECT x, b, lag(b) OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                                                         true,
-	`SELECT x, lag(b) OVER (ORDER BY x) FROM (SELECT a+0 y, c x, b FROM t LIMIT 7 OFFSET 1)`:                                                  true,
-	`SELECT x, b, row_number() OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                                                   true,
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`:                                 true,
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x USING (a)`:                                             true,
-	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:                                                   true,
-	`SELECT x, b, lag(b) OVER () FROM vq`:                                                                                                     true,
-	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`:                                        true,
-	`SELECT u.id, lag(x.v) OVER w, lead(x.s) OVER w FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a WINDOW w AS (PARTITION BY u.a)`: true,
+	`SELECT x, b, lag(b) OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                         true,
+	`SELECT x, lag(b) OVER (ORDER BY x) FROM (SELECT a+0 y, c x, b FROM t LIMIT 7 OFFSET 1)`:                  true,
+	`SELECT x, b, row_number() OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                   true,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`: true,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x USING (a)`:             true,
+	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:                   true,
+	`SELECT x, b, lag(b) OVER () FROM vq`:                                                                     true,
 }
 
 // subqueryReadOrderOpenIndexed are shapes left out with the indexes: a window's tied rows
 // come out in another order than C SQLite's.
-var subqueryReadOrderOpenIndexed = map[string]bool{
-	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k) FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`: true,
-}
+var subqueryReadOrderOpenIndexed = map[string]bool{}
 
 // TestSubqueryReadOrderParity runs every shape that answers on both engines.
 func TestSubqueryReadOrderParity(t *testing.T) {

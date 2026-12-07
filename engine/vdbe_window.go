@@ -212,6 +212,10 @@ type windowPlan struct {
 	// access path having been proved. That is the case windowPeerLoopImmune
 	// can still answer at run time from the rows themselves.
 	loopOnlyStrict bool
+	// tiesNotC is set where the rows are known to arrive in another order
+	// than C's (winSubReordered): a tie the projection can tell apart
+	// declines, whatever the window reads of it.
+	tiesNotC bool
 	// peerSlots is the batch-entry slots the guard compares two peers on, nil
 	// for all of them (windowPeerSlots).
 	peerSlots []int
@@ -536,8 +540,9 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 			} else if peerAmbiguous, err = m.windowPeerAmbiguous(plan, lvl, parts, peers, batch, vals); err != nil {
 				return nil, err
 			}
-			if peerAmbiguous && (plan.limit != nil || plan.offset != nil) && !plan.tiesArriveAsC {
-				// Which rows of a tie the LIMIT shows is their order.
+			if peerAmbiguous && (plan.tiesNotC || (plan.limit != nil || plan.offset != nil) && !plan.tiesArriveAsC) {
+				// Which rows of a tie the LIMIT shows is their order, as is
+				// the order a tie comes out in.
 				return nil, errWindowPeerOrder(lvl.name)
 			}
 		}
@@ -2192,6 +2197,7 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// decides at run time whether the rows actually tied.
 	moved, movedItem, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
+	c.winSubReordered = false
 	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan, -1) || windowFollowScanPlan(c, stmt, srcs, plan))
 	movedFollowed := moved != nil && windowFollowSubqueryPlan(c, stmt, srcs, plan, movedItem)
 	calls, heads := plan.calls, plan.levelHeads
@@ -2218,6 +2224,9 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 		!windowAutoIndexPossible(c, srcs, scopes, stmt) &&
 		(!windowJoinBelow(c.pager, stmt) || windowJoinBodyPlanned(c, stmt, srcs, plan)))
 	plan.orderStrict = !(pathProvable && anchorLoopOrderProvable(srcs, scopes, stmt.Where))
+	if !followed && !movedFollowed && c.winSubReordered {
+		plan.orderStrict, plan.tiesNotC = true, true
+	}
 	if plan.subLimit != nil {
 		plan.subLimitStrict = plan.orderStrict || !followed && windowSubLimitStrict(c, plan, srcs, stmt)
 	} else if plan.orderStrict && len(stmt.From) == 1 && len(plan.levelHeads) != 0 {

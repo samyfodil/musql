@@ -1269,7 +1269,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 						item.subOB = ob
 						kept[i] = item
 					}
-					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept, moved, nil)
+					order, keys, auto, planNRow, ok := windowFlatPlan(p, c, srcs, items, sub, flatIn, kept, moved, &c.winSubReordered)
 					if !ok {
 						return false
 					}
@@ -1323,9 +1323,25 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// Each kept body reads its table by rowid, or walks one index whole.
 	walks := map[int]*autoIndexKey{}
 	bodies := map[int]*SelectStmt{}
+	// walkSorted is the moved body that serves its own ORDER BY by walking
+	// an index: its rows tied on those terms come in that index's order,
+	// where C's loop hands them over in its own.
+	walkSorted := -1
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
 		bodies[i] = body
+		if body != nil && i == moved && len(body.OrderBy) != 0 {
+			func() {
+				if cte[i] != nil {
+					defer p.enterCTEBodyScope(items[i].Table, cte[i])()
+				}
+				if one, err := resolveJoinSources(p, tmp(), body.From); err == nil && len(one) == 1 {
+					if key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body); !planned || key != nil {
+						walkSorted = i
+					}
+				}
+			}()
+		}
 		if body != nil && (i == moved || cDeletesOrderBy(sub, body)) {
 			cp := *body
 			cp.OrderBy = nil
@@ -1409,6 +1425,12 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		// it, the matching rows by rowid, as the kept body's scan does; its
 		// record is what a MEM_IntReal would not come out of unchanged.
 		plain := !slices.ContainsFunc(psrcs[iTab].tbl.cols, func(ci columnInfo) bool { return ci.readsIntRealAsReal(false) })
+		if iTab == walkSorted {
+			if reordered != nil {
+				*reordered = true
+			}
+			return fail()
+		}
 		if w := walks[iTab]; w != nil {
 			// The same index walked whole on both sides hands over the same
 			// rows in the same order; the kept body's own scan sorts nothing.
@@ -1418,6 +1440,16 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			}
 			kk := *k
 			kk.cols, kk.colls, kk.desc, kk.root, kk.index = nil, nil, nil, 0, ""
+			keys[level] = &kk
+			srcs[iTab].cFlatPlain = plain
+			continue
+		}
+		if k := keys[level]; !auto[level] && k != nil && probeSeeksByRowid(k) {
+			// Every column of the index before the rowid is pinned by an
+			// equality, so each probe hands over its rows by rowid, as the
+			// kept body's scan filtered by the same terms does.
+			kk := *k
+			kk.cols, kk.colls, kk.desc, kk.root, kk.index, kk.probeEq = nil, nil, nil, 0, "", 0
 			keys[level] = &kk
 			srcs[iTab].cFlatPlain = plain
 			continue
@@ -1559,6 +1591,15 @@ func planStarsByItem(s *SelectStmt) bool {
 	}
 	s.From, s.Columns = from, cols
 	return true
+}
+
+// probeSeeksByRowid reports a join level's key that is a real index whose
+// columns before the rowid each probe pins by equality: the rows of a probe
+// come by rowid, forward.
+func probeSeeksByRowid(k *autoIndexKey) bool {
+	n := len(k.cols)
+	return k.index != "" && n > 1 && k.probeEq >= n-1 && k.cols[n-1] == xnRowid && (len(k.desc) != n || !k.desc[n-1]) &&
+		k.multiOr == nil && k.exprs == nil && !k.scanOrder && k.rjSweep == nil && k.autoEq == 0
 }
 
 // wholeIndexWalk reports a key that is one real index read from end to end:
