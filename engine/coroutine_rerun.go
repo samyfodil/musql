@@ -1025,7 +1025,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			cp.OrderBy = nil
 			estBody = &cp
 		}
-		est, eok := cSelectRowEst(estBody, prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
+		est, eok := cSelectRowEst(p.cStarExpanded(estBody), prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
 		if sq.cte != nil && !sq.co {
 			// A reference that reuses an earlier materialization keeps the
 			// table's own default estimate, 200 (select.c:5752; the reuse at
@@ -1052,14 +1052,21 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 				est, eok = whereDefaultRowLogEst, true
 			case inList == 1 && cteSingleSite(sq.cte):
 				// The first of its references C codes (cteSingleSite).
-			case inList != sq.cte.nUse:
-				eok = false
+			default:
+				// An earlier arm of the statement's compound may have made it.
+				if fill, known := p.cteArmEarlierFill(sq.cte, inList); known {
+					if fill {
+						est, eok = whereDefaultRowLogEst, true
+					}
+				} else if inList != sq.cte.nUse {
+					eok = false
+				}
 			}
 		}
 		if !eok {
 			return giveUp("whose row estimate, or a neighbour's, is not followed")
 		}
-		subOB, sok := cSubqueryOrderBy(stmt, items, i, sq.body, sq.cte)
+		subOB, sok := cSubqueryOrderBy(stmt, items, i, p.cStarExpanded(sq.body), sq.cte)
 		if !sok {
 			return giveUp("beside a subquery whose ORDER BY is not followed")
 		}
@@ -1068,7 +1075,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	derUnder := func(sub *SelectStmt) (map[int]wherePlanDerivedItem, bool) {
 		d := make(map[int]wherePlanDerivedItem, len(der))
 		for i, item := range der {
-			ob, ok := cSubqueryOrderBy(sub, items, i, subs[i].body, subs[i].cte)
+			ob, ok := cSubqueryOrderBy(sub, items, i, p.cStarExpanded(subs[i].body), subs[i].cte)
 			if !ok {
 				return nil, false
 			}
@@ -1255,7 +1262,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 						if _, flat := flatIn[i]; flat {
 							continue
 						}
-						ob, ok := cSubqueryOrderBy(asked, items, i, subs[i].body, subs[i].cte)
+						ob, ok := cSubqueryOrderBy(asked, items, i, p.cStarExpanded(subs[i].body), subs[i].cte)
 						if !ok {
 							return false
 						}
@@ -1661,6 +1668,45 @@ func cOrderByAllResultCols(parent *SelectStmt) tri {
 		return triNo
 	}
 	return triYes
+}
+
+// cStarExpanded is body with a lone "*" over its one FROM item spelled as
+// that item's columns, as selectExpander leaves it before the ORDER BY is
+// resolved: a term naming one of them then matches its result column
+// (resolveOrderByTermToExprList). body itself where the columns are not
+// known, or the item is a subquery or a CTE, whose names this scope may not
+// resolve as the body did.
+func (p *ReadOnlyPager) cStarExpanded(body *SelectStmt) *SelectStmt {
+	if body == nil || len(body.OrderBy) == 0 || len(body.Compound) != 0 || len(body.From) != 1 ||
+		len(body.Columns) != 1 || !body.Columns[0].Star || body.Columns[0].StarQualifier != "" {
+		return body
+	}
+	it := body.From[0]
+	if it.Subquery != nil || it.TableFunc || it.Schema == "" && p.cteVisible(it.Table) {
+		return body
+	}
+	_, names, ok := p.r41ItemNames(it)
+	if !ok {
+		return body
+	}
+	seen := map[string]bool{}
+	cols := make([]SelectColumn, len(names))
+	for k, n := range names {
+		if f := r33sFoldIdent(n); seen[f] {
+			return body
+		} else {
+			seen[f] = true
+		}
+		cols[k] = SelectColumn{Expr: ColumnExpr{Name: n}}
+	}
+	cp := *body
+	cp.Columns = cols
+	return &cp
+}
+
+func (p *ReadOnlyPager) cteVisible(name string) bool {
+	_, ok := p.lookupCTE(name)
+	return ok
 }
 
 // cSubqueryOrderBy is the ORDER BY a subquery's loop carries into the
@@ -2385,7 +2431,7 @@ func wherePlanSingleDerivedOrder(p *ReadOnlyPager, c *compiler, srcs []joinSourc
 	case cte != nil:
 		prog = p.cteBodyProgram(c, items[0].Table, cte)
 	}
-	est, ok := cSelectRowEst(body, prog, compile, c.nQueryLoop, c.nQueryLoopKnown)
+	est, ok := cSelectRowEst(p.cStarExpanded(body), prog, compile, c.nQueryLoop, c.nQueryLoopKnown)
 	if !ok {
 		return nil, 0, false
 	}
@@ -2393,7 +2439,7 @@ func wherePlanSingleDerivedOrder(p *ReadOnlyPager, c *compiler, srcs []joinSourc
 	if cte != nil && !co {
 		ests = append(ests, whereDefaultRowLogEst)
 	}
-	subOB, ok := cSubqueryOrderBy(stmt, items, 0, body, cte)
+	subOB, ok := cSubqueryOrderBy(stmt, items, 0, p.cStarExpanded(body), cte)
 	if !ok {
 		return nil, 0, false
 	}

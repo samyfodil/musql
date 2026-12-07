@@ -152,6 +152,9 @@ type ReadOnlyPager struct {
 	// compileSubProgram leaves those arms' plans alone. See
 	// r38cFlattenCompoundArms (flatten_limit_r35c.go) for the measured reason.
 	r41ArmsHeld int
+	// codingArm is the arm compileCompound is compiling: arms is that
+	// compound's Compound slice, idx the arm's place, 0 for the first.
+	codingArm codingArm
 	// r41Written is set while the flattener is in a subquery written in the
 	// statement being flattened, at any depth, and not in the body of a view
 	// or CTE it expanded: a view named there resolves in the statement's

@@ -990,8 +990,9 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 		nCTE := len(stmt.CTEs)
 		stmt = pager.r41FlattenProjection(stmt)
 		if len(stmt.CTEs) > nCTE {
-			// A WITH that came up with a flattened body (r41FlattenMultiItem).
-			pop := pager.pushCTEScope(stmt.CTEs[nCTE:])
+			// A WITH that came up with a flattened body (r41FlattenMultiItem,
+			// r41StarCompound).
+			pop := pager.pushLiftedCTEs(stmt, nCTE)
 			defer pop()
 		}
 		if len(stmt.Compound) == 0 {

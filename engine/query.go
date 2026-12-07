@@ -1331,8 +1331,9 @@ func (p *ReadOnlyPager) execSelect(stmt *SelectStmt, outer *evalCtx, params []Va
 	nCTE := len(stmt.CTEs)
 	stmt = p.r41FlattenProjection(stmt)
 	if len(stmt.CTEs) > nCTE {
-		// A WITH that came up with a flattened body (r41FlattenMultiItem).
-		pop := p.pushCTEScope(stmt.CTEs[nCTE:])
+		// A WITH that came up with a flattened body (r41FlattenMultiItem,
+		// r41StarCompound).
+		pop := p.pushLiftedCTEs(stmt, nCTE)
 		defer pop()
 	}
 	if len(stmt.Compound) > 0 {

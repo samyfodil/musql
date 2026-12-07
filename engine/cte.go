@@ -305,6 +305,19 @@ func (p *ReadOnlyPager) pushCTEScopeCounted(stmt *SelectStmt) func() {
 	return pop
 }
 
+// pushLiftedCTEs is pushCTEScope for the definitions a flattened body
+// brought up onto stmt, stmt.CTEs[from:] (r41FlattenMultiItem,
+// r41StarCompound): stmt is their statement now, and its references are the
+// ones C counted in the body.
+func (p *ReadOnlyPager) pushLiftedCTEs(stmt *SelectStmt, from int) func() {
+	pop := p.pushCTEScope(stmt.CTEs[from:])
+	for _, b := range p.cteScopes[len(p.cteScopes)-1] {
+		b.owner = stmt
+		b.declUse = cteDeclaredUses(stmt, b.name, 0)
+	}
+	return pop
+}
+
 // hideCTEScopes makes every WITH clause currently in scope invisible until the
 // returned function is called. A stored VIEW's body resolves against the
 // SCHEMA alone -- a CTE in the statement that queries the view must not shadow

@@ -1317,6 +1317,10 @@ type SelectStmt struct {
 	// compoundArm is SF_Compound, which the parser sets on every arm of a
 	// compound it reads.
 	compoundArm bool
+	// plainResult marks an arm substituted into a parent whose result list is
+	// not complex (r41StarCompound): it takes the parent's flags, so it lacks
+	// SF_ComplexResult whatever its own list holds.
+	plainResult bool
 
 	// orderNotC marks a statement a rewrite built (eager_agg.go) whose rows
 	// reach its aggregates in an order of its own rather than the one the
