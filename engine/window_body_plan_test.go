@@ -24,9 +24,9 @@ import "testing"
 // Declined: an unflattened body with a column the statement does not name,
 // which C plans as written; one under a WHERE, a second reference or a
 // subquery of its own. With an index on an expression, a body computing an
-// expression is left a subquery, and its LIMIT declines; so does a sort or
-// WHERE term that may be the indexed expression, which the planner does not
-// match (windowExprIndexOpen). The right operand of a LEFT JOIN that C reads
+// expression is left a subquery, and its LIMIT declines. A sort or WHERE
+// term on the indexed expression follows the walk the planner matches it to.
+// The right operand of a LEFT JOIN that C reads
 // through an automatic index carrying another column is sorted by that column
 // (windowFlatPlan).
 func TestWindowBodyPlans(t *testing.T) {
@@ -105,13 +105,13 @@ func TestWindowBodyPlans(t *testing.T) {
 		intRealAnswers(t, setup, []intRealCase{
 			{`SELECT row_number() OVER (ORDER BY a), a, c FROM t WHERE a>1`, `1|2|X 2|2|w 3|2|x 4|2|X 5|3|w 6|3| 7|4|y`},
 			{`SELECT row_number() OVER (), s FROM (SELECT b v, c s FROM t ORDER BY a+0)`, `1|X 2|X 3|y 4|w 5|w 6|y 7|x 8|X 9|w 10|x 11|X 12|w 13| 14|y`},
+			{`SELECT row_number() OVER (ORDER BY b*2), b, c FROM t`, `1|1|X 2|2|X 3|2|y 4|2|y 5|2|w 6|2|X 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|x 13|9|w 14|9|y`},
+			{`SELECT lag(c) OVER (), b FROM t WHERE b*2>3`, `|9 y|9 w|9 x|9 |7 x|6 X|5 w|3 w|2 X|2 w|2 y|2 y|2`},
+			{`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`, `1|18| 2|18|x 3|18|w 4|18|y 5|14|x 6|12|X 7|10|w 8|6|w 9|4|X 10|4|y 11|4|y 12|4|w 13|4|X 14|2|X`},
+			{`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`, `|18 w|18 x|18 |14 x|12 X|10 w|6 w|4 X|4`},
 		}, []string{
-			`SELECT row_number() OVER (ORDER BY b*2), b, c FROM t`,
-			`SELECT lag(c) OVER (), b FROM t WHERE b*2>3`,
 			`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t)`,
 			`SELECT row_number() OVER (), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`,
-			`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`,
-			`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`,
 		})
 	})
 	t.Run("expression index", func(t *testing.T) {
