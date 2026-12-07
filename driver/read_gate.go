@@ -84,6 +84,7 @@ type readGate struct {
 	holders []*Conn // connections holding a slot
 	waiters []*Conn // FIFO; each parks on its own gateCh
 	timer   *time.Timer
+	every   time.Duration // the timer's period, readGateTick
 }
 
 var (
@@ -97,7 +98,7 @@ func readGateFor() *readGate {
 }
 
 func newReadGate(slots int) *readGate {
-	g := &readGate{free: slots}
+	g := &readGate{free: slots, every: readGateTick}
 	g.timer = time.AfterFunc(time.Hour, g.tick)
 	g.timer.Stop()
 	return g
@@ -152,7 +153,7 @@ func (g *readGate) enter(c *Conn) bool {
 	c.waitSince = now
 	g.waiters = append(g.waiters, c)
 	if g.nwait.Add(1) == 1 {
-		g.timer.Reset(readGateTick)
+		g.timer.Reset(g.every)
 	}
 	g.mu.Unlock()
 	return <-c.gateCh
@@ -246,7 +247,7 @@ func (g *readGate) tick() {
 	}
 	stuck := len(g.waiters) > 0 && len(g.holders) > 0
 	for _, h := range g.holders {
-		if h.lease.Load() != leaseBusy || now-h.leaseExit.Load() < int64(readGateTick) {
+		if h.lease.Load() != leaseBusy || now-h.leaseExit.Load() < int64(g.every) {
 			stuck = false
 			break
 		}
@@ -257,7 +258,7 @@ func (g *readGate) tick() {
 		w.gateCh <- false
 	}
 	if len(g.waiters) > 0 {
-		g.timer.Reset(readGateTick)
+		g.timer.Reset(g.every)
 	}
 }
 

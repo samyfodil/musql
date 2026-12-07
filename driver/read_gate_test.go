@@ -14,10 +14,19 @@ import (
 func enterAsync(g *readGate, c *Conn) <-chan bool {
 	got := make(chan bool, 1)
 	go func() { got <- g.enter(c) }()
-	for g.nwait.Load() == 0 {
+	for g.nwait.Load() == 0 && len(got) == 0 {
 		runtime.Gosched()
 	}
 	return got
+}
+
+// newSlowReadGate is a gate whose timer runs every second, for tests of how
+// leases pass between connections: under load a stall longer than a 1ms tick
+// would let the waiter through ungated, as a stuck holder does.
+func newSlowReadGate(slots int) *readGate {
+	g := newReadGate(slots)
+	g.every = time.Second
+	return g
 }
 
 func waitHeld(t *testing.T, got <-chan bool, wantHeld bool, what string) {
@@ -70,7 +79,7 @@ func TestReadGateHandsOverAfterSlice(t *testing.T) {
 
 // A lease left on a connection nobody reads with must not keep a waiter out.
 func TestReadGateIdleLeaseReachesWaiter(t *testing.T) {
-	g := newReadGate(1)
+	g := newSlowReadGate(1)
 	holder, waiter := &Conn{}, &Conn{}
 	g.enter(holder)
 	got := enterAsync(g, waiter)
@@ -80,7 +89,7 @@ func TestReadGateIdleLeaseReachesWaiter(t *testing.T) {
 
 // A reader with no lease takes one that has sat idle, without waiting.
 func TestReadGateStealsIdleLease(t *testing.T) {
-	g := newReadGate(1)
+	g := newSlowReadGate(1)
 	holder, other := &Conn{}, &Conn{}
 	g.enter(holder)
 	g.leave(holder)
