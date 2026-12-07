@@ -404,6 +404,14 @@ func TestBenchColumnarVsC(t *testing.T) {
 
 	musqlengine.CountVMJITCursorEntersForTest(true)
 	defer musqlengine.CountVMJITCursorEntersForTest(false)
+	for _, w := range workloads {
+		if benchSkipped(w.name) {
+			continue
+		}
+		args := w.args(rand.New(rand.NewSource(benchSeed)))
+		t.Logf("PLAN %s\n  sql:    %s\n  C:      %s\n  musql:  %s", w.name, w.sql,
+			benchPlan(t, cdb, w.sql, args), benchPlan(t, mdb, w.sql, args))
+	}
 	var rows []row
 	for _, w := range workloads {
 		if benchSkipped(w.name) {
@@ -803,6 +811,29 @@ func seedBenchSoft(t *testing.T, e *benchEngine) *sql.DB {
 // speedup renders "how many times faster than other" for a pair of durations,
 // as a multiple rather than a ratio of one to the other. A raw ratio prints
 // 0.00x at these magnitudes, which says nothing.
+// benchPlan is the EXPLAIN QUERY PLAN detail lines of q, joined with " | ".
+func benchPlan(t *testing.T, db *sql.DB, q string, args []any) string {
+	t.Helper()
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+	if err != nil {
+		t.Fatalf("plan %q: %v", q, err)
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("plan %q: %v", q, err)
+		}
+		lines = append(lines, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("plan %q: %v", q, err)
+	}
+	return strings.Join(lines, " | ")
+}
+
 func speedup(other, ours time.Duration) string {
 	if ours <= 0 {
 		return "n/a"
