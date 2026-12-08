@@ -29,6 +29,9 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		return false
 	}
 	sub := *subp
+	if body := stmt.From[0].Subquery; body != nil && len(body.Compound) != 0 {
+		return windowCompoundPlansProved(p, c, stmt, sub, calls[inner].spec)
+	}
 	// C's own verdicts on each body, down to the table.
 	entries, ok := p.cEntries(stmt.From)
 	if !ok || len(entries) != 1 {
@@ -41,9 +44,83 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		return false
 	}
 	sub.From = p.windowRowidAsLiteral(stmt.From)
-	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
-
 	alone := srcs[0].derived != nil && srcs[0].derivedOrderAlone || srcs[0].cteItem != nil && srcs[0].cteItem.orderAlone
+	return windowBodyPlanAlike(p, c, stmt, sub, alone)
+}
+
+// windowCompoundPlansProved is windowSubSelectPlanProved for a UNION ALL
+// subquery under a window with no keys. flattenSubquery takes the compound
+// into the sub-select (restriction (17)), which then holds an arm for each
+// of the subquery's: the columns the statement names, read off that arm,
+// and multiSelect codes each as a statement of its own. The rows are each
+// arm's in turn, so each arm C plans must walk its table as the arm this
+// engine runs alone does.
+func windowCompoundPlansProved(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub SelectStmt, inner *WindowSpec) bool {
+	body := stmt.From[0].Subquery
+	if inner != nil && len(inner.PartitionBy)+len(inner.OrderBy) != 0 || len(body.OrderBy) != 0 ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil || len(body.CTEs) != 0 {
+		return false
+	}
+	asked := sub
+	asked.Columns = nil
+	// Past every other restriction cFlattens leaves (17h) open where the
+	// database holds no MEM_IntReal; it is asked here.
+	if flat, certain := p.cFlattens(&asked, asked.From, 0); flat || certain {
+		return false
+	}
+	first := *body
+	first.Compound = nil
+	arms := []*SelectStmt{&first}
+	for _, a := range body.Compound {
+		if a.Op != "UNION ALL" || a.Stmt == nil || len(a.Stmt.Compound) != 0 {
+			return false
+		}
+		arms = append(arms, a.Stmt)
+	}
+	aff0, ok := p.cArmAffinities(&first, true)
+	if !ok {
+		return false
+	}
+	names := make([]string, len(first.Columns))
+	for j, sc := range first.Columns {
+		names[j] = sc.Alias
+		if ce, isCol := sc.Expr.(ColumnExpr); !sc.HasAlias && isCol && !sc.Star {
+			names[j] = ce.Name
+		} else if !sc.HasAlias {
+			return false
+		}
+		if slices.ContainsFunc(names[:j], func(n string) bool { return equalFoldName(n, names[j]) }) {
+			return false
+		}
+	}
+	for _, a := range arms {
+		if affs, ok := p.cArmAffinities(a, true); !ok || !slices.Equal(affs, aff0) || len(a.Columns) != len(names) ||
+			!p.derivedOrderAlone(c, a) {
+			return false
+		}
+		arm := *a
+		arm.Columns = slices.Clone(a.Columns)
+		for j := range arm.Columns {
+			if arm.Columns[j].Star {
+				return false
+			}
+			arm.Columns[j].HasAlias, arm.Columns[j].Alias = true, names[j]
+		}
+		s := sub
+		s.From = []FromItem{stmt.From[0]}
+		s.From[0].Subquery = &arm
+		if !windowBodyPlanAlike(p, c, stmt, s, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// windowBodyPlanAlike is whether sub, the sub-select of a window query whose
+// one FROM item is a subquery C flattens into it, reads the subquery's table
+// as the subquery does on its own (alone where its body follows that plan).
+func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub SelectStmt, alone bool) bool {
+	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {

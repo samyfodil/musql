@@ -60,6 +60,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x`, `1|9| 2|1|X 3|2|X 4|2|X 5|6|X 6|2|w 7|3|w 8|5|w 9|9|w 10|7|x 11|9|x 12|2|y 13|2|y 14|9|y`},
 			{`SELECT row_number() OVER (), v, r FROM (SELECT b v, rowid r FROM t LIMIT 5)`, `1|9|13 2|1|10 3|2|2 4|2|14 5|6|3`},
 			{`SELECT row_number() OVER (), s FROM (SELECT c s, rowid r FROM t ORDER BY a)`, `1|X 2|X 3|y 4|w 5|w 6|y 7|x 8|X 9|w 10|x 11|X 12|w 13| 14|y`},
+			{`SELECT row_number() OVER (), v FROM (SELECT b v FROM t UNION ALL SELECT a FROM u)`, `1|9 2|1 3|2 4|2 5|6 6|2 7|3 8|5 9|9 10|7 11|9 12|2 13|2 14|9 15|1 16|1 17|2 18|3`},
+			{`SELECT row_number() OVER (), v FROM (SELECT a v FROM t UNION ALL SELECT a FROM t)`, `1|1 2|1 3|1 4|1 5|1 6|1 7|1 8|2 9|2 10|2 11|2 12|3 13|3 14|4 15|1 16|1 17|1 18|1 19|1 20|1 21|1 22|2 23|2 24|2 25|2 26|3 27|3 28|4`},
 			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|6|X 6|9|`},
