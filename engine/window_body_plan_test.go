@@ -25,8 +25,10 @@ import "testing"
 // which C plans as written; one under a WHERE or beside a correlated
 // subquery. With an index on an expression, a body computing an
 // expression is left a subquery, which answers where C walks that index as
-// the body does on its own, and declines under a window keyed on the
-// expression. A sort or WHERE term on the indexed expression follows the
+// the body does on its own, or where the window is keyed on the expression
+// and the index walk is the keys then the rowid, as the window's sort of the
+// body's rowid scan leaves the rows; walked backwards it declines. A sort or
+// WHERE term on the indexed expression follows the
 // walk the planner matches it to.
 // The right operand of a LEFT JOIN that C reads
 // through an automatic index carrying another column is sorted by that column
@@ -145,6 +147,7 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT u.id, lag(x.v) OVER (ORDER BY u.d), x.s FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`, `1||X 1|2|X 1|6|y 1|9|w 1|2|w 1|9|y 1|2|x 3|7|w 3|3| 2|9|X 2|1|w 2|5|x 2|9|X 4|2|X 4|2|X 4|6|y 4|9|w 4|2|w 4|9|y 4|2|x`},
 			{`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t LIMIT 4)`, `1|3 2|3 3|3 4|3`},
 			{`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t ORDER BY z DESC LIMIT 4)`, `1|12 2|11 3|10 4|10`},
+			{`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT a+b z, c s FROM t)`, `1|3|X 2|3|w 3|3|y 4|3|X 5|4|X 6|6|w 7|6|y 8|7|X 9|7|w 10|8|x 11|10|y 12|10|w 13|11|x 14|12|`},
 		}, []string{
 			`SELECT lag(v) OVER (), s FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1) WHERE s>'X'`,
 		})

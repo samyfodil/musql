@@ -162,7 +162,10 @@ func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub Se
 	}
 	ownFlat, ownTbl, ownKey, ok := plan(&own, nil)
 	if !ok || cTbl != ownTbl && !equalFoldName(cTbl.name, ownTbl.name) ||
-		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) || !windowSameWalk(cKey, ownKey) {
+		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) {
+		return false
+	}
+	if !windowSameWalk(cKey, ownKey) && !(ownKey == nil && !ownTbl.withoutRowid && windowKeySortsRowids(cKey, cFlat.OrderBy, cTbl)) {
 		return false
 	}
 	if len(sub.OrderBy) != 0 {
@@ -228,6 +231,38 @@ func (p *ReadOnlyPager) windowRowidAsLiteral(from []FromItem) []FromItem {
 	out := []FromItem{from[0]}
 	out[0].Subquery = &cp
 	return out
+}
+
+// windowKeySortsRowids is whether key, C's walk of tbl for a sub-select
+// ordered by the window's keys, is exactly those keys and then the rowid
+// ascending: the order the window's sort leaves the rows of a rowid scan in,
+// ties as they came.
+func windowKeySortsRowids(key *autoIndexKey, orderBy []OrderTerm, tbl *resolvedTable) bool {
+	if key == nil || len(orderBy) == 0 || len(key.cols) != len(orderBy)+1 || len(key.desc) != len(key.cols) ||
+		len(key.colls) != len(key.cols) || key.rjSweep != nil || key.multiOr != nil || key.noNulls != nil || key.scanOrder ||
+		key.cols[len(orderBy)] != xnRowid || key.desc[len(orderBy)] {
+		return false
+	}
+	for k, ot := range orderBy {
+		if ot.Desc != key.desc[k] || ot.Nulls != NullsDefault || !equalFoldName(key.colls[k], "BINARY") {
+			return false
+		}
+		switch ci := key.cols[k]; {
+		case ci == xnExpr:
+			if k >= len(key.exprs) || key.exprs[k] == nil || !exprEqualIgnoringQualifier(key.exprs[k].expr, ot.Expr) {
+				return false
+			}
+		case ci >= 0 && ci < len(tbl.cols):
+			ce, isCol := ot.Expr.(ColumnExpr)
+			if !isCol || !equalFoldName(ce.Name, tbl.cols[ci].Name) ||
+				tbl.cols[ci].Collation != "" && !equalFoldName(tbl.cols[ci].Collation, "BINARY") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // windowSameWalk is whether two plans of one table read its rows in one
