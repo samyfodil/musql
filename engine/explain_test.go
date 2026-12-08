@@ -326,12 +326,12 @@ func TestExplainQueryPlanSubqueries(t *testing.T) {
 	}{
 		{`EXPLAIN QUERY PLAN SELECT sum(a) FROM (SELECT a FROM t UNION SELECT x FROM u)`, []string{
 			"1|0|MATERIALIZE (subquery-1)", "2|1|COMPOUND QUERY", "3|2|LEFT-MOST SUBQUERY", "4|3|SCAN t",
-			"5|2|UNION", "6|5|SCAN u", "7|0|SCAN (subquery-1)",
+			"5|2|UNION", "6|5|SCAN u", "7|5|USE TEMP B-TREE FOR ORDER BY", "8|0|SCAN (subquery-1)",
 		}},
 		{`EXPLAIN QUERY PLAN SELECT sum(a) FROM (SELECT DISTINCT a FROM (SELECT a FROM t UNION ALL SELECT x FROM u))`, []string{
 			"1|0|MATERIALIZE (subquery-1)", "2|1|MATERIALIZE (subquery-2)", "3|2|COMPOUND QUERY",
 			"4|3|LEFT-MOST SUBQUERY", "5|4|SCAN t", "6|3|UNION ALL", "7|6|SCAN u",
-			"8|1|SCAN (subquery-2)", "9|0|SCAN (subquery-1)",
+			"8|1|SCAN (subquery-2)", "9|1|USE TEMP B-TREE FOR DISTINCT", "10|0|SCAN (subquery-1)",
 		}},
 		{`EXPLAIN QUERY PLAN SELECT a FROM t WHERE b IN (SELECT y FROM u)`, []string{
 			"1|0|SCAN t", "2|0|LIST SUBQUERY 1", "3|2|SCAN u",
@@ -340,7 +340,8 @@ func TestExplainQueryPlanSubqueries(t *testing.T) {
 			"1|0|SCAN t", "2|0|CORRELATED SCALAR SUBQUERY 1", "3|2|SCAN u",
 		}},
 		{`EXPLAIN QUERY PLAN SELECT * FROM t, (SELECT x, count(*) FROM u GROUP BY x) g WHERE g.x = t.b`, []string{
-			"1|0|MATERIALIZE (subquery-1)", "2|1|SCAN u", "3|0|SCAN (subquery-1)", "4|0|SEARCH t USING INDEX i1 (b=?)",
+			"1|0|MATERIALIZE (subquery-1)", "2|1|SCAN u", "3|1|USE TEMP B-TREE FOR GROUP BY", "4|0|SCAN (subquery-1)",
+			"5|0|SEARCH t USING INDEX i1 (b=?)",
 		}},
 	} {
 		if got := explainPlanRows(t, p, tc.sql); strings.Join(got, " ") != strings.Join(tc.want, " ") {
