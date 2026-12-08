@@ -502,13 +502,15 @@ func windowSubSelectShape(stmt *SelectStmt, inner *WindowSpec) *SelectStmt {
 // pushed into the body (pushDownWhereTerms) and plan it otherwise, except
 // into a MATERIALIZED CTE (tag-select-0420), whose table the sub-select
 // filters as it was filled; an automatic index on it is ruled out by the
-// caller (windowAutoIndexPossible).
+// caller (windowAutoIndexPossible). A LIMIT the flattener brought into the
+// sub-select from further up (windowSubSelectLimit) keeps the body out by
+// restriction (13), and counts the rows after the sort.
 //
 // Under reverse_unordered_selects a sub-select with no keys walks the table
 // a CTE was materialized into backwards (whereReverseScanOrder), where a
 // subquery is a co-routine whose rows come as the body makes them.
 func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, inner *WindowSpec) bool {
-	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.winOverGroups || stmt.winSubLimit != nil ||
+	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.winOverGroups ||
 		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
 		return false
 	}
@@ -524,6 +526,7 @@ func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *Sele
 		return false
 	}
 	asked := windowSubSelectShape(stmt, inner)
+	asked.Limit, asked.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	flat, certain := p.cFlattens(asked, asked.From, 0)
 	return certain && !flat
 }

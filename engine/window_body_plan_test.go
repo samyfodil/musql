@@ -63,6 +63,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (), v FROM (SELECT b v FROM t UNION ALL SELECT a FROM u)`, `1|9 2|1 3|2 4|2 5|6 6|2 7|3 8|5 9|9 10|7 11|9 12|2 13|2 14|9 15|1 16|1 17|2 18|3`},
 			{`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`, `1|1|14 2|1|14 3|1|14 4|1|14 5|1|14 6|1|14 7|1|14 8|2|14 9|2|14 10|2|14 11|2|14 12|3|14 13|3|14 14|4|14`},
 			{`SELECT row_number() OVER (), v, (SELECT max(a) FROM u) FROM (SELECT b v FROM t LIMIT 5)`, `1|9|3 2|1|3 3|2|3 4|2|3 5|6|3`},
+			{`SELECT lag(v) OVER (ORDER BY s), s FROM (SELECT * FROM (SELECT b v, c s FROM t LIMIT 8) LIMIT 6)`, `| 9|X 1|X 2|X 2|X 6|w`},
+			{`SELECT row_number() OVER (ORDER BY s), v, s FROM (SELECT * FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 8) LIMIT 6)`, `1|2|X 2|6|X 3|1|X 4|2|w 5|9|w 6|7|x`},
 			{`SELECT row_number() OVER (), v FROM (SELECT a v FROM t UNION ALL SELECT a FROM t)`, `1|1 2|1 3|1 4|1 5|1 6|1 7|1 8|2 9|2 10|2 11|2 12|3 13|3 14|4 15|1 16|1 17|1 18|1 19|1 20|1 21|1 22|2 23|2 24|2 25|2 26|3 27|3 28|4`},
 			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},

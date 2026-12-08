@@ -421,7 +421,8 @@ func (m *vdbe) windowSubLimit(plan *windowPlan, batch *windowRows, vals [][]Valu
 // an index the subquery's own scan had no use for may cover. The arms of a UNION ALL are merged, the left one first on a tie
 // (multiSelectByMerge).
 func windowSubLimitStrict(c *compiler, plan *windowPlan, srcs []joinSource, stmt *SelectStmt) bool {
-	if windowSubSelectPlanProved(c.pager, c, srcs, stmt, plan.calls, plan.subLimitCall) {
+	if windowSubSelectPlanProved(c.pager, c, srcs, stmt, plan.calls, plan.subLimitCall) ||
+		!plan.orderStrict && windowUnflattenedBodyProved(c.pager, srcs, stmt, plan.calls[plan.subLimitCall].spec) {
 		return false
 	}
 	return plan.orderStrict || len(stmt.From) != 1 || !c.pager.windowScansByRowid(stmt, stmt.From[0], 0)
