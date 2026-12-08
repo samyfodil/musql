@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -66,7 +65,7 @@ func TestFlattenJoinBody(t *testing.T) {
 	        SELECT n.name AS nation, strftime('%Y', o.d) AS yr, price * (1 - disc) - qty AS amount
 	        FROM s, l, o, n WHERE s.sk = l.sk AND o.ok = l.ok AND n.nk = s.nk
 	      ) AS profit GROUP BY nation, yr ORDER BY nation, yr DESC`
-	want := slices.DeleteFunc(planDetails(t, cc, q), func(d string) bool { return strings.HasPrefix(d, "USE TEMP B-TREE") })
+	want := planDetails(t, cc, q)
 	if got := planDetails(t, mc, q); !slices.Equal(want, got) {
 		t.Errorf("EXPLAIN QUERY PLAN:\n  cgo:   %q\n  musql: %q", want, got)
 	}

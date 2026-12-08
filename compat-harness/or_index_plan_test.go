@@ -108,8 +108,9 @@ func TestOrIndexPlansMatchC(t *testing.T) {
 		queries = append(queries, q)
 		plans = append(plans, q)
 	}
-	// musql prints no USE TEMP B-TREE line, here as for any GROUP BY.
-	queries = append(queries, "SELECT b, count(*) FROM t WHERE b = 2 OR c = 'c3' GROUP BY b")
+	q := "SELECT b, count(*) FROM t WHERE b = 2 OR c = 'c3' GROUP BY b"
+	queries = append(queries, q)
+	plans = append(plans, q)
 	if _, declined, _ := compareWithC(t, "or-index", setup, queries); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
 	}
