@@ -928,7 +928,7 @@ func wherePlanCombineDisjuncts(info *whereOrInfo) (combined []Expr, ok bool) {
 				}
 				return nil, false
 			}
-			cl, cr := pcxCompare(pa.l, pb.l, -1), pcxCompare(pa.r, pb.r, -1)
+			cl, cr := pcxCompareParse(pa.l, pb.l, -1, false), pcxCompareParse(pa.r, pb.r, -1, false)
 			if cl == 2 || cr == 2 {
 				continue
 			}

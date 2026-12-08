@@ -159,7 +159,7 @@ func (cv *pcxConv) conv(e Expr) *pcx {
 		if x.shapeLit != nil {
 			return cv.conv(shapeOperand(x))
 		}
-		return &pcx{op: pcxVariable, opaque: true}
+		return &pcx{op: pcxVariable, opaque: true, tok: x.tok, iv: int64(x.Index)}
 	case UnaryExpr:
 		switch strings.ToUpper(x.Op) {
 		case "-", "+":
@@ -518,6 +518,15 @@ func pcxCompareParse(a, b *pcx, iTab int, parse bool) int {
 		if !strings.EqualFold(a.name, b.name) {
 			return 2
 		}
+	case pcxVariable:
+		// Reached only without a pParse: the token, then iColumn, the number.
+		if a.tok == "" || b.tok == "" {
+			return -1 // a shape's hidden parameter stands for an unknown literal
+		}
+		if a.tok != b.tok || a.iv != b.iv {
+			return 2
+		}
+		return 0
 	case pcxString, pcxFloat, pcxInteger, pcxCast:
 		// strcmp of the two tokens (expr.c:6618).
 		if !a.tokOK || !b.tokOK {

@@ -257,7 +257,7 @@ func (p *parser) makeParamExpr(raw string) (Expr, error) {
 	switch raw[0] {
 	case '?':
 		if len(raw) == 1 {
-			return ParamExpr{Index: p.params.assignAnonymous()}, nil
+			return ParamExpr{Index: p.params.assignAnonymous(), tok: raw}, nil
 		}
 		n, err := strconv.Atoi(raw[1:])
 		if err != nil || n < 1 || n > sqliteMaxVariableNumber {
@@ -268,9 +268,9 @@ func (p *parser) makeParamExpr(raw string) (Expr, error) {
 			// "?32767" was accepted here and rejected by 3.53.3.
 			return nil, fmt.Errorf("engine: variable number must be between ?1 and ?%d", sqliteMaxVariableNumber)
 		}
-		return ParamExpr{Index: p.params.assignExplicit(n)}, nil
+		return ParamExpr{Index: p.params.assignExplicit(n), tok: raw}, nil
 	case ':', '@', '$':
-		return ParamExpr{Index: p.params.assignNamed(raw), Name: raw}, nil
+		return ParamExpr{Index: p.params.assignNamed(raw), Name: raw, tok: raw}, nil
 	default:
 		return nil, fmt.Errorf("engine: internal: unrecognized parameter token %q", raw)
 	}
