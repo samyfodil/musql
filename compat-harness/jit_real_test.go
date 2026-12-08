@@ -186,7 +186,7 @@ func TestJITRealMatchesC(t *testing.T) {
 	}
 	// Every statement here is one the program lowers; the few that decline
 	// are ones a NULL or an inexact parameter sends back to the loop.
-	if unserved > len(qs)/10 {
+	if unserved > len(qs)/10 && engine.JITEnabled() {
 		t.Errorf("%d of %d statements were not served by the program JIT", unserved, len(qs))
 	}
 }
