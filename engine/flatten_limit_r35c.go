@@ -89,7 +89,7 @@ func r35cFlattenLimit(p *ReadOnlyPager, stmt *SelectStmt) *SelectStmt {
 	itemCopy.Subquery = &subCopy
 	out := *stmt
 	out.From = []FromItem{itemCopy}
-	out.Limit = sub.Limit
+	out.Limit, out.limitUnfixed = sub.Limit, sub.limitUnfixed
 	return &out
 }
 

@@ -37,10 +37,12 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 // the sub-select sqlite3WindowRewrite builds, which then reads the subquery
 // itself: the rows and columns are the same, and what the window operands
 // read of a REAL generated column's integer value (windowInnerReads) is asked
-// of the FROM clause C codes. Only where the database can hold one.
+// of the FROM clause C codes. The order of the rows the window's keys leave
+// tied, and the rows a LIMIT C moves counts, then follow C's plan of that
+// FROM clause.
 func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
 	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) ||
-		p.fullColumnNames || p.shortColumnNamesOff || !p.mayHoldIntReal() {
+		p.fullColumnNames || p.shortColumnNamesOff {
 		return stmt
 	}
 	out := stmt
@@ -1226,7 +1228,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 			return nil, false
 		}
 		cp := *out
-		cp.Limit = limit
+		cp.Limit, cp.limitUnfixed = limit, body.limitUnfixed
 		return &cp, true
 	}
 	if it.Join == JoinLeft {

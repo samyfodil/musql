@@ -83,9 +83,8 @@ func TestWindowTiedRows(t *testing.T) {
 			{`SELECT rank() OVER () AS c0, v AS c1, s AS c2, count(*) OVER () AS c3 FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 2)`, `1|9||2 1|1|X|2`},
 			{`SELECT v, s, row_number() OVER () FROM (SELECT id k, a w, b v, c s, b*2 z, a q FROM t LIMIT 3)`, `9||1 1|X|2 2|X|3`},
 			{`SELECT k, row_number() OVER (ORDER BY v), row_number() OVER (ORDER BY v ROWS 1 PRECEDING) FROM (SELECT id k, b v FROM t)`, `10|1|1 2|2|2 14|3|3 5|4|4 6|5|5 8|6|6 1|7|7 11|8|8 3|9|9 9|10|10 13|11|11 7|12|12 12|13|13 4|14|14`},
-		}, []string{
-			`SELECT k, row_number() OVER () FROM (SELECT * FROM (SELECT id k, b v FROM t LIMIT 3))`,
-		})
+			{`SELECT k, row_number() OVER () FROM (SELECT * FROM (SELECT id k, b v FROM t LIMIT 3))`, `2|1 3|2 4|3`},
+		}, nil)
 	})
 	t.Run("C", func(t *testing.T) {
 		intRealAnswers(t, []string{

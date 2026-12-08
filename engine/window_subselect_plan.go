@@ -55,7 +55,7 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 			// The LIMIT the flattener brought with the subquery, which C plans
 			// the sub-select under (select.c:4695).
 			cp := *flat
-			cp.Limit = lim
+			cp.Limit, cp.limitUnfixed = lim, stmt.winSubLimitUnfixed
 			flat = &cp
 		}
 		it := flat.From[0]
@@ -92,7 +92,8 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	}
 	// A LIMIT the body keeps is one C's flattener hands the sub-select.
 	if len(cFlat.OrderBy) != len(ownFlat.OrderBy) ||
-		stmt.winSubLimit == nil && ((cFlat.Limit == nil) != (ownFlat.Limit == nil) || cFlat.Limit != nil && *cFlat.Limit != *ownFlat.Limit) {
+		stmt.winSubLimit == nil && ((cFlat.Limit == nil) != (ownFlat.Limit == nil) || cFlat.limitUnfixed != ownFlat.limitUnfixed ||
+			cFlat.Limit != nil && *cFlat.Limit != *ownFlat.Limit) {
 		return false
 	}
 	for i, ot := range cFlat.OrderBy {
@@ -216,8 +217,7 @@ func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*Sele
 func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) bool {
 	p := c.pager
 	if p == nil || len(srcs) < 2 || !plan.levelsKnown || len(plan.levelHeads) == 0 || stmt.winOverGroups ||
-		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
-		p.ReverseUnorderedSelects() {
+		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
 		return false
 	}
 	for i := range srcs {
@@ -232,7 +232,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	return markWherePlanJoin(p, c, srcs, sub)
 }
 
@@ -260,7 +260,7 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	return c.winSubFollow(srcs, sub, moved)
 }
 
@@ -664,7 +664,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	p := c.pager
 	if p == nil || len(srcs) != 1 || len(stmt.From) != 1 || !plan.levelsKnown || len(plan.levelHeads) == 0 ||
 		stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil ||
-		selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		selectIsAggregateQuery(stmt) {
 		return false
 	}
 	s := &srcs[0]
@@ -678,7 +678,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if !ok {
 		return false
 	}
-	sub.Limit = stmt.winSubLimit
+	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	markWherePlanIndexEligibility(p, c, srcs, sub)
 	return s.singlePlanOK
 }

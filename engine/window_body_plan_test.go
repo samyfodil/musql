@@ -61,9 +61,9 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|6|X 6|9|`},
+			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`, `1|2|w 2|3|w 3|5|w 4|9|w 5|7|x 6|9|x 7|2|y 8|2|y 9|9|y`},
 		}, []string{
 			`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`,
-			`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`,
 			`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`,
 		})
 	})
@@ -78,6 +78,7 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (), v, s FROM (SELECT DISTINCT b v, c s FROM t)`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|2|X 2|6|X 3|9|y 4|2|w 5|9|w 6|2|y 7|7|x 8|1|X 9|5|w 10|9|x 11|2|X 12|3|w 13|9| 14|2|y`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 3)`, `1|2|X 2|6|X 3|9|y`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 1+2)`, `1|2|X 2|6|X 3|9|y`},
 			{`SELECT row_number() OVER (), s FROM (SELECT b v, c s FROM t ORDER BY a DESC)`, `1|y 2| 3|w 4|X 5|x 6|w 7|X 8|x 9|y 10|w 11|w 12|y 13|X 14|X`},
 			{`SELECT lag(s) OVER (), v FROM (SELECT b v, c s FROM t ORDER BY c DESC, b)`, `|2 y|2 y|9 y|7 x|9 x|2 w|3 w|5 w|9 w|1 X|2 X|2 X|6 X|9`},
 			{`SELECT row_number() OVER (ORDER BY s), v, s FROM (SELECT b v, c s FROM t ORDER BY a)`, `1|9| 2|2|X 3|6|X 4|1|X 5|2|X 6|2|w 7|9|w 8|5|w 9|3|w 10|7|x 11|9|x 12|9|y 13|2|y 14|2|y`},
@@ -88,10 +89,9 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (), v, s FROM vs`, `1|2|X 2|6|X 3|9|y 4|2|w 5|9|w 6|2|y 7|7|x 8|1|X 9|5|w 10|9|x 11|2|X 12|3|w 13|9| 14|2|y`},
 			{`SELECT row_number() OVER (ORDER BY s), v, s FROM vo`, `1|2|X 2|2|X 3|6|X 4|2|w 5|3|w 6|5|w`},
 			{`WITH x AS (SELECT b v, c s FROM t ORDER BY a LIMIT 4) SELECT lag(s) OVER (), v FROM x`, `|2 X|6 X|9 y|2`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT * FROM (SELECT DISTINCT b v, c s FROM t))`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
 		}, []string{
 			`SELECT row_number() OVER (), v FROM (SELECT DISTINCT a v FROM t ORDER BY a DESC)`,
-			`SELECT row_number() OVER (), v, s FROM (SELECT * FROM (SELECT DISTINCT b v, c s FROM t))`,
-			`SELECT row_number() OVER (), v, s FROM (SELECT b v, c s FROM t ORDER BY a LIMIT 1+2)`,
 		})
 	})
 	t.Run("no index", func(t *testing.T) {
@@ -130,10 +130,10 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT lag(z) OVER (), z FROM (SELECT a+b z FROM t)`, `|3 3|3 3|3 3|3 3|4 4|6 6|6 6|7 7|7 7|8 8|10 10|10 10|11 11|12`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6 OFFSET 1) SELECT lag(v) OVER (ORDER BY s), s FROM x`, `|X 1|X 2|X 2|X 6|w 2|w`},
 			{`WITH x AS MATERIALIZED (SELECT b v, a FROM t WHERE a>1) SELECT lag(v) OVER (), a FROM x`, `|2 1|2 5|2 9|2 2|3 3|3 9|4`},
+			{`SELECT lag(v) OVER (), s FROM (SELECT * FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1))`, `|X 1|X 2|X 2|X 6|w 2|w 3|w 5|w 9|x`},
 			{`SELECT u.id, lag(x.v) OVER (ORDER BY u.d), x.s FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`, `1||X 1|2|X 1|6|y 1|9|w 1|2|w 1|9|y 1|2|x 3|7|w 3|3| 2|9|X 2|1|w 2|5|x 2|9|X 4|2|X 4|2|X 4|6|y 4|9|w 4|2|w 4|9|y 4|2|x`},
 		}, []string{
 			`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t LIMIT 4)`,
-			`SELECT lag(v) OVER (), s FROM (SELECT * FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1))`,
 			`SELECT lag(v) OVER (), s FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1) WHERE s>'X'`,
 		})
 	})
