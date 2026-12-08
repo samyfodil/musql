@@ -65,7 +65,10 @@ func windowCompoundPlansProved(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 	asked.Columns = nil
 	// Past every other restriction cFlattens leaves (17h) open where the
 	// database holds no MEM_IntReal; it is asked here.
-	if flat, certain := p.cFlattens(&asked, asked.From, 0); flat || certain {
+	if flat, certain := p.cFlattens(&asked, asked.From, 0); flat || certain || len(p.cteExpansion) != 0 {
+		return false
+	}
+	if same, known := p.windowArmsSameAffinities(body); !same || !known {
 		return false
 	}
 	first := *body
@@ -76,10 +79,6 @@ func windowCompoundPlansProved(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 			return false
 		}
 		arms = append(arms, a.Stmt)
-	}
-	aff0, ok := p.cArmAffinities(&first, true)
-	if !ok {
-		return false
 	}
 	names := make([]string, len(first.Columns))
 	for j, sc := range first.Columns {
@@ -94,8 +93,7 @@ func windowCompoundPlansProved(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 		}
 	}
 	for _, a := range arms {
-		if affs, ok := p.cArmAffinities(a, true); !ok || !slices.Equal(affs, aff0) || len(a.Columns) != len(names) ||
-			!p.derivedOrderAlone(c, a) {
+		if len(a.Columns) != len(names) || !p.derivedOrderAlone(c, a) {
 			return false
 		}
 		arm := *a
