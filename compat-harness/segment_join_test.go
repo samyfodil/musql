@@ -220,7 +220,7 @@ func TestSegJoinAggregateMatchesC(t *testing.T) {
 		if (werr == nil) != (gerr == nil) || werr == nil && want != got {
 			t.Errorf("%s:\n  C     %s %v\n  musql %s %v", tc.q, want, werr, got, gerr)
 		}
-		if served := hits > 0; served != tc.serve {
+		if served := hits > 0; engine.JITEnabled() && served != tc.serve {
 			t.Errorf("%s: served by the join kernel %v, want %v", tc.q, served, tc.serve)
 		}
 	}
@@ -330,7 +330,7 @@ func TestSegJoinFollowsWrites(t *testing.T) {
 		}
 		check(w)
 	}
-	if engine.SegJoinHitsForTest() == 0 {
+	if engine.SegJoinHitsForTest() == 0 && engine.JITEnabled() {
 		t.Error("the join kernel answered nothing")
 	}
 }

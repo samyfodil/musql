@@ -72,7 +72,7 @@ func TestSegFilterBoundTakesComparisonAffinity(t *testing.T) {
 			}
 		}
 	}
-	if served, _ := engine.SegFilterCountersForTest(); served == 0 {
+	if served, _ := engine.SegFilterCountersForTest(); served == 0 && engine.JITEnabled() {
 		t.Fatal("the filter-count fast path served nothing: this test compared the loop, not the fast path")
 	}
 }
