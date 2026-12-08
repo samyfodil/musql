@@ -24,8 +24,10 @@ import "testing"
 // Declined: an unflattened body with a column the statement does not name,
 // which C plans as written; one under a WHERE or beside a correlated
 // subquery. With an index on an expression, a body computing an
-// expression is left a subquery, and its LIMIT declines. A sort or WHERE
-// term on the indexed expression follows the walk the planner matches it to.
+// expression is left a subquery, which answers where C walks that index as
+// the body does on its own, and declines under a window keyed on the
+// expression. A sort or WHERE term on the indexed expression follows the
+// walk the planner matches it to.
 // The right operand of a LEFT JOIN that C reads
 // through an automatic index carrying another column is sorted by that column
 // (windowFlatPlan).
@@ -118,9 +120,9 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT lag(c) OVER (), b FROM t WHERE b*2>3`, `|9 y|9 w|9 x|9 |7 x|6 X|5 w|3 w|2 X|2 w|2 y|2 y|2`},
 			{`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`, `1|18| 2|18|x 3|18|w 4|18|y 5|14|x 6|12|X 7|10|w 8|6|w 9|4|X 10|4|y 11|4|y 12|4|w 13|4|X 14|2|X`},
 			{`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`, `|18 w|18 x|18 |14 x|12 X|10 w|6 w|4 X|4`},
+			{`SELECT row_number() OVER (), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`, `1|2|X 2|4|X 3|4|y 4|4|y 5|4|w 6|4|X 7|6|w 8|10|w 9|12|X 10|14|x 11|18| 12|18|x 13|18|w 14|18|y`},
 		}, []string{
 			`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t)`,
-			`SELECT row_number() OVER (), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`,
 		})
 	})
 	t.Run("expression index", func(t *testing.T) {
@@ -141,8 +143,9 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`WITH x AS MATERIALIZED (SELECT b v, a FROM t WHERE a>1) SELECT lag(v) OVER (), a FROM x`, `|2 1|2 5|2 9|2 2|3 3|3 9|4`},
 			{`SELECT lag(v) OVER (), s FROM (SELECT * FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1))`, `|X 1|X 2|X 2|X 6|w 2|w 3|w 5|w 9|x`},
 			{`SELECT u.id, lag(x.v) OVER (ORDER BY u.d), x.s FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`, `1||X 1|2|X 1|6|y 1|9|w 1|2|w 1|9|y 1|2|x 3|7|w 3|3| 2|9|X 2|1|w 2|5|x 2|9|X 4|2|X 4|2|X 4|6|y 4|9|w 4|2|w 4|9|y 4|2|x`},
+			{`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t LIMIT 4)`, `1|3 2|3 3|3 4|3`},
+			{`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t ORDER BY z DESC LIMIT 4)`, `1|12 2|11 3|10 4|10`},
 		}, []string{
-			`SELECT row_number() OVER (), z FROM (SELECT a+b z FROM t LIMIT 4)`,
 			`SELECT lag(v) OVER (), s FROM (SELECT b v, c s FROM t LIMIT 9 OFFSET 1) WHERE s>'X'`,
 		})
 	})

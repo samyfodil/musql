@@ -238,7 +238,11 @@ func windowSameWalk(a, b *autoIndexKey) bool {
 		return a == b
 	}
 	plain := func(k *autoIndexKey) bool {
-		return k.rjSweep == nil && k.exprs == nil && k.multiOr == nil && k.noNulls == nil
+		return k.rjSweep == nil && k.multiOr == nil && k.noNulls == nil
+	}
+	// An expression key column is the same walk only of the same index.
+	if (a.exprs != nil || b.exprs != nil) && (a.index == "" || !equalFoldName(a.index, b.index) || a.root != b.root) {
+		return false
 	}
 	return plain(a) && plain(b) && a.scanOrder == b.scanOrder && slices.Equal(a.cols, b.cols) &&
 		slices.Equal(a.desc, b.desc) && slices.EqualFunc(a.colls, b.colls, equalFoldName)
