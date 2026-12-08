@@ -219,7 +219,7 @@ func (plan *aggPlan) rowFromKeys() bool {
 }
 
 // gatherCols fills just plan.rowCols of row, reporting false (row untouched)
-// when a cursor holding one computes generated columns on a whole-row read.
+// when a column it needs is generated: only a whole-row read computes those.
 func (m *vdbe) gatherCols(plan *aggPlan, row []Value) bool {
 	for _, c := range plan.rowCols {
 		for _, g := range plan.gathers {
@@ -227,7 +227,7 @@ func (m *vdbe) gatherCols(plan *aggPlan, row []Value) bool {
 				continue
 			}
 			cur := m.cursors[g.cursor]
-			if cur.hasGeneratedCols() {
+			if cur.hasGeneratedCols() && cur.columns()[c-g.offset].IsGenerated() {
 				return false
 			}
 			if err := cur.readColumn(c-g.offset, &row[c]); err != nil {
