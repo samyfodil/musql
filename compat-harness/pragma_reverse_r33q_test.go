@@ -94,9 +94,7 @@ var r33qReadouts = []struct{ name, query string }{
 var r33qDeclined = map[string]bool{}
 
 // r33qOpen tracks known-open divergences where the pragma is on.
-var r33qOpen = map[string]bool{
-	"cte materialized": true,
-}
+var r33qOpen = map[string]bool{}
 
 // TestR33QReverseUnorderedReadouts measures readouts with and without the pragma.
 func TestR33QReverseUnorderedReadouts(t *testing.T) {
