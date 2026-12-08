@@ -94,8 +94,9 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (ORDER BY s), v, s FROM vo`, `1|2|X 2|2|X 3|6|X 4|2|w 5|3|w 6|5|w`},
 			{`WITH x AS (SELECT b v, c s FROM t ORDER BY a LIMIT 4) SELECT lag(s) OVER (), v FROM x`, `|2 X|6 X|9 y|2`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT * FROM (SELECT DISTINCT b v, c s FROM t))`, `1|9| 2|1|X 3|2|X 4|6|X 5|2|w 6|3|w 7|5|w 8|9|w 9|7|x 10|9|x 11|2|y 12|9|y`},
+			{`SELECT row_number() OVER (), v FROM (SELECT DISTINCT a v FROM t ORDER BY a DESC)`, `1|4 2|3 3|2 4|1`},
 		}, []string{
-			`SELECT row_number() OVER (), v FROM (SELECT DISTINCT a v FROM t ORDER BY a DESC)`,
+			`SELECT row_number() OVER (), v FROM (SELECT DISTINCT c COLLATE NOCASE v FROM t ORDER BY 1)`,
 		})
 	})
 	t.Run("no index", func(t *testing.T) {

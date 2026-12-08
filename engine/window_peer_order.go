@@ -513,7 +513,8 @@ func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *Sele
 		return false
 	}
 	s := &srcs[0]
-	if !(s.derived != nil && s.derivedOrderAlone) && !(s.cteItem != nil && s.cteItem.orderAlone) {
+	if !(s.derived != nil && (s.derivedOrderAlone || p.windowBodyOrderTotal(stmt.From[0].Subquery))) &&
+		!(s.cteItem != nil && s.cteItem.orderAlone) {
 		return false
 	}
 	if stmt.Where != nil && (s.cteItem == nil || s.cteItem.binding == nil || s.cteItem.binding.m10d != cteM10dYes) {
@@ -525,6 +526,74 @@ func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *Sele
 	asked := windowSubSelectShape(stmt, inner)
 	flat, certain := p.cFlattens(asked, asked.From, 0)
 	return certain && !flat
+}
+
+// windowBodyOrderTotal is whether body, a DISTINCT subquery C codes by a plan
+// of its own (restriction (4)), delivers its rows in one order whatever plan
+// reads them: its ORDER BY names every result column and nothing else, each
+// a column of its one table compared by BINARY under an affinity that stores
+// one form of each value, so no two rows it keeps are tied.
+func (p *ReadOnlyPager) windowBodyOrderTotal(body *SelectStmt) bool {
+	if body == nil || !body.Distinct || len(body.From) != 1 || len(body.Compound) != 0 || len(body.OrderBy) == 0 ||
+		len(body.GroupBy) != 0 || body.Having != nil || len(body.Windows) != 0 || len(body.CTEs) != 0 ||
+		selectIsAggregateQuery(body) || cHasWindow(body) {
+		return false
+	}
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil {
+		return false
+	}
+	name := body.From[0].Alias
+	if name == "" {
+		name = body.From[0].Table
+	}
+	col := func(e Expr) int {
+		ce, isCol := e.(ColumnExpr)
+		if !isCol || ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, name) {
+			return -1
+		}
+		for i, c := range tbl.cols {
+			if !equalFoldName(c.Name, ce.Name) {
+				continue
+			}
+			if c.GeneratedExpr != "" || c.Collation != "" && !equalFoldName(c.Collation, "BINARY") ||
+				c.Aff != affInteger && c.Aff != affText && c.Aff != affNumeric && c.Aff != affReal {
+				return -1
+			}
+			return i
+		}
+		return -1
+	}
+	cols := make([]int, len(body.Columns))
+	for j, sc := range body.Columns {
+		if sc.Star {
+			return false
+		}
+		if cols[j] = col(sc.Expr); cols[j] < 0 {
+			return false
+		}
+	}
+	covered := make([]bool, len(cols))
+	for _, ot := range body.OrderBy {
+		k := -1
+		if lit, isLit := ot.Expr.(LiteralExpr); isLit && lit.Val.Typ == Int && lit.Val.I >= 1 && lit.Val.I <= int64(len(cols)) {
+			k = int(lit.Val.I) - 1
+		} else if ce, isCol := ot.Expr.(ColumnExpr); isCol && ce.Qualifier == "" && ce.Schema == "" {
+			k = slices.IndexFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) })
+		}
+		if k < 0 {
+			ci := col(ot.Expr)
+			if ci < 0 {
+				return false
+			}
+			k = slices.Index(cols, ci)
+		}
+		if k < 0 {
+			return false
+		}
+		covered[k] = true
+	}
+	return !slices.Contains(covered, false)
 }
 
 // reachesWithoutRowid is whether a WITHOUT ROWID table is among items, or in
