@@ -564,13 +564,19 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 	// PRAGMA reverse_unordered_selects: whereReverseScanOrder (where.c:6727) flips
 	// every item's direction when there is no pOrderBy (where.c:7126), after the
 	// solver, so only directions change. sortCtl is read after plan() settles
-	// pOrderBy. Its materialized-CTE exception (where.c:6731) cannot arise:
-	// wherePlanMultiTableSources declines CTEs.
+	// pOrderBy. Its exception, a MATERIALIZED CTE whose body is ordered, clears
+	// the bit of the CTE's place in the FROM clause, which wherecode.c reads as
+	// the loop at that level ("bRev = (pWInfo->revMask>>iLevel)&1"). A
+	// co-routine's rows come as its body makes them, unless an automatic
+	// index holds them.
 	if p.ReverseUnorderedSelects() && sortCtl.nOrderBy() == 0 {
 		for i := range keys {
 			if keys[i] != nil && keys[i].multiOr != nil {
 				// The case-5 arm reads no bRev of its own; its sub-scans were
 				// reversed where they were planned (wherePlanJoinMultiOrKey).
+				continue
+			}
+			if whereReverseKeepsM10d(&srcs[i]) || der[order[i]].coroutine && (keys[i] == nil || len(keys[i].cols) == 0) {
 				continue
 			}
 			keys[i] = whereReversedScanKey(keys[i])
@@ -604,6 +610,54 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 		keys[rj].rjSweep = sweep
 	}
 	return order, keys, planNRow, true
+}
+
+// wherePlanDerivedReverse is whereReverseScanOrder (where.c:6727) for a FROM
+// clause of one subquery or CTE the port does not plan: the table C
+// materializes it into is walked backwards, a co-routine's rows come as its
+// body makes them. decided is false where which of the two C codes, or
+// whether the statement asks an order of its own (pOrderBy), is not known.
+func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) (key *autoIndexKey, decided bool) {
+	s := &srcs[0]
+	if !p.ReverseUnorderedSelects() || s.derived == nil && s.cteItem == nil || whereReverseKeepsM10d(s) {
+		return nil, true
+	}
+	if len(stmt.From) != 1 || len(stmt.Compound) != 0 || s.tbl == nil {
+		return nil, false
+	}
+	if flat, certain := p.cFlattens(stmt, stmt.From, 0); !certain {
+		return nil, false
+	} else if flat {
+		return nil, true
+	}
+	if co, certain := p.cCoroutineVerdict(stmt, stmt.From, 0, cPushDownFree(stmt, srcs)); !certain {
+		return nil, false
+	} else if co {
+		return nil, true
+	}
+	scopes := tableScopesOf(srcs)
+	wherePlanBindOuter(c, scopes)
+	sort, ok := wherePlanSortCtlFor([]joinedTable{{tbl: s.tbl}}, scopes, stmt)
+	if !ok {
+		return nil, false
+	}
+	if sort.nOrderBy() != 0 {
+		return nil, true
+	}
+	return whereReversedScanKey(nil), true
+}
+
+// whereReverseKeepsM10d is whereReverseScanOrder's exception (where.c:6731):
+// a MATERIALIZED CTE whose body has an ORDER BY of its own, or is a compound
+// whose last operator is not UNION ALL, which multiSelect gives one before
+// the statement reading it is planned (select.c:2993).
+func whereReverseKeepsM10d(s *joinSource) bool {
+	ci := s.cteItem
+	if ci == nil || ci.binding == nil || ci.binding.m10d != cteM10dYes || ci.binding.core == nil {
+		return false
+	}
+	body := ci.binding.core
+	return len(body.OrderBy) != 0 || len(body.Compound) != 0 && body.Compound[len(body.Compound)-1].Op != "UNION ALL"
 }
 
 // whereReversedScanKey returns the key of one level's rows walked backwards
@@ -691,6 +745,11 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 			}
 		}
 		c.planWinner = saved
+		if rk, decided := wherePlanDerivedReverse(p, c, srcs, stmt); !decided {
+			srcs[0].reverseUndecided = true
+		} else if rk != nil {
+			srcs[0].idxOrderKey = rk
+		}
 		return
 	}
 	srcs[0].singlePlanOK = true

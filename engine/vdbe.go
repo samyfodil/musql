@@ -952,6 +952,9 @@ func autoIndexKeyValues(cur *vdbeCursor, key *autoIndexKey) (at func(i, k int) V
 		if kc < 0 {
 			// The trailing XN_ROWID column. Compared as the signed integer
 			// OpRowid reports, which is how the b-tree orders it.
+			if cur.seqIDs {
+				return Value{Typ: Int, I: int64(i)}
+			}
 			return Value{Typ: Int, I: int64(cur.rowids[i])}
 		}
 		if row := cur.rows[i]; kc < len(row) {

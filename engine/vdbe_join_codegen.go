@@ -183,6 +183,10 @@ type joinSource struct {
 	// following C's loop would find, which is declined.
 	distinctBest      *distinctBestPlan
 	distinctUndecided bool
+	// reverseUndecided, on the first source, is a subquery or CTE whose
+	// direction under reverse_unordered_selects is not known
+	// (wherePlanDerivedReverse), which is declined.
+	reverseUndecided bool
 
 	// noAutoIndex is "PRAGMA automatic_index is OFF" -- whereLoopAddBtree's
 	// "(pParse->db->flags & SQLITE_AutoIndex)!=0" guard, the one input the ported
