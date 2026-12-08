@@ -3048,7 +3048,7 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		nRow:   b.reportedRowEstimate(best),
 		// wherePathSolver's WHERE_DISTINCTBY arm: a path ordered by the
 		// result set makes the DISTINCT ORDERED.
-		distinctSat: redundant || b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
+		distinctSat: redundant || b.sort != nil && b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
 	}
 	for i := range res.rev {
 		res.rev[i] = revMask&(whereMask(1)<<uint(i)) != 0
