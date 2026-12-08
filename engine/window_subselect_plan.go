@@ -24,7 +24,7 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff {
 		return false
 	}
-	subp, ok := windowSubSelectStmt(stmt, calls, inner)
+	subp, ok := windowSubSelectStmt(p, stmt, calls, inner)
 	if !ok {
 		return false
 	}
@@ -247,8 +247,11 @@ func windowSameWalk(a, b *autoIndexKey) bool {
 // windowSubSelectStmt is the sub-select sqlite3WindowRewrite moves a window
 // query's FROM and WHERE into (window.c:1002-1084), as the planner sees it:
 // the columns the statement names, then the keys of calls[inner]'s window,
-// which order it, and every window's arguments and filter.
-func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*SelectStmt, bool) {
+// which order it, and every window's arguments and filter. A scalar or
+// EXISTS sub-select of the result list or ORDER BY that names nothing
+// outside itself stays with the statement and adds no column
+// (selectWindowRewriteExprCb).
+func windowSubSelectStmt(p *ReadOnlyPager, stmt *SelectStmt, calls []windowCall, inner int) (*SelectStmt, bool) {
 	sub := *stmt
 	sub.Columns, sub.Windows, sub.OrderBy = nil, nil, nil
 	sub.Distinct = false
@@ -270,7 +273,12 @@ func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*Sele
 				return
 			}
 			walkExprOperands(e, named)
-		case SubqueryExpr, ExistsExpr, InExpr:
+		case SubqueryExpr, ExistsExpr:
+			outside := false
+			if p == nil || !wherePlanSubqueryNames(p, e, func(ColumnExpr) bool { outside = true; return true }) || outside {
+				ok = false
+			}
+		case InExpr:
 			ok = false
 		default:
 			walkExprOperands(e, named)
@@ -353,7 +361,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
@@ -381,7 +389,7 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
@@ -799,7 +807,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}

@@ -22,8 +22,8 @@ import "testing"
 // SQLite 3.53.3 (#593).
 //
 // Declined: an unflattened body with a column the statement does not name,
-// which C plans as written; one under a WHERE, a second reference or a
-// subquery of its own. With an index on an expression, a body computing an
+// which C plans as written; one under a WHERE or beside a correlated
+// subquery. With an index on an expression, a body computing an
 // expression is left a subquery, and its LIMIT declines. A sort or WHERE
 // term on the indexed expression follows the walk the planner matches it to.
 // The right operand of a LEFT JOIN that C reads
@@ -61,6 +61,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (), v, r FROM (SELECT b v, rowid r FROM t LIMIT 5)`, `1|9|13 2|1|10 3|2|2 4|2|14 5|6|3`},
 			{`SELECT row_number() OVER (), s FROM (SELECT c s, rowid r FROM t ORDER BY a)`, `1|X 2|X 3|y 4|w 5|w 6|y 7|x 8|X 9|w 10|x 11|X 12|w 13| 14|y`},
 			{`SELECT row_number() OVER (), v FROM (SELECT b v FROM t UNION ALL SELECT a FROM u)`, `1|9 2|1 3|2 4|2 5|6 6|2 7|3 8|5 9|9 10|7 11|9 12|2 13|2 14|9 15|1 16|1 17|2 18|3`},
+			{`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`, `1|1|14 2|1|14 3|1|14 4|1|14 5|1|14 6|1|14 7|1|14 8|2|14 9|2|14 10|2|14 11|2|14 12|3|14 13|3|14 14|4|14`},
+			{`SELECT row_number() OVER (), v, (SELECT max(a) FROM u) FROM (SELECT b v FROM t LIMIT 5)`, `1|9|3 2|1|3 3|2|3 4|2|3 5|6|3`},
 			{`SELECT row_number() OVER (), v FROM (SELECT a v FROM t UNION ALL SELECT a FROM t)`, `1|1 2|1 3|1 4|1 5|1 6|1 7|1 8|2 9|2 10|2 11|2 12|3 13|3 14|4 15|1 16|1 17|1 18|1 19|1 20|1 21|1 22|2 23|2 24|2 25|2 26|3 27|3 28|4`},
 			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
@@ -68,7 +70,7 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`, `1|2|w 2|3|w 3|5|w 4|9|w 5|7|x 6|9|x 7|2|y 8|2|y 9|9|y`},
 		}, []string{
 			`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`,
-			`WITH x AS (SELECT a w FROM t) SELECT row_number() OVER (), w, (SELECT count(*) FROM x) FROM x`,
+			`SELECT row_number() OVER (), v, (SELECT max(a) FROM u WHERE u.a=v) FROM (SELECT b v FROM t LIMIT 5)`,
 		})
 	})
 	t.Run("distinct and ordered", func(t *testing.T) {
