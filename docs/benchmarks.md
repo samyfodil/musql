@@ -53,6 +53,41 @@ tables leave it out rather than show numbers measured through its Go driver.
 | Whole-table count | 1 µs | 23.4 µs | 32 µs | 119 µs | **17× faster** | 89× faster |
 | Join projecting rows | 3 µs | 14.8 µs | 33 µs | 8 µs | **4.9× faster** | 2.7× faster |
 
+### Schema and plans
+
+The tables are 100,000 rows each, with no ANALYZE (`seedBench` in
+`compat-harness/bench_vs_c_test.go`):
+
+```sql
+CREATE TABLE t (id INTEGER PRIMARY KEY, sec INTEGER, k INTEGER, v INTEGER, bid INTEGER, payload TEXT);
+CREATE TABLE b (id INTEGER PRIMARY KEY, label TEXT);
+CREATE INDEX idx_t_sec ON t(sec);
+```
+
+`EXPLAIN QUERY PLAN` for each query, printed by the benchmark run itself, from
+the C SQLite 3.53.3 build the benchmark uses (mattn/go-sqlite3,
+`-tags sqlite_math_functions`) and from musql on the same file after `VACUUM`.
+Plan lines are joined with `|`.
+
+| Query | SQL | C SQLite plan | musql plan |
+| --- | --- | --- | --- |
+| Filtered count, one predicate | `SELECT count(*) FROM t WHERE v > ?` | `SCAN t` | `SCAN t` |
+| Filtered count, two predicates | `SELECT count(*) FROM t WHERE v > ? AND k <> ?` | `SCAN t` | `SCAN t` |
+| Rowid lookup | `SELECT sec FROM t WHERE id = ?` | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` | same |
+| Secondary-index equality | `SELECT count(*) FROM t WHERE sec = ?` | `SEARCH t USING COVERING INDEX idx_t_sec (sec=?)` | same |
+| Indexed equi-join | `SELECT count(*) FROM t JOIN b ON t.bid = b.id WHERE t.sec = ?` | `SEARCH t USING INDEX idx_t_sec (sec=?)` \| `SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` | `SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` \| `SEARCH t USING INDEX idx_t_sec (sec=?)` |
+| Sum over a filter | `SELECT sum(v) FROM t WHERE v > ?` | `SCAN t` | `SCAN t` |
+| Grouped aggregate | `SELECT k, count(*), sum(v) FROM t GROUP BY k ORDER BY k` | `SCAN t` \| `USE TEMP B-TREE FOR GROUP BY` | `SCAN t` |
+| `ORDER BY v DESC LIMIT 20` | `SELECT id, v FROM t ORDER BY v DESC, id DESC LIMIT 20` | `SCAN t` \| `USE TEMP B-TREE FOR ORDER BY` | `SCAN t` |
+| Whole-table count | `SELECT count(*) FROM t` | `SCAN t USING COVERING INDEX idx_t_sec` | `SCAN t` |
+| Join projecting rows | `SELECT t.id, b.id FROM t JOIN b ON t.bid = b.id WHERE t.sec = ?` | `SEARCH t USING INDEX idx_t_sec (sec=?)` \| `SEARCH b USING INTEGER PRIMARY KEY (rowid=?)` | same |
+
+The largest multiples are the full scans: neither engine has an index on `v`
+or `k`. musql's plan text differs from C SQLite's in four places: it lists no
+temp b-tree for `GROUP BY` or `ORDER BY`, it reports a plain `SCAN t` for the
+whole-table count where C SQLite scans the covering index, and for the indexed
+equi-join with a count it names the two tables in the opposite order.
+
 ## 1,000,000 rows
 
 The scan multiples hold or grow with ten times the rows.
@@ -365,7 +400,8 @@ BENCH_SKIP='min/max,GROUP BY with HAVING,OR predicate,BETWEEN,IN list,IS NULL,LI
   go test -run '^TestBenchColumnarVsC$' -count=1 -v -timeout 2h .
 ```
 
-`BENCH_ROWS` sets the table size (default 100,000), and `MUSQL_WORKERS` the
+The run logs each query's plan from both engines (`PLAN` lines, before any
+timing). `BENCH_ROWS` sets the table size (default 100,000), and `MUSQL_WORKERS` the
 number of musql workers (default 1). Without `BENCH_SKIP` the
 harness measures every workload, which takes hours. `MUSQL_JIT=0` runs musql
 without the JIT; that run reports FAIL because the harness asserts the JIT
