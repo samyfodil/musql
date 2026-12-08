@@ -40,7 +40,8 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	if post, ok := p.cPostFlattenDeep(&asked, entries, &deep); !ok || len(post) != 1 || post[0].sub != nil || post[0].it.TableFunc {
 		return false
 	}
-	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: stmt.From}
+	sub.From = p.windowRowidAsLiteral(stmt.From)
+	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
 
 	alone := srcs[0].derived != nil && srcs[0].derivedOrderAlone || srcs[0].cteItem != nil && srcs[0].cteItem.orderAlone
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
@@ -103,6 +104,53 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		}
 	}
 	return true
+}
+
+// windowRowidAsLiteral is from with each result column of its one subquery
+// that names the rowid of the table it reads, under an alias, made a
+// literal. A rowid credits no column to the table's colUsed (resolve.c
+// lookupName) and only sets fg.rowidUsed, which where.c reads for a virtual
+// table alone, so the plans of the flattened statement are those of the
+// literal.
+func (p *ReadOnlyPager) windowRowidAsLiteral(from []FromItem) []FromItem {
+	if len(from) != 1 || from[0].Subquery == nil {
+		return from
+	}
+	body := from[0].Subquery
+	if len(body.From) != 1 || len(body.Compound) != 0 {
+		return from
+	}
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil || tbl.withoutRowid {
+		return from
+	}
+	name := body.From[0].Alias
+	if name == "" {
+		name = body.From[0].Table
+	}
+	var cols []SelectColumn
+	for i, sc := range body.Columns {
+		ce, isCol := sc.Expr.(ColumnExpr)
+		if sc.Star || !isCol || !sc.HasAlias || !isRowidName(r33sFoldIdent(ce.Name)) || ce.Schema != "" ||
+			ce.Qualifier != "" && !equalFoldName(ce.Qualifier, name) {
+			continue
+		}
+		if slices.ContainsFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, ce.Name) }) {
+			continue
+		}
+		if cols == nil {
+			cols = slices.Clone(body.Columns)
+		}
+		cols[i].Expr, cols[i].Text = LiteralExpr{Val: Value{Typ: Int}}, "0"
+	}
+	if cols == nil {
+		return from
+	}
+	cp := *body
+	cp.Columns = cols
+	out := []FromItem{from[0]}
+	out[0].Subquery = &cp
+	return out
 }
 
 // windowSameWalk is whether two plans of one table read its rows in one

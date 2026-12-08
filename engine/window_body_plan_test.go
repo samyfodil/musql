@@ -58,6 +58,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT lag(v) OVER (), v, s FROM (SELECT b v, c s FROM t WHERE c>'X' LIMIT 9 OFFSET 1)`, `|3|w 3|5|w 5|9|w 9|7|x 7|9|x 9|2|y 2|2|y 2|9|y`},
 			{`SELECT lag(z) OVER (), z FROM (SELECT b*2 z, a w FROM t LIMIT 9 OFFSET 1)`, `|4 4|12 12|18 18|4 4|4 4|18 18|4 4|14 14|2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x`, `1|9| 2|1|X 3|2|X 4|2|X 5|6|X 6|2|w 7|3|w 8|5|w 9|9|w 10|7|x 11|9|x 12|2|y 13|2|y 14|9|y`},
+			{`SELECT row_number() OVER (), v, r FROM (SELECT b v, rowid r FROM t LIMIT 5)`, `1|9|13 2|1|10 3|2|2 4|2|14 5|6|3`},
+			{`SELECT row_number() OVER (), s FROM (SELECT c s, rowid r FROM t ORDER BY a)`, `1|X 2|X 3|y 4|w 5|w 6|y 7|x 8|X 9|w 10|x 11|X 12|w 13| 14|y`},
 			{`WITH x AS MATERIALIZED (SELECT id k, a w, b v, c s FROM t) SELECT lag(s) OVER (), v FROM x`, `|3 w|2 X|6 X|9 y|2 w|2 y|9 w|2 y|7 x|1 X|5 w|9 x|9 |2`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|6|X 6|9|`},
