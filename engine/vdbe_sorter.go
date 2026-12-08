@@ -21,6 +21,11 @@ type sorterKeyInfo struct {
 	// ORDER BY ... LIMIT queries). When > 0, the sorter is a bounded max-heap.
 	// 0 means unbounded (keep everything, full stable sort).
 	bound int
+
+	// explain is what C SQLite's "USE TEMP B-TREE FOR %s" line names this
+	// sort by ("ORDER BY", "GROUP BY"), "" where C sorts nothing because its
+	// loop already delivers the order.
+	explain string
 }
 
 // sorterEntry is one row a sorter holds: its ORDER BY key columns (compared

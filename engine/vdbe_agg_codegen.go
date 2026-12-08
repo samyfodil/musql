@@ -168,6 +168,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	armOrderSensitive(orderProvable, allAggs)
 
 	plan := &aggPlan{scopes: scopes, nCols: totalCols(srcs), cursors: cursorsOf(srcs), gathers: gathersOf(srcs), outPlans: items, magnet: magnet}
+	plan.distinctSat = len(srcs) == 1 && (srcs[0].distinctSat || distinctArgIsRowid(stmt, srcs, scopes))
 
 	// HAVING is planned exactly as compileScanGroupBy plans it (planGroupByStmt,
 	// sql_group.go): the same planGroupItem call and, for a whole-table
@@ -2143,6 +2144,9 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		return nil, fmt.Errorf("%w: a GROUP BY with no ORDER BY, over a table carrying an index that could deliver the grouping, in a statement the ported planner declined -- so WHICH ORDER THE GROUPS come out in (select.c's groupBySort==0 arm) is not reproducible", errVDBEUnsupported)
 	}
 	scanOrderGroups := !hasOrder && groupsArriveOutOfKeyOrder(srcs, scopes, gp)
+	// select.c drops the ORDER BY sorter of a GROUP BY whose groups come out
+	// in its order (orderByGrp).
+	cOrderSorts := hasOrder && (!orderIsGroupKeyOrder(stmt, gp) || cGroupOrderSorts(srcs))
 	sortedAsC := !hasOrder && !scanOrderGroups && (cGroupBySorts(srcs) || !groupingCouldArriveOrdered(p, srcs, scopes, gp, stmt))
 	cStreams := len(srcs) == 1 && srcs[0].tbl != nil && srcs[0].idxOrderKey != nil && srcs[0].idxOrderKey.groupsSorted
 	plan := &aggPlan{
@@ -2262,10 +2266,14 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	if nSortKey > 0 {
 		coll1 = collationNames(gp.groupColls)
 	}
-	c.emit(Instruction{Op: OpSorterOpen, P1: sorter1, P4: &sorterKeyInfo{nKey: nSortKey, desc: desc1, nulls: nulls1, coll: coll1}})
+	ki := &sorterKeyInfo{nKey: nSortKey, desc: desc1, nulls: nulls1, coll: coll1}
+	if nSortKey > 0 && !cGroupsDelivered(srcs) {
+		ki.explain = "GROUP BY"
+	}
+	c.emit(Instruction{Op: OpSorterOpen, P1: sorter1, P4: ki})
 	sorter2 := -1
 	if hasOrder && !useDistinctBatch {
-		sorter2 = c.openGroupOrderSorter(gp)
+		sorter2 = c.openGroupOrderSorter(gp, cOrderSorts)
 	}
 
 	// seqCounterReg is the scan-order sequence counter (see this function's
@@ -2759,6 +2767,8 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 			scanOrder:  scanOrderGroups,
 			limit:      stmt.Limit,
 			offset:     stmt.Offset,
+
+			cOrderSorts: cOrderSorts,
 		}})
 	case hasOrder:
 		c.emitOrderedDrain(stmt, sorter2, finalRec, finalBase, nOut)
@@ -2879,7 +2889,7 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	// ordered: the groups go through the ORDER BY sorter (compileScanGroupBy).
 	sorter2 := -1
 	if ordered {
-		sorter2 = c.openGroupOrderSorter(gp)
+		sorter2 = c.openGroupOrderSorter(gp, true)
 	}
 
 	// Scan-phase registers: the group-key columns, packed into their own
@@ -2988,7 +2998,11 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	if scanOrder {
 		madeOrder = 1
 	}
-	sortJump := c.emit(Instruction{Op: OpHashAggSort, P3: madeOrder, P4: desc})
+	var tempBTree uint16
+	if !scanOrder && !cGroupsDelivered(srcs) {
+		tempBTree = p5TempBTree
+	}
+	sortJump := c.emit(Instruction{Op: OpHashAggSort, P3: madeOrder, P4: desc, P5: tempBTree})
 	drainLoop := c.here()
 	c.emit(Instruction{Op: OpHashAggData, P2: curKeyRec})
 	if ordered {
@@ -3084,7 +3098,8 @@ func (c *compiler) emitLimitOffsetGate(offsetReg, limitReg, oneReg int, haveOffs
 // in their ORDER BY's order by: its keys, then the group's emission ordinal
 // as a final ascending tiebreak (C pushes groups into the ORDER BY sorter in
 // emission order, so its sort is stable over that order).
-func (c *compiler) openGroupOrderSorter(gp *groupByPlan) int {
+// explain is whether C SQLite keeps an ORDER BY sorter here.
+func (c *compiler) openGroupOrderSorter(gp *groupByPlan, explain bool) int {
 	nOrder := len(gp.orderPlans)
 	desc := make([]bool, nOrder+1)
 	nulls := make([]NullsOrder, nOrder+1)
@@ -3094,7 +3109,11 @@ func (c *compiler) openGroupOrderSorter(gp *groupByPlan) int {
 		desc[i], nulls[i], coll[i] = op.desc, op.nulls, op.coll
 	}
 	sorter := c.allocSorter()
-	c.emit(Instruction{Op: OpSorterOpen, P1: sorter, P4: &sorterKeyInfo{nKey: nOrder + 1, desc: desc, nulls: nulls, coll: coll}})
+	ki := &sorterKeyInfo{nKey: nOrder + 1, desc: desc, nulls: nulls, coll: coll}
+	if explain {
+		ki.explain = "ORDER BY"
+	}
+	c.emit(Instruction{Op: OpSorterOpen, P1: sorter, P4: ki})
 	return sorter
 }
 
@@ -5062,6 +5081,22 @@ func (plan *aggPlan) converts() bool {
 		}
 	}
 	return false
+}
+
+// distinctArgIsRowid is isDistinctRedundant's first test (where.c) for a
+// whole-table aggregate over one table whose one call is DISTINCT: its
+// argument is the table's rowid, so the values are distinct already.
+func distinctArgIsRowid(stmt *SelectStmt, srcs []joinSource, scopes []tableScope) bool {
+	arg, single, ok := wherePlanWholeTableDistinctArg(stmt)
+	col, isCol := arg.(ColumnExpr)
+	if !ok || !single || !isCol || len(srcs) != 1 || srcs[0].tbl == nil {
+		return false
+	}
+	if isRowidRefIn(scopes, col) {
+		return true
+	}
+	i, found := resolveColumnIndex(scopes, col)
+	return found && srcs[0].tbl.ipkIndex >= 0 && i == srcs[0].tbl.ipkIndex
 }
 
 // cGroupBySorts is select.c's groupBySort: the planner decided the loop and it

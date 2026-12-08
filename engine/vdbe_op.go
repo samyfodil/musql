@@ -1044,6 +1044,9 @@ type groupBatchPlan struct {
 	scanOrder bool
 	limit     *int64
 	offset    *int64
+	// cOrderSorts is whether C SQLite sorts these rows for the ORDER BY in a
+	// temp b-tree of its own.
+	cOrderSorts bool
 }
 
 // subCacheEntry is one run-once cache slot for a subquery opcode: the sub-
@@ -1284,6 +1287,7 @@ const (
 	p5GlobNot    uint16 = 0x01 // OpGlob: negate the match (NOT GLOB). Same bit as p5LikeNot -- disjoint opcodes, so no collision.
 	p5Correlated uint16 = 0x80 // OpSubquery/OpExists: the sub-Program is correlated -- re-run per evaluation against the enclosing frame instead of run-once + cache.
 	p5SubKeep    uint16 = 0x100 // OpSubquery, with p5Correlated: its rows are kept in sub-cache slot P2 by the enclosing values it reads (subquery_cache.go).
+	p5TempBTree  uint16 = 0x01  // OpHashAggSort/OpDistinctOpen: C SQLite keeps these groups or rows in a temp b-tree (its EXPLAIN QUERY PLAN line).
 	p5KeepReal   uint16 = 0x01  // OpMakeRecord/OpSegEmitRow: a REAL held as an integer stays REAL, where C sorts nothing (wherePlanWinner.revSat).
 )
 

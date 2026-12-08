@@ -698,6 +698,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
 	srcs[0].groupOrderSat = srcs[0].groupOrderSat || c.planWinner.groupOrderSat
 	srcs[0].groupSorter = c.planWinner.groupSorter
+	srcs[0].distinctSat = c.planWinner.distinctSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if len(stmt.From) > 0 {
@@ -1291,6 +1292,7 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			in.winner.revSat = !w.autoIdx && res.rev[0] && res.orderBySatisfied(in.sort)
 			in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 			in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
+			in.winner.distinctSat = res.distinctSat
 			if !in.winner.flagsOnly {
 				in.winner.explain = fb.explainLoop(w)
 				in.winner.access = fb.accessOf(w)

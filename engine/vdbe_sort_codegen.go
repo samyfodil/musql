@@ -247,7 +247,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			bound = int(sum)
 		}
 	}
-	c.emit(Instruction{Op: OpSorterOpen, P1: sorterNum, P4: &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound}})
+	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound}
+	if !revSat && !(stmt.Distinct && srcs[0].distinctGroupSorter) {
+		ki.explain = "ORDER BY"
+	}
+	c.emit(Instruction{Op: OpSorterOpen, P1: sorterNum, P4: ki})
 
 	// Key registers (keyBase..keyBase+len(orderKeys)-1), then the output/
 	// payload registers (resultBase..resultBase+len(outCols)-1) reserved
@@ -272,7 +276,13 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	if stmt.Distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
-		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols)})
+		// A DISTINCT C rewrote into a GROUP BY dedups in its GROUP BY sorter,
+		// which C names for the DISTINCT, or in the loop that delivers it.
+		var tempBTree uint16
+		if !srcs[0].groupOrderSat {
+			tempBTree = p5TempBTree
+		}
+		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols), P5: tempBTree})
 	}
 
 	body := func() error {
