@@ -151,11 +151,33 @@ func (s *segment) partIndexFor(col int) (*segPartIndex, bool) {
 }
 
 // buildPartIndex is partIndexFor's index, nil when col's cells cannot be read
-// in place or no row is of the column's own class.
+// in place or no row is of the column's own class. A tagged column, every
+// value an exception, has its numbers indexed as a REAL column's, each exact
+// as a double, and the rest tested.
 func (s *segment) buildPartIndex(col int) *segPartIndex {
 	var cells []int64
 	var heap []byte
+	var held []uint64 // a tagged column's rows the index holds
 	switch s.cols[col].phys {
+	case PhysNull:
+		if !s.hasException(col) {
+			return nil
+		}
+		cells, held = make([]int64, s.nRows), make([]uint64, (s.nRows+63)/64)
+		for i := range s.nRows {
+			if s.excRows[col][i/64]&(1<<uint(i%64)) == 0 {
+				continue
+			}
+			switch v := *s.excValue(col, i); {
+			case v.Typ == Int && v.I >= -numericExact && v.I <= numericExact:
+				cells[i] = int64(floatBits(float64(v.I)))
+			case v.Typ == Float && !math.IsNaN(v.F):
+				cells[i] = int64(floatBits(v.F))
+			default:
+				continue
+			}
+			held[i/64] |= 1 << uint(i%64)
+		}
 	case PhysInt64, PhysFloat64, PhysNumeric:
 		v, ok := s.fixedBlock(col)
 		if !ok {
@@ -182,8 +204,15 @@ func (s *segment) buildPartIndex(col int) *segPartIndex {
 		exc = s.excRows[col]
 	}
 	for i := range s.nRows {
+		isExc := exc != nil && exc[i/64]&(1<<uint(i%64)) != 0
 		switch {
-		case exc != nil && exc[i/64]&(1<<uint(i%64)) != 0:
+		case held != nil:
+			if held[i/64]&(1<<uint(i%64)) != 0 {
+				pos, sub = append(pos, int32(i)), append(sub, cells[i])
+			} else if isExc {
+				p.exc = append(p.exc, int32(i))
+			}
+		case isExc:
 			p.exc = append(p.exc, int32(i))
 		case !s.isNull(col, i):
 			pos, sub = append(pos, int32(i)), append(sub, cells[i])
@@ -197,7 +226,7 @@ func (s *segment) buildPartIndex(col int) *segPartIndex {
 	switch s.cols[col].phys {
 	case PhysInt64:
 		blk, ok = buildSegColumnIndex(sub)
-	case PhysFloat64, PhysNumeric:
+	case PhysFloat64, PhysNumeric, PhysNull:
 		blk, ok = buildSegColumnIndexFloat(sub)
 	default:
 		blk, ok = buildSegColumnIndexBytes(sub, heap)

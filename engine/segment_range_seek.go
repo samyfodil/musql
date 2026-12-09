@@ -72,10 +72,12 @@ func (x *segDiskIndex) rangeSpan(r idxSeekRange) (from, to uint32, ok bool) {
 func (x *segDiskIndex) postAt(p uint32) uint32 { return binary.LittleEndian.Uint32(x.posts[p*4:]) }
 
 // segRangeRows is the row positions of this segment holding a value of col in
-// r, in value order; false when col has no index over INTEGERs or REALs.
+// r: the index's, in value order, then those of another storage class r does
+// not exclude, which the seek tests again. false when col has no index over
+// INTEGERs or REALs. A NULL is in neither.
 func (s *segment) segRangeRows(col int, r idxSeekRange) ([]int32, bool) {
 	s.eqMu.Lock()
-	x, ok := s.diskIndexFor(col)
+	x, exc, ok := s.seekIndexFor(col)
 	s.eqMu.Unlock()
 	if !ok {
 		return nil, false
@@ -84,23 +86,28 @@ func (s *segment) segRangeRows(col int, r idxSeekRange) ([]int32, bool) {
 	if !ok {
 		return nil, false
 	}
-	out := make([]int32, 0, to-from)
+	out := make([]int32, 0, int(to-from)+len(exc))
 	for p := from; p < to; p++ {
 		out = append(out, int32(x.postAt(p)))
+	}
+	for _, i := range exc {
+		if !r.excludes(s.Value(col, int(i))) {
+			out = append(out, i)
+		}
 	}
 	return out, true
 }
 
-// segRangeCount is how many rows segRangeRows would answer.
+// segRangeCount is how many rows segRangeRows would answer, at most.
 func (s *segment) segRangeCount(col int, r idxSeekRange) (int, bool) {
 	s.eqMu.Lock()
-	x, ok := s.diskIndexFor(col)
+	x, exc, ok := s.seekIndexFor(col)
 	s.eqMu.Unlock()
 	if !ok {
 		return 0, false
 	}
 	from, to, ok := x.rangeSpan(r)
-	return int(to - from), ok
+	return int(to-from) + len(exc), ok
 }
 
 // seekIndexRangeRowids is seekIndexRowids for a range: the rows of every
