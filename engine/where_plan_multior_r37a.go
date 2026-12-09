@@ -714,15 +714,20 @@ func wherePlanMultiOrOrder(items []whereItem, nEList int, info *whereOrInfo, rev
 		// question -- but sqlite3WhereBegin still calls whereReverseScanOrder on it
 		// under PRAGMA reverse_unordered_selects, since that guard tests
 		// pWInfo->pOrderBy alone (where.c:7126).
+		var w wherePlanWinner
 		k, _, ok := wherePlanSingleIndexKey(wherePlanInput{
 			items: items, terms: terms,
 			sort:        &whereSortCtl{nEList: nEList},
 			noAutoIndex: true, orSubclause: true,
+			winner: &w,
 		}, reverseOrder)
 		if !ok {
 			return nil, false
 		}
 		mo.keys = append(mo.keys, k)
+		mo.exprs = append(mo.exprs, d)
+		mo.subPlans = append(mo.subPlans, w.explain)
+		mo.subAccess = append(mo.subAccess, w.access)
 	}
 	return mo, true
 }

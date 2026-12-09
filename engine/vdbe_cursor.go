@@ -133,9 +133,16 @@ type vdbeCursor struct {
 	// equals it.
 	seekNone bool
 	// seekSet: the rowids an IN list pins (OpSeekRowidSetHint), ascending and
-	// distinct; like seekKey it only narrows.
+	// distinct; like seekKey it only narrows. A MULTI-INDEX OR's union
+	// (execSeekIndexUnion) lists them in the order its sub-scans find them,
+	// seekGroups naming the first sub-scan to find each, and rowGroups
+	// carries that to the rows materializeRowidSet fetches; seekChecks tell
+	// a row satisfies a sub-scan's disjunct without running it.
 	seekSetConfigured bool
 	seekSet           []int64
+	seekGroups        []int32
+	rowGroups         []int32
+	seekChecks        []unionCheck
 
 	// rowidLo/rowidHi, when ranged, bound the rowids a segment scan visits
 	// (OpSeekRowidRangeHint), inclusive. Like seekKey they only skip rows the
@@ -1697,20 +1704,21 @@ func (cur *vdbeCursor) rewind() error {
 // evaluate counts as not satisfied, as in a WHERE. Each disjunct is a compiled
 // program over a row-in-registers block, built by wherePlanMultiOrOrder.
 func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
+	found := cur.rowGroups
+	cur.rowGroups = nil
 	if mo == nil || len(mo.disjuncts) == 0 || len(mo.keys) != len(mo.disjuncts) ||
 		len(cur.rowids) != len(cur.rows) || len(cur.rows) < 2 {
 		return
 	}
+	if len(found) == len(cur.rows) && multiOrInFoundOrder(cur, mo, found, enc) {
+		return
+	}
 	grp := make([]int, len(cur.rows))
+	rowid := []Value{{Typ: Int}}
+	ctx := &evalCtx{tables: mo.scopes, rowids: rowid, pager: cur.pager, params: cur.params}
 	for i, row := range cur.rows {
 		grp[i] = len(mo.disjuncts)
-		ctx := &evalCtx{
-			tables: mo.scopes,
-			vals:   row,
-			rowids: []Value{{Typ: Int, I: int64(cur.rowids[i])}},
-			pager:  cur.pager,
-			params: cur.params,
-		}
+		ctx.vals, rowid[0].I = row, int64(cur.rowids[i])
 		for d, prog := range mo.disjuncts {
 			v, err := prog.eval(ctx)
 			if err == nil && isTruthy(v) {
@@ -1734,20 +1742,269 @@ func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
 		}
 		ats[g] = at
 	}
-	slices.SortStableFunc(perm, func(x, y int) int {
+	// Each row's key, read once rather than on every comparison.
+	n := 0
+	for _, g := range grp {
+		if g < len(mo.keys) && mo.keys[g] != nil {
+			n += len(mo.keys[g].cols)
+		}
+	}
+	keyOf := make([][]Value, len(cur.rows))
+	flat := make([]Value, 0, n)
+	for i, g := range grp {
+		if g >= len(mo.keys) || mo.keys[g] == nil {
+			continue
+		}
+		start := len(flat)
+		for k := range mo.keys[g].cols {
+			flat = append(flat, ats[g](i, k))
+		}
+		keyOf[i] = flat[start:]
+	}
+	if !multiOrSortInts(perm, grp, keyOf, mo.keys) {
+		multiOrSortValues(perm, grp, keyOf, mo.keys, enc)
+	}
+	rows := make([][]Value, len(perm))
+	rowids := make([]uint64, len(perm))
+	for i, p := range perm {
+		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
+	}
+	cur.rows, cur.rowids = rows, rowids
+}
+
+// multiOrInFoundOrder is multiOrOrderCursor for rows a union of seeks listed
+// in the order its sub-scans found them, found[i] the first to find row i
+// (execSeekIndexUnion): each row is checked against that sub-scan's
+// disjunct, and the rows of a sub-scan not already in its index's order are
+// sorted into it. false, with nothing moved, when a row fails its disjunct,
+// which a seek that only narrows allows.
+func multiOrInFoundOrder(cur *vdbeCursor, mo *multiOrOrder, found []int32, enc TextEncoding) bool {
+	rowid := []Value{{Typ: Int}}
+	ctx := &evalCtx{tables: mo.scopes, rowids: rowid, pager: cur.pager, params: cur.params}
+	checks := cur.seekChecks
+	for i, row := range cur.rows {
+		g := int(found[i])
+		if g >= len(mo.disjuncts) || mo.disjuncts[g] == nil || i > 0 && found[i-1] > found[i] {
+			return false
+		}
+		if g < len(checks) && checks[g].ok {
+			if k := &checks[g]; k.col >= len(row) || !k.holds(row[k.col], enc) {
+				return false
+			}
+			continue
+		}
+		ctx.vals, rowid[0].I = row, int64(cur.rowids[i])
+		if v, err := mo.disjuncts[g].eval(ctx); err != nil || !isTruthy(v) {
+			return false
+		}
+	}
+	ats := make([]func(i, k int) Value, len(mo.keys))
+	for i := 0; i < len(found); {
+		g := found[i]
+		if key := mo.keys[g]; key != nil && ats[g] == nil {
+			at, ok := autoIndexKeyValues(cur, key)
+			if !ok {
+				return false
+			}
+			ats[g] = at
+		}
+		for i < len(found) && found[i] == g {
+			i++
+		}
+	}
+	for lo := 0; lo < len(found); {
+		g, hi := found[lo], lo+1
+		for hi < len(found) && found[hi] == g {
+			hi++
+		}
+		if key := mo.keys[g]; key != nil {
+			multiOrOrderRun(cur, key, ats[g], lo, hi, enc)
+		}
+		lo = hi
+	}
+	return true
+}
+
+// multiOrOrderRun puts rows lo to hi of cur in key's order, where at reads
+// their key, unless they already are.
+func multiOrOrderRun(cur *vdbeCursor, key *autoIndexKey, at func(i, k int) Value, lo, hi int, enc TextEncoding) {
+	perm := make([]int, hi-lo)
+	for j := range perm {
+		perm[j] = lo + j
+	}
+	if ks, ok := multiOrIntKeys(key, at, lo, hi); ok {
+		if multiOrSortedInts(ks, perm) {
+			return
+		}
+	} else {
+		cmpRows := func(x, y int) int {
+			for k := range key.cols {
+				c := compareValuesCollatedEnc(at(x, k), at(y, k), key.colls[k], enc)
+				if c == 0 {
+					continue
+				}
+				if k < len(key.desc) && key.desc[k] {
+					return -c
+				}
+				return c
+			}
+			return x - y
+		}
+		if slices.IsSortedFunc(perm, cmpRows) {
+			return
+		}
+		slices.SortFunc(perm, cmpRows)
+	}
+	rows := make([][]Value, len(perm))
+	rowids := make([]uint64, len(perm))
+	for j, p := range perm {
+		rows[j], rowids[j] = cur.rows[p], cur.rowids[p]
+	}
+	copy(cur.rows[lo:hi], rows)
+	copy(cur.rowids[lo:hi], rowids)
+}
+
+// multiOrIntKey is a row's key of at most two INTEGERs, as an index on one
+// INTEGER column and its rowid has, a DESC column's complemented, and the
+// row's position.
+type multiOrIntKey struct {
+	k [2]int64
+	i int
+}
+
+// multiOrIntKeys is the keys of rows lo to hi, false unless every one is at
+// most two INTEGERs.
+func multiOrIntKeys(key *autoIndexKey, at func(i, k int) Value, lo, hi int) ([]multiOrIntKey, bool) {
+	if len(key.cols) > 2 {
+		return nil, false
+	}
+	ks := make([]multiOrIntKey, hi-lo)
+	for j := range ks {
+		ks[j].i = lo + j
+		for k := range key.cols {
+			v := at(lo+j, k)
+			if v.Typ != Int {
+				return nil, false
+			}
+			ks[j].k[k] = v.I
+			if k < len(key.desc) && key.desc[k] {
+				ks[j].k[k] = ^v.I
+			}
+		}
+	}
+	return ks, true
+}
+
+// multiOrSortedInts sets perm to the positions of ks in key order, reporting
+// true, with perm untouched, when they already are. Where the second field
+// rises with the position, as a sub-scan's rowids do, and the first spans
+// under 2^32, each key packs with its position into one integer, and the
+// sort compares those.
+func multiOrSortedInts(ks []multiOrIntKey, perm []int) bool {
+	packs := int64(len(ks)) < 1<<32
+	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+	for j, r := range ks {
+		lo, hi = min(lo, r.k[0]), max(hi, r.k[0])
+		if j > 0 && r.k[1] <= ks[j-1].k[1] {
+			packs = false
+		}
+	}
+	if packs && len(ks) > 0 && uint64(hi)-uint64(lo) < 1<<32 {
+		keys := make([]uint64, len(ks))
+		for j, r := range ks {
+			keys[j] = (uint64(r.k[0])-uint64(lo))<<32 | uint64(j)
+		}
+		if slices.IsSorted(keys) {
+			return true
+		}
+		slices.Sort(keys)
+		for j, k := range keys {
+			perm[j] = ks[k&(1<<32-1)].i
+		}
+		return false
+	}
+	cmpKeys := func(a, b multiOrIntKey) int {
+		if c := cmp.Compare(a.k[0], b.k[0]); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.k[1], b.k[1]); c != 0 {
+			return c
+		}
+		return a.i - b.i
+	}
+	if slices.IsSortedFunc(ks, cmpKeys) {
+		return true
+	}
+	slices.SortFunc(ks, cmpKeys)
+	for j, r := range ks {
+		perm[j] = r.i
+	}
+	return false
+}
+
+// multiOrSortInts is multiOrSortValues where every key is at most two
+// INTEGERs, as an index on one INTEGER column and its trailing rowid is: the
+// rows sort by plain fields, with no Value compared. false otherwise.
+func multiOrSortInts(perm, grp []int, keyOf [][]Value, keys []*autoIndexKey) bool {
+	for _, kv := range keyOf {
+		if len(kv) > 2 {
+			return false
+		}
+		for _, v := range kv {
+			if v.Typ != Int {
+				return false
+			}
+		}
+	}
+	type moRow struct {
+		grp, i int
+		k      [2]int64
+	}
+	rs := make([]moRow, len(perm))
+	for i, g := range grp {
+		rs[i] = moRow{grp: g, i: i}
+		for k, v := range keyOf[i] {
+			rs[i].k[k] = v.I
+			if d := keys[g].desc; k < len(d) && d[k] {
+				rs[i].k[k] = ^v.I
+			}
+		}
+	}
+	slices.SortFunc(rs, func(a, b moRow) int {
+		if a.grp != b.grp {
+			return a.grp - b.grp
+		}
+		if a.k[0] != b.k[0] {
+			return cmp.Compare(a.k[0], b.k[0])
+		}
+		if a.k[1] != b.k[1] {
+			return cmp.Compare(a.k[1], b.k[1])
+		}
+		return a.i - b.i
+	})
+	for j, r := range rs {
+		perm[j] = r.i
+	}
+	return true
+}
+
+// multiOrSortValues sorts the rows by disjunct, then by that disjunct's
+// sub-scan key, ties and keyless sub-scans in arrival order.
+func multiOrSortValues(perm, grp []int, keyOf [][]Value, keys []*autoIndexKey, enc TextEncoding) {
+	slices.SortFunc(perm, func(x, y int) int {
 		if grp[x] != grp[y] {
 			return grp[x] - grp[y]
 		}
-		if grp[x] >= len(mo.keys) {
-			return 0 // unmatched rows: order unobservable, keep arrival order
+		if grp[x] >= len(keys) {
+			return x - y // unmatched rows: order unobservable, keep arrival order
 		}
-		key := mo.keys[grp[x]]
+		key := keys[grp[x]]
 		if key == nil {
-			return 0 // that sub-scan is the ascending-rowid table scan
+			return x - y // that sub-scan is the ascending-rowid table scan
 		}
-		at := ats[grp[x]]
+		kx, ky := keyOf[x], keyOf[y]
 		for k := range key.cols {
-			c := compareValuesCollatedEnc(at(x, k), at(y, k), key.colls[k], enc)
+			c := compareValuesCollatedEnc(kx[k], ky[k], key.colls[k], enc)
 			if c == 0 {
 				continue
 			}
@@ -1756,14 +2013,8 @@ func multiOrOrderCursor(cur *vdbeCursor, mo *multiOrOrder, enc TextEncoding) {
 			}
 			return c
 		}
-		return 0
+		return x - y
 	})
-	rows := make([][]Value, len(perm))
-	rowids := make([]uint64, len(perm))
-	for i, p := range perm {
-		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
-	}
-	cur.rows, cur.rowids = rows, rowids
 }
 
 // multiOrSortTagged is multiOrOrderCursor for the MULTI-TABLE form of a
@@ -2397,15 +2648,23 @@ func (cur *vdbeCursor) materializeRowidSet() bool {
 	cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
 	cur.segSrc, cur.segCur = nil, nil
 	shared := cur.pager.ServesLiveRows(cur.tbl.root)
-	for _, rid := range cur.seekSet {
+	groups := cur.seekGroups
+	if len(groups) != len(cur.seekSet) {
+		groups = nil
+	}
+	cur.rowGroups = cur.rowGroups[:0]
+	for i, rid := range cur.seekSet {
 		raw, found, served := cur.pager.SeekRowidSegments(cur.tbl.root, rid)
 		if !served {
-			cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
+			cur.rowids, cur.rows, cur.rowGroups = cur.rowids[:0], cur.rows[:0], nil
 			return false
 		}
 		if found {
 			cur.rowids = append(cur.rowids, uint64(rid))
 			cur.rows = append(cur.rows, cur.normalizeFrom(shared, uint64(rid), raw))
+			if groups != nil {
+				cur.rowGroups = append(cur.rowGroups, groups[i])
+			}
 		}
 	}
 	cur.materialized = true

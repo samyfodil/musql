@@ -228,7 +228,7 @@ func explainJumpsP2(in Instruction) bool {
 
 func explainJumpsP3(op OpCode) bool {
 	switch op {
-	case OpSegDistinct, OpSegFilterCount, OpSegOrderLimit, OpSegProgram, OpSegVectorTopK:
+	case OpSegDistinct, OpSegFilterCount, OpSegOrderLimit, OpSegProgram, OpSegUnionCount, OpSegVectorTopK:
 		return true
 	}
 	return false
@@ -396,7 +396,11 @@ func (p *ReadOnlyPager) explainQueryPlanRows(inner string) (cols []string, rows 
 		if perr != nil {
 			return nil, nil, perr
 		}
-		lines = p.explainProgPlan(prog, &explainPlanState{})
+		st := &explainPlanState{}
+		lines = p.explainProgPlan(prog, st)
+		if st.err != nil {
+			return nil, nil, st.err
+		}
 	} else {
 		stmt, perr := p.explainParse(inner)
 		if perr != nil {
@@ -447,12 +451,22 @@ func topLevelPlanLines(details []string) []explainPlanLine {
 // subquery's, an expression's) are lines under the line that names them
 // (explainProgPlan).
 func (p *ReadOnlyPager) explainPlanOf(stmt *SelectStmt) ([]explainPlanLine, error) {
-	return p.explainStmtPlan(stmt, &explainPlanState{})
+	st := &explainPlanState{}
+	lines, err := p.explainStmtPlan(stmt, st)
+	if err == nil {
+		err = st.err
+	}
+	return lines, err
 }
 
 // explainPlanState is what one statement's plan numbers across its programs:
 // the subqueries, so that each name is the statement's own.
-type explainPlanState struct{ subs int }
+type explainPlanState struct {
+	subs int
+	// err declines the statement: some scan's plan line would not be true of
+	// this program.
+	err error
+}
 
 func (p *ReadOnlyPager) explainStmtPlan(stmt *SelectStmt, st *explainPlanState) ([]explainPlanLine, error) {
 	if stmt.ValuesArms > 0 && stmt.ValuesArms == len(stmt.Compound) && len(stmt.From) == 0 {
@@ -531,6 +545,11 @@ func (p *ReadOnlyPager) explainProgPlanOf(prog *Program, joinedBody bool, st *ex
 			appendPlanUnder(&out, len(out), p.explainProgPlan(sc.derived, st))
 		}
 		out = append(out, explainPlanLine{detail: sc.line})
+		orAt := len(out)
+		for n, sub := range sc.subs {
+			out = append(out, explainPlanLine{parent: orAt, detail: fmt.Sprintf("INDEX %d", n+1)})
+			out = append(out, explainPlanLine{parent: len(out), detail: sub})
+		}
 	}
 	p.explainSubLines(&out, prog, inner, joinedBody, st)
 	return out
@@ -712,13 +731,16 @@ func (p *ReadOnlyPager) explainCompoundPlan(stmt *SelectStmt, st *explainPlanSta
 type explainScan struct {
 	cursor   int
 	name     string
-	rowidKey bool             // an OpSeekRowidHint reached this cursor
-	idxRoot  uint32           // an OpSeekIndexHint's index root, 0 for none
-	idxName  string           // its index's name: a segment table's index has root 0
-	plan     wherePlanExplain // the loop C's planner chose, when the port decided it
-	write    bool             // opened by OpOpenWrite: a DML target, scanned only if rewound
-	order    int              // rank in nested-loop order: the address of this cursor's OpRewind
-	derived  *Program         // a FROM subquery's program, which makes its rows
+	rowidKey bool                // an OpSeekRowidHint reached this cursor
+	idxRoot  uint32              // an OpSeekIndexHint's index root, 0 for none
+	idxName  string              // its index's name: a segment table's index has root 0
+	idxRange *indexSeekRangeHint // the seek's range, nil for an equality
+	plan     wherePlanExplain    // the loop C's planner chose, when the port decided it
+	write    bool                // opened by OpOpenWrite: a DML target, scanned only if rewound
+	order    int                 // rank in nested-loop order: the address of this cursor's OpRewind
+	derived  *Program            // a FROM subquery's program, which makes its rows
+	union    *indexUnionHint     // a WHERE_MULTI_OR loop's union of seeks
+	multiOr  bool                // the rows are put in a WHERE_MULTI_OR loop's order
 }
 
 // explainPlanScans walks the program once and returns one plan line per
@@ -757,12 +779,22 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 			byCursor[in.P1] = s
 		case OpSeekRowidHint, OpSeekRowidSetHint:
 			if s := byCursor[in.P1]; s != nil {
-				s.rowidKey = true
+				if h, ok := in.P4.(*indexUnionHint); ok {
+					s.union = h
+				} else {
+					s.rowidKey = true
+				}
+			}
+		case OpAutoIndexOrder:
+			if k, ok := in.P4.(*autoIndexKey); ok && k.multiOr != nil && k.multiOr.passes == nil {
+				if s := byCursor[in.P1]; s != nil {
+					s.multiOr = true
+				}
 			}
 		case OpSeekIndexHint:
 			if s, ok := byCursor[in.P1]; ok && s != nil {
 				if h, ok := in.P4.(*indexSeekHint); ok && h.slot == 0 {
-					s.idxRoot, s.idxName, s.plan = h.root, h.index, h.plan
+					s.idxRoot, s.idxName, s.plan, s.idxRange = h.root, h.index, h.plan, h.rng
 				}
 			}
 		}
@@ -794,26 +826,57 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 			name = fmt.Sprintf("(subquery-%d)", st.subs)
 		}
 		line := "SCAN " + name
+		var subs []string
 		switch {
+		case s.union != nil:
+			// sqlite3WhereExplainOneScan words no line for the MULTI_OR
+			// loop itself; case 5 prints this one, and each sub-scan's under
+			// an "INDEX n" of its own (wherecode.c:2408-2436).
+			line = "MULTI-INDEX OR"
+			for _, pl := range s.union.plans {
+				if pl.name == "" {
+					pl.name = s.union.name
+				}
+				subs = append(subs, pl.line(name))
+			}
+		case s.multiOr:
+			// C seeks each disjunct where this program scans the table.
+			st.err = errVDBEUnsupported
 		case s.rowidKey:
 			line = "SEARCH " + name + " USING INTEGER PRIMARY KEY (rowid=?)"
 		case s.plan.verb != "":
 			line = s.plan.line(name)
 		case s.idxRoot != 0 || s.idxName != "":
 			if idx, col := p.explainIndexAt(s.idxRoot, s.idxName); idx != "" {
-				line = "SEARCH " + name + " USING INDEX " + idx + " (" + col + "=?)"
+				line = "SEARCH " + name + " USING INDEX " + idx + " (" + explainIndexRange(col, s.idxRange) + ")"
 			}
 		}
-		out = append(out, explainScanLine{line: line, name: name, derived: s.derived})
+		out = append(out, explainScanLine{line: line, name: name, derived: s.derived, subs: subs})
 	}
 	return out
 }
 
-// explainScanLine is one scan's plan line, the name it gives the source, and
-// the program a FROM subquery runs to make its rows.
+// explainIndexRange is explainIndexRange's (wherecode.c) words for a seek on
+// col: "col=?" for an equality, else the bounds the range has.
+func explainIndexRange(col string, r *indexSeekRangeHint) string {
+	switch {
+	case r == nil:
+		return col + "=?"
+	case r.hasLo && r.hasHi:
+		return col + ">? AND " + col + "<?"
+	case r.hasLo:
+		return col + ">?"
+	}
+	return col + "<?"
+}
+
+// explainScanLine is one scan's plan line, the name it gives the source, the
+// program a FROM subquery runs to make its rows, and the sub-scans of a
+// MULTI-INDEX OR.
 type explainScanLine struct {
 	line, name string
 	derived    *Program
+	subs       []string
 }
 
 // sortStableByOrder puts the scans in nested-loop order (insertion sort: a FROM

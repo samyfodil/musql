@@ -16,6 +16,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -112,7 +113,7 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 			existsInlinePeephole(prog)
 			subqueryInlinePeephole(prog)
 		}
-		if !segPeepholesOffForTest && !segPeephole(prog) && !segVectorPeephole(prog) && !segOrderPeephole(prog) &&
+		if !segPeepholesOffForTest && !segUnionCountPeephole(prog) && !segPeephole(prog) && !segVectorPeephole(prog) && !segOrderPeephole(prog) &&
 			!segGroupPeephole(prog) && !segDistinctPeephole(prog) && !segJoinPeephole(prog) && !segJoinGroupPeephole(prog) && !segJoinHashPeephole(prog) && !segJoinTopPeephole(prog) {
 			if !segProgPeephole(prog) && !segAggFirstPeephole(prog) {
 				segSeriesPairPeephole(prog)
@@ -1030,7 +1031,8 @@ func detectRowidRangeKey(c *compiler, srcs []joinSource, i int, where Expr) (*ro
 // and split again if what remains is itself an AND. "(b.id = t.bid OR 0)"
 // then offers b.id = t.bid as a seek key. Only the PLANNERS read this: the
 // WHERE still evaluates every conjunct as written, so a seek found here only
-// narrows the rows it is evaluated on.
+// narrows the rows it is evaluated on. An OR also offers the conjuncts it
+// implies (orImpliedConjuncts).
 func seekConjuncts(where Expr) []Expr {
 	var out []Expr
 	for _, cj := range splitTopLevelAnd(where) {
@@ -1039,8 +1041,157 @@ func seekConjuncts(where Expr) []Expr {
 			continue
 		}
 		out = append(out, cj)
+		out = append(out, orImpliedConjuncts(cj)...)
 	}
 	return out
+}
+
+// orImpliedConjuncts is what exprAnalyzeOrTerm adds to the clause for an OR
+// as a virtual term (whereexpr.c): "x IN (A, B)" for "x=A OR x=B" (case 1),
+// and for a two-way OR, whereCombineDisjuncts' single comparison of each two
+// subterms that compare the same operands ("x=A OR x>A" is "x>=A", case 2).
+// Each holds wherever the OR does, so a seek on it only prunes rows the OR
+// rejects. Operands are a column and a literal or a bound parameter; two are
+// the same only when equal in kind and value, which is how a plan shape tells
+// its literals apart (shapeEqualLiterals).
+func orImpliedConjuncts(e Expr) []Expr {
+	b, ok := e.(BinaryExpr)
+	if !ok || b.Op != "OR" {
+		return nil
+	}
+	arms := splitTopLevelOr(e)
+	var out []Expr
+	if in, ok := orEqualitiesToIn(arms); ok {
+		out = append(out, in)
+	}
+	if len(arms) != 2 {
+		return out
+	}
+	// whereNthSubterm: an AND disjunct offers each of its conjuncts.
+	for _, x := range splitTopLevelAnd(arms[0]) {
+		for _, y := range splitTopLevelAnd(arms[1]) {
+			if c, ok := combineDisjuncts(x, y); ok {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// combineDisjuncts is whereCombineDisjuncts: "x=A" and "x>A" make "x>=A".
+func combineDisjuncts(x, y Expr) (Expr, bool) {
+	const eq, lt, le, gt, ge = 1, 2, 4, 8, 16
+	ops := map[string]int{"=": eq, "==": eq, "<": lt, "<=": le, ">": gt, ">=": ge}
+	one, ok1 := x.(BinaryExpr)
+	two, ok2 := y.(BinaryExpr)
+	if !ok1 || !ok2 {
+		return nil, false
+	}
+	one, two = commuteToColumn(one), commuteToColumn(two)
+	if one.row != nil || two.row != nil || ops[one.Op] == 0 || ops[two.Op] == 0 ||
+		!sameSeekOperand(one.L, two.L) || !sameSeekOperand(one.R, two.R) {
+		return nil, false
+	}
+	eOp := ops[one.Op] | ops[two.Op]
+	if eOp&(eq|lt|le) != eOp && eOp&(eq|gt|ge) != eOp {
+		return nil, false
+	}
+	if eOp&(eOp-1) != 0 {
+		if eOp&(lt|le) != 0 {
+			eOp = le
+		} else {
+			eOp = ge
+		}
+	}
+	op := map[int]string{eq: "=", lt: "<", le: "<=", gt: ">", ge: ">="}[eOp]
+	return BinaryExpr{Op: op, L: one.L, R: one.R}, true
+}
+
+// commuteToColumn is exprAnalyze's in-place exprCommute of a comparison whose
+// right side alone is a column: "2=b" is analysed as "b=2", and "2<b" as
+// "b>2".
+func commuteToColumn(b BinaryExpr) BinaryExpr {
+	_, lcol := b.L.(ColumnExpr)
+	_, rcol := b.R.(ColumnExpr)
+	flip := map[string]string{"=": "=", "==": "==", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+	if op, ok := flip[b.Op]; ok && !lcol && rcol {
+		b.Op, b.L, b.R = op, b.R, b.L
+	}
+	return b
+}
+
+// orEqualitiesToIn is "x IN (A, B, ...)" for disjuncts that are all "x = key"
+// on one column, each key a literal or a bound parameter, which the IN tests
+// under the same affinity and collation the equalities do.
+func orEqualitiesToIn(arms []Expr) (Expr, bool) {
+	var col Expr
+	keys := make([]Expr, 0, len(arms))
+	for _, a := range arms {
+		be, ok := a.(BinaryExpr)
+		if !ok || be.row != nil || be.Op != "=" && be.Op != "==" {
+			return nil, false
+		}
+		c, k := be.L, be.R
+		if _, isCol := c.(ColumnExpr); !isCol {
+			c, k = k, c
+		}
+		ce, isCol := c.(ColumnExpr)
+		if !isCol || ce.FallbackLiteral != nil || !plainSeekKey(k) {
+			return nil, false
+		}
+		if col == nil {
+			col = c
+		} else if !sameSeekOperand(col, c) {
+			return nil, false
+		}
+		keys = append(keys, k)
+	}
+	if col == nil {
+		return nil, false
+	}
+	return InExpr{X: col, List: keys}, true
+}
+
+// plainSeekKey is a literal or bound parameter that brings no affinity or
+// collation of its own to a comparison.
+func plainSeekKey(e Expr) bool {
+	switch x := e.(type) {
+	case ParamExpr:
+		return true
+	case LiteralExpr:
+		return x.aff == affNone && !x.materialized && x.coll == ""
+	}
+	return false
+}
+
+// sameSeekOperand reports two operands sqlite3ExprCompare calls the same:
+// one column, or literals (a plan shape's hidden parameter as the literal it
+// stands for) of one storage class and value, or one bound parameter.
+func sameSeekOperand(a, b Expr) bool {
+	a, b = shapeOperand(a), shapeOperand(b)
+	switch x := a.(type) {
+	case ColumnExpr:
+		y, ok := b.(ColumnExpr)
+		return ok && x.FallbackLiteral == nil && y.FallbackLiteral == nil && !x.UsingRepr && !y.UsingRepr &&
+			equalFoldName(x.Name, y.Name) && equalFoldName(x.Qualifier, y.Qualifier) && equalFoldName(x.Schema, y.Schema)
+	case LiteralExpr:
+		y, ok := b.(LiteralExpr)
+		if !ok || !plainSeekKey(x) || !plainSeekKey(y) || x.Val.Typ != y.Val.Typ {
+			return false
+		}
+		switch x.Val.Typ {
+		case Int:
+			return x.Val.I == y.Val.I
+		case Float:
+			return math.Float64bits(x.Val.F) == math.Float64bits(y.Val.F)
+		case Text, Blob:
+			return bytes.Equal(x.Val.S, y.Val.S)
+		}
+	case ParamExpr:
+		y, ok := b.(ParamExpr)
+		return ok && x.Index == y.Index && x.Name == y.Name
+	}
+	return false
 }
 
 // seekConjunctsAt is seekConjuncts with the position, among the WHERE's
@@ -1134,6 +1285,8 @@ func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange
 		srcs[idx].seekKeyExpr, seeked = key, idx
 	} else if idx, keys, ok := detectRowidInKeys(c, srcs, where); ok {
 		srcs[idx].seekSet, seeked = keys, idx
+	} else if ms := planMultiOrSeek(c, srcs, where); ms != nil {
+		srcs[0].orSeek, seeked = ms, 0
 	} else if idx, plan, ok := detectIndexSeekKey(c, srcs, where, scanRanges && len(srcs) == 1); ok {
 		plan.plan = srcs[idx].planExplain
 		srcs[idx].idxSeek, seeked = plan, idx

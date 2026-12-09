@@ -700,7 +700,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	srcs[0].groupSorter = c.planWinner.groupSorter
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
-	if won.explain.verb != "" {
+	if len(stmt.From) > 0 {
 		srcs[0].planExplain.name = explainItemName(stmt.From[0])
 	}
 	// Stashed even when key == nil ("this level is the plain ascending-rowid

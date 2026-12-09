@@ -354,6 +354,9 @@ type joinSource struct {
 	// when seekKeyExpr (the strictly-cheaper single-row rowid lookup) did NOT
 	// apply to this same source. See indexSeekPlan (vdbe_scan.go).
 	idxSeek *indexSeekPlan
+	// orSeek, when non-nil, is a WHERE_MULTI_OR loop's union of seeks
+	// (planMultiOrSeek).
+	orSeek *multiOrSeek
 
 	// joinSeekKeyExpr / joinIdxSeek are the correlated (inner join side) versions of
 	// seekKeyExpr / idxSeek: the key comes from tables bound earlier and is
@@ -3622,23 +3625,11 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			for slot, k := range append([]*indexSeekPlan{s.idxSeek}, s.idxSeek.more...) {
 				var keyReg int
 				var kerr error
-				var rh *indexSeekRangeHint
-				switch {
-				case k.rng != nil:
-					// The bounds in two registers, a missing one NULL.
-					lo, hi := k.rng.lo, k.rng.hi
-					rh = &indexSeekRangeHint{hasLo: lo != nil, hasHi: hi != nil, loIncl: k.rng.loIncl, hiIncl: k.rng.hiIncl, loAff: k.rng.loAff, hiAff: k.rng.hiAff}
-					if lo == nil {
-						lo = LiteralExpr{}
-					}
-					if hi == nil {
-						hi = LiteralExpr{}
-					}
-					keyReg, kerr = c.compileExprBlock([]Expr{lo, hi})
-				case k.keySet != nil:
-					keyReg, kerr = c.compileExprBlock(k.keySet)
-				default:
-					keyReg, kerr = c.compileExpr(k.keyExpr)
+				es, rh := seekKeyExprs(k)
+				if len(es) == 1 && k.keySet == nil {
+					keyReg, kerr = c.compileExpr(es[0])
+				} else {
+					keyReg, kerr = c.compileExprBlock(es)
 				}
 				if kerr != nil {
 					return kerr
@@ -3648,6 +3639,11 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 					h.plan, h.raiseFree = s.idxSeek.plan, s.idxSeek.raiseFree
 				}
 				c.emit(Instruction{Op: OpSeekIndexHint, P1: s.scope.cursor, P2: keyReg, P4: h})
+			}
+		}
+		if s.orSeek != nil {
+			if err := c.emitMultiOrSeek(s.scope.cursor, s.orSeek); err != nil {
+				return err
 			}
 		}
 	}
