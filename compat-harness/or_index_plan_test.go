@@ -134,24 +134,27 @@ func TestOrIndexPlansMatchC(t *testing.T) {
 	plansMatchC(t, setup, plans)
 }
 
-// TestOrIndexCountsMatchC: count(*) over a MULTI-INDEX OR, which musql counts
-// from the compared columns where the WHERE is the OR alone, answers as C
-// SQLite and prints its plan: two and three disjuncts, ranges, IN lists,
-// duplicates across disjuncts, NULLs and keys of another class, and the WHERE
-// shapes left to the loop.
+// TestOrIndexCountsMatchC: count(*) and other aggregates over a MULTI-INDEX
+// OR, which musql answers from the compared columns where the WHERE is the OR
+// and comparisons beside it, answer as C SQLite and print its plan: two and
+// three disjuncts, ranges, IN lists, duplicates across disjuncts, NULLs, keys
+// of another class, columns mixing classes, empty results, and the WHERE and
+// aggregate shapes left to the loop.
 func TestOrIndexCountsMatchC(t *testing.T) {
 	setup := []string{
-		"CREATE TABLE t(a INTEGER, b INTEGER, c TEXT, d REAL, e, f TEXT COLLATE NOCASE)",
+		"CREATE TABLE t(a INTEGER, b INTEGER, c TEXT, d REAL, e, f TEXT COLLATE NOCASE, g)",
 		"CREATE INDEX tb ON t(b)",
 		"CREATE INDEX tc ON t(c)",
 		"CREATE INDEX td ON t(d)",
 		"CREATE INDEX te ON t(e)",
 		"CREATE INDEX tf ON t(f)",
+		"CREATE INDEX tg ON t(g)",
 		"WITH RECURSIVE r(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM r WHERE x<19999) " +
-			"INSERT INTO t SELECT x, x%1000, 'c'||(x%2000), (x%1500)+0.5, " +
-			"CASE x%2 WHEN 0 THEN x%700 ELSE (x%700)+0.5 END, CASE x%2 WHEN 0 THEN 'F'||(x%900) ELSE 'f'||(x%900) END FROM r",
-		"INSERT INTO t VALUES(-1, NULL, NULL, 3.5, 7, NULL), (-2, 2, NULL, 1.5, 2.5, 'F7 '), (-3, NULL, 'c3', 1499.5, 5, NULL), " +
-			"(-4, '2', 'C3', 2, 5, 'f7'), (-5, 'x', 'c3 ', 1.5, 6, 'F7')",
+			"INSERT INTO t SELECT x, CASE WHEN x%10=3 THEN NULL ELSE x%1000 END, 'c'||(x%2000), (x%1500)+0.5, " +
+			"CASE x%2 WHEN 0 THEN x%700 ELSE (x%700)+0.5 END, CASE x%2 WHEN 0 THEN 'F'||(x%900) ELSE 'f'||(x%900) END, " +
+			"CASE x%3 WHEN 0 THEN x%300 WHEN 1 THEN (x%300)+0.5 ELSE 'g'||(x%300) END FROM r",
+		"INSERT INTO t VALUES(-1, NULL, NULL, 3.5, 7, NULL, NULL), (-2, 2, NULL, 1.5, 2.5, 'F7 ', 9007199254740993), " +
+			"(-3, NULL, 'c3', 1499.5, 5, NULL, 9007199254740992), (-4, '2', 'C3', 2, 5, 'f7', x'01'), (-5, 'x', 'c3 ', 1.5, 6, 'F7', '5')",
 	}
 	var queries []string
 	for _, w := range []string{
@@ -181,9 +184,36 @@ func TestOrIndexCountsMatchC(t *testing.T) {
 		"a > 5 AND (b = 2 OR c = 'c3')",
 		"rowid = 3 OR b = 2",
 		"b = NULL OR c = 'c3'",
+		"(b = 2 OR c = 'c3') AND a < 10000",
+		"a IN (7, 1007, 2, NULL) AND (b = 7 OR c = 'c7' OR c = 'c2')",
+		"a = '7' AND (b = 7 OR c = 'c7')",
+		"a > 1000000 AND (b = 2 OR c = 'c3')",
+		"d >= 7.5 AND a < 1000 AND (b = 7 OR c = 'c7')",
+		"b > 997 OR c = 'c3'",
+		"b < 1 OR c = 'c3'",
+		"e > 699 OR c = 'c3'",
+		"g = 5 OR c = 'c3'",
+		"g = 5.5 OR b = 2",
+		"g > 299 OR c = 'c3'",
+		"g < 1 OR b = 2",
+		"g = 'g5' OR b = 999",
+		"g = '5' OR b = 999",
+		"g = 9007199254740993 OR c = 'c4'",
+		"g >= 9007199254740993 OR c = 'c4'",
 	} {
 		queries = append(queries, "SELECT count(*) FROM t WHERE "+w)
 	}
+	// Other aggregates over the OR, which musql steps from the union's rows.
+	queries = append(queries,
+		"SELECT sum(a) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT sum(a), min(c), max(d), avg(e), total(a) FROM t WHERE b = 7 OR c = 'c7' OR d > 1498",
+		"SELECT min(f), max(f), count(f) FROM t WHERE f = 'f7' OR b = 2",
+		"SELECT sum(g), min(g), max(g) FROM t WHERE g = 5 OR b = 2",
+		"SELECT sum(e), min(e), max(e) FROM t WHERE e = 5 OR b = 2",
+		"SELECT sum(a), count(*), max(c) FROM t WHERE b = 999 OR c = 'nope'",
+		"SELECT max(b), min(b), sum(b) FROM t WHERE b > 997 OR c = 'c3'",
+		"SELECT sum(a), max(a) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')",
+		"SELECT sum(d), min(d) FROM t WHERE d < 2.0 OR b = 2")
 	plans := slices.Clone(queries)
 	queries = append(queries,
 		"SELECT count(*) + 1 FROM t WHERE b = 2 OR c = 'c3'",
@@ -191,7 +221,10 @@ func TestOrIndexCountsMatchC(t *testing.T) {
 		"SELECT count(b) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT count(f) FROM t WHERE b IN (2, 7) OR d > 1498",
 		"SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
-		"SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'")
+		"SELECT count(DISTINCT c), sum(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT sum(a + 1), group_concat(a) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT sum(a) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'")
 	if _, declined, _ := compareWithC(t, "or-index-count", setup, queries); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
 	}

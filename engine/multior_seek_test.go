@@ -73,7 +73,7 @@ func TestOrSeeksAnswerAsTheScan(t *testing.T) {
 		{`SELECT a FROM t WHERE 28 < d OR c = 'x'`, nil, true},
 		{`SELECT a FROM v WHERE c = 'c3' OR b > 46`, nil, true},
 		{`SELECT a FROM u WHERE b = 2 OR c = 'c3'`, multi("SEARCH u USING INDEX uba (b=?)", "SEARCH u USING INDEX ucb (c=?)"), true},
-		{`SELECT a FROM u WHERE c = 'c3' OR b > 47`, nil, false},
+		{`SELECT a FROM u WHERE c = 'c3' OR b > 47`, nil, true},
 		// A count reads the union only where it is narrow, as it would one seek.
 		{`SELECT count(*) FROM t WHERE b = 2 OR c = 'c3'`, multi("SEARCH t USING INDEX tb (b=?)", "SEARCH t USING INDEX tc (c=?)"), false},
 		{`SELECT count(*), sum(a) FROM t WHERE c = 'x' OR b = 2.5`, multi("SEARCH t USING INDEX tc (c=?)", "SEARCH t USING INDEX tb (b=?)"), true},
@@ -206,7 +206,7 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 		{`SELECT count(*) FROM t WHERE b = ?1 OR c = ?2`, []Value{{Typ: Int, I: 4}, {Typ: Text, S: []byte("c4")}}, true},
 		{`SELECT count(*) FROM t WHERE b = ?1 OR c = ?2`, []Value{{Typ: Null}, {Typ: Text, S: []byte("c4")}}, false},
 		{`SELECT count(*) FROM t WHERE (b = 2 AND a > 100) OR c = 'c3'`, nil, false},
-		{`SELECT count(*) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')`, nil, false},
+		{`SELECT count(*) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')`, nil, true},
 		{`SELECT count(*) FROM t WHERE b IN (1, 2) OR c = 'c3'`, nil, true},
 		{`SELECT count(*) FROM t WHERE b IN (1, 2, NULL) OR c = 'c3'`, nil, true},
 		{`SELECT count(*) FROM t WHERE c IN ('c3', 'c1003', 'c5') OR b = 2`, nil, true},
@@ -217,11 +217,46 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 		{`SELECT count(c) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT count(b) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT count(f) FROM t WHERE b = 2 OR d > 1498`, nil, true},
-		{`SELECT count(a) + count(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		{`SELECT count(a) + count(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
 		{`SELECT count(b + 1) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
 		{`SELECT count(*) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
-		{`SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		{`SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
+		// Terms beside the OR.
+		{`SELECT count(*) FROM t WHERE (b = 2 OR c = 'c3') AND a < 10000`, nil, true},
+		{`SELECT count(*) FROM t WHERE a = 7 AND (b = 7 OR c = 'c7')`, nil, true},
+		{`SELECT count(*) FROM t WHERE 1000 > a AND (b = 7 OR c = 'c7') AND d >= 7.5`, nil, true},
+		{`SELECT count(*) FROM t WHERE a IN (7, 1007, 3, '3', NULL) AND (b = 7 OR c = 'c7' OR c = 'c3')`, nil, true},
+		{`SELECT count(*) FROM t WHERE a IN (NULL) AND (b = 7 OR c = 'c7')`, nil, true},
+		{`SELECT count(*) FROM t WHERE e > 4 AND (b = 2 OR c = 'c3')`, nil, true},
+		{`SELECT count(*) FROM t WHERE a = '7' AND (b = 7 OR c = 'c7')`, nil, true},
+		{`SELECT count(*) FROM t WHERE a > 1000000 AND (b = 2 OR c = 'c3')`, nil, true},
+		{`SELECT count(*) FROM t WHERE a > ?1 AND (b = 2 OR c = 'c3')`, []Value{{Typ: Int, I: 9000}}, true},
+		{`SELECT count(*) FROM t WHERE a > ?1 AND (b = 2 OR c = 'c3')`, []Value{{Typ: Null}}, false},
+		{`SELECT count(*) FROM t WHERE c > 'c3' AND (b = 2 OR d < 2.0)`, nil, false},
+		{`SELECT count(*) FROM t WHERE a + 0 > 5 AND (b = 2 OR c = 'c3')`, nil, false},
+		{`SELECT count(*) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3') AND (b = 3 OR c = 'c4')`, nil, false},
+		// Other aggregates step the loop's accumulators.
+		{`SELECT sum(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
+		{`SELECT sum(a), min(a), max(a), avg(a), total(a) FROM t WHERE b = 7 OR c = 'c7' OR d > 1498`, nil, true},
+		{`SELECT min(c), max(c), count(c) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
+		{`SELECT sum(d), min(d), max(d) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
+		{`SELECT sum(e), min(e), max(e) FROM t WHERE e = 5 OR b = 2`, nil, true},
+		// The one-table planner declines a DISTINCT aggregate's argument
+		// (markWherePlanIndexEligibility), so no MULTI-INDEX OR is planned.
+		{`SELECT count(DISTINCT c), count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3' OR c = 'c1003'`, nil, false},
+		{`SELECT sum(DISTINCT b) FROM t WHERE b IN (2, 3) OR c = 'c3'`, nil, false},
+		{`SELECT min(f), max(f) FROM t WHERE f = 'f7' OR b = 2`, nil, true},
+		{`SELECT sum(a) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')`, nil, true},
+		{`SELECT sum(a), count(*) FROM t WHERE b = 999 OR c = 'nope'`, nil, true},
+		{`SELECT sum(a + 1) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		{`SELECT group_concat(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		{`SELECT sum(a) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		// A range over a column holding NULLs, and over one mixing INTEGERs
+		// and REALs.
+		{`SELECT count(*) FROM t WHERE b > 997 OR c = 'c3'`, nil, true},
+		{`SELECT count(*), sum(e) FROM t WHERE e > 699 OR c = 'c3'`, nil, true},
+		{`SELECT count(*) FROM t WHERE e <= 0.5 OR b = 2`, nil, true},
 	}
 	check := func(stage string, query func(string, []Value) ([]string, [][]Value, error)) {
 		t.Helper()
@@ -296,4 +331,120 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 		served bool
 	}{`SELECT count(*) FROM t WHERE d > 1497 OR c = 'c3'`, nil, false})
 	check("text in a range", n.Query)
+}
+
+// TestOrSeeksMixedColumns: a MULTI-INDEX OR whose sub-scan seeks a column
+// holding NULLs, INTEGERs and REALs in one block, a few values of another
+// class, or a mix of every class (a tagged column) seeks it, ranges included,
+// and answers as the same SQL with no seek: rows, counts and other
+// aggregates, over segments, the log and a transaction's own rows.
+func TestOrSeeksMixedColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ormixed.musq")
+	buildDB(t, path,
+		`CREATE TABLE m(a INTEGER, n INTEGER, x, p, q INTEGER, c TEXT)`,
+		`CREATE INDEX mn ON m(n)`,
+		`CREATE INDEX mx ON m(x)`,
+		`CREATE INDEX mp ON m(p)`,
+		`CREATE INDEX mq ON m(q)`,
+		`CREATE INDEX mc ON m(c)`,
+		`WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 9999)
+		 INSERT INTO m SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 500 END,
+		   CASE i % 3 WHEN 0 THEN i % 300 WHEN 1 THEN (i % 300) + 0.5 ELSE 'x' || (i % 300) END,
+		   CASE i % 2 WHEN 0 THEN i % 400 ELSE (i % 400) + 0.25 END,
+		   CASE WHEN i % 50 = 0 THEN 't' || i ELSE i % 600 END, 'c' || (i % 1000) FROM s`,
+		`INSERT INTO m VALUES(-1, NULL, 9007199254740993, NULL, NULL, 'c3')`,
+		`INSERT INTO m VALUES(-2, 499, 9007199254740992, 399.25, 599, NULL)`,
+		`INSERT INTO m VALUES(-3, 498, '299.5', x'01', 'zz', 'c7')`)
+	execDB(t, path, `VACUUM`)
+
+	cases := []struct {
+		sql          string
+		union, count bool // the union of seeks served; OpSegUnionCount answered (with the JIT on)
+	}{
+		{`SELECT a FROM m WHERE n > 497 OR c = 'c3'`, true, false},
+		{`SELECT count(*) FROM m WHERE n > 498 OR c = 'c3'`, true, true},
+		{`SELECT count(*), sum(a) FROM m WHERE n <= 1 OR c = 'c3'`, true, true},
+		{`SELECT a FROM m WHERE n BETWEEN 2 AND 3 OR c = 'c7'`, true, false},
+		{`SELECT a FROM m WHERE p > 398 OR c = 'c3'`, true, false},
+		// The BLOB row the range keeps is no value its bound settles.
+		{`SELECT count(*), max(p) FROM m WHERE p >= 399.25 OR c = 'c3'`, true, false},
+		{`SELECT count(*), max(p) FROM m WHERE n = 7 OR c = 'c3'`, true, true},
+		{`SELECT a FROM m WHERE q > 598 OR c = 'c3'`, true, false},
+		{`SELECT count(*), min(q) FROM m WHERE q >= 599 OR c = 'c3'`, true, false},
+		{`SELECT a FROM m WHERE x = 5 OR c = 'c3'`, true, false},
+		{`SELECT a FROM m WHERE x = 5.5 OR c = 'c3'`, true, false},
+		{`SELECT count(*) FROM m WHERE x = 5 OR c = 'c3'`, true, true},
+		{`SELECT a FROM m WHERE x > 299 OR c = 'c3'`, true, false},
+		{`SELECT a FROM m WHERE x < 1 OR c = 'c3'`, true, false},
+		{`SELECT count(*), sum(x) FROM m WHERE x <= 0.5 OR c = 'c3'`, true, false},
+		{`SELECT count(*), sum(n), min(x), max(x) FROM m WHERE x = 0.5 OR x = 7 OR c = 'c3'`, true, true},
+		{`SELECT count(*), sum(n), min(x) FROM m WHERE x = 0.5 OR c = 'c3'`, true, true},
+		{`SELECT a FROM m WHERE x = 9007199254740993 OR c = 'c4'`, true, false},
+		{`SELECT a FROM m WHERE x >= 9007199254740993 OR c = 'c4'`, true, false},
+		{`SELECT a FROM m WHERE x = 9007199254740992 OR c = 'c4'`, true, false},
+		{`SELECT a FROM m WHERE x < 9007199254740993 AND x > 9007199254740991 OR c = 'c4'`, true, false},
+		{`SELECT a FROM m WHERE x = 'x5' OR c = 'c3'`, true, false},
+		{`SELECT count(*) FROM m WHERE x = 'x5' OR n = 999`, true, true},
+	}
+	check := func(stage string, query func(string, []Value) ([]string, [][]Value, error)) {
+		t.Helper()
+		for _, tc := range cases {
+			u0, c0 := multiOrSeeksServed.Load(), segUnionCountsServed.Load()
+			_, got, err := query(tc.sql, nil)
+			if err != nil {
+				t.Fatalf("%s %s: %v", stage, tc.sql, err)
+			}
+			if u := multiOrSeeksServed.Load() != u0; u != tc.union {
+				t.Errorf("%s %s: union of seeks served = %v", stage, tc.sql, u)
+			}
+			if c := segUnionCountsServed.Load() != c0; c != (tc.count && jitEnabled) {
+				t.Errorf("%s %s: union count served = %v", stage, tc.sql, c)
+			}
+			indexSeeksOffForTest = true
+			_, want, err := query(tc.sql+" /* no seek */", nil)
+			indexSeeksOffForTest = false
+			if err != nil {
+				t.Fatalf("%s %s with no seek: %v", stage, tc.sql, err)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("%s %s:\n seek %.300v\n scan %.300v", stage, tc.sql, got, want)
+			}
+		}
+	}
+
+	n, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("segments", n.Query)
+	n.Discard()
+
+	execDB(t, path,
+		`INSERT INTO m VALUES(20000, 499, 'x5', 0.25, 'w', 'c3')`,
+		`UPDATE m SET n = NULL, x = 5 WHERE a = 7`,
+		`UPDATE m SET p = 'text', q = 599 WHERE a = 8`,
+		`DELETE FROM m WHERE a IN (3, 4997)`)
+	n, err = OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("log", n.Query)
+	n.Discard()
+
+	n, err = OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Discard()
+	for _, s := range []string{
+		`BEGIN`,
+		`INSERT INTO m VALUES(20001, 498, 0.5, 399.25, 600, 'c9')`,
+		`UPDATE m SET x = 'x0' WHERE a = 9`,
+		`DELETE FROM m WHERE a = 2998`,
+	} {
+		if err := n.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	check("transaction", n.Query)
 }
