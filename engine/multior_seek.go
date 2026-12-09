@@ -15,10 +15,11 @@ import (
 
 // multiOrSeek is the union planMultiOrSeek found for a source: each sub-scan's
 // key and the line EXPLAIN QUERY PLAN prints for it. whole marks a WHERE that
-// is the OR of the disjuncts alone, each exactly its key (multiOrWhole).
+// is the OR of the disjuncts, each exactly its key, and terms (multiOrWhole).
 type multiOrSeek struct {
 	keys  []multiOrSeekKey
 	plans []wherePlanExplain
+	terms []multiOrTerm
 	name  string
 	whole bool
 }
@@ -36,6 +37,7 @@ type multiOrSeekKey struct {
 type indexUnionHint struct {
 	keys  []indexUnionKey
 	plans []wherePlanExplain
+	terms []multiOrTerm
 	name  string
 	whole bool
 }
@@ -142,24 +144,120 @@ func planMultiOrSeek(c *compiler, srcs []joinSource, where Expr) *multiOrSeek {
 		out.keys = append(out.keys, key)
 		out.plans = append(out.plans, pl)
 	}
-	out.whole = multiOrWhole(where, mo.exprs, out.keys)
+	out.whole, out.terms = multiOrWhole(c, *s, where, mo.exprs, out.keys)
 	return out
 }
 
-// multiOrWhole reports whether where is the OR of exprs and nothing else, each
-// exactly its key's comparison: a row then satisfies where exactly when some
-// key's comparison holds of it (unionCount).
-func multiOrWhole(where Expr, exprs []Expr, keys []multiOrSeekKey) bool {
-	terms := splitTopLevelOr(where)
-	if len(terms) < 2 || !sameExprs(terms, exprs) {
-		return false
-	}
+// multiOrWhole reports whether where is the OR of exprs, each exactly its
+// key's comparison, and conjuncts beside it that are each a comparison
+// multiOrTermOf reads, returned: a row then satisfies where exactly when some
+// key's comparison and every term holds of it (unionRows).
+func multiOrWhole(c *compiler, s joinSource, where Expr, exprs []Expr, keys []multiOrSeekKey) (bool, []multiOrTerm) {
 	for _, k := range keys {
 		if !k.exact {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	var terms []multiOrTerm
+	or := false
+	for _, cj := range splitTopLevelAnd(where) {
+		if ors := splitTopLevelOr(cj); !or && len(ors) >= 2 && sameExprs(ors, exprs) {
+			or = true
+			continue
+		}
+		t, ok := multiOrTermOf(c, s, cj)
+		if !ok {
+			return false, nil
+		}
+		terms = append(terms, t)
+	}
+	return or, terms
+}
+
+// multiOrTerm is a conjunct of a WHERE beside its MULTI-INDEX OR: column col
+// compared with keys (literals or parameters) by op, an equality, an IN list
+// or one range bound, under the comparison's affinity and the column's own
+// collation.
+type multiOrTerm struct {
+	col  int
+	op   string
+	keys []Expr
+	aff  affinity
+	coll string
+}
+
+// multiOrTermOf is e as a multiOrTerm, false where e is any other expression.
+func multiOrTermOf(c *compiler, s joinSource, e Expr) (multiOrTerm, bool) {
+	lit := func(x Expr) bool {
+		switch x.(type) {
+		case LiteralExpr, ParamExpr:
+			return true
+		}
+		return false
+	}
+	col := func(x Expr) (int, bool) {
+		i, ok := scopeColumnIndex(c, s, x)
+		return i, ok && i != s.tbl.ipkIndex && i < len(s.tbl.cols) && !s.tbl.cols[i].IsGenerated()
+	}
+	if in, ok := e.(InExpr); ok {
+		i, ok := col(in.X)
+		if !ok || in.Not || in.Sub != nil || !isSeekInList(in) {
+			return multiOrTerm{}, false
+		}
+		for _, k := range in.List {
+			if !lit(k) {
+				return multiOrTerm{}, false
+			}
+		}
+		return multiOrTerm{col: i, op: "IN", keys: in.List, aff: c.inAffinity(in.X), coll: effectiveCollation(s.tbl.cols[i].Collation)}, true
+	}
+	b, ok := e.(BinaryExpr)
+	if !ok {
+		return multiOrTerm{}, false
+	}
+	op := b.Op
+	if op == "==" {
+		op = "="
+	}
+	flip := map[string]string{"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+	if _, known := flip[op]; !known {
+		return multiOrTerm{}, false
+	}
+	colExpr, key := b.L, b.R
+	if _, ok := col(colExpr); !ok || !lit(key) {
+		colExpr, key, op = b.R, b.L, flip[op]
+	}
+	i, ok := col(colExpr)
+	if !ok || !lit(key) {
+		return multiOrTerm{}, false
+	}
+	return multiOrTerm{col: i, op: op, keys: []Expr{key}, aff: comparisonAffinity(c.affCtx(), colExpr, key), coll: effectiveCollation(s.tbl.cols[i].Collation)}, true
+}
+
+// check is t's comparison over its keys' values regs, as a unionCheck; false
+// where no row satisfies it (a NULL key) or decides tells too little (a range
+// bound that is not a number).
+func (t multiOrTerm) check(regs []Value) (unionCheck, bool) {
+	k := unionCheck{ok: true, col: t.col, coll: t.coll}
+	v := applyAffinityToValue(regs[0], t.aff)
+	switch t.op {
+	case "IN":
+		k.set = make([]Value, 0, len(regs))
+		for _, r := range regs {
+			if r = applyAffinityToValue(r, t.aff); r.Typ != Null {
+				k.set = append(k.set, r)
+			}
+		}
+		return k, true
+	case "=":
+		k.probe = v
+		return k, v.Typ != Null
+	case ">", ">=":
+		k.rng = &idxSeekRange{lo: v, loIncl: t.op == ">="}
+	default:
+		k.rng = &idxSeekRange{hi: v, hiIncl: t.op == "<="}
+	}
+	return k, v.Typ != Null && k.rng.numeric()
 }
 
 // multiOrExact reports whether disjunct d is the one comparison between a
@@ -284,7 +382,7 @@ func seekKeyExprs(k *indexSeekPlan) ([]Expr, *indexSeekRangeHint) {
 
 // emitMultiOrSeek loads every key of ms and hands the union to cursor.
 func (c *compiler) emitMultiOrSeek(cursor int, ms *multiOrSeek) error {
-	h := &indexUnionHint{plans: ms.plans, name: ms.name, whole: ms.whole}
+	h := &indexUnionHint{plans: ms.plans, terms: ms.terms, name: ms.name, whole: ms.whole}
 	var exprs []Expr
 	for _, k := range ms.keys {
 		if k.idx == nil {
@@ -296,6 +394,9 @@ func (c *compiler) emitMultiOrSeek(cursor int, ms *multiOrSeek) error {
 		es, rh := seekKeyExprs(p)
 		h.keys = append(h.keys, indexUnionKey{hint: &indexSeekHint{root: p.root, aff: p.aff, coll: p.coll, leadingCol: p.leadingCol, index: p.index, in: len(p.keySet), rng: rh}, exact: k.exact})
 		exprs = append(exprs, es...)
+	}
+	for _, t := range ms.terms {
+		exprs = append(exprs, t.keys...)
 	}
 	base, err := c.compileExprBlock(exprs)
 	if err != nil {
@@ -343,7 +444,7 @@ func (h *indexSeekHint) keyFrom(regs []Value) (probe Value, set []Value, rng *id
 // as does a union a streaming scan reads faster than it fetches.
 func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 	cur := m.cursors[op.P1]
-	cur.seekSetConfigured, cur.seekGroups, cur.seekChecks = false, nil, nil
+	cur.seekSetConfigured, cur.seekGroups, cur.seekChecks, cur.seekTerms = false, nil, nil, nil
 	if cur.rowStore != nil || cur.tbl == nil || cur.tbl.withoutRowid || cur.pager == nil {
 		return
 	}
@@ -387,6 +488,16 @@ func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 		}
 		lists[g] = got
 	}
+	var terms []unionCheck
+	for _, t := range h.terms {
+		k, ok := t.check(m.regs[at : at+len(t.keys)])
+		at += len(t.keys)
+		if !ok {
+			terms = nil
+			break
+		}
+		terms = append(terms, k)
+	}
 	n := 0
 	for _, l := range lists {
 		n += len(l)
@@ -417,7 +528,7 @@ func (m *vdbe) execSeekIndexUnion(op *Instruction, h *indexUnionHint) {
 	if cur.streamable && cur.rowidsAreWide(len(rids)) {
 		return
 	}
-	cur.seekSet, cur.seekGroups, cur.seekChecks, cur.seekSetConfigured = rids, groups, checks, true
+	cur.seekSet, cur.seekGroups, cur.seekChecks, cur.seekTerms, cur.seekSetConfigured = rids, groups, checks, terms, true
 	multiOrSeeksServed.Add(1)
 }
 

@@ -811,10 +811,11 @@ const (
 	OpSegSkip
 
 	// OpSegUnionCount counts a MULTI-INDEX OR's rows (unionCount) into r[P1],
-	// P2 its cursor, and jumps to P3 when it serves; otherwise it falls
-	// through to the loop. P4(*segUnionCountPlan): the union the cursor seeks,
-	// and the column a count(col) counts. A guard like OpSegFilterCount
-	// (segment_union_count.go).
+	// or steps the loop's accumulators over them (unionStep), P2 its cursor,
+	// and jumps to P3 when it serves; otherwise it falls through to the loop.
+	// P4(*segUnionCountPlan): the union the cursor seeks, and the column a
+	// count(col) counts or the AggStep and argument columns a step reads. A
+	// guard like OpSegFilterCount (segment_union_count.go).
 	OpSegUnionCount
 
 	numOpCodes // sentinel: count of opcodes, for the disassembler's name table.

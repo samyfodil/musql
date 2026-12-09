@@ -2732,7 +2732,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 			slices.Sort(keys)
 			cur.seekSet, cur.seekSetConfigured = slices.Compact(keys), true
-			cur.seekGroups, cur.seekChecks = nil, nil
+			cur.seekGroups, cur.seekChecks, cur.seekTerms = nil, nil, nil
 
 		case OpSeekIndexHint:
 			if err := m.execSeekIndexHint(op); err != nil {
