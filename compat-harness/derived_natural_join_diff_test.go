@@ -143,6 +143,19 @@ var derivedNaturalJoinCorpus = []joinCase{
 	{"SELECT * FROM dtx NATURAL JOIN (SELECT a, w FROM dnc) AS d", false},
 	{"SELECT * FROM dnc NATURAL JOIN (SELECT a, y FROM dtx) AS d", false},
 	{"SELECT * FROM dtx JOIN (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d USING(a)", false},
+	// A flattened copy's COLLATE is implicit (substExpr): the other operand's
+	// own sequence still decides where it comes first.
+	{"SELECT * FROM dtx NATURAL JOIN (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d", false},
+	{"SELECT * FROM dtx LEFT JOIN (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d USING(a) ORDER BY 1", true},
+	{"SELECT * FROM (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d JOIN dtx USING(a)", false},
+	{"SELECT * FROM dnc JOIN (SELECT a COLLATE BINARY AS a, y FROM dtx) AS d USING(a)", false},
+	{"SELECT * FROM dtx JOIN (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d ON dtx.a = d.a", false},
+	{"SELECT dtx.a, d.w FROM dtx, (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d WHERE d.a || '' = dtx.a", false},
+	{"SELECT dtx.a, d.w FROM dtx, (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d WHERE dtx.a || '' = d.a", false},
+	{"SELECT dtx.a, d.w FROM dtx, (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d WHERE dtx.a BETWEEN d.a AND d.a", false},
+	{"SELECT dtx.a, d.w FROM dtx, (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d WHERE CASE dtx.a WHEN d.a THEN 1 END", false},
+	{"SELECT dtx.a, d.w FROM dtx, (SELECT a COLLATE NOCASE AS a, w FROM dnc) AS d WHERE d.a IN (dtx.a)", false},
+	{"SELECT dnc.a, d.y FROM dnc, (SELECT a||'' AS a, y FROM dtx) AS d WHERE d.a = dnc.a", false},
 
 	// --- VIEW references ---
 	{"SELECT * FROM dj1 JOIN dv2 USING(a)", false},
