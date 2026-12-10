@@ -24,11 +24,14 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 		selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff {
 		return false
 	}
-	subp, ok := windowSubSelectStmt(stmt, calls, inner)
+	subp, ok := windowSubSelectStmt(p, stmt, calls, inner)
 	if !ok {
 		return false
 	}
 	sub := *subp
+	if body := stmt.From[0].Subquery; body != nil && len(body.Compound) != 0 {
+		return windowCompoundPlansProved(p, c, stmt, sub, calls[inner].spec)
+	}
 	// C's own verdicts on each body, down to the table.
 	entries, ok := p.cEntries(stmt.From)
 	if !ok || len(entries) != 1 {
@@ -40,9 +43,82 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	if post, ok := p.cPostFlattenDeep(&asked, entries, &deep); !ok || len(post) != 1 || post[0].sub != nil || post[0].it.TableFunc {
 		return false
 	}
-	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: stmt.From}
-
+	sub.From = p.windowRowidAsLiteral(stmt.From)
 	alone := srcs[0].derived != nil && srcs[0].derivedOrderAlone || srcs[0].cteItem != nil && srcs[0].cteItem.orderAlone
+	return windowBodyPlanAlike(p, c, stmt, sub, alone)
+}
+
+// windowCompoundPlansProved is windowSubSelectPlanProved for a UNION ALL
+// subquery under a window with no keys. flattenSubquery takes the compound
+// into the sub-select (restriction (17)), which then holds an arm for each
+// of the subquery's: the columns the statement names, read off that arm,
+// and multiSelect codes each as a statement of its own. The rows are each
+// arm's in turn, so each arm C plans must walk its table as the arm this
+// engine runs alone does.
+func windowCompoundPlansProved(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub SelectStmt, inner *WindowSpec) bool {
+	body := stmt.From[0].Subquery
+	if inner != nil && len(inner.PartitionBy)+len(inner.OrderBy) != 0 || len(body.OrderBy) != 0 ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil || len(body.CTEs) != 0 {
+		return false
+	}
+	asked := sub
+	asked.Columns = nil
+	// Past every other restriction cFlattens leaves (17h) open where the
+	// database holds no MEM_IntReal; it is asked here.
+	if flat, certain := p.cFlattens(&asked, asked.From, 0); flat || certain || len(p.cteExpansion) != 0 {
+		return false
+	}
+	if same, known := p.windowArmsSameAffinities(body); !same || !known {
+		return false
+	}
+	first := *body
+	first.Compound = nil
+	arms := []*SelectStmt{&first}
+	for _, a := range body.Compound {
+		if a.Op != "UNION ALL" || a.Stmt == nil || len(a.Stmt.Compound) != 0 {
+			return false
+		}
+		arms = append(arms, a.Stmt)
+	}
+	names := make([]string, len(first.Columns))
+	for j, sc := range first.Columns {
+		names[j] = sc.Alias
+		if ce, isCol := sc.Expr.(ColumnExpr); !sc.HasAlias && isCol && !sc.Star {
+			names[j] = ce.Name
+		} else if !sc.HasAlias {
+			return false
+		}
+		if slices.ContainsFunc(names[:j], func(n string) bool { return equalFoldName(n, names[j]) }) {
+			return false
+		}
+	}
+	for _, a := range arms {
+		if len(a.Columns) != len(names) || !p.derivedOrderAlone(c, a) {
+			return false
+		}
+		arm := *a
+		arm.Columns = slices.Clone(a.Columns)
+		for j := range arm.Columns {
+			if arm.Columns[j].Star {
+				return false
+			}
+			arm.Columns[j].HasAlias, arm.Columns[j].Alias = true, names[j]
+		}
+		s := sub
+		s.From = []FromItem{stmt.From[0]}
+		s.From[0].Subquery = &arm
+		if !windowBodyPlanAlike(p, c, stmt, s, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// windowBodyPlanAlike is whether sub, the sub-select of a window query whose
+// one FROM item is a subquery C flattens into it, reads the subquery's table
+// as the subquery does on its own (alone where its body follows that plan).
+func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub SelectStmt, alone bool) bool {
+	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
@@ -84,7 +160,10 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	}
 	ownFlat, ownTbl, ownKey, ok := plan(&own, nil)
 	if !ok || cTbl != ownTbl && !equalFoldName(cTbl.name, ownTbl.name) ||
-		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) || !windowSameWalk(cKey, ownKey) {
+		!equalFoldName(cFlat.From[0].Schema, ownFlat.From[0].Schema) {
+		return false
+	}
+	if !windowSameWalk(cKey, ownKey) && !(ownKey == nil && !ownTbl.withoutRowid && windowKeySortsRowids(cKey, cFlat.OrderBy, cTbl)) {
 		return false
 	}
 	if len(sub.OrderBy) != 0 {
@@ -105,6 +184,85 @@ func windowSubSelectPlanProved(p *ReadOnlyPager, c *compiler, srcs []joinSource,
 	return true
 }
 
+// windowRowidAsLiteral is from with each result column of its one subquery
+// that names the rowid of the table it reads, under an alias, made a
+// literal. A rowid credits no column to the table's colUsed (resolve.c
+// lookupName) and only sets fg.rowidUsed, which where.c reads for a virtual
+// table alone, so the plans of the flattened statement are those of the
+// literal.
+func (p *ReadOnlyPager) windowRowidAsLiteral(from []FromItem) []FromItem {
+	if len(from) != 1 || from[0].Subquery == nil {
+		return from
+	}
+	body := from[0].Subquery
+	if len(body.From) != 1 || len(body.Compound) != 0 {
+		return from
+	}
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil || tbl.withoutRowid {
+		return from
+	}
+	name := body.From[0].Alias
+	if name == "" {
+		name = body.From[0].Table
+	}
+	var cols []SelectColumn
+	for i, sc := range body.Columns {
+		ce, isCol := sc.Expr.(ColumnExpr)
+		if sc.Star || !isCol || !sc.HasAlias || !isRowidName(r33sFoldIdent(ce.Name)) || ce.Schema != "" ||
+			ce.Qualifier != "" && !equalFoldName(ce.Qualifier, name) {
+			continue
+		}
+		if slices.ContainsFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, ce.Name) }) {
+			continue
+		}
+		if cols == nil {
+			cols = slices.Clone(body.Columns)
+		}
+		cols[i].Expr, cols[i].Text = LiteralExpr{Val: Value{Typ: Int}}, "0"
+	}
+	if cols == nil {
+		return from
+	}
+	cp := *body
+	cp.Columns = cols
+	out := []FromItem{from[0]}
+	out[0].Subquery = &cp
+	return out
+}
+
+// windowKeySortsRowids is whether key, C's walk of tbl for a sub-select
+// ordered by the window's keys, is exactly those keys and then the rowid
+// ascending: the order the window's sort leaves the rows of a rowid scan in,
+// ties as they came.
+func windowKeySortsRowids(key *autoIndexKey, orderBy []OrderTerm, tbl *resolvedTable) bool {
+	if key == nil || len(orderBy) == 0 || len(key.cols) != len(orderBy)+1 || len(key.desc) != len(key.cols) ||
+		len(key.colls) != len(key.cols) || key.rjSweep != nil || key.multiOr != nil || key.noNulls != nil || key.scanOrder ||
+		key.cols[len(orderBy)] != xnRowid || key.desc[len(orderBy)] {
+		return false
+	}
+	for k, ot := range orderBy {
+		if ot.Desc != key.desc[k] || ot.Nulls != NullsDefault || !equalFoldName(key.colls[k], "BINARY") {
+			return false
+		}
+		switch ci := key.cols[k]; {
+		case ci == xnExpr:
+			if k >= len(key.exprs) || key.exprs[k] == nil || !exprEqualIgnoringQualifier(key.exprs[k].expr, ot.Expr) {
+				return false
+			}
+		case ci >= 0 && ci < len(tbl.cols):
+			ce, isCol := ot.Expr.(ColumnExpr)
+			if !isCol || !equalFoldName(ce.Name, tbl.cols[ci].Name) ||
+				tbl.cols[ci].Collation != "" && !equalFoldName(tbl.cols[ci].Collation, "BINARY") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // windowSameWalk is whether two plans of one table read its rows in one
 // order: both by its own scan, or both along the same index columns, each in
 // the same direction and collation, with nothing else ordering them.
@@ -113,7 +271,11 @@ func windowSameWalk(a, b *autoIndexKey) bool {
 		return a == b
 	}
 	plain := func(k *autoIndexKey) bool {
-		return k.rjSweep == nil && k.exprs == nil && k.multiOr == nil && k.noNulls == nil
+		return k.rjSweep == nil && k.multiOr == nil && k.noNulls == nil
+	}
+	// An expression key column is the same walk only of the same index.
+	if (a.exprs != nil || b.exprs != nil) && (a.index == "" || !equalFoldName(a.index, b.index) || a.root != b.root) {
+		return false
 	}
 	return plain(a) && plain(b) && a.scanOrder == b.scanOrder && slices.Equal(a.cols, b.cols) &&
 		slices.Equal(a.desc, b.desc) && slices.EqualFunc(a.colls, b.colls, equalFoldName)
@@ -122,8 +284,11 @@ func windowSameWalk(a, b *autoIndexKey) bool {
 // windowSubSelectStmt is the sub-select sqlite3WindowRewrite moves a window
 // query's FROM and WHERE into (window.c:1002-1084), as the planner sees it:
 // the columns the statement names, then the keys of calls[inner]'s window,
-// which order it, and every window's arguments and filter.
-func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*SelectStmt, bool) {
+// which order it, and every window's arguments and filter. A scalar or
+// EXISTS sub-select of the result list or ORDER BY that names nothing
+// outside itself stays with the statement and adds no column
+// (selectWindowRewriteExprCb).
+func windowSubSelectStmt(p *ReadOnlyPager, stmt *SelectStmt, calls []windowCall, inner int) (*SelectStmt, bool) {
 	sub := *stmt
 	sub.Columns, sub.Windows, sub.OrderBy = nil, nil, nil
 	sub.Distinct = false
@@ -145,7 +310,12 @@ func windowSubSelectStmt(stmt *SelectStmt, calls []windowCall, inner int) (*Sele
 				return
 			}
 			walkExprOperands(e, named)
-		case SubqueryExpr, ExistsExpr, InExpr:
+		case SubqueryExpr, ExistsExpr:
+			outside := false
+			if p == nil || !wherePlanSubqueryNames(p, e, func(ColumnExpr) bool { outside = true; return true }) || outside {
+				ok = false
+			}
+		case InExpr:
 			ok = false
 		default:
 			walkExprOperands(e, named)
@@ -228,7 +398,7 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
@@ -256,7 +426,7 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
@@ -674,7 +844,7 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
 		return false
 	}
-	sub, ok := windowSubSelectStmt(stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
+	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}

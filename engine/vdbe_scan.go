@@ -210,8 +210,9 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 		stmt = lifted
 		if stmt.winSubLimit != nil {
 			// The join the LIMIT came off is flattened as any other, and
-			// so is a WITHOUT ROWID table.
-			stmt = p.windowFlattenScan(p.windowFlattenJoin(stmt))
+			// so is a WITHOUT ROWID table and a "SELECT * FROM" the LIMIT
+			// leaves around the subquery under it.
+			stmt = p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(stmt)))
 		}
 	}
 	pushed, perr := p.windowWherePushDown(stmt)
