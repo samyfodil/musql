@@ -420,10 +420,7 @@ func (m *vdbe) hashAggStep(plan *aggPlan, keyVals []Value, seg int) error {
 // doing it first changes nothing, and it is the half a columnar caller replaces.
 func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowids []Value) error {
 	if m.hashAgg == nil {
-		m.hashAgg = &hashAggState{buckets: make(map[string]*hashAggBucket)}
-		if !denseAggOffForTest && denseAggPlan(plan) {
-			m.hashAgg.startDense(plan)
-		}
+		m.hashAggReserve(plan, 0, 0)
 	}
 	b, ik, isInt := m.hashAggFind(keyVals)
 	if b == nil {
@@ -469,6 +466,20 @@ func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowi
 	clearJSONSubtype(row)
 	plan.readRealCols(row)
 	return m.aggStep(m.aggRowCtx(plan, row, rowids), seg)
+}
+
+// hashAggReserve starts the hash aggregate for a caller about to make n
+// groups, ints of them keyed outside hashAggState.small, so its tables are not
+// grown one group at a time.
+func (m *vdbe) hashAggReserve(plan *aggPlan, n, ints int) {
+	h := &hashAggState{buckets: make(map[string]*hashAggBucket), made: make([]*hashAggBucket, 0, n)}
+	if ints > 0 {
+		h.ints = make(map[hashAggIntKey]*hashAggBucket, ints)
+	}
+	m.hashAgg = h
+	if !denseAggOffForTest && denseAggPlan(plan) {
+		h.startDense(plan)
+	}
 }
 
 // hashAggIntKey is a group key of up to four INTEGERs and NULLs by value,

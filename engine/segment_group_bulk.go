@@ -11,6 +11,10 @@ import (
 // segGroupBulkHits counts statements the bulk path answered, for tests.
 var segGroupBulkHits atomic.Int64
 
+// segGroupRunsHits counts those whose groups were made in key order
+// (segGroupRuns), for tests.
+var segGroupRunsHits atomic.Int64
+
 // Block-at-a-time GROUP BY, for the shape most grouped queries have: one
 // INTEGER key and count(*), count(col), sum(col), min(col) and max(col) over
 // INTEGER columns.
@@ -101,13 +105,27 @@ const segGroupSlabGroups = 256
 // finds a group through idx (at key-lo, one past its index in accs; 0 for
 // none), any other through m. The groups sit in one array, so a wide key
 // range with few groups costs four bytes a key, none of which the collector
-// scans.
+// scans. A sorted table (segGroupRuns) has neither: its groups are in key
+// order, none is added to it, and it keeps them in runs and flat statistics
+// rather than accs.
 type segGroupTable struct {
-	lo   int64
-	idx  []int32
-	m    map[int64]int32
-	accs []segGroupAcc
-	keys []int64 // each group's key, parallel to accs
+	lo     int64
+	idx    []int32
+	m      map[int64]int32
+	accs   []segGroupAcc
+	keys   []int64 // each group's key, parallel to accs
+	sorted bool
+	runs   []segGroupRun
+	na     int
+	stats  []int64  // per group, its na sums, then minimums, then maximums
+	abs    []uint64 // per group, its na sums of |v|
+}
+
+// segGroupRun is a sorted table's group: its row count, and its first and
+// last rows in the scan's order.
+type segGroupRun struct {
+	n                                    int64
+	firstSeg, firstRow, lastSeg, lastRow int32
 }
 
 func newSegGroupTable(dense bool, lo, hi int64) *segGroupTable {
@@ -141,6 +159,12 @@ func (t *segGroupTable) at(k int64) *segGroupAcc {
 
 // find is key k's place in accs, a key that has a group.
 func (t *segGroupTable) find(k int64) int {
+	if t.sorted {
+		if i, ok := slices.BinarySearch(t.keys, k); ok {
+			return i
+		}
+		return -1
+	}
 	if t.idx != nil {
 		return int(t.idx[k-t.lo]) - 1
 	}
@@ -150,6 +174,9 @@ func (t *segGroupTable) find(k int64) int {
 // each calls f on every group with its key, in key order when dense, until f
 // reports false.
 func (t *segGroupTable) each(f func(k int64, g *segGroupAcc) bool) bool {
+	if t.sorted {
+		return t.eachMade(f)
+	}
 	if t.idx != nil {
 		for i, j := range t.idx {
 			if j != 0 && !f(t.lo+int64(i), &t.accs[j-1]) {
@@ -169,6 +196,23 @@ func (t *segGroupTable) each(f func(k int64, g *segGroupAcc) bool) bool {
 // eachMade is each in the order the groups were made, which reads only them
 // rather than the whole key range.
 func (t *segGroupTable) eachMade(f func(k int64, g *segGroupAcc) bool) bool {
+	if t.sorted {
+		na := t.na
+		g := new(segGroupAcc)
+		for i, k := range t.keys {
+			r := &t.runs[i]
+			*g = segGroupAcc{n: r.n, firstSeg: int(r.firstSeg), firstRow: int(r.firstRow), lastSeg: int(r.lastSeg), lastRow: int(r.lastRow)}
+			if na > 0 {
+				st := t.stats[3*na*i:]
+				g.sums, g.mins, g.maxs = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na]
+				g.abs = t.abs[na*i : na*(i+1)]
+			}
+			if !f(k, g) {
+				return false
+			}
+		}
+		return true
+	}
 	for i, k := range t.keys {
 		if !f(k, &t.accs[i]) {
 			return false
@@ -396,6 +440,20 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// the one a single pass would have seen last.
 	na := len(plan.argCols)
 	dense := uint64(hi-lo) < segGroupBulkMaxDense
+	// Keys too wide for the dense arrays are grouped from the rows in key
+	// order, as C groups them walking an index on the key, where nothing
+	// asks for a group by key later: no log rows, carry or group_concat.
+	runs := !dense && w.empty() && ext < 0 && rank == nil && len(deltaLive) == 0 && carry == nil && len(cats) == 0 && !segAnySkips(skips)
+	keyCol := -1
+	if plan.keyProg == nil && plan.keyCols[0] != ipk {
+		keyCol = plan.keyCols[0]
+	}
+	var perms [][]int32
+	var sortedKeys [][]int64
+	var nRuns []int
+	if runs {
+		perms, sortedKeys, nRuns = make([][]int32, len(segs)), make([][]int64, len(segs)), make([]int, len(segs))
+	}
 	add := func(t *segGroupTable, sl *segGroupSlab, k int64) *segGroupAcc {
 		g := t.at(k)
 		if g.sums == nil {
@@ -415,6 +473,10 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		tlo, thi := lo, hi
 		if si > 0 && b.lo <= b.hi {
 			tlo, thi = b.lo, b.hi
+		}
+		if runs {
+			perms[si], sortedKeys[si], nRuns[si] = segKeyPerm(s, keyCol, b.key)
+			return true
 		}
 		pt.t = newSegGroupTable(dense, tlo, thi)
 		skip, sk := skips[si], 0
@@ -502,13 +564,26 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// The first segment's groups are the merge's start, and a group no earlier
 	// segment had takes a later one's partial whole: the partials are not read
 	// again.
+	if runs {
+		args := make([][][]int64, len(bs))
+		for si := range bs {
+			args[si] = bs[si].args
+		}
+		t := segGroupRuns(perms, sortedKeys, args, needSum, needMM, nRuns)
+		if t == nil {
+			return bulkNotEligible
+		}
+		parts = []partial{{t: t}}
+	}
 	groups := parts[0].t
 	made := 0
 	for _, pt := range parts {
 		made += len(pt.t.accs)
 	}
-	groups.accs = slices.Grow(groups.accs, made-len(groups.accs))
-	groups.keys = slices.Grow(groups.keys, made-len(groups.keys))
+	if made > len(groups.accs) {
+		groups.accs = slices.Grow(groups.accs, made-len(groups.accs))
+		groups.keys = slices.Grow(groups.keys, made-len(groups.keys))
+	}
 	var slab segGroupSlab
 	merge := func(k int64, from *segGroupAcc) bool {
 		if from.n == 0 {
@@ -771,10 +846,163 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		return true
 	}
 	segGroupBulkHits.Add(1)
+	if runs {
+		segGroupRunsHits.Add(1)
+	}
+	if groups.sorted && m.hashAgg == nil && !plan.keyReal {
+		lo, _ := slices.BinarySearch(groups.keys, 0)
+		hi, _ := slices.BinarySearch(groups.keys, hashAggSmallKeys)
+		m.hashAggReserve(plan.agg, len(groups.keys), len(groups.keys)-(hi-lo))
+	}
 	if !groups.each(apply) {
 		return bulkFailed
 	}
 	return bulkAnswered
+}
+
+// segKeyPerm is segment s's rows in key order, ties in row order, their keys
+// in that order, and how many keys it holds: the order of the index on the key
+// column where the segment keeps one (sortedOn), else keys sorted here.
+func segKeyPerm(s *segment, keyCol int, keys []int64) ([]int32, []int64, int) {
+	nr := s.nRows
+	keys = keys[:nr]
+	var perm []int32
+	if keyCol >= 0 {
+		if _, p, ok := s.sortedOn([]int{keyCol}); ok && len(p) == nr {
+			perm = p
+		}
+	}
+	sorted := make([]int64, nr)
+	for i := 0; perm != nil && i < nr; i++ {
+		if sorted[i] = keys[perm[i]]; i > 0 && sorted[i-1] > sorted[i] {
+			perm = nil
+		}
+	}
+	if perm == nil {
+		perm = make([]int32, nr)
+		for i := range perm {
+			perm[i] = int32(i)
+		}
+		perm, _ = radixSortByKeyWith(perm, nil, func(r int32) int64 { return keys[r] })
+		for i, r := range perm {
+			sorted[i] = keys[r]
+		}
+	}
+	n := 0
+	for i := range nr {
+		if i == 0 || sorted[i] != sorted[i-1] {
+			n++
+		}
+	}
+	return perm, sorted, n
+}
+
+// segGroupRuns is the groups of every segment made in one pass over their rows
+// in key order (perms, whose keys are sorted), each run of equal keys one
+// group: the segments
+// holding a key add their runs to its group in segment order, so its last row
+// is the one a single pass would have seen last. nil where an argument's sum
+// could overflow.
+func segGroupRuns(perms [][]int32, sorted [][]int64, args [][][]int64, needSum, needMM []bool, nRuns []int) *segGroupTable {
+	bound := 0
+	for _, n := range nRuns {
+		bound += n
+	}
+	na := len(needSum)
+	t := &segGroupTable{sorted: true, keys: make([]int64, 0, bound), runs: make([]segGroupRun, 0, bound), na: na}
+	if na > 0 {
+		t.stats, t.abs = make([]int64, 0, 3*na*bound), make([]uint64, 0, na*bound)
+	}
+	// A heap of the segments with rows left, least next key first, the
+	// earlier segment first on a tie.
+	at := make([]int, len(perms))
+	head := func(si int) int64 { return sorted[si][at[si]] }
+	less := func(a, b int) bool {
+		ka, kb := head(a), head(b)
+		return ka < kb || ka == kb && a < b
+	}
+	h := make([]int, 0, len(perms))
+	down := func(i int) {
+		for {
+			c := 2*i + 1
+			if c >= len(h) {
+				return
+			}
+			if c+1 < len(h) && less(h[c+1], h[c]) {
+				c++
+			}
+			if !less(h[c], h[i]) {
+				return
+			}
+			h[i], h[c] = h[c], h[i]
+			i = c
+		}
+	}
+	for si := range perms {
+		if len(perms[si]) > 0 {
+			h = append(h, si)
+		}
+	}
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		down(i)
+	}
+	for len(h) > 0 {
+		si := h[0]
+		p, ks := perms[si], sorted[si]
+		i := at[si]
+		k := ks[i]
+		j := i + 1
+		for j < len(p) && ks[j] == k {
+			j++
+		}
+		n := len(t.keys)
+		if n == 0 || t.keys[n-1] != k {
+			t.runs, t.keys = append(t.runs, segGroupRun{firstSeg: int32(si), firstRow: p[i]}), append(t.keys, k)
+			for range na {
+				t.stats = append(t.stats, 0)
+			}
+			for range na {
+				t.stats = append(t.stats, math.MaxInt64)
+			}
+			for range na {
+				t.stats = append(t.stats, math.MinInt64)
+			}
+			for range na {
+				t.abs = append(t.abs, 0)
+			}
+			n++
+		}
+		g := &t.runs[n-1]
+		g.n += int64(j - i)
+		g.lastSeg, g.lastRow = int32(si), p[j-1]
+		for a, col := range args[si] {
+			if !needMM[a] && !needSum[a] {
+				continue
+			}
+			sum, mn, mx, abs := &t.stats[3*na*(n-1)+a], &t.stats[3*na*(n-1)+na+a], &t.stats[3*na*(n-1)+2*na+a], &t.abs[na*(n-1)+a]
+			for _, r := range p[i:j] {
+				v := col[r]
+				if needMM[a] {
+					*mn, *mx = min(*mn, v), max(*mx, v)
+				}
+				if !needSum[a] {
+					continue
+				}
+				*sum += v
+				u := segAbs(v)
+				if *abs+u < *abs || *abs+u > math.MaxInt64 {
+					return nil
+				}
+				*abs += u
+			}
+		}
+		if at[si] = j; j == len(p) {
+			h[0] = h[len(h)-1]
+			h = h[:len(h)-1]
+		}
+		down(0)
+	}
+	return t
 }
 
 // segExtBefore reports whether a row holding v at place at takes a group's
