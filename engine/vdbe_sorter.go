@@ -26,6 +26,11 @@ type sorterKeyInfo struct {
 	// sort by ("ORDER BY", "GROUP BY"), "" where C sorts nothing because its
 	// loop already delivers the order.
 	explain string
+
+	// nOBSat is how many leading key columns the loop already delivers in
+	// order (select.c's nOBSat): each run of rows equal on them is sorted on
+	// its own.
+	nOBSat int
 }
 
 // sorterEntry is one row a sorter holds: its ORDER BY key columns (compared
@@ -56,7 +61,12 @@ type vdbeSorter struct {
 // whether they tie on EVERY key column (in which case less is meaningless and
 // the caller applies the insertion-order tie-break).
 func (s *vdbeSorter) keyLess(a, b []Value) (less, tie bool) {
-	for k := 0; k < s.keyInfo.nKey; k++ {
+	return s.keyLessN(a, b, s.keyInfo.nKey)
+}
+
+// keyLessN is keyLess on the first n key columns.
+func (s *vdbeSorter) keyLessN(a, b []Value, n int) (less, tie bool) {
+	for k := 0; k < n; k++ {
 		ot := OrderTerm{Desc: s.keyInfo.desc[k], Nulls: s.keyInfo.nulls[k]}
 		l, equal := orderTermLess(ot, a[k], b[k], atOrEmpty(s.keyInfo.coll, k), s.enc)
 		if equal {
@@ -90,6 +100,18 @@ func (s *vdbeSorter) loses(key []Value) bool {
 	// keyLess reports false on a tie; this row's seq is larger than all held seq.
 	less, _ := s.keyLess(key, s.entries[0].key)
 	return !less
+}
+
+// done reports a full bounded sorter whose largest held key sorts before key
+// on the nOBSat terms the loop delivers in order, so that no row from here on
+// can be kept.
+func (s *vdbeSorter) done(key []Value) bool {
+	n := s.keyInfo.nOBSat
+	if n <= 0 || s.keyInfo.bound <= 0 || len(s.entries) < s.keyInfo.bound {
+		return false
+	}
+	less, tie := s.keyLessN(s.entries[0].key, key, n)
+	return less && !tie
 }
 
 // newSorter creates an empty sorter cursor for the given key shape.
@@ -187,18 +209,52 @@ func (s *vdbeSorter) siftDown(i int) {
 // OpRewind's "jump if empty" convention: false with zero entries (nothing to
 // drain), true otherwise, with the first sorted entry now current (pos==0).
 func (s *vdbeSorter) sort(stop *sortStop) bool {
+	if n := s.keyInfo.nOBSat; n > 0 && s.keyInfo.bound <= 0 {
+		s.sortRuns(n, stop)
+	} else {
+		s.sortEntries(s.entries, stop)
+	}
+	s.pos = 0
+	return len(s.entries) > 0
+}
+
+// sortRuns sorts each run of entries equal on the first n key columns, which
+// the loop delivered in order. Rows out of that order are sorted whole, as the
+// order entryBefore sets does not depend on how they arrived.
+func (s *vdbeSorter) sortRuns(n int, stop *sortStop) {
+	start := 0
+	for i := 1; i < len(s.entries); i++ {
+		less, tie := s.keyLessN(s.entries[start].key, s.entries[i].key, n)
+		switch {
+		case tie:
+			continue
+		case !less:
+			s.sortEntries(s.entries, stop)
+			return
+		}
+		s.sortEntries(s.entries[start:i], stop)
+		start = i
+	}
+	s.sortEntries(s.entries[start:], stop)
+}
+
+// sortEntries puts es in entryBefore's order.
+func (s *vdbeSorter) sortEntries(es []sorterEntry, stop *sortStop) {
+	if len(es) < 2 {
+		return
+	}
 	// entryBefore is a strict TOTAL order (key comparator, then insertion seq),
 	// so an ordinary sort.Slice reproduces the stable order exactly -- and, on the
 	// bounded path where insert's max-heap has scrambled insertion order, the
 	// explicit seq tie-break is what keeps ties byte-identical to a full stable
 	// sort of the whole input. seq is in insertion order for the unbounded path,
 	// so this matches the previous sort.SliceStable there too.
-	if s.intKeys() {
+	if s.intKeys(es) {
 		// Every key an INTEGER, which orders the same under any collation and
 		// NULLS placement: compared directly rather than through
 		// orderTermLess, which was most of a GROUP BY's sort.
 		desc := s.keyInfo.desc
-		slices.SortFunc(s.entries, func(a, b sorterEntry) int {
+		slices.SortFunc(es, func(a, b sorterEntry) int {
 			if stop.now() {
 				return 0
 			}
@@ -213,17 +269,15 @@ func (s *vdbeSorter) sort(stop *sortStop) bool {
 			return cmp.Compare(a.seq, b.seq)
 		})
 	} else {
-		sort.Slice(s.entries, func(i, j int) bool {
-			return !stop.now() && s.entryBefore(s.entries[i], s.entries[j])
+		sort.Slice(es, func(i, j int) bool {
+			return !stop.now() && s.entryBefore(es[i], es[j])
 		})
 	}
-	s.pos = 0
-	return len(s.entries) > 0
 }
 
 // intKeys reports whether every key column of every entry is an INTEGER.
-func (s *vdbeSorter) intKeys() bool {
-	for _, e := range s.entries {
+func (s *vdbeSorter) intKeys(es []sorterEntry) bool {
+	for _, e := range es {
 		for _, v := range e.key {
 			if v.Typ != Int {
 				return false

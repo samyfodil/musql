@@ -818,6 +818,14 @@ const (
 	// guard like OpSegFilterCount (segment_union_count.go).
 	OpSegUnionCount
 
+	// OpSorterDone P1, P2, P3: for a bounded sorter whose loop delivers the
+	// leading ORDER BY terms in order (sorterKeyInfo.nOBSat), jumps to P2,
+	// past the loop, once the sorter is full and the key in r[P3..] sorts
+	// after every row it holds on those terms: every later row does too, and
+	// loses. C's partial sort leaves its loop too, once its LIMIT is met
+	// (pushOntoSorter's OP_IfNot on iLimit, select.c:825).
+	OpSorterDone
+
 	numOpCodes // sentinel: count of opcodes, for the disassembler's name table.
 )
 

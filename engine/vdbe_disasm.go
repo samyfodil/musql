@@ -19,6 +19,7 @@ var opNames = [numOpCodes]string{
 	OpVtabOmitOffset:       "VtabOmitOffset",
 	OpSegSkip:              "SegSkip",
 	OpSegUnionCount:        "SegUnionCount",
+	OpSorterDone:           "SorterDone",
 	OpJIT:                  "JIT",
 	OpInit:                 "Init",
 	OpSegOrderLimit:        "SegOrderLimit",
@@ -421,6 +422,8 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 		return fmt.Sprintf("rr[%d]=record(r[%d..%d])", in.P3, in.P1, in.P1+in.P2-1)
 	case OpSorterCheck:
 		return fmt.Sprintf("sorter(%d): if bounded and r[%d..] loses goto %d", in.P1, in.P3, in.P2)
+	case OpSorterDone:
+		return fmt.Sprintf("sorter(%d): if full and r[%d..] loses on its ordered terms goto %d", in.P1, in.P3, in.P2)
 	case OpSorterInsert:
 		if in.P3 != 0 {
 			return fmt.Sprintf("sorter(%d): insert key rr[%d], row distinct(%d)'s newest", in.P1, in.P2, in.P3-1)

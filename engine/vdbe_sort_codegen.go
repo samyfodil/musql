@@ -21,7 +21,10 @@
 // LIMIT-truncated unordered scan.
 package engine
 
-import "slices"
+import (
+	"slices"
+	"strconv"
+)
 
 // orderKeySrc is one resolved ORDER BY term, decided ONCE, at compile time,
 // rather than per row:
@@ -250,6 +253,17 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound}
 	if !revSat && !(stmt.Distinct && srcs[0].distinctGroupSorter) {
 		ki.explain = "ORDER BY"
+		n := 0
+		for _, s := range srcs {
+			n = max(n, s.nOBSat)
+		}
+		if n > 0 && n < len(orderKeys) {
+			ki.nOBSat = n
+			ki.explain = "LAST TERM OF ORDER BY"
+			if len(orderKeys)-n > 1 {
+				ki.explain = "LAST " + strconv.Itoa(len(orderKeys)-n) + " TERMS OF ORDER BY"
+			}
+		}
 	}
 	c.emit(Instruction{Op: OpSorterOpen, P1: sorterNum, P4: ki})
 
@@ -285,6 +299,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols), P5: tempBTree})
 	}
 
+	var doneJumps []int
 	body := func() error {
 		// WHERE: a false/NULL result skips this combination entirely,
 		// exactly like compileScanPlain -- jumping straight past the rest of
@@ -384,6 +399,9 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		// REMEMBERS the row it just tested, so skipping it for a losing row
 		// would let a later duplicate -- with a different ORDER BY key, since a
 		// key may reference a non-output column -- reach the sorter in its place.
+		if bound > 0 && ki.nOBSat > 0 {
+			doneJumps = append(doneJumps, c.emit(Instruction{Op: OpSorterDone, P1: sorterNum, P3: keyBase}))
+		}
 		sorterCheckJump := -1
 		if bound > 0 {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
@@ -437,6 +455,9 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 	if err := emitJoinLoops(c, srcs, plan, body); err != nil {
 		return nil, err
+	}
+	for _, j := range doneJumps {
+		c.patch(j, c.here())
 	}
 
 	// Drain phase. LIMIT/OFFSET counters are established here -- AFTER the

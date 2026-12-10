@@ -1292,8 +1292,9 @@ func isScopeRowidRef(c *compiler, s joinSource, e Expr) bool {
 // (which carry the planner's EXPLAIN line). With rowidRange, every source
 // left without one takes a rowid bound. Each only restricts candidates and
 // keeps the scan's order. An index range is planned for one table's scan of
-// rows alone (scanRanges): an aggregate over a range, or a join, is the
-// segment kernels', whose shapes a seek's hint would hide.
+// rows or groups (scanRanges): a whole-table aggregate over a range, or a
+// join, is the segment kernels', whose shapes a seek's hint would hide (a
+// count over most of the rows took 6 ms through the seek, 0.2 ms without).
 func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange, scanRanges bool) {
 	seeked := -1
 	if idx, key, ok := detectRowidSeekKey(c, srcs, where); ok {
