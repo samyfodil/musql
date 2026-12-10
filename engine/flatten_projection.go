@@ -97,7 +97,7 @@ func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
 	}
 	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
 		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
-		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
+		p.fullColumnNames || p.shortColumnNamesOff || !p.r41ParentOKOpt(stmt, true) {
 		return stmt
 	}
 	body, _, _, ok := p.cSubqueryBody(stmt.From[0])
@@ -128,7 +128,7 @@ func (p *ReadOnlyPager) windowFlattenJoin(stmt *SelectStmt) *SelectStmt {
 func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 	if p == nil || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
 		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
-		p.fullColumnNames || p.shortColumnNamesOff || !r41ParentOKOpt(stmt, true) {
+		p.fullColumnNames || p.shortColumnNamesOff || !p.r41ParentOKOpt(stmt, true) {
 		return stmt
 	}
 	plain := func(body *SelectStmt) bool {
@@ -255,7 +255,7 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 			asInner.From[i].Join = JoinInner
 		}
 	}
-	if !r41ParentOKOpt(&asInner, true) {
+	if !p.r41ParentOKOpt(&asInner, true) {
 		return stmt
 	}
 	cur.winSubSelect = true
@@ -583,7 +583,7 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 		return stmt
 	}
-	ok, left := r41ParentOKLeft(stmt)
+	ok, left := p.r41ParentOKLeft(stmt)
 	if !ok {
 		return stmt
 	}
@@ -1001,9 +1001,9 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 // r41ParentOKLeft is r41ParentOK, except that a LEFT JOIN is let through
 // (left reports one): a subquery that is the right operand of a LEFT JOIN is
 // flattened by C too (flattenSubquery's isOuterJoin, select.c:4371).
-func r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
+func (p *ReadOnlyPager) r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
 	if !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinLeft }) {
-		return r41ParentOK(stmt), false
+		return p.r41ParentOK(stmt), false
 	}
 	cp := *stmt
 	cp.From = append([]FromItem(nil), stmt.From...)
@@ -1013,18 +1013,18 @@ func r41ParentOKLeft(stmt *SelectStmt) (ok, left bool) {
 			cp.From[k].Join = JoinInner
 		}
 	}
-	return r41ParentOK(&cp), left
+	return p.r41ParentOK(&cp), left
 }
 
 // r41ParentOK is every restriction on the PARENT statement that does not
 // depend on which FROM item is being flattened.
-func r41ParentOK(stmt *SelectStmt) bool {
-	return r41ParentOKOpt(stmt, false)
+func (p *ReadOnlyPager) r41ParentOK(stmt *SelectStmt) bool {
+	return p.r41ParentOKOpt(stmt, false)
 }
 
 // r41ParentOKOpt is r41ParentOK; win lets a window query through, whose
 // sub-select is the parent (windowFlattenJoin).
-func r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
+func (p *ReadOnlyPager) r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
 	// FromParenthesized is not one: it only scopes errIfDuplicateOutputNames
 	// (query.go) to a parenthesized FROM, and every derived table sets it.
 	if len(stmt.Compound) != 0 || len(stmt.Windows) != 0 || stmt.ValuesArms != 0 ||
@@ -1059,14 +1059,15 @@ func r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
 			return false
 		}
 	}
-	return !r41ParentNamesRowid(stmt)
+	return !p.r41ParentNamesRowid(stmt)
 }
 
 // r41ParentNamesRowid is whether stmt may name a rowid whose binding
 // flattening could change. A subquery of the FROM clause or a CTE names its
-// own tables' (a body that does is taken by r41Arm), and a rowid qualified by
-// the name of a table of the FROM clause is that table's.
-func r41ParentNamesRowid(stmt *SelectStmt) bool {
+// own tables' (a body that does is taken by r41Arm), a rowid qualified by
+// the name of a table of the FROM clause is that table's, and one a subquery
+// of an expression binds in its own FROM clause stays there.
+func (p *ReadOnlyPager) r41ParentNamesRowid(stmt *SelectStmt) bool {
 	cp := *stmt
 	cp.From, cp.CTEs = slices.Clone(stmt.From), nil
 	for k := range cp.From {
@@ -1077,16 +1078,122 @@ func r41ParentNamesRowid(stmt *SelectStmt) bool {
 	}
 	table := func(q string) bool {
 		return slices.ContainsFunc(stmt.From, func(it FromItem) bool {
+			if it.Subquery != nil {
+				return it.Alias != "" && equalFoldName(it.Alias, q)
+			}
 			name := it.Alias
 			if name == "" {
 				name = it.Table
 			}
-			return it.Subquery == nil && !it.TableFunc && it.Table != "" && equalFoldName(name, q)
+			return !it.TableFunc && it.Table != "" && equalFoldName(name, q)
 		})
 	}
-	return !r41WalkStmt(&cp, func(c ColumnExpr) bool {
-		return !isRowidName(r33sFoldIdent(c.Name)) || c.Qualifier != "" && c.Schema == "" && table(c.Qualifier)
-	}, func(string) bool { return true })
+	// A subquery's column of that name, which the flattener copies in.
+	subCol := func(n string) bool {
+		return slices.ContainsFunc(stmt.From, func(it FromItem) bool {
+			if it.Subquery == nil {
+				return false
+			}
+			_, cols, ok := p.r41ItemNames(it)
+			return ok && slices.ContainsFunc(cols, func(c string) bool { return r33sFoldIdent(c) == n })
+		})
+	}
+	return !p.r41RowidsBoundInside(&cp, stmt.CTEs, func(c ColumnExpr) bool {
+		if c.Schema != "" {
+			return false
+		}
+		if c.Qualifier == "" {
+			return subCol(r33sFoldIdent(c.Name))
+		}
+		return table(c.Qualifier)
+	})
+}
+
+// r41RowidsBoundInside is whether every rowid name in s is one top accepts,
+// for a name of s itself, or one the FROM clause of a subquery inside s
+// binds before the name could reach s (r41RowidScope).
+func (p *ReadOnlyPager) r41RowidsBoundInside(s *SelectStmt, ctes []CTEDef, top func(ColumnExpr) bool) bool {
+	type scope struct {
+		bound         map[string]bool
+		known, opaque bool
+	}
+	var stack []scope
+	enter := func(q *SelectStmt, fromItem bool) func() {
+		sc := scope{opaque: fromItem}
+		if len(stack) != 0 {
+			sc.bound, sc.known = p.r41RowidScope(q, ctes)
+		}
+		stack = append(stack, sc)
+		return func() { stack = stack[:len(stack)-1] }
+	}
+	col := func(c ColumnExpr) bool {
+		n := r33sFoldIdent(c.Name)
+		if !isRowidName(n) {
+			return true
+		}
+		k := len(stack) - 1
+		for k > 0 {
+			sc := stack[k]
+			if !sc.known || c.Schema != "" {
+				return false
+			}
+			key := n
+			if c.Qualifier != "" {
+				key = r33sFoldIdent(c.Qualifier) + "." + n
+			}
+			if sc.bound[key] {
+				return true
+			}
+			// A FROM-clause subquery does not see its own select's FROM.
+			if k--; sc.opaque {
+				k--
+			}
+		}
+		return k == 0 && top(c)
+	}
+	return r41WalkStmtE(s, col, func(string) bool { return true }, enter, false)
+}
+
+// r41RowidScope is which rowid names the FROM clause of s binds (lookupName,
+// resolve.c): an item's column of that name, or the rowid of an ordinary
+// table, which has one where a subquery, view or CTE has none
+// (TF_NoVisibleRowid). A name is keyed folded, and as "qualifier.name" for the
+// item it names. known is false where an item's names are not read, or a name
+// could be a CTE of ctes or of s.
+func (p *ReadOnlyPager) r41RowidScope(s *SelectStmt, ctes []CTEDef) (bound map[string]bool, known bool) {
+	if p == nil || len(s.CTEs) != 0 {
+		return nil, false
+	}
+	bound = map[string]bool{}
+	for _, it := range s.From {
+		if it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 || it.GroupAlias != "" ||
+			it.Subquery == nil && slices.ContainsFunc(ctes, func(c CTEDef) bool { return equalFoldName(c.Name, it.Table) }) {
+			return nil, false
+		}
+		name, cols, ok := p.r41ItemNames(it)
+		if !ok || name == "" {
+			return nil, false
+		}
+		hasRowid := false
+		if it.Subquery == nil && !it.TableFunc && len(it.TableFuncArgs) == 0 {
+			b := it
+			b.On = nil
+			tbl, base := p.r37cOrdinaryBase(b)
+			hasRowid = base && tbl != nil && !tbl.withoutRowid
+		}
+		for _, n := range []string{"rowid", "oid", "_rowid_"} {
+			named := slices.ContainsFunc(cols, func(c string) bool { return r33sFoldIdent(c) == n })
+			if named && !hasRowid && it.Subquery == nil {
+				// A view's or CTE's names are not read off its body here.
+				return nil, false
+			}
+			if hasRowid || named {
+				bound[n] = true
+				bound[r33sFoldIdent(name)+"."+n] = true
+			}
+		}
+	}
+	return bound, true
 }
 
 // r41DerivedCol is one result column of a projection body: the name the
@@ -1174,7 +1281,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
 	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
 		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
-		if _, left := r41ParentOKLeft(stmt); left && !orderByResolves(body) {
+		if _, left := p.r41ParentOKLeft(stmt); left && !orderByResolves(body) {
 			// C resolves the ORDER BY before deleting it: a body that does
 			// not compile with it is left to raise what its terms raise
 			// (omitOrderBy).
@@ -1333,9 +1440,15 @@ type r41ArmFlat struct {
 // projection of one ordinary table. names, when non-nil, are the derived
 // column names -- a compound's come from its leftmost arm alone.
 func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *SelectStmt, names []string) (*r41ArmFlat, bool) {
+	view := i < len(stmt.From) && stmt.From[i].Subquery == nil && stmt.From[i].Table != ""
+	if view {
+		_, isCTE := p.lookupCTE(stmt.From[i].Table)
+		view = !isCTE || stmt.From[i].Schema != ""
+	}
+	nested := len(body.From) == 1 && body.From[0].Subquery != nil
 	// A body that reads a subquery of its own flattens that one first -- the
 	// same end state C reaches by flattening outermost-first and restarting.
-	if len(body.From) == 1 && body.From[0].Subquery != nil {
+	if nested {
 		ordered := len(body.OrderBy) != 0
 		body = p.r41Flatten(body, false)
 		if !ordered && len(body.OrderBy) != 0 {
@@ -1355,7 +1468,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		body.Limit != nil || body.LimitParam != nil ||
 		body.Offset != nil || body.OffsetParam != nil || len(body.Windows) != 0 ||
 		len(body.CTEs) != 0 || body.ValuesArms != 0 ||
-		body.FromNestedParenJoin || len(body.From) != 1 || r41BodyRowidRefused(body) {
+		body.FromNestedParenJoin || len(body.From) != 1 || p.r41BodyRowidRefused(body) {
 		return nil, false
 	}
 	b := body.From[0]
@@ -1501,9 +1614,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			f.cols = append(f.cols, dc)
 			continue
 		}
-		if _, isBase := f.base[r33sFoldIdent(ce.Name)]; !isBase && !c.HasAlias {
-			// An unaliased rowid is named after the INTEGER PRIMARY KEY, if
-			// any (sqlite3ColumnsFromExprList).
+		_, isBase := f.base[r33sFoldIdent(ce.Name)]
+		unaliasedRowid := !isBase && !c.HasAlias
+		if unaliasedRowid && (nested || c.cName == "") {
 			return nil, false
 		}
 		e, ok := inBody(ce)
@@ -1515,6 +1628,14 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		switch {
 		case c.HasAlias:
 			dc.name = c.Alias
+		case unaliasedRowid && view:
+			// A view's columns are named once it is resolved, a rowid after
+			// the INTEGER PRIMARY KEY, if any (sqlite3ColumnsFromExprList); a
+			// subquery's before, by the token.
+			dc.name = "rowid"
+			if tbl.ipkIndex >= 0 && tbl.ipkIndex < len(tbl.cols) {
+				dc.name = tbl.cols[tbl.ipkIndex].Name
+			}
 		case c.cName != "":
 			dc.name = c.cName // named before resolution (nameValuesColumnsPreResolve)
 		}
@@ -1624,23 +1745,15 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 }
 
 // r41BodyRowidRefused is whether body may name a rowid anywhere but in its
-// result columns and WHERE outside a subquery, where r41Arm reads it as the
-// base table's.
-func r41BodyRowidRefused(body *SelectStmt) bool {
-	named := func(e Expr) bool {
-		return r37cExprMayReferenceRowid(e) && exprContainsSubquery(e)
-	}
-	for _, c := range body.Columns {
-		if !c.Star && named(c.Expr) {
-			return true
-		}
-	}
-	if named(body.Where) {
-		return true
-	}
+// result columns and WHERE, where r41Arm reads it as the base table's, or in
+// a subquery there whose own FROM clause binds it.
+func (p *ReadOnlyPager) r41BodyRowidRefused(body *SelectStmt) bool {
 	cp := *body
 	cp.Columns, cp.Where = nil, nil
-	return r37cMayReferenceRowid(&cp)
+	if r37cMayReferenceRowid(&cp) {
+		return true
+	}
+	return !p.r41RowidsBoundInside(&SelectStmt{Columns: body.Columns, Where: body.Where}, nil, func(ColumnExpr) bool { return true })
 }
 
 // collOf returns whether an operand of stmt's comparisons collates BINARY
@@ -2265,8 +2378,9 @@ func (f *r41Flat) subqueryUntouched(s *SelectStmt) bool {
 // r41Scope is the names one SELECT's FROM clause binds, for substSub.
 type r41Scope struct {
 	quals, cols map[string]bool
-	known       bool // every name the scope binds is in quals/cols
-	opaque      bool // a FROM-clause subquery: the scopes outside it are not its own
+	rowid       map[string]bool // r41RowidScope
+	known       bool            // every name the scope binds is in quals/cols
+	opaque      bool            // a FROM-clause subquery: the scopes outside it are not its own
 }
 
 // substSub is substSelect's reach into a subquery of the parent
@@ -2308,7 +2422,14 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 			if !sc.known || ce.Schema != "" {
 				return -1
 			}
-			if ce.Qualifier != "" {
+			if n := r33sFoldIdent(ce.Name); isRowidName(n) {
+				if ce.Qualifier != "" {
+					n = r33sFoldIdent(ce.Qualifier) + "." + n
+				}
+				if sc.rowid[n] {
+					return 1
+				}
+			} else if ce.Qualifier != "" {
 				if sc.quals[r33sFoldIdent(ce.Qualifier)] {
 					return 1
 				}
@@ -2436,6 +2557,9 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 			for _, c := range cols {
 				sc.cols[r33sFoldIdent(c)] = true
 			}
+		}
+		if sc.known {
+			sc.rowid, sc.known = f.p.r41RowidScope(s, nil)
 		}
 		stack = append(stack, sc)
 		defer func() { stack = stack[:len(stack)-1] }()
