@@ -4909,14 +4909,20 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		// different row set -- see OpAutoIndexOrder.
 		return nil
 	}
+	// A range seek on the key's leading column walks the key's order between
+	// its bounds, as C's index range does.
+	rangeOnly := cur.idxSeekConfigured && cur.idxSeekRange != nil && len(cur.idxSeekMore) == 0 && cur.idxSeekSet == nil
 	if cur.streamIfOrdered && !cur.materialized && !cur.hasGeneratedCols() &&
-		!cur.seekConfigured && !cur.idxSeekConfigured && !cur.seekSetConfigured {
+		!cur.seekConfigured && (!cur.idxSeekConfigured || rangeOnly) && !cur.seekSetConfigured {
 		// Both read only key columns no row holds a NULL in.
 		key := op.P4.(*autoIndexKey)
 		if key.noNulls != nil {
 			key = key.noNulls
 		}
-		if cur.pager.segRowsInKeyOrder(cur.tbl.root, key) {
+		var rng *idxSeekRange
+		if rangeOnly {
+			rng = cur.idxSeekRange
+		} else if cur.pager.segRowsInKeyOrder(cur.tbl.root, key) {
 			// The rows already run in the key's order: the outermost scan
 			// streams them as it would with no key. (A seek's few rows are
 			// sorted for less than asking.)
@@ -4925,7 +4931,11 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		}
 		// Or they are put in that order without being built: positioned
 		// on the segment rows, sorted, every rewind after walking them.
-		if src := cur.pager.segKeyOrderList(cur, key, &cur.pointSrc); src != nil {
+		var src *segRowSource
+		if rng == nil || len(key.cols) > 0 && key.cols[0] == cur.idxSeekCol {
+			src = cur.pager.segKeyOrderList(cur, key, &cur.pointSrc, rng)
+		}
+		if src != nil {
 			cur.seekGen = seekGens.Add(1)
 			cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
 			cur.segSrc, cur.segCur, cur.segSrcCols = src, nil, src.cols
