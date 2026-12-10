@@ -483,8 +483,11 @@ func (p *ReadOnlyPager) explainStmtPlan(stmt *SelectStmt, st *explainPlanState) 
 		return nil, err
 	}
 	lines := p.explainProgPlan(prog, st)
-	if len(lines) == 0 && len(stmt.From) == 0 {
-		return topLevelPlanLines([]string{"SCAN CONSTANT ROW"}), nil
+	if len(stmt.From) == 0 && !slices.ContainsFunc(lines, func(ln explainPlanLine) bool {
+		return !strings.HasPrefix(ln.detail, "USE TEMP B-TREE FOR ")
+	}) {
+		// An aggregate call's temp b-tree is opened before the loop.
+		return append(lines, explainPlanLine{detail: "SCAN CONSTANT ROW"}), nil
 	}
 	return lines, nil
 }
@@ -551,8 +554,145 @@ func (p *ReadOnlyPager) explainProgPlanOf(prog *Program, joinedBody bool, st *ex
 			out = append(out, explainPlanLine{parent: len(out), detail: sub})
 		}
 	}
-	p.explainSubLines(&out, prog, inner, joinedBody, st)
+	before, after := explainTempBTrees(prog)
+	if len(after) > 0 && after[0] == "GROUP BY" {
+		// C prints it once its loop is begun: under the subqueries the WHERE
+		// runs, above those the grouped rows' expressions run.
+		pivot := explainGroupKeyAt(prog)
+		p.explainSubLines(&out, prog.Insns[:pivot], inner, joinedBody, st)
+		out = append(out, tempBTreeLines(after[:1])...)
+		p.explainSubLines(&out, prog.Insns[pivot:], inner, joinedBody, st)
+		after = after[1:]
+	} else {
+		p.explainSubLines(&out, prog.Insns, inner, joinedBody, st)
+	}
+	if len(before) > 0 {
+		out = append(tempBTreeLines(before), shiftPlanLines(out, len(before))...)
+	}
+	return append(out, tempBTreeLines(after)...)
+}
+
+// tempBTreeLines is a "USE TEMP B-TREE FOR %s" line for each usage.
+func tempBTreeLines(usages []string) []explainPlanLine {
+	out := make([]explainPlanLine, len(usages))
+	for i, u := range usages {
+		out[i] = explainPlanLine{detail: "USE TEMP B-TREE FOR " + u}
+	}
 	return out
+}
+
+// shiftPlanLines renumbers lines' parents for n lines put before them.
+func shiftPlanLines(lines []explainPlanLine, n int) []explainPlanLine {
+	for i := range lines {
+		if lines[i].parent != 0 {
+			lines[i].parent += n
+		}
+	}
+	return lines
+}
+
+// explainTempBTrees is what prog sorts or deduplicates in, as C SQLite's "USE
+// TEMP B-TREE FOR %s" lines name it: before the scans, the DISTINCT and ORDER
+// BY of a whole-table aggregate's calls (resetAccumulator); after them, the
+// GROUP BY's (select.c's groupBySort), its calls', the DISTINCT's, then the
+// ORDER BY's (generateSortTail). A sort or set C does not code, because its
+// loop already delivers the order or the distinct rows, is not tagged.
+func explainTempBTrees(prog *Program) (before, after []string) {
+	var group, distinct, order bool
+	var agg *aggPlan
+	for _, in := range prog.Insns {
+		switch in.Op {
+		case OpSorterOpen:
+			if ki, ok := in.P4.(*sorterKeyInfo); ok {
+				group = group || ki.explain == "GROUP BY"
+				order = order || ki.explain == "ORDER BY"
+			}
+		case OpHashAggSort:
+			group = group || in.P5&p5TempBTree != 0
+		case OpDistinctOpen:
+			distinct = distinct || in.P5&p5TempBTree != 0
+		case OpGroupBatchFinal:
+			// A SELECT DISTINCT over groups: C dedups them in a temp b-tree.
+			distinct = true
+			if bp, ok := in.P4.(*groupBatchPlan); ok {
+				order = order || bp.cOrderSorts
+			}
+		case OpAggStep, OpHashAggStep:
+			if ap, ok := in.P4.(*aggPlan); ok && agg == nil {
+				agg = ap
+			}
+		}
+	}
+	calls := explainAggCalls(agg)
+	if agg != nil && len(agg.groupExprs) == 0 {
+		before, calls = calls, nil
+	}
+	if group {
+		after = append(after, "GROUP BY")
+	}
+	after = append(after, calls...)
+	if distinct {
+		after = append(after, "DISTINCT")
+	}
+	if order {
+		after = append(after, "ORDER BY")
+	}
+	return before, after
+}
+
+// explainAggCalls is an "f(DISTINCT)" and an "f(ORDER BY)" for each aggregate
+// call of plan that keeps its arguments in a temp b-tree, once per distinct
+// call as C's AggInfo merges them, unless C's loop already delivers the one
+// DISTINCT call's values distinct (fixDistinctOpenEph).
+func explainAggCalls(plan *aggPlan) []string {
+	if plan == nil || plan.distinctSat {
+		return nil
+	}
+	items := append(slices.Clone(plan.outPlans), plan.havingPlan)
+	for _, op := range plan.orderPlans {
+		items = append(items, op.item)
+	}
+	var seen []*FuncExpr
+	var out []string
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		for _, a := range it.aggTemplates {
+			if a == nil || a.aggItemPlan == nil || a.srcCall == nil || !a.distinct && a.orderBy == nil ||
+				slices.ContainsFunc(seen, func(f *FuncExpr) bool { return exprEqual(*f, *a.srcCall) }) {
+				continue
+			}
+			seen = append(seen, a.srcCall)
+			if a.distinct {
+				out = append(out, a.srcCall.Name+"(DISTINCT)")
+			}
+			if a.orderBy != nil {
+				out = append(out, a.srcCall.Name+"(ORDER BY)")
+			}
+		}
+	}
+	return out
+}
+
+// explainGroupKeyAt is where prog's loop starts making the record its rows are
+// grouped by: the first OpMakeRecord inside its outermost loop.
+func explainGroupKeyAt(prog *Program) int {
+	top := len(prog.Insns)
+	for addr, in := range prog.Insns {
+		switch in.Op {
+		case OpRewind:
+			top = min(top, addr)
+		case OpNext:
+			top = min(top, in.P2)
+		}
+	}
+	for addr := top; addr < len(prog.Insns); addr++ {
+		if prog.Insns[addr].Op == OpMakeRecord {
+			return addr
+		}
+	}
+	return len(prog.Insns)
 }
 
 // explainInlinedSubs is the subqueries of the bodies inlined into prog, which
@@ -594,14 +734,14 @@ func explainJoinedExists(in Instruction) *Program {
 // explainSubLines appends a line for each subquery prog's expressions run, with
 // its plan under it. An EXISTS turned into a join has none: what its WHERE runs
 // is the enclosing statement's.
-func (p *ReadOnlyPager) explainSubLines(out *[]explainPlanLine, prog *Program, inner map[*Program]bool, joinedBody bool, st *explainPlanState) {
-	for _, in := range prog.Insns {
+func (p *ReadOnlyPager) explainSubLines(out *[]explainPlanLine, insns []Instruction, inner map[*Program]bool, joinedBody bool, st *explainPlanState) {
+	for _, in := range insns {
 		sub, kind, correlated := explainSubPlan(in)
 		if sub == nil || inner[sub] {
 			continue
 		}
 		if !joinedBody && explainJoinedExists(in) != nil {
-			p.explainSubLines(out, sub, explainInlinedSubs(sub), true, st)
+			p.explainSubLines(out, sub.Insns, explainInlinedSubs(sub), true, st)
 			continue
 		}
 		if correlated {
@@ -737,7 +877,7 @@ type explainScan struct {
 	idxRange *indexSeekRangeHint // the seek's range, nil for an equality
 	plan     wherePlanExplain    // the loop C's planner chose, when the port decided it
 	write    bool                // opened by OpOpenWrite: a DML target, scanned only if rewound
-	order    int                 // rank in nested-loop order: the address of this cursor's OpRewind
+	order    int                 // rank in nested-loop order: the address of this cursor's loop top
 	derived  *Program            // a FROM subquery's program, which makes its rows
 	union    *indexUnionHint     // a WHERE_MULTI_OR loop's union of seeks
 	multiOr  bool                // the rows are put in a WHERE_MULTI_OR loop's order
@@ -745,8 +885,8 @@ type explainScan struct {
 
 // explainPlanScans walks the program once and returns one plan line per
 // scanned source, in nested-loop order. The opens are emitted in FROM order
-// (emitJoinLoops) but the LOOPS are emitted outermost-first, so a cursor's own
-// OpRewind is what ranks it -- the same order C lists its levels in.
+// (emitJoinLoops) but the LOOPS are emitted outermost-first, so where a cursor's
+// loop starts is what ranks it -- the same order C lists its levels in.
 func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []explainScanLine {
 	var scans []*explainScan
 	byCursor := map[int]*explainScan{}
@@ -799,12 +939,19 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 			}
 		}
 	}
+	// A loop the segment peephole moved has its OpRewind after the body, behind
+	// a guard; the loop's top is then the target its OpNext jumps back to.
 	for addr, in := range prog.Insns {
-		if in.Op != OpRewind {
+		top := addr
+		switch in.Op {
+		case OpRewind:
+		case OpNext:
+			top = in.P2
+		default:
 			continue
 		}
-		if s := byCursor[in.P1]; s != nil && s.order == 1<<30 {
-			s.order = addr
+		if s := byCursor[in.P1]; s != nil && top < s.order {
+			s.order = top
 		}
 	}
 	sortStableByOrder(scans)

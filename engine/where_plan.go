@@ -241,8 +241,8 @@ type wherePlanWinner struct {
 	// groupsSorted is select.c's "sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr":
 	// the loop delivers the GROUP BY's groups, so C opens no sorter for them.
 	groupsKnown, groupsSorted bool
-	// groupOrderSat and groupSorter are wherePlanResult's.
-	groupOrderSat, groupSorter bool
+	// groupOrderSat, groupSorter and distinctSat are wherePlanResult's.
+	groupOrderSat, groupSorter, distinctSat bool
 	// flagsOnly asks for auto and oneRow alone: wherePlanSeedInvariant's later
 	// seeds, which compare nothing else.
 	flagsOnly bool

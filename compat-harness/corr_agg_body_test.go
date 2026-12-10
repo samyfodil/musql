@@ -3,7 +3,6 @@ package compat
 import (
 	"context"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -73,8 +72,7 @@ func TestCorrelatedAggregateBodyAsC(t *testing.T) {
 		`SELECT t.id, (SELECT label FROM b WHERE b.g = t.k), (SELECT max(b.w) FROM b WHERE b.g = t.k), (SELECT total(b.w) FROM b WHERE b.g = t.k) FROM t`,
 		`SELECT t.k, sum((SELECT count(b.w) FROM b WHERE b.g = t.k)) FROM t GROUP BY t.k`,
 	} {
-		// This engine prints no temp b-tree line for any statement.
-		want := slices.DeleteFunc(planDetails(t, cc, q), func(d string) bool { return strings.HasPrefix(d, "USE TEMP B-TREE") })
+		want := planDetails(t, cc, q)
 		if got := planDetails(t, mc, q); !slices.Equal(want, got) {
 			t.Errorf("EXPLAIN QUERY PLAN %s:\n  cgo:   %q\n  musql: %q", q, want, got)
 		}

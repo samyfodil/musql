@@ -2535,6 +2535,10 @@ type wherePlanResult struct {
 	// sorted is pWInfo->sorted: under WHERE_SORTBYGROUP the path delivers the
 	// rows in the ORDER BY's own order, not only group by group.
 	sorted bool
+	// distinctSat is a DISTINCT with no ORDER BY whose pWInfo->eDistinct is
+	// WHERE_DISTINCT_UNIQUE or WHERE_DISTINCT_ORDERED: the loop delivers the
+	// rows distinct, so C opens no temp b-tree for them.
+	distinctSat bool
 	// nRow is pWInfo->nRowOut as sqlite3WhereBegin leaves it once planning is
 	// done: the winning path's own row-count accumulator (wherePath.nRow),
 	// reduced by the DISTINCT-without-ORDER-BY heuristic where.c applies on
@@ -2933,6 +2937,7 @@ func (b *wherePlanIdxBuild) whereInterstageHeuristic(path *wherePath) {
 // reproduces wherePathSolver's own revMask assignment, which is the ONLY thing
 // downstream of the solver that this engine can observe.
 func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
+	redundant := false
 	if b.sort != nil && b.sort.distinctCandidate {
 		// sqlite3WhereBegin's own order: isDistinctRedundant first, and only if
 		// it says no does "DISTINCT with no ORDER BY" become WHERE_DISTINCTBY
@@ -2940,6 +2945,7 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		// clause of more than one item.
 		if len(b.items) == 1 && b.whereIdxIsDistinctRedundant(b.items[0].idxs, b.sort.ob) {
 			b.sort.ob = nil
+			redundant = true
 		} else {
 			b.sort.distinctBy = true
 		}
@@ -2948,6 +2954,7 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 	// equality on the rowid or on every column of a UNIQUE index is planned
 	// before, and instead of, every other loop.
 	if res, ok := b.shortCut(); ok {
+		res.distinctSat = b.sort != nil && b.sort.distinctCandidate
 		return res, true
 	}
 	if b.cache != nil && b.cache.populated {
@@ -3039,6 +3046,9 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		loops: best.loops, rev: make([]bool, nLoop), isOrdered: best.isOrdered,
 		sorted: sorted,
 		nRow:   b.reportedRowEstimate(best),
+		// wherePathSolver's WHERE_DISTINCTBY arm: a path ordered by the
+		// result set makes the DISTINCT ORDERED.
+		distinctSat: redundant || b.sort != nil && b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
 	}
 	for i := range res.rev {
 		res.rev[i] = revMask&(whereMask(1)<<uint(i)) != 0
@@ -3201,6 +3211,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		in.winner.orderSat = !w.autoIdx && res.orderBySatisfied(in.sort)
 		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 		in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
+		in.winner.distinctSat = res.distinctSat
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)

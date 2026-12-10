@@ -49,6 +49,10 @@ type aggPlan struct {
 	// from (keySrcsOf); nil where no key can.
 	keySrcs []uint8
 
+	// distinctSat is joinSource.distinctSat of a whole-table aggregate's one
+	// DISTINCT call: C's loop delivers its values distinct.
+	distinctSat bool
+
 	// cStreams is set on a GROUP BY over one table whose loop C walks in
 	// group order (sqlite3WhereIsOrdered), emitting each group as it ends: what
 	// it reads stops at the LIMIT (hashAggState.streamReads).

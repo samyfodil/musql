@@ -718,7 +718,11 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	if stmt.Distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
-		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols)})
+		var tempBTree uint16
+		if !srcs[0].distinctSat {
+			tempBTree = p5TempBTree
+		}
+		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols), P5: tempBTree})
 	}
 
 	// limExhausted collects every LIMIT-reached jump the body emits; each must

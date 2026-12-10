@@ -165,7 +165,7 @@ func multiColSeekCases() []multiColSeekCase {
 		no("an ORDER BY scan emits no seek", `SELECT col, v FROM c WHERE tbl=? AND pk=? ORDER BY col`, "t", b(0, 13)),
 		no("a GROUP BY scan emits no seek", `SELECT col, count(*) FROM c WHERE tbl=? AND pk=? GROUP BY col`, "t", b(0, 14)),
 		no("a GROUP BY scan emits no seek", `SELECT tbl, count(*) FROM c WHERE tbl=? AND pk=? GROUP BY tbl`, "u", b(0, 20)),
-		no("an ORDER BY scan emits no seek", `SELECT v FROM c WHERE tbl=? AND pk=? ORDER BY v`, "t", b(0, 17)),
+		q(`SELECT v FROM c WHERE tbl=? AND pk=? ORDER BY v`, "t", b(0, 17)),
 	}
 }
 
