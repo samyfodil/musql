@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -313,9 +314,18 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	if len(srcs) != 0 && srcs[0].distinctUndecided {
 		return nil, fmt.Errorf("%w: DISTINCT keeps a duplicate only C's loop order tells apart", errVDBEUnsupported)
 	}
+	if len(srcs) != 0 && srcs[0].reverseUndecided {
+		return nil, fmt.Errorf("%w: reverse_unordered_selects over a subquery whose coding is not followed", errVDBEUnsupported)
+	}
 	shareSelfJoinViews(p, c, srcs, stmt)
 	if err := markCoroutineReruns(p, c, srcs, stmt); err != nil {
 		return nil, err
+	}
+	if p.ReverseUnorderedSelects() && len(srcs) > 1 && !srcs[0].wherePlanOK && len(stmt.OrderBy) == 0 &&
+		len(stmt.GroupBy) == 0 && !stmt.Distinct && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.derived != nil || s.cteItem != nil }) {
+		// whereReverseScanOrder walks C's loops backwards, and which loops
+		// those are is not known here.
+		return nil, fmt.Errorf("%w: reverse_unordered_selects over a join whose plan is not followed", errVDBEUnsupported)
 	}
 	markRecordRows(p, srcs, stmt)
 	if len(stmt.GroupBy) == 0 && !stmt.Distinct && len(stmt.OrderBy) == 0 && stmt.Having == nil &&

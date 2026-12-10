@@ -1,0 +1,174 @@
+package compat
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+)
+
+// rowOrder619Declines is how many queries of TestRowOrder619 the engine
+// declines where C answers: max(b) with a bare column over an indexed table's
+// CTE, and under reverse_unordered_selects a join on a recursive CTE, whose
+// plan is not followed.
+const rowOrder619Declines = 7
+
+// TestRowOrder619 holds a join on a subquery's rowid, and a MATERIALIZED CTE
+// read under reverse_unordered_selects, to C's rows in C's order with no
+// ORDER BY (#619). A query may decline; none may differ.
+func TestRowOrder619(t *testing.T) {
+	base := []string{
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
+		`INSERT INTO t(id,a,b,c) VALUES (1,3,3,'w'),(2,1,2,'X'),(3,1,6,'X'),(4,1,9,'y'),(5,1,2,'w'),(6,4,2,'y'),(7,1,9,'w'),(8,1,2,'y'),(9,1,7,'x'),(10,2,1,'X'),(11,2,5,'w'),(12,2,9,'x'),(13,3,9,NULL),(14,2,2,'X')`,
+		`CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, d TEXT)`,
+		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
+		`CREATE TABLE w(p, q)`,
+		`INSERT INTO w VALUES (3,'a'),(1,'b'),(2,'c'),(1,'d'),(5,'e')`,
+		`CREATE TABLE rw(rowid TEXT, v)`,
+		`INSERT INTO rw VALUES ('k',1),('j',2),('i',3)`,
+		`CREATE TABLE wr(k PRIMARY KEY, v) WITHOUT ROWID`,
+		`INSERT INTO wr VALUES (2,'x'),(1,'y')`,
+	}
+	indexes := []string{`CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`}
+	configs := []struct {
+		name  string
+		extra []string
+	}{
+		{"plain", nil},
+		{"indexed", indexes},
+		{"analyzed", append(append([]string(nil), indexes...), `ANALYZE`)},
+	}
+	joins := []string{
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, t u WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, t u WHERE x.r+1=u.id`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x JOIN t u ON u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x JOIN t u ON x.r+1=u.id`,
+		`SELECT x.r, u.id FROM t u, (SELECT b v, rowid r FROM t) x WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, id r FROM t) x, t u WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, t u WHERE u.id=x.r`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, t u WHERE u.id=x.r-1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, u WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t) x, t u WHERE u.a=x.r+1`,
+		`SELECT x.r, u.id, x.v FROM (SELECT b v, rowid r FROM t WHERE a=1) x, t u WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t LIMIT 20) x, t u WHERE u.id=x.r+1`,
+		`SELECT x.r, u.id FROM (SELECT b v, rowid r FROM t LIMIT 6 OFFSET 2) x, t u WHERE u.id=x.r+1`,
+		`WITH x AS (SELECT b v, rowid r FROM t) SELECT x.r, u.id FROM x, t u WHERE u.id=x.r+1`,
+		`WITH x AS MATERIALIZED (SELECT b v, rowid r FROM t) SELECT x.r, u.id FROM x, t u WHERE u.id=x.r+1`,
+		`SELECT t.id, u.id FROM t, t u WHERE u.id=t.id+1`,
+		`SELECT t.id, u.id FROM t, t u WHERE u.id=t.rowid+1`,
+	}
+	ctes := []string{
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 0) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 3) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t WHERE a=1) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, b FROM s WHERE b>2`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t ORDER BY b LIMIT 5 OFFSET 1) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t ORDER BY b) SELECT x, b FROM s`,
+		`WITH s AS NOT MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, b FROM s`,
+		`WITH s AS NOT MATERIALIZED (SELECT a+0 y, c x, b FROM t) SELECT x, b FROM s`,
+		`WITH s AS (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, b FROM s`,
+		`SELECT x, b FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT s.x, u.id FROM s, u WHERE u.a=s.y`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, b FROM s LIMIT 3`,
+		`WITH s AS MATERIALIZED (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) SELECT count(*) FROM s`,
+	}
+	more := []string{
+		`SELECT x.id, x.b FROM (SELECT rowid, b FROM t) x WHERE x.b>5`,
+		`SELECT * FROM (SELECT rowid, b FROM t) x, u WHERE u.id=x.id`,
+		`SELECT x.rowid FROM (SELECT rowid r, b FROM t) x`,
+		`SELECT r, u.d FROM (SELECT oid AS r, b FROM t) x, u WHERE u.a=x.r`,
+		`SELECT x.r, u.id FROM (SELECT _rowid_ r FROM t WHERE rowid>5) x, u WHERE u.id+8=x.r`,
+		`SELECT x.v, u.id FROM (SELECT b v FROM t WHERE rowid%2=0) x, u WHERE u.a=x.v`,
+		`SELECT x.r, x.z, u.id FROM (SELECT rowid r, rowid*2 z FROM t) x, u WHERE u.id=x.r`,
+		`SELECT x.r, w2.p FROM (SELECT rowid r, p FROM w) x, w w2 WHERE w2.rowid=x.r+1`,
+		`SELECT x.r, w2.q FROM (SELECT rowid r, p FROM w) x, w w2 WHERE w2.p=x.r`,
+		`SELECT x.r, w2.q FROM (SELECT rowid r, p FROM w) x, w w2 WHERE w2.rowid=x.p AND w2.oid>1`,
+		`SELECT x.r, w2.q FROM (SELECT rowid r, p FROM w) x JOIN w w2 ON w2._rowid_=x.r+1`,
+		`SELECT x.r, x.v, u.id FROM (SELECT rowid r, v FROM rw) x, u WHERE u.id=x.v`,
+		`SELECT x.r FROM (SELECT rowid r FROM wr) x`,
+		`SELECT u.id, x.r FROM u LEFT JOIN (SELECT rowid r, a FROM t) x ON x.a=u.a`,
+		`SELECT u.id, x.r FROM u LEFT JOIN (SELECT rowid r, a FROM t) x ON x.r=u.id+10`,
+		`SELECT t.rowid, u.id FROM t, u WHERE u.id=t.rowid AND t.rowid IN (SELECT rowid FROM t WHERE a=1)`,
+		`SELECT count(*), group_concat(x.r) FROM (SELECT rowid r, b FROM t) x, u WHERE u.a=x.b`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT x FROM c`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u WHERE u.a=c.x`,
+		`WITH s AS (SELECT c x, b FROM t LIMIT 5 OFFSET 1) SELECT s1.x, s2.x FROM s s1, s s2 WHERE s1.b=s2.b`,
+		`WITH s AS (SELECT c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, (SELECT count(*) FROM s) FROM s`,
+		`WITH s AS (SELECT c x, b FROM t) SELECT x FROM s WHERE b=2 UNION ALL SELECT x FROM s WHERE b=9`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT DISTINCT x FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT x, count(*) FROM s GROUP BY x`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT group_concat(x) FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT x, b FROM s ORDER BY b`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT x, b FROM s WHERE x='w'`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT max(b), x FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t WHERE a=1 UNION ALL SELECT d, a FROM u) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t WHERE a=1 UNION SELECT d, a FROM u) SELECT x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT s.x, u.id FROM u, s WHERE s.b=u.a`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT s.x, u.id FROM u JOIN s ON s.b=u.id`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT s.x, u.id FROM u LEFT JOIN s ON s.b=u.id`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t ORDER BY c LIMIT 6) SELECT s.x, u.id FROM u, s WHERE s.b=u.a`,
+		`SELECT p.v, q.s FROM (SELECT b v FROM t LIMIT 3) p, (SELECT c s FROM t LIMIT 2) q`,
+		`SELECT p.v, q.s FROM (SELECT b v FROM t LIMIT 3) p, (SELECT c s, b FROM t LIMIT 6) q WHERE q.b=p.v`,
+	}
+	var queries []string
+	queries = append(queries, joins...)
+	queries = append(queries, ctes...)
+	queries = append(queries, more...)
+	queries = append(queries, `PRAGMA reverse_unordered_selects=1`)
+	queries = append(queries, ctes...)
+	queries = append(queries, joins...)
+	queries = append(queries, more...)
+	queries = append(queries, `PRAGMA reverse_unordered_selects=0`)
+
+	same, declined, wrong := 0, 0, 0
+	for _, cfg := range configs {
+		steps := append(append(append([]string(nil), base...), cfg.extra...), queries...)
+		first := len(base) + len(cfg.extra)
+		var got [2][]string
+		for e, drv := range []string{"sqlite", "sqlite3"} {
+			dsn := ":memory:"
+			if drv == "sqlite" {
+				dsn = filepath.Join(t.TempDir(), "e.sqlite")
+			}
+			db, err := sql.Open(drv, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			got[e] = make([]string, len(steps))
+			for i, q := range steps {
+				got[e][i] = queryString(t, db, q)
+			}
+			db.Close()
+		}
+		cs, cd, cw := 0, 0, 0
+		name := cfg.name
+		for i := first; i < len(steps); i++ {
+			switch steps[i] {
+			case `PRAGMA reverse_unordered_selects=1`:
+				name = cfg.name + " reversed"
+			case `PRAGMA reverse_unordered_selects=0`:
+				name = cfg.name
+			}
+			switch {
+			case got[0][i] == got[1][i]:
+				cs++
+			case got[0][i] == "ERR":
+				cd++
+				t.Logf("[%s] declined: %s", name, steps[i])
+			default:
+				cw++
+				t.Errorf("[%s] %s\n  engine: %s\n  cgo:    %s", name, steps[i], got[0][i], got[1][i])
+			}
+		}
+		t.Logf("[%s] same=%d declined=%d wrong=%d", cfg.name, cs, cd, cw)
+		same, declined, wrong = same+cs, declined+cd, wrong+cw
+	}
+	t.Logf("total same=%d declined=%d wrong=%d", same, declined, wrong)
+	if declined != rowOrder619Declines {
+		t.Errorf("declined %d queries, recorded %d", declined, rowOrder619Declines)
+	}
+}

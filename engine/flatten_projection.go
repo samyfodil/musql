@@ -1059,7 +1059,34 @@ func r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
 			return false
 		}
 	}
-	return !r37cMayReferenceRowid(stmt)
+	return !r41ParentNamesRowid(stmt)
+}
+
+// r41ParentNamesRowid is whether stmt may name a rowid whose binding
+// flattening could change. A subquery of the FROM clause or a CTE names its
+// own tables' (a body that does is taken by r41Arm), and a rowid qualified by
+// the name of a table of the FROM clause is that table's.
+func r41ParentNamesRowid(stmt *SelectStmt) bool {
+	cp := *stmt
+	cp.From, cp.CTEs = slices.Clone(stmt.From), nil
+	for k := range cp.From {
+		cp.From[k].Subquery = nil
+	}
+	if !r37cMayReferenceRowid(&cp) {
+		return false
+	}
+	table := func(q string) bool {
+		return slices.ContainsFunc(stmt.From, func(it FromItem) bool {
+			name := it.Alias
+			if name == "" {
+				name = it.Table
+			}
+			return it.Subquery == nil && !it.TableFunc && it.Table != "" && equalFoldName(name, q)
+		})
+	}
+	return !r41WalkStmt(&cp, func(c ColumnExpr) bool {
+		return !isRowidName(r33sFoldIdent(c.Name)) || c.Qualifier != "" && c.Schema == "" && table(c.Qualifier)
+	}, func(string) bool { return true })
 }
 
 // r41DerivedCol is one result column of a projection body: the name the
@@ -1328,7 +1355,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		body.Limit != nil || body.LimitParam != nil ||
 		body.Offset != nil || body.OffsetParam != nil || len(body.Windows) != 0 ||
 		len(body.CTEs) != 0 || body.ValuesArms != 0 ||
-		body.FromNestedParenJoin || len(body.From) != 1 || r37cMayReferenceRowid(body) {
+		body.FromNestedParenJoin || len(body.From) != 1 || r41BodyRowidRefused(body) {
 		return nil, false
 	}
 	b := body.From[0]
@@ -1430,7 +1457,11 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		}
 		decl, ok := f.base[r33sFoldIdent(ce.Name)]
 		if !ok {
-			return nil, false
+			// The rowid of the base table, which the parent reads as its own.
+			if !isRowidName(r33sFoldIdent(ce.Name)) || tbl.withoutRowid || b.TableFunc {
+				return nil, false
+			}
+			return ColumnExpr{Qualifier: f.alias, Name: ce.Name}, true
 		}
 		return ColumnExpr{Qualifier: f.alias, Name: decl}, true
 	}
@@ -1469,6 +1500,11 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			}
 			f.cols = append(f.cols, dc)
 			continue
+		}
+		if _, isBase := f.base[r33sFoldIdent(ce.Name)]; !isBase && !c.HasAlias {
+			// An unaliased rowid is named after the INTEGER PRIMARY KEY, if
+			// any (sqlite3ColumnsFromExprList).
+			return nil, false
 		}
 		e, ok := inBody(ce)
 		if !ok {
@@ -1585,6 +1621,26 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		bodyWhere = w
 	}
 	return &r41ArmFlat{f: f, b: b, where: bodyWhere, order: bodyOrder, p: p, baseTbl: tbl}, true
+}
+
+// r41BodyRowidRefused is whether body may name a rowid anywhere but in its
+// result columns and WHERE outside a subquery, where r41Arm reads it as the
+// base table's.
+func r41BodyRowidRefused(body *SelectStmt) bool {
+	named := func(e Expr) bool {
+		return r37cExprMayReferenceRowid(e) && exprContainsSubquery(e)
+	}
+	for _, c := range body.Columns {
+		if !c.Star && named(c.Expr) {
+			return true
+		}
+	}
+	if named(body.Where) {
+		return true
+	}
+	cp := *body
+	cp.Columns, cp.Where = nil, nil
+	return r37cMayReferenceRowid(&cp)
 }
 
 // collOf returns whether an operand of stmt's comparisons collates BINARY

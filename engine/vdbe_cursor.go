@@ -327,6 +327,10 @@ type vdbeCursor struct {
 	fillKeep      []bool
 	fillRecord    derivedRecord
 	clearSubtypes bool
+	// seqIDs marks rows a fill gave without rowids, a subquery's: an
+	// automatic index or a scan order keys them by the order they were made
+	// in, as C's ephemeral table numbers them.
+	seqIDs bool
 	// refillEach keeps fill after it runs, so every rewind produces the rows
 	// afresh: a co-routine C codes as an INNER loop, whose OP_InitCoroutine
 	// sits inside the loop (wherecode.c:1550) and restarts the body each time
@@ -1307,6 +1311,7 @@ func (cur *vdbeCursor) rewind() error {
 			return err
 		}
 		cur.streamErrPending = tail
+		cur.seqIDs = rowids == nil
 		if sf := cur.slot; sf != nil && rowids == nil && len(rows) > 0 && len(rows) == len(sf.rows) && &rows[0] == &sf.rows[0] {
 			// The rows this slot's last fill gave, as it left them.
 			cur.rows, cur.rowids, cur.materialized = rows, sf.ids, true
