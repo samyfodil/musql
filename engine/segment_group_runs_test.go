@@ -43,3 +43,41 @@ func TestColumnarGroupRunsMatchesTheLoop(t *testing.T) {
 		}
 	}
 }
+
+// TestColumnarGroupDirectMatchesTheLoop: a fresh dense aggregate of counts and
+// sums gets its groups past the first written straight into its state
+// (segGroupDenseForms), over wide keys made in key order and a narrow key
+// range alike, with a HAVING decided from the sums, a drain sorted
+// descending, and keys that hold NULLs or are not INTEGERs left to the steps.
+func TestColumnarGroupDirectMatchesTheLoop(t *testing.T) {
+	p := newSegPair(t,
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, sec INTEGER, k INTEGER, v INTEGER, n INTEGER)`,
+		`CREATE INDEX t_sec ON t(sec)`,
+		`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 150000)
+		 INSERT INTO t SELECT i, (i * 7919) % 100003, i % 97, (i * 31) % 2001 - 1000, CASE WHEN i % 5 = 0 THEN NULL ELSE i END FROM s`)
+	cases := []struct {
+		sql    string
+		direct bool
+	}{
+		{`SELECT sec, count(*) FROM t GROUP BY sec`, true},
+		{`SELECT sec, count(v), sum(v), count(*) FROM t GROUP BY sec`, true},
+		{`SELECT k, count(*), sum(v) FROM t GROUP BY k`, true},
+		{`SELECT sec, sum(v) FROM t GROUP BY sec ORDER BY sec DESC`, true},
+		{`SELECT sec, count(*) FROM t GROUP BY sec HAVING sum(v) > 0`, true},
+		{`SELECT sec, count(*) FROM t GROUP BY sec ORDER BY count(*) DESC, sec LIMIT 20`, true},
+		{`SELECT k, total(v), avg(v) FROM t GROUP BY k`, false},
+		{`SELECT k, count(n), sum(n) FROM t GROUP BY k`, false},
+		{`SELECT sec, min(v) FROM t GROUP BY sec`, false},
+	}
+	for _, c := range cases {
+		want := typedRows(p.mustPlain(c.sql))
+		before := segGroupDirectHits.Load()
+		got := typedRows(p.mustFast(c.sql))
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: fast and plain differ (%d and %d rows)", c.sql, len(got), len(want))
+		}
+		if ran := segGroupDirectHits.Load() > before; JITEnabled() && ran != c.direct {
+			t.Errorf("%s: written straight = %v, want %v", c.sql, ran, c.direct)
+		}
+	}
+}

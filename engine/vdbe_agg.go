@@ -539,6 +539,31 @@ func (a *aggAccumulators) anchorRow(plan *aggPlan, buf *anchorRowBuf, groupKey [
 	return row, a.anchorRowids
 }
 
+// keyColumn is the result of p where it is a bare column a key-read group
+// takes from its key: the value anchorRow places there, read as readRealCols
+// reads it, without the row. false for any other item.
+func (a *aggAccumulators) keyColumn(plan *aggPlan, p *aggItemProgram, groupKey []Value) (Value, bool) {
+	c := p.resultReg - p.colBase
+	if !a.fromKeys || !a.haveAnchor || c < 0 || c >= p.nCols || c >= a.rowWidth || !slices.Contains(a.cols, c) || !p.runsNothing() {
+		return Value{}, false
+	}
+	var v Value
+	if k := slices.Index(plan.keyCols, c); k >= 0 && k < len(groupKey) {
+		v = groupKey[k]
+	}
+	if slices.Contains(plan.realCols, c) {
+		if v.Typ == Int {
+			v = Value{Typ: Float, F: float64(v.I), Subtype: v.Subtype}
+		} else {
+			v.intReal = false
+		}
+	}
+	if slices.Contains(plan.intCols, c) {
+		v = recordValue(v)
+	}
+	return v, true
+}
+
 // anchorRowBuf is the row anchorRow places an anchor's read columns back in,
 // and the columns it was cleared for: while they are the same, only they are
 // ever written, so the rest is still NULL and the row is not cleared again.
@@ -882,6 +907,9 @@ func (m *vdbe) aggResult(info *aggResultInfo, groupKey []Value) (Value, error) {
 	}
 	if p := it.prog; p != nil && p.prog != nil && len(m.aggAccs.conv) == 0 {
 		if v, ok := p.seededNoAnchor(aggVals, groupKey); ok {
+			return v, nil
+		}
+		if v, ok := m.aggAccs.keyColumn(plan, p, groupKey); ok {
 			return v, nil
 		}
 	}

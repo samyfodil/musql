@@ -15,6 +15,10 @@ var segGroupBulkHits atomic.Int64
 // (segGroupRuns), for tests.
 var segGroupRunsHits atomic.Int64
 
+// segGroupDirectHits counts those whose groups were written straight into a
+// dense aggregate (segGroupDenseForms), for tests.
+var segGroupDirectHits atomic.Int64
+
 // Block-at-a-time GROUP BY, for the shape most grouped queries have: one
 // INTEGER key and count(*), count(col), sum(col), min(col) and max(col) over
 // INTEGER columns.
@@ -849,15 +853,88 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	if runs {
 		segGroupRunsHits.Add(1)
 	}
-	if groups.sorted && m.hashAgg == nil && !plan.keyReal {
+	fresh := m.hashAgg == nil
+	if groups.sorted && fresh && !plan.keyReal {
 		lo, _ := slices.BinarySearch(groups.keys, 0)
 		hi, _ := slices.BinarySearch(groups.keys, hashAggSmallKeys)
 		m.hashAggReserve(plan.agg, len(groups.keys), len(groups.keys)-(hi-lo))
 	}
-	if !groups.each(apply) {
+	// A fresh dense aggregate's groups past its first, which nothing looks up
+	// again, are written straight into its state, each a count and its sums:
+	// what stepping the group's last row and adding the rest leaves, as the
+	// first group, stepped so, shows. The last is stepped too, so the VM ends
+	// as the steps leave it.
+	direct := fresh && carry == nil && len(cats) == 0 && !plan.bare && !plan.keyReal &&
+		(groups.sorted || groups.idx != nil)
+	var sums []int
+	var flags uint8
+	decided, last := false, len(groups.keys)-1
+	i := -1
+	if !groups.each(func(key int64, g *segGroupAcc) bool {
+		i++
+		if !decided || !direct || i == last {
+			if !apply(key, g) {
+				return false
+			}
+			if !decided && m.hashAgg != nil && m.hashAgg.groups() > 0 {
+				decided = true
+				sums, flags, direct = segGroupDenseForms(m.hashAgg, argOf, g, direct)
+				if direct {
+					segGroupDirectHits.Add(1)
+					m.hashAgg.denseReserve(last - i)
+				}
+			}
+			return true
+		}
+		val := Value{Typ: Int, I: key}
+		if dropped(val, g) {
+			return true
+		}
+		ds := m.hashAgg.denseMake(val, flags)
+		if plan.agg.cStreams {
+			m.hashAgg.rows += g.n
+		}
+		for k, a := range sums {
+			ds[k] = aggSumState{cnt: g.n}
+			if a >= 0 {
+				ds[k].iSum = g.sums[a]
+			}
+		}
+		return true
+	}) {
 		return bulkFailed
 	}
 	return bulkAnswered
+}
+
+// segGroupDenseForms is, for each of h's dense accumulators, the argument its
+// sum reads or -1 for a count, and the groups' anchor flags. ok reports want,
+// h dense with every accumulator a count(*), count or sum, and the one group
+// h holds, stepped from g, holding g's count and sums.
+func segGroupDenseForms(h *hashAggState, argOf map[int]int, g *segGroupAcc, want bool) (sums []int, flags uint8, ok bool) {
+	if !want || h.denseAccs == nil || h.groups() != 1 || h.denseCur == nil {
+		return nil, 0, false
+	}
+	sums = make([]int, len(h.denseItems))
+	for k, it := range h.denseItems {
+		sums[k] = -1
+		st := aggSumState{cnt: g.n}
+		switch it.kind {
+		case aggCountStar, aggCount:
+		case aggSum:
+			a, found := argOf[it.rowRegs[aggExprArg]-1]
+			if !found {
+				return nil, 0, false
+			}
+			sums[k], st.iSum = a, g.sums[a]
+		default:
+			return nil, 0, false
+		}
+		if it.aggSumState != st {
+			return nil, 0, false
+		}
+	}
+	return sums, denseFlagsOf(h.denseAccs), true
 }
 
 // segKeyPerm is segment s's rows in key order, ties in row order, their keys

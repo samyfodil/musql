@@ -1918,6 +1918,16 @@ func (m *vdbe) run(insns []Instruction) ([][]Value, error) {
 	return rows, err
 }
 
+// appendRow appends a result row, doubling a full list: past 256 rows append
+// grows one by a quarter, copying it about five times over on its way to
+// 100,000 rows.
+func appendRow(rows [][]Value, row []Value) [][]Value {
+	if n := len(rows); n >= 256 && n == cap(rows) {
+		rows = slices.Grow(rows, n)
+	}
+	return append(rows, row)
+}
+
 func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 	m.intr = m.interruptFlag()
 	pc := 0
@@ -2118,7 +2128,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if n > 0 {
 				row = m.rowAlloc(n) // the n Values at the head of the chunk, which hold the row
 			}
-			rows = append(rows, row)
+			rows = appendRow(rows, row)
 			if m.countHeld {
 				m.heldBytes += recursiveRowFootprint(row)
 			}
@@ -2294,7 +2304,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				row = m.rowAlloc(op.P2)
 			}
 			copy(row, m.regs[op.P1:op.P1+op.P2])
-			rows = append(rows, row)
+			rows = appendRow(rows, row)
 			if m.countHeld {
 				m.heldBytes += recursiveRowFootprint(row)
 			}
