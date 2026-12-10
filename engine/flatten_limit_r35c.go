@@ -757,6 +757,7 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 	}
 	// The checks so far read this pager's shared definition; resolving the
 	// body's FROM compiles what it holds, so the rest works on a fresh one.
+	rowids := false
 	for _, c := range body.Columns {
 		if c.Star {
 			return FromItem{}, false // "*" mixed with other items: positions shift
@@ -772,8 +773,8 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 				return FromItem{}, false
 			}
 		case ColumnExpr:
-			if equalFoldName(x.Name, "rowid") || equalFoldName(x.Name, "_rowid_") || equalFoldName(x.Name, "oid") {
-				return FromItem{}, false
+			if isRowidName(r33sFoldIdent(x.Name)) {
+				rowids = true
 			}
 		}
 	}
@@ -782,6 +783,9 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 		return FromItem{}, false
 	}
 	body = fresh.selectStmt
+	if rowids && !p.r37cNameViewRowids(body) {
+		return FromItem{}, false
+	}
 	var scopes []tableScope
 	if len(body.From) > 0 {
 		jts, err := p.resolveFromColumns(body.From)
@@ -803,6 +807,47 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 		seen[l] = true
 	}
 	return r37cViewItem(it, body), true
+}
+
+// r37cNameViewRowids gives each unaliased rowid result column of a view's
+// body, which reads one ordinary rowid table, the name the view gives it: its
+// INTEGER PRIMARY KEY's, or "rowid" (sqlite3ColumnsFromExprList over the
+// resolved body). As a subquery it would be named by its token.
+func (p *ReadOnlyPager) r37cNameViewRowids(body *SelectStmt) bool {
+	if len(body.From) != 1 || body.From[0].Subquery != nil || body.From[0].TableFunc || len(body.From[0].TableFuncArgs) != 0 {
+		return false
+	}
+	b := body.From[0]
+	b.On = nil
+	tbl, ok := p.r37cOrdinaryBase(b)
+	if !ok || tbl == nil || tbl.withoutRowid {
+		return false
+	}
+	bName := b.Alias
+	if bName == "" {
+		bName = b.Table
+	}
+	cols := slices.Clone(body.Columns)
+	for k, c := range cols {
+		if c.Star || c.HasAlias {
+			continue
+		}
+		peeled, _ := skipCollateOnly(c.Expr)
+		ce, isCol := peeled.(ColumnExpr)
+		if !isCol || !isRowidName(r33sFoldIdent(ce.Name)) {
+			continue
+		}
+		if ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, bName) ||
+			slices.ContainsFunc(tbl.cols, func(col columnInfo) bool { return equalFoldName(col.Name, ce.Name) }) {
+			return false
+		}
+		cols[k].HasAlias, cols[k].Alias = true, "rowid"
+		if tbl.ipkIndex >= 0 && tbl.ipkIndex < len(tbl.cols) {
+			cols[k].Alias = tbl.cols[tbl.ipkIndex].Name
+		}
+	}
+	body.Columns = cols
+	return true
 }
 
 // r37cFreshViewItem is r37cViewItem over a definition of the expansion's own:
