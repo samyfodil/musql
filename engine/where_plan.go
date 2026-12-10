@@ -243,6 +243,9 @@ type wherePlanWinner struct {
 	groupsKnown, groupsSorted bool
 	// groupOrderSat, groupSorter and distinctSat are wherePlanResult's.
 	groupOrderSat, groupSorter, distinctSat bool
+	// nOBSat is select.c's sSort.nOBSat where the loop delivers only the
+	// leading terms of a written ORDER BY, 0 otherwise.
+	nOBSat int
 	// flagsOnly asks for auto and oneRow alone: wherePlanSeedInvariant's later
 	// seeds, which compare nothing else.
 	flagsOnly bool
@@ -372,6 +375,9 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 			keys[level] = wherePlanIndexOrderKey(l.idx, path.rev[level])
 			if k := keys[level]; k != nil && k.index != "" && !l.colIn && l.nSkip == 0 {
 				k.probeEq = l.nEq
+				if len(l.lTerm) == 0 {
+					k.plan = b.explainLoop(l)
+				}
 			}
 		}
 	}
@@ -424,6 +430,13 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 				keys[level] = &autoIndexKey{}
 			}
 			keys[level].pathOrderSat = true
+		}
+	}
+	if n := int(path.isOrdered); !rightJoin && in.sort.plainOrderBy() && n > 0 && n < in.sort.nOrderBy() {
+		for _, k := range keys {
+			if k != nil {
+				k.nOBSat = n
+			}
 		}
 	}
 	return order, keys, path.nRow, true
@@ -643,6 +656,9 @@ type autoIndexKey struct {
 	// join's written ORDER BY that its path satisfies in full, so C codes no
 	// sorter for it. Every level carries the path's answer.
 	groupOrderSat, pathOrderSat bool
+	// nOBSat is the leading ORDER BY terms a join's path delivers, when it
+	// delivers some but not all (wherePlanWinner.nOBSat).
+	nOBSat int
 	// groupSorter is wherePlanResult.groupSorter; a RIGHT JOIN sets it.
 	groupSorter bool
 
@@ -659,6 +675,11 @@ type autoIndexKey struct {
 	// before a column whose NULLs sort against its direction: the same order
 	// over rows where that column holds no NULL.
 	noNulls *autoIndexKey
+
+	// plan is the EXPLAIN QUERY PLAN line of a real index walked whole (or to
+	// its first row, for min() or max()), which the OpAutoIndexOrder carrying
+	// this key is: no seek narrows the walk, so no SEARCH range is claimed.
+	plan wherePlanExplain
 }
 
 // wherePlanAutoIndexKey ports constructAutomaticIndex's key construction

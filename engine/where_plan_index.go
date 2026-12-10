@@ -3209,6 +3209,9 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 	if in.winner != nil {
 		in.winner.auto, in.winner.oneRow = w.autoIdx, w.oneRow
 		in.winner.orderSat = !w.autoIdx && res.orderBySatisfied(in.sort)
+		if !w.autoIdx && in.sort.plainOrderBy() && res.isOrdered > 0 && int(res.isOrdered) < in.sort.nOrderBy() {
+			in.winner.nOBSat = int(res.isOrdered)
+		}
 		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 		in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
 		in.winner.distinctSat = res.distinctSat

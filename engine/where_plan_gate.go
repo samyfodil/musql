@@ -185,6 +185,7 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 		srcs[iTab].idxOrderKey = k
 		srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
 		srcs[iTab].groupOrderSat, srcs[iTab].pathOrderSat = k.groupOrderSat, k.pathOrderSat
+		srcs[iTab].nOBSat = k.nOBSat
 		srcs[iTab].groupSorter = k.groupSorter
 	}
 	for level, iTab := range order {
@@ -791,6 +792,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	srcs[0].groupOrderSat = srcs[0].groupOrderSat || c.planWinner.groupOrderSat
 	srcs[0].groupSorter = c.planWinner.groupSorter
 	srcs[0].distinctSat = c.planWinner.distinctSat
+	srcs[0].nOBSat = c.planWinner.nOBSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if len(stmt.From) > 0 {
@@ -807,6 +809,9 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	c.planNRow, c.planNRowOK = nRow, c.outer == nil || c.nQueryLoopKnown
 	if key == nil {
 		return
+	}
+	if a := c.planWinner.access; key.index != "" && len(a.eq) == 0 && !a.hasRange {
+		key.plan = srcs[0].planExplain
 	}
 	srcs[0].idxOrderKey = key
 }
@@ -901,6 +906,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		srcs[i].idxOrderKey = k
 		srcs[i].groupsKnown, srcs[i].groupsSorted = true, k.groupsSorted
 		srcs[i].groupOrderSat, srcs[i].pathOrderSat = k.groupOrderSat, k.pathOrderSat
+		srcs[i].nOBSat = k.nOBSat
 		srcs[i].groupSorter = k.groupSorter
 		srcs[i].wherePlanOK = true
 		srcs[i].noAutoIndex = noAutoIdx
@@ -1344,7 +1350,7 @@ func sameAutoIndexKey(a, b *autoIndexKey) bool {
 	return slices.Equal(a.cols, b.cols) && slices.Equal(a.colls, b.colls) && slices.Equal(a.desc, b.desc) &&
 		a.multiOr == nil && b.multiOr == nil && a.level == b.level && a.root == b.root &&
 		a.nEq == b.nEq && a.groupsSorted == b.groupsSorted &&
-		a.groupOrderSat == b.groupOrderSat && a.pathOrderSat == b.pathOrderSat && a.groupSorter == b.groupSorter
+		a.groupOrderSat == b.groupOrderSat && a.pathOrderSat == b.pathOrderSat && a.groupSorter == b.groupSorter && a.nOBSat == b.nOBSat
 }
 
 // wherePlanSingleTableSolve is wherePlanSingleTableIndexOrder's solver half, for

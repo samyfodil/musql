@@ -220,7 +220,7 @@ func explainJumpsP2(in Instruction) bool {
 		OpInit, OpIsNull, OpMustBeInt, OpNext, OpNotExists, OpNotNull, OpRecQueueLimit, OpRecQueueOffset,
 		OpRecQueuePop, OpRewind, OpRightJoinSweepNext, OpRightJoinSweepRewind, OpRowidBound, OpSegEmitRow,
 		OpSegHashAgg, OpSegJoinAgg, OpSegJoinGroups, OpSegJoinHash, OpSegJoinNext, OpSegJoinTop,
-		OpSkipIfRowGone, OpSorterCheck, OpSorterNext, OpSorterSort:
+		OpSkipIfRowGone, OpSorterCheck, OpSorterDone, OpSorterNext, OpSorterSort:
 		return true
 	}
 	return false
@@ -598,14 +598,17 @@ func shiftPlanLines(lines []explainPlanLine, n int) []explainPlanLine {
 // ORDER BY's (generateSortTail). A sort or set C does not code, because its
 // loop already delivers the order or the distinct rows, is not tagged.
 func explainTempBTrees(prog *Program) (before, after []string) {
-	var group, distinct, order bool
+	var group, distinct bool
+	var order string
 	var agg *aggPlan
 	for _, in := range prog.Insns {
 		switch in.Op {
 		case OpSorterOpen:
 			if ki, ok := in.P4.(*sorterKeyInfo); ok {
 				group = group || ki.explain == "GROUP BY"
-				order = order || ki.explain == "ORDER BY"
+				if strings.HasSuffix(ki.explain, "ORDER BY") && order == "" {
+					order = ki.explain
+				}
 			}
 		case OpHashAggSort:
 			group = group || in.P5&p5TempBTree != 0
@@ -614,8 +617,8 @@ func explainTempBTrees(prog *Program) (before, after []string) {
 		case OpGroupBatchFinal:
 			// A SELECT DISTINCT over groups: C dedups them in a temp b-tree.
 			distinct = true
-			if bp, ok := in.P4.(*groupBatchPlan); ok {
-				order = order || bp.cOrderSorts
+			if bp, ok := in.P4.(*groupBatchPlan); ok && bp.cOrderSorts && order == "" {
+				order = "ORDER BY"
 			}
 		case OpAggStep, OpHashAggStep:
 			if ap, ok := in.P4.(*aggPlan); ok && agg == nil {
@@ -634,8 +637,8 @@ func explainTempBTrees(prog *Program) (before, after []string) {
 	if distinct {
 		after = append(after, "DISTINCT")
 	}
-	if order {
-		after = append(after, "ORDER BY")
+	if order != "" {
+		after = append(after, order)
 	}
 	return before, after
 }
@@ -926,10 +929,14 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 				}
 			}
 		case OpAutoIndexOrder:
-			if k, ok := in.P4.(*autoIndexKey); ok && k.multiOr != nil && k.multiOr.passes == nil {
-				if s := byCursor[in.P1]; s != nil {
-					s.multiOr = true
-				}
+			k, _ := in.P4.(*autoIndexKey)
+			s := byCursor[in.P1]
+			switch {
+			case k == nil || s == nil:
+			case k.multiOr != nil && k.multiOr.passes == nil:
+				s.multiOr = true
+			case k.plan.verb != "" && s.plan.verb == "" && s.idxRoot == 0 && s.idxName == "":
+				s.plan = k.plan
 			}
 		case OpSeekIndexHint:
 			if s, ok := byCursor[in.P1]; ok && s != nil {

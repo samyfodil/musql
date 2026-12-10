@@ -3404,6 +3404,12 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				continue
 			}
 
+		case OpSorterDone:
+			if s := m.sorters[op.P1]; s.done(m.regs[op.P3 : op.P3+s.keyInfo.nKey]) {
+				pc = op.P2
+				continue
+			}
+
 		case OpSorterInsert:
 			if op.P3 != 0 {
 				d := m.distinctSets[op.P3-1]

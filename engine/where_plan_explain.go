@@ -1,5 +1,7 @@
 package engine
 
+import "strings"
+
 // wherePlanExplain is one loop's EXPLAIN QUERY PLAN line as
 // sqlite3WhereAddExplainText words it; the zero value is a loop not worded.
 type wherePlanExplain struct {
@@ -17,10 +19,11 @@ func (e wherePlanExplain) line(name string) string {
 }
 
 // explainItemName is a FROM item as printf.c's %S writes it: its alias, else
-// its name as written, behind the schema it was qualified with.
+// its name as written, behind the schema it was qualified with. The name the
+// flattener gives a subquery that had none, "sqlite_flat_N", is no alias.
 func explainItemName(f FromItem) string {
 	switch {
-	case f.Alias != "":
+	case f.Alias != "" && !strings.HasPrefix(f.Alias, "sqlite_flat_"):
 		return f.Alias
 	case f.Schema != "":
 		return f.Schema + "." + f.Table
