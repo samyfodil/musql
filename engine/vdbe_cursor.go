@@ -137,12 +137,14 @@ type vdbeCursor struct {
 	// (execSeekIndexUnion) lists them in the order its sub-scans find them,
 	// seekGroups naming the first sub-scan to find each, and rowGroups
 	// carries that to the rows materializeRowidSet fetches; seekChecks tell
-	// a row satisfies a sub-scan's disjunct without running it.
+	// a row satisfies a sub-scan's disjunct without running it, and
+	// seekTerms the WHERE's other conjuncts (indexUnionHint.terms).
 	seekSetConfigured bool
 	seekSet           []int64
 	seekGroups        []int32
 	rowGroups         []int32
 	seekChecks        []unionCheck
+	seekTerms         []unionCheck
 
 	// rowidLo/rowidHi, when ranged, bound the rowids a segment scan visits
 	// (OpSeekRowidRangeHint), inclusive. Like seekKey they only skip rows the
