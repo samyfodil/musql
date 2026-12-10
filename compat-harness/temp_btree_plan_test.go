@@ -163,6 +163,8 @@ func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 		"CREATE INDEX d_xy ON d(x, y)",
 		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(2,NULL),(1,'b'),(x'01','a'),(2.5,'c'),(1,'A'),(1.0,'0'),(2.0,'b')",
 		"INSERT INTO m VALUES (1.0,1,9),(2,2.0,1)",
+		"CREATE TABLE r (k INTEGER PRIMARY KEY, a INT, b REAL)",
+		"INSERT INTO r VALUES (1,1,1),(2,2,NULL),(3,2,2.5),(4,NULL,4)",
 	)
 	plans := []string{
 		"SELECT DISTINCT a, b FROM m ORDER BY a, b",
@@ -180,6 +182,10 @@ func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 		"SELECT DISTINCT x FROM d ORDER BY x",
 		"SELECT DISTINCT x FROM d ORDER BY x DESC",
 		"SELECT DISTINCT x FROM d WHERE x > 0 ORDER BY x",
+		"SELECT DISTINCT k FROM r ORDER BY k DESC",
+		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2",
+		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2 LIMIT 2",
+		"SELECT DISTINCT k, a FROM r ORDER BY k, a",
 	}
 	// C's plan seeks "x IS NOT NULL" as the range x>NULL (exprAnalyze's
 	// TERM_VNULL term), which musql's planner has no term for, with or
@@ -187,6 +193,9 @@ func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 	answers := []string{
 		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
 		"SELECT DISTINCT x FROM d WHERE x IS NOT NULL ORDER BY x DESC",
+		// C finds this DISTINCT redundant (the rowid is in the result set)
+		// where musql keeps its set, in either direction.
+		"SELECT DISTINCT k, b FROM r ORDER BY k DESC LIMIT 2",
 	}
 	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, answers)); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)

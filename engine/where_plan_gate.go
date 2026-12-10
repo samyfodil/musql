@@ -1443,6 +1443,12 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			}
 			return k, res.nRow, true
 		}
+		if res.rev[0] && in.sort != nil && !in.sort.groupBy && res.groupOrderSat(in.sort) {
+			// A DISTINCT run as its GROUP BY under an ORDER BY its loop
+			// delivers walked backward: no sorter follows, so the walk is the
+			// order.
+			return whereReversedScanKey(nil), res.nRow, true
+		}
 		return nil, res.nRow, true
 	}
 	return wherePlanSingleIndexKey(in, reverseOrder)
