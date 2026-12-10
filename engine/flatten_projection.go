@@ -3315,6 +3315,15 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 // r41ItemNamesWith also names a MATERIALIZED CTE's columns when m10d is set:
 // for a caller that leaves the item where it is.
 func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []string, bool) {
+	return p.r41ItemNamesDepth(o, m10d, 0)
+}
+
+// r41ItemNamesDepth bounds the walk through "SELECT *" bodies: a CTE whose
+// body reads its own name finds itself again through the pager's CTE scopes.
+func (p *ReadOnlyPager) r41ItemNamesDepth(o FromItem, m10d bool, depth int) (string, []string, bool) {
+	if depth > 32 {
+		return "", nil, false
+	}
 	name := o.Alias
 	if o.Subquery == nil {
 		if name == "" {
@@ -3350,7 +3359,7 @@ func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []strin
 			if c.StarQualifier != "" || len(body.From) != 1 {
 				return "", nil, false
 			}
-			_, inner, ok := p.r41ItemNamesWith(body.From[0], m10d)
+			_, inner, ok := p.r41ItemNamesDepth(body.From[0], m10d, depth+1)
 			if !ok {
 				return "", nil, false
 			}
