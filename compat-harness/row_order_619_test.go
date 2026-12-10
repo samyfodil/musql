@@ -27,6 +27,7 @@ func TestRowOrder619(t *testing.T) {
 		`INSERT INTO rw VALUES ('k',1),('j',2),('i',3)`,
 		`CREATE TABLE wr(k PRIMARY KEY, v) WITHOUT ROWID`,
 		`INSERT INTO wr VALUES (2,'x'),(1,'y')`,
+		`CREATE VIEW vr AS SELECT rowid, b FROM t`,
 	}
 	indexes := []string{`CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`}
 	configs := []struct {
@@ -112,6 +113,33 @@ func TestRowOrder619(t *testing.T) {
 		`WITH s AS MATERIALIZED (SELECT c x, b FROM t ORDER BY c LIMIT 6) SELECT s.x, u.id FROM u, s WHERE s.b=u.a`,
 		`SELECT p.v, q.s FROM (SELECT b v FROM t LIMIT 3) p, (SELECT c s FROM t LIMIT 2) q`,
 		`SELECT p.v, q.s FROM (SELECT b v FROM t LIMIT 3) p, (SELECT c s, b FROM t LIMIT 6) q WHERE q.b=p.v`,
+		`SELECT x.v, x.r FROM (SELECT b v, rowid r FROM t) x WHERE x.r IN (SELECT rowid FROM t WHERE a=1)`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE x.a IN (SELECT rowid FROM u)`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE x.a IN (SELECT u.oid FROM u WHERE d='p')`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE x.a IN (SELECT rowid FROM (SELECT id FROM u))`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE x.a IN (SELECT rowid FROM wr)`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE EXISTS (SELECT 1 FROM wr WHERE wr.k=x.a AND rowid>0)`,
+		`SELECT x.v FROM (SELECT b v, a FROM t) x WHERE EXISTS (SELECT 1 FROM u WHERE u.rowid=x.a)`,
+		`SELECT x.v, (SELECT max(rowid) FROM u WHERE u.a=x.a) FROM (SELECT b v, a FROM t) x`,
+		`SELECT x.v, u.d FROM (SELECT b v, a FROM t WHERE a IN (SELECT rowid FROM u)) x, u WHERE u.a=x.a`,
+		`SELECT x.v, u.d FROM (SELECT b v, a FROM t WHERE a IN (SELECT a FROM u WHERE rowid>1)) x, u WHERE u.a=x.a`,
+		`SELECT x.v, u.d FROM (SELECT b v, a FROM t WHERE rowid IN (SELECT rowid FROM t WHERE c='w')) x, u WHERE u.a=x.a`,
+		`SELECT x.v, u.d FROM (SELECT b v, a FROM t) x, u WHERE u.a=x.a AND EXISTS (SELECT 1 FROM t t2 WHERE t2.rowid=u.id)`,
+		`SELECT x.v, u.d FROM (SELECT b v, a FROM t) x, u WHERE u.a=x.a AND u.id IN (SELECT rowid FROM u WHERE d<>'q')`,
+		`SELECT x.oid, x.a FROM (SELECT oid, a FROM t) x WHERE x.oid IN (SELECT rowid FROM u)`,
+		`SELECT x.rowid FROM (SELECT rowid, b FROM t) x`,
+		`SELECT x.ROWID FROM (SELECT ROWID, b FROM t) x`,
+		`SELECT x.oid FROM (SELECT t.oid, b FROM t) x`,
+		`SELECT x.rowid FROM (SELECT oid, b FROM t) x`,
+		`SELECT rowid FROM (SELECT rowid, b FROM t)`,
+		`SELECT x.rowid FROM (SELECT b, rowid FROM t) x WHERE x.rowid>3`,
+		`SELECT x.rowid, u.d FROM (SELECT rowid, a FROM t) x JOIN u ON u.a=x.a`,
+		`SELECT x.rowid FROM (SELECT rowid, v FROM rw) x`,
+		`WITH c AS (SELECT rowid, b FROM t) SELECT c.rowid FROM c`,
+		`SELECT vr.id FROM vr`,
+		`SELECT vr.rowid FROM vr`,
+		`SELECT * FROM vr WHERE id>3`,
+		`SELECT vr.id, u.d FROM vr, u WHERE u.id=vr.b`,
 	}
 	var queries []string
 	queries = append(queries, joins...)
