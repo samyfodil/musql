@@ -154,12 +154,15 @@ func TestTempBTreePlansMatchC(t *testing.T) {
 // result set runs, as C SQLite runs the GROUP BY it rewrites it into, by
 // walking the index that delivers the ORDER BY, each row tested against the one
 // before, with no sorter and no set (#634). Mixed classes, NULLs and a NOCASE
-// column keep the duplicates that compare equal but read differently.
+// column keep the duplicates that compare equal but read differently: the one
+// the walk meets first survives, as in C, which is not the first by rowid
+// where the index orders a later row ahead.
 func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 	setup := append(slices.Clone(tempBTreePlanSetup),
 		"CREATE TABLE d (x, y COLLATE NOCASE)",
 		"CREATE INDEX d_xy ON d(x, y)",
-		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(2,NULL),(1,'b'),(x'01','a'),(2.5,'c'),(1,'A')",
+		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(2,NULL),(1,'b'),(x'01','a'),(2.5,'c'),(1,'A'),(1.0,'0'),(2.0,'b')",
+		"INSERT INTO m VALUES (1.0,1,9),(2,2.0,1)",
 	)
 	plans := []string{
 		"SELECT DISTINCT a, b FROM m ORDER BY a, b",
@@ -172,15 +175,20 @@ func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 		"SELECT DISTINCT x, y FROM d ORDER BY x, y",
 		"SELECT DISTINCT y FROM d ORDER BY y",
 		"SELECT DISTINCT k, sec FROM t ORDER BY k, sec",
-	}
-	// Duplicates that read differently, where which one C keeps is decided
-	// otherwise (distinctSurvivorOf): still sorted, so only the answer is C's.
-	sorted := []string{
 		"SELECT DISTINCT a FROM m ORDER BY a",
+		"SELECT DISTINCT a FROM m ORDER BY a DESC",
 		"SELECT DISTINCT x FROM d ORDER BY x",
-		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
+		"SELECT DISTINCT x FROM d ORDER BY x DESC",
+		"SELECT DISTINCT x FROM d WHERE x > 0 ORDER BY x",
 	}
-	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, sorted)); declined != 0 {
+	// C's plan seeks "x IS NOT NULL" as the range x>NULL (exprAnalyze's
+	// TERM_VNULL term), which musql's planner has no term for, with or
+	// without the DISTINCT: only the answer is held to C's.
+	answers := []string{
+		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
+		"SELECT DISTINCT x FROM d WHERE x IS NOT NULL ORDER BY x DESC",
+	}
+	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, answers)); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
 	}
 	plansMatchC(t, setup, plans)

@@ -752,11 +752,16 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	// Whether the first of a DISTINCT's duplicates that C's GROUP BY loop
 	// meets survives, or any may (distinctGroupStmt found them alike).
 	survivorFirst := g == nil
+	var gKey *autoIndexKey
 	if g != nil {
 		into, w := c.planWinner, wherePlanWinner{}
 		c.planWinner = &w
-		gKey, _, gok := wherePlanSingleTableIndexOrder(p, c, srcs, g)
+		var gok bool
+		gKey, _, gok = wherePlanSingleTableIndexOrder(p, c, srcs, g)
 		c.planWinner = into
+		if !gok {
+			gKey = nil
+		}
 		if gok {
 			switch best, sv := distinctSurvivorOf(p, srcs, g, gKey); sv {
 			case distinctSurvivorFirst:
@@ -770,18 +775,26 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		}
 	}
 	walked := false
-	if !ok && survivorFirst && srcs[0].groupOrderSat && !stmt.distinctAsGroup && len(stmt.GroupBy) == 0 &&
+	if !ok && (survivorFirst || gKey != nil) && srcs[0].groupOrderSat && !stmt.distinctAsGroup && len(stmt.GroupBy) == 0 &&
 		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) {
 		// C runs the DISTINCT as the GROUP BY it rewrites it into, whose loop
 		// delivers the ORDER BY: no sorter, and the duplicate that loop meets
-		// first survives. That loop is then this statement's too.
+		// first survives. That loop is then this statement's too, where it
+		// walks the order C's does, or any duplicate may survive.
 		cp := *stmt
 		cp.distinctAsGroup = true
 		saved := *c.planWinner
-		if key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, &cp); !ok {
+		key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, &cp)
+		if ok && !survivorFirst && !sameWalkOrder(key, gKey) {
+			ok = false
+		}
+		if !ok {
 			*c.planWinner = saved
 		}
 		walked = ok
+		if walked {
+			srcs[0].distinctBest, srcs[0].distinctUndecided = nil, false
+		}
 	}
 	if !ok {
 		s := &srcs[0]
@@ -3876,6 +3889,21 @@ type distinctOrderCol struct {
 	col  int
 	coll string
 	desc bool
+}
+
+// sameWalkOrder reports whether a and b walk a table's rows in one order:
+// the same columns, each under the same collation and direction.
+func sameWalkOrder(a, b *autoIndexKey) bool {
+	if a == nil || b == nil || a.scanOrder != b.scanOrder || a.multiOr != nil || b.multiOr != nil || a.exprs != nil || b.exprs != nil || a.noNulls != nil || b.noNulls != nil ||
+		!slices.Equal(a.cols, b.cols) || !slices.Equal(a.desc, b.desc) || len(a.colls) != len(b.colls) {
+		return false
+	}
+	for i := range a.colls {
+		if !equalFoldName(a.colls[i], b.colls[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // distinctSurvivorOf compares the order key walks the rows of one group in
