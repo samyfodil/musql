@@ -635,6 +635,14 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	} else if co {
 		return nil, true
 	}
+	if !stmt.winSubSelect && cHasWindow(stmt) {
+		// The sub-select sqlite3WindowRewrite moves a MATERIALIZED CTE into
+		// is ordered by the keys of a window (window.c:1011): that order is
+		// pOrderBy wherever every window has keys, and the table is walked
+		// forwards.
+		m10d := s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.m10d == cteM10dYes
+		return nil, m10d && windowsAllKeyed(stmt)
+	}
 	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	sort, ok := wherePlanSortCtlFor([]joinedTable{{tbl: s.tbl}}, scopes, stmt)
@@ -645,6 +653,31 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 		return nil, true
 	}
 	return whereReversedScanKey(nil), true
+}
+
+// windowsAllKeyed is whether every window function of stmt has a PARTITION
+// BY or an ORDER BY.
+func windowsAllKeyed(stmt *SelectStmt) bool {
+	keyed := true
+	visit := func(fc FuncExpr) bool {
+		if fc.Over == nil {
+			return true
+		}
+		spec, err := resolveWindowSpec(fc.Over, stmt.Windows, 0)
+		keyed = err == nil && spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0
+		return keyed
+	}
+	for _, c := range stmt.Columns {
+		if !c.Star && keyed {
+			walkExprShallow(c.Expr, visit)
+		}
+	}
+	for _, ot := range stmt.OrderBy {
+		if keyed {
+			walkExprShallow(ot.Expr, visit)
+		}
+	}
+	return keyed
 }
 
 // whereReverseKeepsM10d is whereReverseScanOrder's exception (where.c:6731):
