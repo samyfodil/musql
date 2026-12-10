@@ -217,6 +217,12 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 		!p.r41HoldsSubquery(stmt) {
 		return stmt
 	}
+	if u := p.r41UsingAsOn(stmt); u != stmt {
+		if out := p.windowFlattenItems(u); out != u {
+			return out
+		}
+		return stmt
+	}
 	// Reducing the joins resolves every item's columns; it is asked only
 	// where some body could be taken once every LEFT JOIN is reduced.
 	hopeful := *stmt
@@ -583,6 +589,17 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 		return stmt
 	}
+	if len(stmt.From) > 1 && slices.ContainsFunc(stmt.Columns, func(c SelectColumn) bool { return c.Star && c.StarQualifier == "" }) {
+		// "*" over several items is each item's columns in turn, which the
+		// flattener spells; a body C flattens and this keeps apart is planned,
+		// and under reverse_unordered_selects walked, apart from C's loops.
+		cp := *stmt
+		if planStarsByItem(&cp) {
+			if out := p.r41Flatten(&cp, expand); out != &cp {
+				return out
+			}
+		}
+	}
 	ok, left := p.r41ParentOKLeft(stmt)
 	if !ok {
 		return stmt
@@ -915,42 +932,137 @@ func (p *ReadOnlyPager) r41HoldsSubquery(stmt *SelectStmt) bool {
 	return false
 }
 
-// r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
-// for, "l.c = r.c" (sqlite3ProcessJoin), so that the flattener takes a
-// statement C flattens. The two differ in what "*" shows and in what an
-// unqualified name of a USING column reads, so a statement holding either is
-// left alone, as is a column more than one earlier item has. Only where the
-// database can hold a REAL generated column's integer value, which is what
-// an unflattened subquery reads differently.
-func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
-	using := map[string]bool{}
-	for _, it := range stmt.From {
-		for _, c := range it.Using {
-			using[r33sFoldIdent(c)] = true
-		}
-	}
-	if len(using) == 0 || len(stmt.Compound) != 0 || !p.mayHoldIntReal() {
-		return stmt
+// r41UsingQualified is stmt with each unqualified name of a USING column in
+// its result, WHERE, GROUP BY, HAVING and ORDER BY qualified by the leftmost
+// item that has the column, the one an INNER or LEFT join reads (lookupName).
+// It refuses where a later item has the column outside its own USING, which
+// C reports as ambiguous, under a RIGHT or FULL JOIN, where a result alias
+// shares the name, and where the statement holds a subquery or a named window.
+func (p *ReadOnlyPager) r41UsingQualified(stmt *SelectStmt, names []string, cols []map[string]bool, usingOf [][]string,
+	using map[string]bool, rightJoin bool) (*SelectStmt, bool) {
+	if rightJoin || len(stmt.Windows) != 0 {
+		return nil, false
 	}
 	for _, c := range stmt.Columns {
-		if c.Star && c.StarQualifier == "" {
-			return stmt
+		if c.HasAlias && using[r33sFoldIdent(c.Alias)] {
+			return nil, false
 		}
+	}
+	qual := map[string]string{}
+	for n := range using {
+		first := -1
+		for k := range names {
+			if !cols[k][n] {
+				continue
+			}
+			if first < 0 {
+				first = k
+				continue
+			}
+			if !slices.ContainsFunc(usingOf[k], func(u string) bool { return r33sFoldIdent(u) == n }) {
+				return nil, false
+			}
+		}
+		if first < 0 {
+			return nil, false
+		}
+		qual[n] = names[first]
+	}
+	fn := func(ce ColumnExpr) (Expr, bool) {
+		if q, ok := qual[r33sFoldIdent(ce.Name)]; ok && ce.Qualifier == "" && ce.Schema == "" {
+			ce.Qualifier = q
+		}
+		return ce, true
+	}
+	rw := func(e Expr) (Expr, bool) {
+		if e == nil {
+			return nil, true
+		}
+		return r41RewriteW(e, fn, nil, true)
+	}
+	out := *stmt
+	var ok bool
+	out.Columns = slices.Clone(stmt.Columns)
+	for i, c := range out.Columns {
+		if !c.Star {
+			if out.Columns[i].Expr, ok = rw(c.Expr); !ok {
+				return nil, false
+			}
+		}
+	}
+	if out.Where, ok = rw(stmt.Where); !ok {
+		return nil, false
+	}
+	if out.Having, ok = rw(stmt.Having); !ok {
+		return nil, false
+	}
+	out.GroupBy = slices.Clone(stmt.GroupBy)
+	for i, e := range out.GroupBy {
+		if out.GroupBy[i], ok = rw(e); !ok {
+			return nil, false
+		}
+	}
+	out.OrderBy = slices.Clone(stmt.OrderBy)
+	for i, ot := range out.OrderBy {
+		if out.OrderBy[i].Expr, ok = rw(ot.Expr); !ok {
+			return nil, false
+		}
+	}
+	return &out, true
+}
+
+// r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
+// for, "l.c = r.c" with l the leftmost earlier item that has c
+// (sqlite3ProcessJoin), so that the flattener takes a statement C flattens,
+// and plans it as C does; a NATURAL join's USING is the right item's columns
+// an earlier item also has, in its own order. "*" is spelled without each
+// item's own USING columns (selectExpander), an unqualified name of one as
+// the leftmost item's (r41UsingQualified). Under a RIGHT or FULL JOIN, which
+// reads such a column through coalesce(), only a column one earlier item has.
+func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
+	if len(stmt.Compound) != 0 || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return len(it.Using) != 0 || it.Natural }) {
+		return stmt
+	}
+	star := slices.ContainsFunc(stmt.Columns, func(c SelectColumn) bool { return c.Star && c.StarQualifier == "" })
+	// A RIGHT or FULL JOIN reads a USING column through coalesce() of every
+	// earlier item that has it (sqlite3ProcessJoin), others the leftmost.
+	rightJoin := slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinRight || it.Join == JoinFull })
+	if star && rightJoin {
+		return stmt
 	}
 	names := make([]string, len(stmt.From))
 	cols := make([]map[string]bool, len(stmt.From))
+	colsOf := make([][]string, len(stmt.From))
+	usingOf := make([][]string, len(stmt.From))
+	using := map[string]bool{}
 	seen := map[string]bool{}
 	for i, it := range stmt.From {
 		bare := it
-		bare.Using = nil
+		bare.Using, bare.Natural = nil, false
 		name, cs, ok := p.r41ItemNames(bare)
 		if !ok || name == "" || seen[r33sFoldIdent(name)] || it.Schema != "" {
 			return stmt
 		}
 		seen[r33sFoldIdent(name)] = true
-		names[i], cols[i] = name, map[string]bool{}
+		names[i], cols[i], colsOf[i], usingOf[i] = name, map[string]bool{}, cs, it.Using
+		if it.Natural {
+			if len(it.Using) != 0 || it.On != nil || it.TableFunc || len(it.TableFuncArgs) != 0 {
+				return stmt
+			}
+			for _, c := range cs {
+				if slices.ContainsFunc(cols[:i], func(m map[string]bool) bool { return m[r33sFoldIdent(c)] }) {
+					usingOf[i] = append(usingOf[i], c)
+				}
+			}
+		}
 		for _, c := range cs {
+			if cols[i][r33sFoldIdent(c)] {
+				return stmt
+			}
 			cols[i][r33sFoldIdent(c)] = true
+		}
+		for _, c := range usingOf[i] {
+			using[r33sFoldIdent(c)] = true
 		}
 	}
 	own := *stmt
@@ -959,29 +1071,38 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 	for i := range own.From {
 		own.From[i].Subquery = nil
 	}
-	if !r41WalkStmt(&own, func(ce ColumnExpr) bool {
-		return ce.Qualifier != "" || !using[r33sFoldIdent(ce.Name)]
-	}, func(string) bool { return true }) {
-		return stmt
-	}
+	bare := func(ce ColumnExpr) bool { return ce.Qualifier != "" || !using[r33sFoldIdent(ce.Name)] }
 	out := *stmt
+	if !r41WalkStmt(&own, bare, func(string) bool { return true }) {
+		q, ok := p.r41UsingQualified(stmt, names, cols, usingOf, using, rightJoin)
+		if !ok {
+			return stmt
+		}
+		out = *q
+		own.Columns, own.Where, own.GroupBy, own.Having, own.OrderBy = q.Columns, q.Where, q.GroupBy, q.Having, q.OrderBy
+		if !r41WalkStmt(&own, bare, func(string) bool { return true }) {
+			return stmt
+		}
+	}
 	out.From = append([]FromItem(nil), stmt.From...)
 	for i, it := range stmt.From {
-		if len(it.Using) == 0 {
+		if len(it.Using) == 0 && !it.Natural {
 			continue
 		}
-		if it.Join != JoinInner && it.Join != JoinLeft || it.On != nil || it.Natural {
+		if it.Join != JoinInner && it.Join != JoinCross && it.Join != JoinLeft || it.On != nil {
 			return stmt
 		}
 		var on Expr
-		for _, c := range it.Using {
+		for _, c := range usingOf[i] {
 			lc, left := r33sFoldIdent(c), -1
 			for k := 0; k < i; k++ {
 				if cols[k][lc] {
-					if left >= 0 {
+					if left >= 0 && rightJoin {
 						return stmt
 					}
-					left = k
+					if left < 0 {
+						left = k
+					}
 				}
 			}
 			if left < 0 || !cols[i][lc] {
@@ -993,7 +1114,31 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 			}
 			on = eq
 		}
-		out.From[i].On, out.From[i].Using = on, nil
+		out.From[i].On, out.From[i].Using, out.From[i].Natural = on, nil, false
+	}
+	if star {
+		// "*" leaves out each item's own USING columns (selectExpander).
+		var stars []SelectColumn
+		for i := range stmt.From {
+			if len(usingOf[i]) == 0 {
+				stars = append(stars, SelectColumn{Star: true, StarQualifier: names[i]})
+				continue
+			}
+			for _, c := range colsOf[i] {
+				if !slices.ContainsFunc(usingOf[i], func(u string) bool { return equalFoldName(u, c) }) {
+					stars = append(stars, SelectColumn{Expr: ColumnExpr{Qualifier: names[i], Name: c}, Text: c})
+				}
+			}
+		}
+		named := out.Columns
+		out.Columns = nil
+		for _, c := range named {
+			if c.Star && c.StarQualifier == "" {
+				out.Columns = append(out.Columns, stars...)
+				continue
+			}
+			out.Columns = append(out.Columns, c)
+		}
 	}
 	return &out
 }

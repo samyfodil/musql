@@ -613,6 +613,23 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 	return order, keys, planNRow, true
 }
 
+// reverseKeepsFlattened is whether a subquery, view or CTE of srcs is one C
+// flattens, or might, though it is a source of its own here.
+func reverseKeepsFlattened(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) bool {
+	for i, s := range srcs {
+		if s.derived == nil && s.cteItem == nil {
+			continue
+		}
+		if len(stmt.From) != len(srcs) {
+			return true
+		}
+		if flat, certain := p.cFlattens(stmt, stmt.From, i); flat || !certain {
+			return true
+		}
+	}
+	return false
+}
+
 // wherePlanDerivedReverse is whereReverseScanOrder (where.c:6727) for a FROM
 // clause of one subquery or CTE the port does not plan: the table C
 // materializes it into is walked backwards, a co-routine's rows come as its
@@ -640,9 +657,14 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 		// The sub-select sqlite3WindowRewrite moves a MATERIALIZED CTE into
 		// is ordered by the keys of a window (window.c:1011): that order is
 		// pOrderBy wherever every window has keys, and the table is walked
-		// forwards.
+		// forwards. Where no window has keys the sub-select, the innermost
+		// of any nesting, asks no order and walks it backwards.
 		m10d := s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.m10d == cteM10dYes
-		return nil, m10d && windowsAllKeyed(stmt)
+		all, none := windowsKeyed(stmt)
+		if m10d && none && !all {
+			return whereReversedScanKey(nil), true
+		}
+		return nil, m10d && all
 	}
 	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
@@ -656,29 +678,37 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	return whereReversedScanKey(nil), true
 }
 
-// windowsAllKeyed is whether every window function of stmt has a PARTITION
-// BY or an ORDER BY.
-func windowsAllKeyed(stmt *SelectStmt) bool {
-	keyed := true
+// windowsKeyed is whether every window function of stmt has a PARTITION BY
+// or an ORDER BY, and whether none has. A window it cannot resolve is
+// neither.
+func windowsKeyed(stmt *SelectStmt) (all, none bool) {
+	all, none = true, true
 	visit := func(fc FuncExpr) bool {
 		if fc.Over == nil {
 			return true
 		}
 		spec, err := resolveWindowSpec(fc.Over, stmt.Windows, 0)
-		keyed = err == nil && spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0
-		return keyed
+		switch {
+		case err != nil || spec == nil:
+			all, none = false, false
+		case len(spec.PartitionBy)+len(spec.OrderBy) != 0:
+			none = false
+		default:
+			all = false
+		}
+		return all || none
 	}
 	for _, c := range stmt.Columns {
-		if !c.Star && keyed {
+		if !c.Star && (all || none) {
 			walkExprShallow(c.Expr, visit)
 		}
 	}
 	for _, ot := range stmt.OrderBy {
-		if keyed {
+		if all || none {
 			walkExprShallow(ot.Expr, visit)
 		}
 	}
-	return keyed
+	return all, none
 }
 
 // whereReverseKeepsM10d is whereReverseScanOrder's exception (where.c:6731):
@@ -713,6 +743,12 @@ func whereReversedScanKey(k *autoIndexKey) *autoIndexKey {
 	}
 	k.scanOrder = false
 	return k
+}
+
+// reversedRowidScan is whether k is whereReversedScanKey's walk of a table
+// backwards by rowid.
+func (k *autoIndexKey) reversedRowidScan() bool {
+	return k != nil && len(k.cols) == 1 && k.cols[0] == xnRowid && len(k.desc) == 1 && k.desc[0] && !k.scanOrder
 }
 
 // markWherePlanIndexEligibility is the one-table arm: whether the port of

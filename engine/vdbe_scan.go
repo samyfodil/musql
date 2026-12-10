@@ -328,6 +328,12 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 		// those are is not known here.
 		return nil, fmt.Errorf("%w: reverse_unordered_selects over a join whose plan is not followed", errVDBEUnsupported)
 	}
+	if p.ReverseUnorderedSelects() && len(srcs) > 1 && !srcs[0].wherePlanOK && reverseKeepsFlattened(p, srcs, stmt) {
+		// C walks a body it flattens as one of the statement's own loops,
+		// forwards under an ORDER BY or GROUP BY; kept apart, the body walks
+		// itself backwards.
+		return nil, fmt.Errorf("%w: reverse_unordered_selects over a subquery C flattens into a join", errVDBEUnsupported)
+	}
 	markRecordRows(p, srcs, stmt)
 	if len(stmt.GroupBy) == 0 && !stmt.Distinct && len(stmt.OrderBy) == 0 && stmt.Having == nil &&
 		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && wherePlanIndexOrderDecided(p, c, srcs, stmt) {
