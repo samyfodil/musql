@@ -14,9 +14,9 @@ import "testing"
 //     join is a RIGHT JOIN;
 //   - a subquery C runs as a co-routine: the read of its REAL column makes
 //     the value a REAL, so a sorter's record stores it as one;
-//   - a subquery, view or CTE joined with USING, which C flattens: so does
-//     this engine where no "*" or unqualified name tells USING from ON, and
-//     a GROUP BY key holding such a value declines where it does not.
+//   - a subquery, view or CTE joined with USING or NATURAL, which C
+//     flattens: so does this engine, which rewrites the join into ON terms
+//     and the "*" and unqualified names into the columns C expands them to.
 //
 // Each query runs on the file and in a session over it, with the JIT and
 // without.
@@ -112,8 +112,10 @@ func TestIntRealOtherSources(t *testing.T) {
 		{`SELECT w.p, max(w.b), (SELECT b FROM g WHERE k=2) FROM g RIGHT JOIN w USING (k) GROUP BY w.p ORDER BY 2`, `1|2.0|2 2|3.0|2 3|4.0|2`},
 		{`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 LEFT JOIN c c2 USING (k) GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
 		{`SELECT v.y, count(*) FROM h LEFT JOIN (SELECT k, coalesce(b,0) y FROM g) v USING (k) GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
-	}, []string{
-		`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 JOIN c c2 USING (k) JOIN c c3 USING (k) GROUP BY 1`,
-		`SELECT v.y, count(*) FROM (SELECT k, coalesce(b,0) y FROM g) v NATURAL JOIN (SELECT k FROM h) u GROUP BY 1`,
-	})
+		{`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 JOIN c c2 USING (k) JOIN c c3 USING (k) GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
+		{`WITH c AS (SELECT k,p,coalesce(b,0) y,b z FROM g) SELECT c1.y, count(*) FROM c c1 JOIN c c2 USING (k) JOIN c c3 USING (k) GROUP BY 1 ORDER BY 2, 1`, `0|1 1.0|1 2.0|1 2.5|1 3.0|1 4.0|1`},
+		{`SELECT v.y, count(*) FROM (SELECT k, coalesce(b,0) y FROM g) v NATURAL JOIN (SELECT k FROM h) u GROUP BY 1`, `0|1 1|1 2|1 2.5|1 3|1 4|1`},
+		{`SELECT v.y, count(*) FROM (SELECT k, coalesce(b,0) y FROM g) v NATURAL JOIN (SELECT k FROM h) u GROUP BY 1 ORDER BY 2, 1`, `0|1 1.0|1 2.0|1 2.5|1 3.0|1 4.0|1`},
+		{`SELECT * FROM (SELECT k, coalesce(b,0) y FROM g) v NATURAL JOIN (SELECT k, p FROM h) u ORDER BY 1`, `1|1.0|1 2|2.0|1 3|3.0|2 4|0|2 5|2.5|2 6|4.0|3`},
+	}, nil)
 }
