@@ -180,6 +180,10 @@ type joinSource struct {
 	distinctGroupSorter bool
 	// distinctSat is wherePlanResult.distinctSat, for a one-table DISTINCT.
 	distinctSat bool
+	// distinctOrdered is a one-table DISTINCT whose loop is the index walk of
+	// the GROUP BY C rewrites it into: duplicates arrive together
+	// (WHERE_DISTINCT_ORDERED), so each row is tested against the one before.
+	distinctOrdered bool
 	// nOBSat is wherePlanWinner.nOBSat, for a one-table ORDER BY.
 	nOBSat int
 	// distinctBest, on the first source, picks a DISTINCT's survivor among

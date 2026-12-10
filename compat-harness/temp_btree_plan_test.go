@@ -150,6 +150,42 @@ func TestTempBTreePlansMatchC(t *testing.T) {
 	plansMatchC(t, tempBTreePlanSetup, plans)
 }
 
+// TestDistinctOrderByWalksIndexMatchesC: a DISTINCT whose ORDER BY is its
+// result set runs, as C SQLite runs the GROUP BY it rewrites it into, by
+// walking the index that delivers the ORDER BY, each row tested against the one
+// before, with no sorter and no set (#634). Mixed classes, NULLs and a NOCASE
+// column keep the duplicates that compare equal but read differently.
+func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
+	setup := append(slices.Clone(tempBTreePlanSetup),
+		"CREATE TABLE d (x, y COLLATE NOCASE)",
+		"CREATE INDEX d_xy ON d(x, y)",
+		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(2,NULL),(1,'b'),(x'01','a'),(2.5,'c'),(1,'A')",
+	)
+	plans := []string{
+		"SELECT DISTINCT a, b FROM m ORDER BY a, b",
+		"SELECT DISTINCT b FROM m ORDER BY b",
+		"SELECT DISTINCT sec FROM t ORDER BY sec",
+		"SELECT DISTINCT sec FROM t ORDER BY sec LIMIT 3 OFFSET 2",
+		"SELECT DISTINCT sec FROM t WHERE sec > 2 ORDER BY sec",
+		"SELECT DISTINCT sec FROM t WHERE k <> 3 ORDER BY sec",
+		"SELECT DISTINCT a, b FROM m WHERE a >= 1 ORDER BY a, b",
+		"SELECT DISTINCT x, y FROM d ORDER BY x, y",
+		"SELECT DISTINCT y FROM d ORDER BY y",
+		"SELECT DISTINCT k, sec FROM t ORDER BY k, sec",
+	}
+	// Duplicates that read differently, where which one C keeps is decided
+	// otherwise (distinctSurvivorOf): still sorted, so only the answer is C's.
+	sorted := []string{
+		"SELECT DISTINCT a FROM m ORDER BY a",
+		"SELECT DISTINCT x FROM d ORDER BY x",
+		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
+	}
+	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, sorted)); declined != 0 {
+		t.Errorf("%d statements declined where C answers", declined)
+	}
+	plansMatchC(t, setup, plans)
+}
+
 // TestCountStarPlanSaysWhatItScans: C SQLite counts the rows of a table's
 // narrowest index (select.c's OP_Count path) and says "SCAN t USING COVERING
 // INDEX i". musql counts the table itself and opens no index, so its line

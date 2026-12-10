@@ -749,6 +749,9 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	if !ok {
 		g = distinctGroupStmt(p, srcs, stmt)
 	}
+	// Whether the first of a DISTINCT's duplicates that C's GROUP BY loop
+	// meets survives, or any may (distinctGroupStmt found them alike).
+	survivorFirst := g == nil
 	if g != nil {
 		into, w := c.planWinner, wherePlanWinner{}
 		c.planWinner = &w
@@ -757,6 +760,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		if gok {
 			switch best, sv := distinctSurvivorOf(p, srcs, g, gKey); sv {
 			case distinctSurvivorFirst:
+				survivorFirst = true
 			case distinctSurvivorBest:
 				srcs[0].distinctBest = best
 			default:
@@ -764,6 +768,20 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 				srcs[0].distinctUndecided = srcs[0].distinctBest == nil && !g.distinctNearAlike
 			}
 		}
+	}
+	walked := false
+	if !ok && survivorFirst && srcs[0].groupOrderSat && !stmt.distinctAsGroup && len(stmt.GroupBy) == 0 &&
+		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) {
+		// C runs the DISTINCT as the GROUP BY it rewrites it into, whose loop
+		// delivers the ORDER BY: no sorter, and the duplicate that loop meets
+		// first survives. That loop is then this statement's too.
+		cp := *stmt
+		cp.distinctAsGroup = true
+		saved := *c.planWinner
+		if key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, &cp); !ok {
+			*c.planWinner = saved
+		}
+		walked = ok
 	}
 	if !ok {
 		s := &srcs[0]
@@ -787,7 +805,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		return
 	}
 	srcs[0].singlePlanOK = true
-	srcs[0].orderSat, srcs[0].revSat = c.planWinner.orderSat, c.planWinner.revSat
+	srcs[0].orderSat, srcs[0].revSat = c.planWinner.orderSat || walked, c.planWinner.revSat
+	srcs[0].distinctOrdered = walked && key != nil
 	srcs[0].groupsKnown, srcs[0].groupsSorted = c.planWinner.groupsKnown, c.planWinner.groupsSorted
 	srcs[0].groupOrderSat = srcs[0].groupOrderSat || c.planWinner.groupOrderSat
 	srcs[0].groupSorter = c.planWinner.groupSorter
