@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -3582,10 +3583,12 @@ func (f *r41Flat) exprColCompared(stmt *SelectStmt, colls r41OperandColls) (decl
 // r41OperandColls names the sequences sqlite3ExprCollSeq gives the operands
 // of a comparison in the parent: copy is a copy's (an expression column of
 // the derived table), column any other column's, "" for one with none. A
-// false ok is a sequence not known.
+// false ok is a sequence not known; guess, set by copyColl, then stands in
+// for that column's.
 type r41OperandColls struct {
 	copy   func(Expr) (string, bool)
 	column func(ColumnExpr) (string, bool)
+	guess  func(ColumnExpr) r41OperandColl
 }
 
 // r41OperandColl is one operand's sequence for sqlite3BinaryCompareCollSeq:
@@ -3595,10 +3598,6 @@ type r41OperandColl struct {
 	explicit bool
 	name     string
 }
-
-// r41UnknownColl names a column whose sequence, or whether it has one, is not
-// known: a comparison it may decide is not known either.
-const r41UnknownColl = "\x01"
 
 func r41SkipCastPlus(e Expr) Expr {
 	for {
@@ -3648,7 +3647,7 @@ func (f *r41Flat) operandColl(o Expr, colls r41OperandColls, spelled bool) (r41O
 	if !f.isExprColRef(ce) {
 		n, ok := colls.column(ce)
 		if !ok {
-			n = r41UnknownColl
+			return colls.guess(ce), true
 		}
 		return r41OperandColl{name: n}, true
 	}
@@ -3688,7 +3687,80 @@ func (f *r41Flat) holdsExprColRef(e Expr) (holds, ok bool) {
 // and IN's X: a list takes X's sequence alone (sqlite3CodeRhsOfIN), a
 // subquery compares X with its result column as a comparison does. An
 // explicit COLLATE on it decides every comparison the node makes.
+//
+// A column whose sequence is not known has one of its own, none (a rowid), or
+// an explicit one (an alias of an expression carrying a COLLATE): the node is
+// followed only where each of these, for each such column, gives one answer.
 func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline bool) {
+	var unknown []ColumnExpr
+	var state []int
+	stray := false
+	colls.guess = func(ce ColumnExpr) r41OperandColl {
+		ce.authRef = 0
+		i := slices.Index(unknown, ce)
+		if state == nil {
+			if i < 0 {
+				unknown = append(unknown, ce)
+			}
+			return r41OperandColl{}
+		}
+		if i < 0 {
+			stray = true
+			return r41OperandColl{}
+		}
+		own := "\x00\x02" + strconv.Itoa(i)
+		return [...]r41OperandColl{{}, {name: own}, {explicit: true, name: own}}[state[i]]
+	}
+	coll, _, decline = f.copyCollUnder(e, colls)
+	if len(unknown) == 0 || decline {
+		return coll, decline
+	}
+	if len(unknown) > 3 {
+		return "", true
+	}
+	// Only an unqualified name can be a result alias.
+	last := make([]int, len(unknown))
+	for i, ce := range unknown {
+		last[i] = 1
+		if ce.Qualifier == "" && ce.Schema == "" {
+			last[i] = 2
+		}
+	}
+	// A state the spelled copy compares alike in takes the wrap only where
+	// C compares under the wrap's sequence there too.
+	var plain []string
+	state = make([]int, len(unknown))
+	for coll = ""; ; {
+		c, cAll, d := f.copyCollUnder(e, colls)
+		if d || stray || c != "" && coll != "" && !equalFoldName(c, coll) {
+			return "", true
+		}
+		if c == "" {
+			plain = append(plain, cAll)
+		} else {
+			coll = c
+		}
+		i := 0
+		for ; i < len(state) && state[i] == last[i]; i++ {
+			state[i] = 0
+		}
+		if i == len(state) {
+			break
+		}
+		state[i]++
+	}
+	for _, c := range plain {
+		if coll != "" && !equalFoldName(c, coll) {
+			return "", true
+		}
+	}
+	return coll, false
+}
+
+// copyCollUnder is copyColl with every column's sequence named; cAll is the
+// one sequence C compares each of the node's comparisons under, "\x00" for
+// none known.
+func (f *r41Flat) copyCollUnder(e Expr, colls r41OperandColls) (coll, cAll string, decline bool) {
 	isRef := f.isExprColRef
 	var x Expr
 	var others []Expr
@@ -3697,14 +3769,14 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 		switch strings.ToUpper(n.Op) {
 		case "=", "==", "<", "<=", ">", ">=", "!=", "<>", "IS", "IS NOT":
 		default:
-			return "", false
+			return "", "\x00", false
 		}
 		x, others = n.L, []Expr{n.R}
 	case BetweenExpr:
 		x, others = n.X, []Expr{n.Lo, n.Hi}
 	case CaseExpr:
 		if n.Base == nil {
-			return "", false
+			return "", "\x00", false
 		}
 		x = n.Base
 		for _, w := range n.Whens {
@@ -3713,7 +3785,7 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 	case InExpr:
 		x, others = n.X, n.List
 	default:
-		return "", false
+		return "", "\x00", false
 	}
 	operands := append([]Expr{x}, others...)
 	holds := false
@@ -3723,7 +3795,7 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 		if r, ok := o.(RowExpr); ok {
 			for _, el := range r.Elems {
 				if isRef(el) {
-					return "", true
+					return "", "", true
 				}
 			}
 		}
@@ -3732,25 +3804,25 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 		// here has none, so it stands in only for an expression that has
 		// none either.
 		if f.outerRowid != "" && isRef(o) && f.refMayHaveAffinity(o) {
-			return "", true
+			return "", "", true
 		}
 		h, ok := f.holdsExprColRef(o)
 		if !ok {
-			return "", true
+			return "", "", true
 		}
 		holds = holds || h
 	}
 	if !holds {
-		return "", false
+		return "", "\x00", false
 	}
 	in, isIn := e.(InExpr)
 	cx, ok := f.operandColl(x, colls, false)
 	if !ok {
-		return "", true
+		return "", "", true
 	}
 	mx, ok := f.operandColl(x, colls, true)
 	if !ok {
-		return "", true
+		return "", "", true
 	}
 	choose := func(l, r r41OperandColl) string {
 		switch {
@@ -3765,8 +3837,8 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 		}
 		return "BINARY"
 	}
-	known := func(c string) bool { return c != r41UnknownColl && !strings.HasPrefix(c, "\x00") }
-	same := func(c, m string) bool { return c != r41UnknownColl && equalFoldName(c, m) }
+	known := func(c string) bool { return !strings.HasPrefix(c, "\x00") }
+	same := equalFoldName
 	if isIn && in.Sub != nil {
 		// The result column's sequence is not looked up: only where X's
 		// decides, both ways, is the node followed.
@@ -3779,17 +3851,19 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 			}
 		}
 		picks := func(o r41OperandColl) bool { return o.explicit || !rhsExplicit && o.name != "" }
-		switch {
-		case !cx.explicit && cx.name == r41UnknownColl, !mx.explicit && mx.name == r41UnknownColl:
-			return "", true
-		case !picks(cx) && !picks(mx):
-			return "", false
-		case picks(cx) && picks(mx) && mx.explicit == cx.explicit && same(cx.name, mx.name):
-			return "", false
-		case picks(cx) && known(cx.name):
-			return cx.name, false
+		cAll = "\x00"
+		if picks(cx) {
+			cAll = cx.name
 		}
-		return "", true
+		switch {
+		case !picks(cx) && !picks(mx):
+			return "", cAll, false
+		case picks(cx) && picks(mx) && mx.explicit == cx.explicit && same(cx.name, mx.name):
+			return "", cAll, false
+		case picks(cx) && known(cx.name):
+			return cx.name, cAll, false
+		}
+		return "", "", true
 	}
 	xHolds, _ := f.holdsExprColRef(x)
 	var cs []string
@@ -3798,7 +3872,7 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 		// A list compares under X's sequence alone, BINARY where it has none,
 		// which is spelled out for a copy as well.
 		if !xHolds {
-			return "", false
+			return "", "\x00", false
 		}
 		others = nil
 		c := choose(cx, r41OperandColl{})
@@ -3807,11 +3881,11 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 	for _, o := range others {
 		co, ok := f.operandColl(o, colls, false)
 		if !ok {
-			return "", true
+			return "", "", true
 		}
 		mo, ok := f.operandColl(o, colls, true)
 		if !ok {
-			return "", true
+			return "", "", true
 		}
 		c := choose(cx, co)
 		cs = append(cs, c)
@@ -3820,16 +3894,20 @@ func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline 
 			differ = true
 		}
 	}
-	if !differ {
-		return "", false
-	}
 	// An explicit COLLATE on X decides every comparison the node makes.
+	cAll = cs[0]
 	for _, c := range cs {
 		if !known(c) || !equalFoldName(c, cs[0]) {
-			return "", true
+			cAll = "\x00"
 		}
 	}
-	return cs[0], false
+	if !differ {
+		return "", cAll, false
+	}
+	if cAll == "\x00" {
+		return "", "", true
+	}
+	return cAll, cAll, false
 }
 
 // exprHasCollate reports a COLLATE anywhere in e (EP_Collate propagates up

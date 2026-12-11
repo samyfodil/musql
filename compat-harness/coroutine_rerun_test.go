@@ -306,6 +306,12 @@ func TestCoroutineRerunFlattenShapes(t *testing.T) {
 		"SELECT c, count(DISTINCT b), group_concat(b, '|') FROM ix, y WHERE b < 3 GROUP BY c ORDER BY c DESC",
 		"SELECT a, sum(DISTINCT b), group_concat(b) FROM xd JOIN y ON a >= b GROUP BY a",
 		"SELECT a, count(DISTINCT b), count(DISTINCT b) FROM xd, y GROUP BY a",
+		// A column of the subquery beside the copy, its sequence not looked up.
+		"SELECT count(*) FROM n, (SELECT random() AS r, 'B' AS k FROM y) t WHERE (SELECT count(*) FROM n AS m WHERE m.s = t.k) = 1",
+		"SELECT count(*) FROM n, (SELECT random() AS r, 'B' AS k FROM y) t WHERE (SELECT count(*) FROM n AS m WHERE t.k = m.s) = 0",
+		"SELECT count(*) FROM n, (SELECT random() AS r, 'b' AS k FROM y) t WHERE (SELECT count(*) FROM n AS m WHERE m.s BETWEEN t.k AND 'B') = 1",
+		"SELECT count(DISTINCT r) FROM x, (SELECT random() AS r FROM y) t WHERE (SELECT count(*) FROM y WHERE rowid < t.r) >= 0",
+		"SELECT count(*) FROM x, (SELECT random() AS r, 'B' AS k FROM y) t WHERE (SELECT count(*) FROM n AS m WHERE m.s IN (t.k, 'c')) = 1",
 	} {
 		differ(t, fmt.Sprintf("flatten-%d", i), append(append([]string(nil), pre...), q))
 	}
