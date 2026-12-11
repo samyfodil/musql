@@ -177,16 +177,17 @@ func TestIntRealMoreShapes(t *testing.T) {
 		`WITH z AS (SELECT k, coalesce(b,0) c FROM gn UNION SELECT k+10, coalesce(b,0) FROM gn ORDER BY c COLLATE RTRIM, 1) SELECT quote(c) FROM z`,
 		`SELECT quote(c), count(*) FROM (SELECT k, coalesce(b,0) c FROM gn UNION SELECT k+10, coalesce(b,0) FROM gn ORDER BY c COLLATE RTRIM, 1)`,
 	})
-	// With an index in the database the first two decline, on the order of
-	// a keyless window's rows and on the row a bare column is read from.
+	// With an index in the database the first declines, on the order of a
+	// keyless window's rows. The bare column's row is the DISTINCT body's
+	// first, in the order C's plan of the body makes them.
 	indexed := append(setup[:len(setup):len(setup)], `CREATE INDEX gp ON g(p)`, `CREATE INDEX gct ON gc(t)`)
 	intRealAnswers(t, indexed, []intRealCase{
+		{`SELECT (SELECT quote(max(w.s) OVER ()) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`, `1.0|6`},
 		{`SELECT (SELECT quote(max(v.y/2) OVER (ORDER BY v.x)) FROM g LIMIT 1) FROM v GROUP BY k`, `0.5 1.0 1.5 0 1.25 2.0`},
 		{`SELECT k,t,b FROM gc UNION SELECT k,t,b FROM gc ORDER BY t COLLATE NOCASE`, `1|a|1.0 2|B|2.0`},
 		{`SELECT v.k,x,y,p,t,b FROM v JOIN gc USING (k) UNION SELECT v.k,x,y,p,t,b FROM v JOIN gc USING (k)`, `1|1.0|1.0|1|a|1.0 2|2.0|2.0|1|B|2.0`},
 	}, []string{
 		`WITH c AS (SELECT k, coalesce(b,0) y, b z FROM g ORDER BY k+10), d AS (SELECT * FROM c) SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM d`,
-		`SELECT (SELECT quote(max(w.s) OVER ()) FROM g LIMIT 1), count(*) FROM (SELECT DISTINCT k, (SELECT b FROM g g2 WHERE g2.k=g.k) s FROM g) w`,
 	})
 }
 

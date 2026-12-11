@@ -58,9 +58,9 @@ func TestWindowTiedRows(t *testing.T) {
 			{`SELECT a, group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) AS c1, last_value(a) OVER (ORDER BY b DESC ROWS 1 PRECEDING) FROM t`, `1|4|1 1|4,7|1 1|4,7,9|1 1|7,9,3|1 1|9,3,2|1 1|3,2,5|1 1|2,5,8|1 2|5,8,12|2 2|8,12,11|2 2|12,11,14|2 2|11,14,10|2 3|14,10,13|3 3|10,13,1|3 4|13,1,6|4`},
 			{`SELECT id, sum(id) OVER (ORDER BY a ROWS 1 PRECEDING), sum(id) OVER (ORDER BY b), sum(id) OVER (ORDER BY a ROWS 2 PRECEDING) FROM t WHERE id<8`, `2|2|13|2 5|7|13|12 3|8|17|5 4|7|28|9 7|11|28|16 1|8|14|13 6|7|13|14`},
 			{`SELECT k, row_number() OVER (), count(*) OVER () FROM (SELECT t.id k, u.id q FROM t JOIN u ON u.a=t.a LIMIT 5)`, `1|1|5 2|2|5 2|3|5 3|4|5 3|5|5`},
+			{`SELECT k, row_number() OVER w1 FROM (SELECT t.id k, u.id q FROM t JOIN u ON u.a=t.a) WINDOW w1 AS (ORDER BY q DESC)`, `2|1 3|2 4|3 5|4 7|5 8|6 9|7 1|8 13|9 10|10 11|11 12|12 14|13 2|14 3|15 4|16 5|17 7|18 8|19 9|20`},
 		}, []string{
 			`SELECT DISTINCT a, group_concat(id) OVER (ORDER BY a ROWS 2 PRECEDING) AS c1, last_value(a) OVER (ORDER BY b DESC ROWS 1 PRECEDING) FROM t ORDER BY c1 DESC`,
-			`SELECT k, row_number() OVER w1 FROM (SELECT t.id k, u.id q FROM t JOIN u ON u.a=t.a) WINDOW w1 AS (ORDER BY q DESC)`,
 		})
 	})
 	t.Run("B", func(t *testing.T) {
