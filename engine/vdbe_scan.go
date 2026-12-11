@@ -715,8 +715,12 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 
 	resultBase := c.allocN(len(outCols))
 
-	var distinctNum, distinctRecReg int
-	if stmt.Distinct {
+	var distinctNum, distinctRecReg, distinctPrev, distinctHaveReg int
+	distinctOrdered := stmt.Distinct && len(srcs) == 1 && srcs[0].distinctOrdered
+	if distinctOrdered {
+		distinctPrev, distinctHaveReg = c.allocN(len(outCols)), c.alloc()
+		c.emit(literalIntInstr(0, distinctHaveReg))
+	} else if stmt.Distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
 		var tempBTree uint16
@@ -780,8 +784,26 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 				}
 				c.emit(Instruction{Op: OpSCopy, P1: reg, P2: resultBase + i})
 			}
-			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
-			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
+			if distinctOrdered {
+				// where.c's WHERE_DISTINCT_ORDERED: a row equal to the one
+				// before, column by column under its collation, is a duplicate.
+				differs := []int{c.emit(Instruction{Op: OpIfNot, P1: distinctHaveReg})}
+				colls := distinctCollations(c, outCols)
+				for i := range outCols {
+					differs = append(differs, c.emit(Instruction{Op: OpNe, P1: distinctPrev + i, P3: resultBase + i, P4: atOrEmpty(colls, i), P5: p5NullEq}))
+				}
+				distinctJump = c.emit(Instruction{Op: OpGoto})
+				for _, j := range differs {
+					c.patch(j, c.here())
+				}
+				for i := range outCols {
+					c.emit(Instruction{Op: OpCopy, P1: resultBase + i, P2: distinctPrev + i})
+				}
+				c.emit(literalIntInstr(1, distinctHaveReg))
+			} else {
+				c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
+				distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
+			}
 		}
 
 		// OFFSET: while offsetReg is still positive, this (WHERE-matching,

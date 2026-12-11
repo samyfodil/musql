@@ -9,6 +9,7 @@ package engine
 import (
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"unsafe"
 )
@@ -17,11 +18,11 @@ import (
 // (first-seen) key tuple and its live accumulator set, built up by
 // OpHashAggStep as matching rows stream past in scan order.
 type hashAggBucket struct {
-	key  []Value
+	key []Value
 	// first is the rows stepped before this group's first, on a plan C
 	// answers as a stream (aggPlan.cStreams).
 	first int64
-	accs *aggAccumulators
+	accs  *aggAccumulators
 	// at is the group's index into a dense aggregate's state (hashAggState.dense).
 	at int32
 }
@@ -37,10 +38,12 @@ type hashAggState struct {
 	// ints is the buckets of the keys of INTEGERs and NULLs (hashAggIntKey),
 	// which buckets does not hold, and small those of a key of one INTEGER
 	// below hashAggSmallKeys, indexed by it, which ints does not hold.
-	ints   map[hashAggIntKey]*hashAggBucket
-	small  []*hashAggBucket
-	sorted []*hashAggBucket
-	pos    int
+	ints map[hashAggIntKey]*hashAggBucket
+	// intsHint is how many keys ints is made for, when its first is.
+	intsHint int
+	small    []*hashAggBucket
+	sorted   []*hashAggBucket
+	pos      int
 	// made is the buckets in the order they were made, and unordered whether
 	// one was made below the one before it: until then made is already the
 	// drain's order (a scan in key order, the columnar walk's dense groups).
@@ -59,6 +62,9 @@ type hashAggState struct {
 	denseAccs  *aggAccumulators
 	denseItems []*aggItem
 	denseCur   *hashAggBucket
+	// direct and directKeys hold the buckets and keys denseReserve readied.
+	direct     []hashAggBucket
+	directKeys []Value
 
 	// stream is set on a plan C answers as a stream (aggPlan.cStreams): rows
 	// is the rows stepped, emitted how many of sorted's groups had a result
@@ -185,7 +191,12 @@ func (h *hashAggState) storeDense() {
 	for k, it := range h.denseItems {
 		ds[k] = it.aggSumState
 	}
-	a := h.denseAccs
+	h.denseFlags[b.at] = denseFlagsOf(h.denseAccs)
+	h.denseCur = nil
+}
+
+// denseFlagsOf is a's anchor flags as denseFlags keeps them.
+func denseFlagsOf(a *aggAccumulators) uint8 {
 	var f uint8
 	if a.seenRow {
 		f |= denseSeen
@@ -196,8 +207,43 @@ func (h *hashAggState) storeDense() {
 	if a.haveAnchor {
 		f |= denseAnchor
 	}
-	h.denseFlags[b.at] = f
-	h.denseCur = nil
+	return f
+}
+
+// denseReserve readies n more groups for denseMake, their buckets and keys
+// in one array each rather than the slab's chunks.
+func (h *hashAggState) denseReserve(n int) {
+	h.direct, h.directKeys = make([]hashAggBucket, 0, n), make([]Value, 0, n)
+	h.denseFlags = slices.Grow(h.denseFlags, n)
+	h.made = slices.Grow(h.made, n)
+}
+
+// denseMake makes a dense aggregate's group of the one-value key k, which
+// has none, after every group made, and returns its accumulator values for
+// the caller to fill. The group is not entered in the lookup tables: only a
+// caller that steps no row after it may make one, in key order unless it
+// marks the groups unordered.
+func (h *hashAggState) denseMake(k Value, flags uint8) []aggSumState {
+	at := int32(len(h.denseFlags))
+	var b *hashAggBucket
+	if n := len(h.direct); n < cap(h.direct) && k.S == nil {
+		h.directKeys = append(h.directKeys, k)
+		h.direct = append(h.direct, hashAggBucket{key: h.directKeys[n : n+1 : n+1], at: at})
+		b = &h.direct[n]
+	} else {
+		b = h.slab.bucket()
+		kv := [1]Value{k}
+		*b = hashAggBucket{key: h.slab.cloneValues(kv[:]), at: at}
+	}
+	if h.stream {
+		b.first = h.rows
+	}
+	if c, _ := denseChunkOf(at); c == len(h.dense) {
+		h.dense = append(h.dense, make([]aggSumState, denseChunk<<c*len(h.denseItems)))
+	}
+	h.denseFlags = append(h.denseFlags, flags)
+	h.made = append(h.made, b)
+	return h.denseOf(at)
 }
 
 // aggSlab carves a hash aggregate's groups out of chunks, so a group costs no
@@ -420,10 +466,7 @@ func (m *vdbe) hashAggStep(plan *aggPlan, keyVals []Value, seg int) error {
 // doing it first changes nothing, and it is the half a columnar caller replaces.
 func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowids []Value) error {
 	if m.hashAgg == nil {
-		m.hashAgg = &hashAggState{buckets: make(map[string]*hashAggBucket)}
-		if !denseAggOffForTest && denseAggPlan(plan) {
-			m.hashAgg.startDense(plan)
-		}
+		m.hashAggReserve(plan, 0, 0)
 	}
 	b, ik, isInt := m.hashAggFind(keyVals)
 	if b == nil {
@@ -446,7 +489,7 @@ func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowi
 			h.small[k] = b
 		} else if isInt {
 			if h.ints == nil {
-				h.ints = map[hashAggIntKey]*hashAggBucket{}
+				h.ints = make(map[hashAggIntKey]*hashAggBucket, h.intsHint)
 			}
 			h.ints[ik] = b
 		} else {
@@ -469,6 +512,17 @@ func (m *vdbe) hashAggStepRow(plan *aggPlan, keyVals []Value, seg int, row, rowi
 	clearJSONSubtype(row)
 	plan.readRealCols(row)
 	return m.aggStep(m.aggRowCtx(plan, row, rowids), seg)
+}
+
+// hashAggReserve starts the hash aggregate for a caller about to make n
+// groups, ints of them keyed outside hashAggState.small, so its tables are not
+// grown one group at a time.
+func (m *vdbe) hashAggReserve(plan *aggPlan, n, ints int) {
+	h := &hashAggState{buckets: make(map[string]*hashAggBucket), made: make([]*hashAggBucket, 0, n), intsHint: ints}
+	m.hashAgg = h
+	if !denseAggOffForTest && denseAggPlan(plan) {
+		h.startDense(plan)
+	}
 }
 
 // hashAggIntKey is a group key of up to four INTEGERs and NULLs by value,

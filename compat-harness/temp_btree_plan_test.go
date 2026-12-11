@@ -150,6 +150,59 @@ func TestTempBTreePlansMatchC(t *testing.T) {
 	plansMatchC(t, tempBTreePlanSetup, plans)
 }
 
+// TestDistinctOrderByWalksIndexMatchesC: a DISTINCT whose ORDER BY is its
+// result set runs, as C SQLite runs the GROUP BY it rewrites it into, by
+// walking the index that delivers the ORDER BY, each row tested against the one
+// before, with no sorter and no set (#634). Mixed classes, NULLs and a NOCASE
+// column keep the duplicates that compare equal but read differently: the one
+// the walk meets first survives, as in C, which is not the first by rowid
+// where the index orders a later row ahead.
+func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
+	setup := append(slices.Clone(tempBTreePlanSetup),
+		"CREATE TABLE d (x, y COLLATE NOCASE)",
+		"CREATE INDEX d_xy ON d(x, y)",
+		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(2,NULL),(1,'b'),(x'01','a'),(2.5,'c'),(1,'A'),(1.0,'0'),(2.0,'b')",
+		"INSERT INTO m VALUES (1.0,1,9),(2,2.0,1)",
+		"CREATE TABLE r (k INTEGER PRIMARY KEY, a INT, b REAL)",
+		"INSERT INTO r VALUES (1,1,1),(2,2,NULL),(3,2,2.5),(4,NULL,4)",
+	)
+	plans := []string{
+		"SELECT DISTINCT a, b FROM m ORDER BY a, b",
+		"SELECT DISTINCT b FROM m ORDER BY b",
+		"SELECT DISTINCT sec FROM t ORDER BY sec",
+		"SELECT DISTINCT sec FROM t ORDER BY sec LIMIT 3 OFFSET 2",
+		"SELECT DISTINCT sec FROM t WHERE sec > 2 ORDER BY sec",
+		"SELECT DISTINCT sec FROM t WHERE k <> 3 ORDER BY sec",
+		"SELECT DISTINCT a, b FROM m WHERE a >= 1 ORDER BY a, b",
+		"SELECT DISTINCT x, y FROM d ORDER BY x, y",
+		"SELECT DISTINCT y FROM d ORDER BY y",
+		"SELECT DISTINCT k, sec FROM t ORDER BY k, sec",
+		"SELECT DISTINCT a FROM m ORDER BY a",
+		"SELECT DISTINCT a FROM m ORDER BY a DESC",
+		"SELECT DISTINCT x FROM d ORDER BY x",
+		"SELECT DISTINCT x FROM d ORDER BY x DESC",
+		"SELECT DISTINCT x FROM d WHERE x > 0 ORDER BY x",
+		"SELECT DISTINCT k FROM r ORDER BY k DESC",
+		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2",
+		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2 LIMIT 2",
+		"SELECT DISTINCT k, a FROM r ORDER BY k, a",
+	}
+	// C's plan seeks "x IS NOT NULL" as the range x>NULL (exprAnalyze's
+	// TERM_VNULL term), which musql's planner has no term for, with or
+	// without the DISTINCT: only the answer is held to C's.
+	answers := []string{
+		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
+		"SELECT DISTINCT x FROM d WHERE x IS NOT NULL ORDER BY x DESC",
+		// C finds this DISTINCT redundant (the rowid is in the result set)
+		// where musql keeps its set, in either direction.
+		"SELECT DISTINCT k, b FROM r ORDER BY k DESC LIMIT 2",
+	}
+	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, answers)); declined != 0 {
+		t.Errorf("%d statements declined where C answers", declined)
+	}
+	plansMatchC(t, setup, plans)
+}
+
 // TestCountStarPlanSaysWhatItScans: C SQLite counts the rows of a table's
 // narrowest index (select.c's OP_Count path) and says "SCAN t USING COVERING
 // INDEX i". musql counts the table itself and opens no index, so its line

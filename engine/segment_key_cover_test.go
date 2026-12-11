@@ -120,6 +120,66 @@ func TestKeyCoverWalk(t *testing.T) {
 	}
 }
 
+// TestKeyCoverRange: a range on the index's column, walked in the index's
+// order, scans only the rows the file holds between the bounds, ascending or
+// from the last back, over one segment or many.
+func TestKeyCoverRange(t *testing.T) {
+	const n = 150000
+	asc, desc := coverRows(n)
+	ra := func(r coverRow) string { return fmt.Sprintf("%d %d", r.rowid, r.a) }
+	a := func(r coverRow) string { return fmt.Sprint(r.a) }
+	in := func(rs []coverRow, ok func(int64) bool) []coverRow {
+		var out []coverRow
+		for _, r := range rs {
+			if ok(r.a) {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	var distinct []coverRow
+	for i, r := range asc {
+		if r.a > 1000 && (i == 0 || asc[i-1].a != r.a) {
+			distinct = append(distinct, r)
+		}
+	}
+	queries := []struct{ q, want string }{
+		{`SELECT rowid, a FROM u WHERE a > 500 ORDER BY a`, coverRender(in(asc, func(v int64) bool { return v > 500 }), ra)},
+		{`SELECT rowid, a FROM u WHERE a >= 500 AND a < 700 ORDER BY a DESC`, coverRender(in(desc, func(v int64) bool { return v >= 500 && v < 700 }), ra)},
+		{`SELECT rowid, a FROM u WHERE a BETWEEN 3.5 AND 9 ORDER BY a`, coverRender(in(asc, func(v int64) bool { return v >= 4 && v <= 9 }), ra)},
+		{`SELECT a FROM u WHERE a <= 2 ORDER BY a DESC LIMIT 5 OFFSET 100`, coverRender(in(desc, func(v int64) bool { return v <= 2 })[100:105], a)},
+		{`SELECT a FROM u WHERE a < 0 ORDER BY a`, ``},
+		{`SELECT a FROM u WHERE a > 5000 ORDER BY a DESC`, ``},
+		{`SELECT DISTINCT a FROM u WHERE a > 1000 ORDER BY a`, coverRender(distinct, a)},
+	}
+	for _, mem := range []int64{segWriterMemBytes, 1 << 16} {
+		old := segWriterMemBytes
+		segWriterMemBytes = mem
+		p := newSegPair(t,
+			`CREATE TABLE u(a, b)`,
+			fmt.Sprintf(`INSERT INTO u SELECT (value * 7919) %% 1009, (value * 31) %% 7 FROM generate_series(1, %d)`, n),
+			`CREATE INDEX ua ON u(a)`)
+		segWriterMemBytes = old
+		for _, jitOn := range []bool{true, false} {
+			old := vmJITEnabled
+			vmJITEnabled = jitOn
+			_, ask := coverSession(t, p.path)
+			for round := range 2 {
+				for _, q := range queries {
+					covers := segKeyCovers.Load()
+					if got := ask(q.q); got != q.want {
+						t.Errorf("mem=%d jit=%v round %d %s:\n%.300s\nwant %.300s", mem, jitOn, round, q.q, got, q.want)
+					}
+					if segKeyCovers.Load() == covers {
+						t.Errorf("mem=%d jit=%v round %d %s: did not read the file's order", mem, jitOn, round, q.q)
+					}
+				}
+			}
+			vmJITEnabled = old
+		}
+	}
+}
+
 // TestKeyCoverTwoColumns: the rows the file holds in a two-column index's
 // order hold both columns and the rowid, an INTEGER PRIMARY KEY's too.
 func TestKeyCoverTwoColumns(t *testing.T) {

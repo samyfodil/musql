@@ -159,6 +159,9 @@ type segRowSource struct {
 	// table's; rev walks each of segs from its last row to its first
 	// (revSel).
 	cover, rev bool
+	// spans, on a cover, is the rows [from, to) of each of segs a range on
+	// its leading key column leaves (segKeyOrderList).
+	spans [][2]int
 
 	// ahead is the rows a scan has pulled past the cursor's (lookahead), which
 	// next serves, from aheadPos, before pulling more; drained is set once a
@@ -742,6 +745,9 @@ func (src *segRowSource) skip(n int64) int64 {
 			if src.ranged {
 				src.ri, src.end = s.rowidSpan(src.rowidLo, src.rowidHi)
 			}
+			if src.spans != nil {
+				src.ri, src.end = src.spans[src.si][0], src.spans[src.si][1]
+			}
 			if src.rev {
 				src.revSel(s)
 			}
@@ -785,7 +791,11 @@ var (
 // one window of a selection, which native code walks in place as it does a
 // pre-filter's.
 func (src *segRowSource) revSel(s *segment) {
-	src.selPrep, src.sel, src.selPos = segRevSel, segDescRows[segmentRows-s.nRows:], 0
+	sel := segDescRows[segmentRows-s.nRows:]
+	if src.spans != nil {
+		sel = segDescRows[segmentRows-src.end : segmentRows-src.ri]
+	}
+	src.selPrep, src.sel, src.selPos = segRevSel, sel, 0
 	src.selHi, src.selScan, src.billPos = src.end, false, src.end
 }
 
@@ -821,6 +831,9 @@ func (src *segRowSource) pull() (s *segment, row int, rowid uint64, ok bool) {
 			src.ri, src.end = 0, s.nRows
 			if src.ranged {
 				src.ri, src.end = s.rowidSpan(src.rowidLo, src.rowidHi)
+			}
+			if src.spans != nil {
+				src.ri, src.end = src.spans[src.si][0], src.spans[src.si][1]
 			}
 			if src.rev {
 				src.revSel(s)

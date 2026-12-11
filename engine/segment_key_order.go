@@ -110,7 +110,11 @@ func (s *segment) ascendingOn(cols []int) ([][]int64, bool) {
 // each segment's rows sorted on the key columns (kept with the segment), the
 // segments' runs merged, rows tied across them in rowid order. nil where that
 // is not so.
-func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into *segRowSource) *segRowSource {
+//
+// rng, when set, bounds the key's leading column, as a range seek on the index
+// does: only the rows of a cover between its bounds are walked, and nil where
+// there is no cover.
+func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into *segRowSource, rng *idxSeekRange) *segRowSource {
 	if !p.segSeekable(cur) || key == nil || key.multiOr != nil || !p.segs.cleanFor(cur.tbl.root) {
 		return nil
 	}
@@ -179,10 +183,19 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 			if desc {
 				segs = c.rev
 			}
-			*into = segRowSource{segs: segs, cover: true, rev: desc, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
+			var spans [][2]int
+			if rng != nil {
+				if spans = segCoverSpans(segs, cols[0], *rng); spans == nil {
+					return nil
+				}
+			}
+			*into = segRowSource{segs: segs, cover: true, rev: desc, spans: spans, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
 				listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
 			return into
 		}
+	}
+	if rng != nil {
+		return nil
 	}
 	if overlap && len(cols) > 0 {
 		for i := range runs {
@@ -196,6 +209,30 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		into.listOne = runs[0].s
 	}
 	return into
+}
+
+// segCoverSpans is, for each of a cover's segments, the rows [from, to) whose
+// value of col, ascending there, lies in r; nil where a segment does not keep
+// col as INTEGERs or r is not numeric.
+func segCoverSpans(segs []*segment, col int, r idxSeekRange) [][2]int {
+	if !r.numeric() {
+		return nil
+	}
+	spans := make([][2]int, len(segs))
+	for i, s := range segs {
+		if kind, _ := s.scanKind(col); kind != segScanSlice {
+			return nil
+		}
+		vs, ok := s.Int64Column(col)
+		if !ok || len(vs) < s.nRows {
+			return nil
+		}
+		vs = vs[:s.nRows]
+		from := sort.Search(len(vs), func(j int) bool { return !r.below(Value{Typ: Int, I: vs[j]}) })
+		to := from + sort.Search(len(vs)-from, func(j int) bool { return r.above(Value{Typ: Int, I: vs[from+j]}) })
+		spans[i] = [2]int{from, to}
+	}
+	return spans
 }
 
 // segScanListMin is the fewest rows segScanList lists: a smaller table is
