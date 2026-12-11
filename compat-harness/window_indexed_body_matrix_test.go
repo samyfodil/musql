@@ -234,7 +234,7 @@ func windowIndexedBodyRun(t *testing.T, base []string, configs []windowIndexedBo
 
 // windowIndexedBodyReverseDeclines is how many queries of
 // TestWindowIndexedBodyMatrixReverse the engine declines where C answers.
-const windowIndexedBodyReverseDeclines = 61
+const windowIndexedBodyReverseDeclines = 23
 
 // TestWindowIndexedBodyMatrixReverse is TestWindowIndexedBodyMatrix under
 // PRAGMA reverse_unordered_selects, which walks every loop of a statement

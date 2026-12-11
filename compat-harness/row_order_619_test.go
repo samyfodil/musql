@@ -7,10 +7,9 @@ import (
 )
 
 // rowOrder619Declines is how many queries of TestRowOrder619 the engine
-// declines where C answers: max(b) with a bare column over an indexed table's
-// CTE, and under reverse_unordered_selects a join on a recursive CTE, whose
-// plan is not followed.
-const rowOrder619Declines = 7
+// declines where C answers: under reverse_unordered_selects a join on a
+// recursive CTE, whose plan is not followed.
+const rowOrder619Declines = 3
 
 // TestRowOrder619 holds a join on a subquery's rowid, and a MATERIALIZED CTE
 // read under reverse_unordered_selects, to C's rows in C's order with no
@@ -174,6 +173,24 @@ func TestRowOrder619(t *testing.T) {
 		`WITH s AS MATERIALIZED (SELECT DISTINCT c x, b FROM t) SELECT row_number() OVER (), x, b FROM s`,
 		`WITH s AS MATERIALIZED (SELECT c x, b FROM t ORDER BY b) SELECT row_number() OVER (), x, b FROM s`,
 		`WITH s AS MATERIALIZED (SELECT c x, b FROM t) SELECT row_number() OVER (), sum(b) OVER (ROWS 1 PRECEDING), x FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t) SELECT row_number() OVER (), lag(b) OVER (ORDER BY x), x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t) SELECT lag(b) OVER (ORDER BY x), row_number() OVER (), x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t) SELECT row_number() OVER (PARTITION BY x), sum(b) OVER (), x, b FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t ORDER BY c) SELECT lag(b) OVER (ORDER BY b), row_number() OVER () FROM s`,
+		`WITH s AS (SELECT c x, b FROM t) SELECT row_number() OVER (), x, (SELECT count(*) FROM s) FROM s`,
+		`WITH s AS (SELECT DISTINCT c x, b FROM t) SELECT row_number() OVER (), x, b FROM s`,
+		`WITH s AS (SELECT DISTINCT c x, b FROM t) SELECT row_number() OVER (), lag(b) OVER (ORDER BY x), x FROM s`,
+		`SELECT lag(v) OVER w, s FROM (SELECT b v, c s FROM t LIMIT 5) WINDOW w AS (ORDER BY s)`,
+		`SELECT row_number() OVER (w ORDER BY v), v, s FROM (SELECT b v, c s FROM t) WINDOW w AS (PARTITION BY s)`,
+		`SELECT coalesce(lag(v) OVER w, -1), s FROM (SELECT b v, c s FROM t) WINDOW w AS (ORDER BY s)`,
+		`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`,
+		`SELECT row_number() OVER (), u.id, x.v FROM (SELECT DISTINCT a, b v FROM t) x JOIN u ON x.a=u.a`,
+		`SELECT lag(x.v) OVER (ORDER BY u.id), row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT DISTINCT a, b v FROM t) x ON x.a=u.a`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT min(b), x FROM s`,
+		`WITH s AS MATERIALIZED (SELECT c x, b FROM t LIMIT 6) SELECT count(*), x FROM s`,
+		`WITH s AS MATERIALIZED (SELECT DISTINCT c x, b FROM t) SELECT max(b), x FROM s`,
+		`SELECT max(b), c FROM (SELECT c, b FROM t LIMIT 6)`,
+		`SELECT count(*), c FROM (SELECT DISTINCT c, b FROM t)`,
 	}
 	var queries []string
 	queries = append(queries, joins...)
