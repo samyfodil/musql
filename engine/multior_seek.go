@@ -63,11 +63,14 @@ type unionCheck struct {
 }
 
 // holds reports whether v satisfies k's comparison. A value of another class
-// than the probe's is not decided here, and reports false.
+// than the probe's is not decided here, and reports false, but for a TEXT or
+// BLOB against a numeric range: it sorts after every number, and a stored one
+// is no value the comparison's affinity converts, as it was not converted
+// when stored.
 func (k *unionCheck) holds(v Value, enc TextEncoding) bool {
 	if r := k.rng; r != nil {
 		if v.Typ != Int && v.Typ != Float {
-			return false
+			return (v.Typ == Text || v.Typ == Blob) && r.numeric() && r.hi.Typ == Null
 		}
 		if r.lo.Typ != Null {
 			if c := compareValuesCollatedEnc(v, r.lo, k.coll, enc); c < 0 || c == 0 && !r.loIncl {

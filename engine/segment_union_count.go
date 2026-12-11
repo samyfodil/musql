@@ -37,9 +37,11 @@ type segUnionCountPlan struct {
 // table column the loop loads it with.
 type unionArg struct{ reg, col int }
 
-// segUnionCountPeephole puts OpSegUnionCount ahead of the Rewind of
+// segUnionCountPeephole puts OpSegUnionCount ahead of the AutoIndexOrder, or
+// else the Rewind, of
 //
 //	Init; AggReset; OpenRead c; <keys>; SeekRowidSetHint c (whole union)
+//	[AutoIndexOrder c]
 //	Rewind c -> close
 //	top:   <the WHERE>; (Column c; SCopy)...; AggStep
 //	       Next c -> top
@@ -67,7 +69,9 @@ func segUnionCountPeephole(prog *Program) bool {
 	}
 	c := in[2].P1
 	var hint *indexUnionHint
-	rewindAt := 3
+	// Ahead of the OpAutoIndexOrder that orders the union's rows for the
+	// loop, which the guard does not read them in.
+	rewindAt, guardAt := 3, -1
 	for ; rewindAt < end && in[rewindAt].Op != OpRewind; rewindAt++ {
 		switch ins := in[rewindAt]; ins.Op {
 		case OpSeekRowidSetHint:
@@ -76,10 +80,17 @@ func segUnionCountPeephole(prog *Program) bool {
 				return false
 			}
 			hint = h
-		case OpInteger, OpInt64, OpReal, OpString8, OpNull, OpBlob, OpVariable, OpNegative, OpSCopy, OpAutoIndexOrder:
+		case OpAutoIndexOrder:
+			if hint != nil && guardAt < 0 {
+				guardAt = rewindAt
+			}
+		case OpInteger, OpInt64, OpReal, OpString8, OpNull, OpBlob, OpVariable, OpNegative, OpSCopy:
 		default:
 			return false
 		}
+	}
+	if guardAt < 0 {
+		guardAt = rewindAt
 	}
 	closeAt := end - 3 - nAgg
 	nextAt, aggAt := closeAt-1, closeAt-2
@@ -145,10 +156,10 @@ func segUnionCountPeephole(prog *Program) bool {
 		guard = Instruction{Op: OpSegUnionCount, P2: c, P3: closeAt + 1, P4: &segUnionCountPlan{hint: hint, col: -1, step: &step, reset: reset, args: args}}
 	}
 	out := make([]Instruction, 0, end+1+len(tail))
-	out = append(out, in[:rewindAt]...)
+	out = append(out, in[:guardAt]...)
 	out = append(out, guard)
-	for _, ins := range in[rewindAt:] {
-		if segJumpsP2(ins.Op) && ins.P2 >= rewindAt {
+	for _, ins := range in[guardAt:] {
+		if segJumpsP2(ins.Op) && ins.P2 >= guardAt {
 			ins.P2++
 		}
 		out = append(out, ins)
@@ -365,8 +376,8 @@ func (cur *vdbeCursor) unionRows(h *indexUnionHint, keep func(r *storedRow) bool
 	return read, true
 }
 
-// decides is holds where v settles k's comparison: known is false for a value
-// a range does not order against its numeric bounds.
+// decides is holds where v settles k's comparison: known is false for a TEXT
+// or BLOB a range's bounds that are not numbers do not order.
 func (k *unionCheck) decides(v Value, enc TextEncoding) (holds, known bool) {
 	switch r := k.rng; {
 	case v.Typ == Null:
@@ -377,7 +388,7 @@ func (k *unionCheck) decides(v Value, enc TextEncoding) (holds, known bool) {
 			lo, hi, x := r.lo.I, r.hi.I, v.I
 			return (r.lo.Typ == Null || x > lo || x == lo && r.loIncl) && (r.hi.Typ == Null || x < hi || x == hi && r.hiIncl), true
 		case v.Typ != Int && v.Typ != Float:
-			return false, false
+			return k.holds(v, enc), r.numeric()
 		}
 		return !r.below(v) && !r.above(v), true
 	case v.Typ == Int && k.probe.Typ == Int && k.set == nil:
