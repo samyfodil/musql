@@ -678,6 +678,35 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	return whereReversedScanKey(nil), true
 }
 
+// distinctSumWalk reports a whole-table sum, total or avg of DISTINCT values
+// whose loop walks an index, which WHERE_DISTINCTBY makes it do to meet the
+// values in order. The order changes such a sum only where its accumulator's
+// arming catches it (orderRiskErr), while following the walk sorts the rows,
+// so the loop is left unplanned, the rowid scan it was before the planner
+// followed a DISTINCT aggregate. A MULTI-INDEX OR's union is planned.
+func distinctSumWalk(stmt *SelectStmt, key *autoIndexKey) bool {
+	if key == nil || key.multiOr != nil || len(stmt.GroupBy) != 0 || !wherePlanSingleDistinctAgg(stmt) {
+		return false
+	}
+	name := ""
+	var walk func(Expr)
+	walk = func(e Expr) {
+		if f, ok := e.(FuncExpr); ok && f.Distinct && name == "" {
+			name = r33sFoldIdent(f.Name)
+		}
+		if e != nil && name == "" {
+			wherePlanWalkChildren(e, walk)
+		}
+	}
+	for _, sc := range stmt.Columns {
+		if !sc.Star {
+			walk(sc.Expr)
+		}
+	}
+	walk(stmt.Having)
+	return name == "sum" || name == "total" || name == "avg"
+}
+
 // windowsKeyed is whether every window function of stmt has a PARTITION BY
 // or an ORDER BY, and whether none has. A window it cannot resolve is
 // neither.
@@ -758,9 +787,8 @@ func (k *autoIndexKey) reversedRowidScan() bool {
 //
 //   - a nested compile (the seed path's nRow is not 0);
 //   - anything but a plain local rowid base table, or 63+ columns;
-//   - a window function, a DISTINCT aggregate argument, a parameter
-//     LIMIT/OFFSET, the DISTINCT-to-GROUP-BY rewrite, or an ORDER BY / GROUP BY
-//     term not resolvable as resolve.c does (otherwise ORDER BY, GROUP BY and
+//   - a window function, a parameter LIMIT/OFFSET, the DISTINCT-to-GROUP-BY
+//     rewrite, or an ORDER BY / GROUP BY term not resolvable as resolve.c does (otherwise ORDER BY, GROUP BY and
 //     DISTINCT are served);
 //   - an IN over an empty list (see wherePlanHasRangeRewrite);
 //   - a WHERE conjunct wherePlanTermsFrom cannot use;
@@ -781,6 +809,9 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
+	if ok && distinctSumWalk(stmt, key) {
+		ok = false
+	}
 	var g *SelectStmt
 	if !ok {
 		g = distinctGroupStmt(p, srcs, stmt)
@@ -1139,7 +1170,7 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		usedBits = colUsed[0]
 	}
 	nRowLogEst, szTabRow := wherePlanItemStats(p, s.tbl, idxs, szTabRow)
-	sortCtl, ok := wherePlanSortCtlFor(jts, scopes, stmt)
+	sortCtl, ok := wherePlanSortCtlForOpt(jts, scopes, stmt, true)
 	if !ok {
 		return nil, 0, false
 	}
@@ -1511,14 +1542,14 @@ func wherePlanSortCtlFor(jts []joinedTable, scopes []tableScope, stmt *SelectStm
 	return wherePlanSortCtlForOpt(jts, scopes, stmt, false)
 }
 
-// wherePlanSortCtlForOpt is wherePlanSortCtlFor; aggDistinctJoin additionally
-// follows a DISTINCT aggregate over a join (the multi-table planner): in
+// wherePlanSortCtlForOpt is wherePlanSortCtlFor; aggDistinct additionally
+// follows a DISTINCT aggregate (the planners of one table and of a join): in
 // the whole-table arm (select.c:8851-8865) one aggregate call that is DISTINCT,
 // with no column showing through (nAccumulator 0), hands sqlite3WhereBegin its
 // argument as pResultSet with WHERE_WANT_DISTINCT, which becomes pOrderBy under
 // WHERE_DISTINCTBY (where.c:7045-7051); any other shape hands it nothing. In
 // the GROUP BY arm pOrderBy is the GROUP BY whatever the DISTINCT.
-func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *SelectStmt, aggDistinctJoin bool) (*whereSortCtl, bool) {
+func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *SelectStmt, aggDistinct bool) (*whereSortCtl, bool) {
 	if stmt.LimitParam != nil || stmt.OffsetParam != nil {
 		return nil, false
 	}
@@ -1559,11 +1590,11 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 		// pOrderBy==0 substitution (where.c:7048) cannot fire; the solver reads only
 		// pOrderBy (where.c:5971); and WHERE_AGG_DISTINCT's effect needs two or more
 		// levels (where.c:7172). So that case proceeds (distinctagg.test stmt17). The
-		// whole-table arm and joins stay declined.
-		if !aggDistinctJoin && (len(stmt.GroupBy) == 0 || len(jts) != 1) {
+		// whole-table arm and joins are followed only under aggDistinct.
+		if !aggDistinct && (len(stmt.GroupBy) == 0 || len(jts) != 1) {
 			return nil, false
 		}
-		if aggDistinctJoin && len(stmt.GroupBy) == 0 {
+		if aggDistinct && len(stmt.GroupBy) == 0 {
 			arg, single, ok := wherePlanWholeTableDistinctArg(stmt)
 			if !ok {
 				return nil, false

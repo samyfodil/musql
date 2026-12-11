@@ -213,15 +213,20 @@ func TestOrIndexCountsMatchC(t *testing.T) {
 		"SELECT sum(a), count(*), max(c) FROM t WHERE b = 999 OR c = 'nope'",
 		"SELECT max(b), min(b), sum(b) FROM t WHERE b > 997 OR c = 'c3'",
 		"SELECT sum(a), max(a) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')",
-		"SELECT sum(d), min(d) FROM t WHERE d < 2.0 OR b = 2")
+		"SELECT sum(d), min(d) FROM t WHERE d < 2.0 OR b = 2",
+		// DISTINCT aggregates, which C plans with WHERE_WANT_DISTINCT.
+		"SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT count(DISTINCT c), sum(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
+		"SELECT sum(DISTINCT e), count(DISTINCT g) FROM t WHERE e = 5 OR g > 299",
+		"SELECT count(DISTINCT b), count(*) FROM t WHERE b > 997 OR c = 'c3'",
+		"SELECT total(DISTINCT d), avg(DISTINCT d) FROM t WHERE d < 2.0 OR b = 2",
+		"SELECT group_concat(DISTINCT c) FROM t WHERE b = 7 OR c = 'c7'")
 	plans := slices.Clone(queries)
 	queries = append(queries,
 		"SELECT count(*) + 1 FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT count(c) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT count(b) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT count(f) FROM t WHERE b IN (2, 7) OR d > 1498",
-		"SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
-		"SELECT count(DISTINCT c), sum(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT sum(a + 1), group_concat(a) FROM t WHERE b = 2 OR c = 'c3'",
 		"SELECT sum(a) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'")
