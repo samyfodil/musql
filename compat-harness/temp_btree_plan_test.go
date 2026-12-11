@@ -186,21 +186,89 @@ func TestDistinctOrderByWalksIndexMatchesC(t *testing.T) {
 		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2",
 		"SELECT DISTINCT k, a FROM r ORDER BY 1 DESC, 2 LIMIT 2",
 		"SELECT DISTINCT k, a FROM r ORDER BY k, a",
-	}
-	// C's plan seeks "x IS NOT NULL" as the range x>NULL (exprAnalyze's
-	// TERM_VNULL term), which musql's planner has no term for, with or
-	// without the DISTINCT: only the answer is held to C's.
-	answers := []string{
 		"SELECT DISTINCT x, y FROM d WHERE x IS NOT NULL ORDER BY x, y LIMIT 4",
 		"SELECT DISTINCT x FROM d WHERE x IS NOT NULL ORDER BY x DESC",
-		// C finds this DISTINCT redundant (the rowid is in the result set)
-		// where musql keeps its set, in either direction.
 		"SELECT DISTINCT k, b FROM r ORDER BY k DESC LIMIT 2",
 	}
-	if _, declined, _ := compareWithC(t, "distinct-walk", setup, slices.Concat(plans, answers)); declined != 0 {
+	if _, declined, _ := compareWithC(t, "distinct-walk", setup, plans); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
 	}
 	plansMatchC(t, setup, plans)
+}
+
+// TestNotNullRangeAndRedundantDistinctMatchC: "x IS NOT NULL" on an indexed
+// column is C SQLite's range x>NULL (TERM_VNULL, whereexpr.c), which seeks
+// past the column's NULLs; and a DISTINCT beside an ORDER BY that
+// isDistinctRedundant finds pointless, or whose loop delivers the result set
+// in order (WHERE_DISTINCT_ORDERED), keeps no temp b-tree (#634). g holds
+// mostly NULLs, so the seek runs, over INTEGERs, REALs (one -Inf), TEXT and
+// BLOBs, before and after the rows move into segments.
+func TestNotNullRangeAndRedundantDistinctMatchC(t *testing.T) {
+	setup := append(slices.Clone(tempBTreePlanSetup),
+		"CREATE TABLE d (x, y COLLATE NOCASE)",
+		"CREATE INDEX d_xy ON d(x, y)",
+		"INSERT INTO d VALUES (1,'a'),(1.0,'A'),(NULL,'b'),(NULL,'B'),('1','a'),(2,NULL),(x'01','a'),(2.5,'c')",
+		"CREATE TABLE r (k INTEGER PRIMARY KEY, a INT, b REAL)",
+		"INSERT INTO r VALUES (1,1,1),(2,2,NULL),(3,2,2.5),(4,NULL,4)",
+		"CREATE TABLE un (p INTEGER NOT NULL, q TEXT, z REAL)",
+		"CREATE UNIQUE INDEX unq ON un(p)",
+		"INSERT INTO un VALUES (1,'a',1.5),(2,'b',2.5),(3,'c',1.5)",
+		"CREATE TABLE g (x, y INTEGER)",
+		"CREATE INDEX g_x ON g(x)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<3000) "+
+			"INSERT INTO g SELECT CASE WHEN i%50<>0 THEN NULL WHEN i%200=0 THEN 'v'||i WHEN i%150=0 THEN i*0.5 ELSE i END, i FROM s",
+		"INSERT INTO g VALUES (-1e999, -1), (x'00', -2), (1e999, -3), (-9223372036854775808, -4)",
+	)
+	plans := []string{
+		"SELECT x FROM d WHERE x IS NOT NULL",
+		"SELECT * FROM d WHERE x IS NOT NULL",
+		"SELECT x, y FROM d WHERE x IS NOT NULL ORDER BY x DESC, y DESC",
+		"SELECT x FROM d WHERE x IS NOT NULL AND y IS NOT NULL",
+		"SELECT y FROM d WHERE y IS NOT NULL",
+		"SELECT * FROM t WHERE sec IS NOT NULL",
+		"SELECT id FROM t WHERE sec IS NOT NULL ORDER BY sec",
+		"SELECT sec FROM t WHERE sec NOTNULL",
+		"SELECT * FROM t WHERE sec IS NOT NULL AND sec > 3",
+		"SELECT * FROM t WHERE sec IS NOT NULL AND sec < 3",
+		"SELECT * FROM t WHERE sec IS NOT NULL AND k = 3",
+		"SELECT sec, count(*) FROM t WHERE sec IS NOT NULL GROUP BY sec",
+		"SELECT * FROM m WHERE a = 1 AND b IS NOT NULL",
+		"SELECT a FROM m WHERE a > 1 AND a IS NOT NULL",
+		"SELECT * FROM m WHERE a IS NOT NULL OR b = 2",
+		"SELECT b FROM w WHERE b IS NOT NULL",
+		"SELECT t.id FROM t JOIN b ON b.id = t.bid WHERE t.sec IS NOT NULL",
+		"SELECT x FROM g WHERE x IS NOT NULL",
+		"SELECT x, y FROM g WHERE x IS NOT NULL",
+		"SELECT y FROM g WHERE x IS NOT NULL ORDER BY x DESC",
+		"SELECT x FROM g WHERE x IS NOT NULL AND x > 2000",
+		"SELECT x FROM g WHERE x IS NOT NULL AND x < 100",
+		"SELECT DISTINCT k, b FROM r ORDER BY k LIMIT 2",
+		"SELECT DISTINCT k, a FROM r ORDER BY k DESC LIMIT 2",
+		"SELECT DISTINCT k, b FROM r ORDER BY b",
+		"SELECT DISTINCT rowid, b FROM r ORDER BY b",
+		"SELECT DISTINCT * FROM r ORDER BY a",
+		"SELECT DISTINCT id, k FROM t ORDER BY k LIMIT 3",
+		"SELECT DISTINCT * FROM b ORDER BY label",
+		"SELECT DISTINCT p, z FROM un ORDER BY z",
+		"SELECT DISTINCT p, z FROM un ORDER BY z DESC LIMIT 2",
+		"SELECT DISTINCT z FROM un ORDER BY z",
+		"SELECT DISTINCT a, b FROM m ORDER BY a",
+		"SELECT DISTINCT a, b FROM m ORDER BY a COLLATE NOCASE",
+		"SELECT DISTINCT a, c FROM m ORDER BY a",
+		"SELECT DISTINCT b FROM m WHERE a = 1 ORDER BY b DESC",
+		"SELECT DISTINCT k, v FROM t WHERE id = 1 ORDER BY v",
+		"SELECT DISTINCT t.sec, b.label FROM t JOIN b ON t.bid = b.id ORDER BY t.sec",
+	}
+	for _, vacuum := range []bool{false, true} {
+		s := setup
+		if vacuum {
+			s = append(slices.Clone(setup), "VACUUM")
+		}
+		if _, declined, _ := compareWithC(t, "notnull-distinct", s, plans); declined != 0 {
+			t.Errorf("%d statements declined where C answers", declined)
+		}
+		plansMatchC(t, s, plans)
+	}
 }
 
 // TestCountStarPlanSaysWhatItScans: C SQLite counts the rows of a table's
