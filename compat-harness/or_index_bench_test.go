@@ -25,6 +25,12 @@ func BenchmarkOrIndex(b *testing.B) {
 		{"multi_count3", "SELECT count(*) FROM t WHERE b = 2 OR c = 'c3' OR c = 'c7'"},
 		{"multi_count_range", "SELECT count(*) FROM t WHERE c = 'c3' OR b > 4990"},
 		{"multi_count_in", "SELECT count(*) FROM t WHERE b IN (2, 3) OR c = 'c3'"},
+		{"multi_sum", "SELECT sum(a) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_sum_expr", "SELECT sum(a + 1) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_filter", "SELECT sum(a) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_group_concat", "SELECT group_concat(a) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_count_distinct", "SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'"},
+		{"multi_sum_distinct", "SELECT sum(DISTINCT a) FROM t WHERE b = 2 OR c = 'c3'"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {
 		db, err := sql.Open(eng.driver, filepath.Join(b.TempDir(), "or.db"))
@@ -44,6 +50,10 @@ func BenchmarkOrIndex(b *testing.B) {
 		if err := bulkInsert(db, "INSERT INTO t(a,b,c) VALUES(?,?,?)", n, func(i int) []any {
 			return []any{i, (i * 7919) % 5000, fmt.Sprintf("c%d", (i*104729)%1000)}
 		}); err != nil {
+			b.Fatal(err)
+		}
+		// TEXT values in the INTEGER column b, which sort after every number.
+		if _, err := db.Exec("INSERT INTO t(a,b,c) SELECT a+1000000, 'x'||a, 'z' FROM t WHERE a <= 50"); err != nil {
 			b.Fatal(err)
 		}
 		for _, q := range queries {

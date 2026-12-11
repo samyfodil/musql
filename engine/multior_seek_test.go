@@ -218,7 +218,7 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 		{`SELECT count(b) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT count(f) FROM t WHERE b = 2 OR d > 1498`, nil, true},
 		{`SELECT count(a) + count(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
-		{`SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
+		{`SELECT count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT count(b + 1) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
 		{`SELECT count(*) FILTER (WHERE a > 3) FROM t WHERE b = 2 OR c = 'c3'`, nil, false},
 		{`SELECT count(*), sum(a) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
@@ -242,10 +242,10 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 		{`SELECT min(c), max(c), count(c) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT sum(d), min(d), max(d) FROM t WHERE b = 2 OR c = 'c3'`, nil, true},
 		{`SELECT sum(e), min(e), max(e) FROM t WHERE e = 5 OR b = 2`, nil, true},
-		// The one-table planner declines a DISTINCT aggregate's argument
-		// (markWherePlanIndexEligibility), so no MULTI-INDEX OR is planned.
-		{`SELECT count(DISTINCT c), count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3' OR c = 'c1003'`, nil, false},
-		{`SELECT sum(DISTINCT b) FROM t WHERE b IN (2, 3) OR c = 'c3'`, nil, false},
+		// A DISTINCT aggregate's OR is a MULTI-INDEX OR too, as C plans it.
+		{`SELECT count(DISTINCT c), count(DISTINCT b) FROM t WHERE b = 2 OR c = 'c3' OR c = 'c1003'`, nil, true},
+		{`SELECT sum(DISTINCT b) FROM t WHERE b IN (2, 3) OR c = 'c3'`, nil, true},
+		{`SELECT sum(DISTINCT d), count(DISTINCT e) FROM t WHERE d > 1498 OR e = 5`, nil, true},
 		{`SELECT min(f), max(f) FROM t WHERE f = 'f7' OR b = 2`, nil, true},
 		{`SELECT sum(a) FROM t WHERE a > 5 AND (b = 2 OR c = 'c3')`, nil, true},
 		{`SELECT sum(a), count(*) FROM t WHERE b = 999 OR c = 'nope'`, nil, true},
@@ -319,17 +319,28 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 	}
 	check("transaction", n.Query)
 
-	// A TEXT the range seek keeps for the loop to test is no value its numeric
-	// bounds settle: the loop counts it, as TEXT sorts above every number.
-	if err := n.Exec(`UPDATE t SET d = 'abc' WHERE a = 1497`); err != nil {
-		t.Fatal(err)
+	// A TEXT or BLOB the range seek keeps sorts above every number: in a
+	// range with no upper bound, outside one with.
+	for _, s := range []string{`UPDATE t SET d = 'abc' WHERE a = 1497`, `UPDATE t SET d = x'01' WHERE a = 2997`, `UPDATE t SET d = 'c3' WHERE a = 3`} {
+		if err := n.Exec(s); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cases = cases[:0]
-	cases = append(cases, struct {
-		sql    string
-		args   []Value
-		served bool
-	}{`SELECT count(*) FROM t WHERE d > 1497 OR c = 'c3'`, nil, false})
+	for _, q := range []string{
+		`SELECT count(*) FROM t WHERE d > 1497 OR c = 'c3'`,
+		`SELECT count(*), sum(a) FROM t WHERE d >= 1499.5 OR c = 'c3'`,
+		`SELECT count(*) FROM t WHERE d < 1.0 OR b = 3`,
+		`SELECT count(*), max(a) FROM t WHERE d < 1.0 OR c = 'c3'`,
+		`SELECT count(*) FROM t WHERE a > 5 AND (d > 1497 OR b = 2)`,
+		`SELECT count(*) FROM t WHERE d < 2 AND (b = 3 OR c = 'c3')`,
+	} {
+		cases = append(cases, struct {
+			sql    string
+			args   []Value
+			served bool
+		}{q, nil, true})
+	}
 	check("text in a range", n.Query)
 }
 
@@ -366,11 +377,11 @@ func TestOrSeeksMixedColumns(t *testing.T) {
 		{`SELECT count(*), sum(a) FROM m WHERE n <= 1 OR c = 'c3'`, true, true},
 		{`SELECT a FROM m WHERE n BETWEEN 2 AND 3 OR c = 'c7'`, true, false},
 		{`SELECT a FROM m WHERE p > 398 OR c = 'c3'`, true, false},
-		// The BLOB row the range keeps is no value its bound settles.
-		{`SELECT count(*), max(p) FROM m WHERE p >= 399.25 OR c = 'c3'`, true, false},
+		// The BLOB and TEXT rows the range keeps sort after its bound.
+		{`SELECT count(*), max(p) FROM m WHERE p >= 399.25 OR c = 'c3'`, true, true},
 		{`SELECT count(*), max(p) FROM m WHERE n = 7 OR c = 'c3'`, true, true},
 		{`SELECT a FROM m WHERE q > 598 OR c = 'c3'`, true, false},
-		{`SELECT count(*), min(q) FROM m WHERE q >= 599 OR c = 'c3'`, true, false},
+		{`SELECT count(*), min(q) FROM m WHERE q >= 599 OR c = 'c3'`, true, true},
 		{`SELECT a FROM m WHERE x = 5 OR c = 'c3'`, true, false},
 		{`SELECT a FROM m WHERE x = 5.5 OR c = 'c3'`, true, false},
 		{`SELECT count(*) FROM m WHERE x = 5 OR c = 'c3'`, true, true},
