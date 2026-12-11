@@ -415,7 +415,7 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 	p := c.pager
 	if p == nil || c.winSubFollow == nil || len(srcs) < 2 || len(stmt.From) != len(srcs) || !plan.levelsKnown ||
 		len(plan.levelHeads) == 0 || stmt.winOverGroups || len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 ||
-		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.ReverseUnorderedSelects() {
+		stmt.Having != nil || selectIsAggregateQuery(stmt) {
 		return false
 	}
 	for i := range srcs {

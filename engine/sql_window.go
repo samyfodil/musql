@@ -145,6 +145,129 @@ func chainNamedWindows(windows []NamedWindow) ([]NamedWindow, error) {
 	return out, nil
 }
 
+// inlineNamedWindows is stmt with each window call's spec resolved against
+// its WINDOW clause and the clause dropped, as sqlite3WindowUpdate copies a
+// named window into the call at name resolution, before the flattener runs:
+// what flattens beneath "OVER w" is what flattens beneath the window spelled
+// out. A reference that does not resolve leaves stmt as it is, for the
+// compile to report.
+func inlineNamedWindows(stmt *SelectStmt) *SelectStmt {
+	if stmt == nil || len(stmt.Windows) == 0 || !selectHasWindow(stmt) && !orderByHasWindow(stmt) {
+		return stmt
+	}
+	ok := true
+	var rw func(e Expr) Expr
+	list := func(es []Expr) []Expr {
+		if es == nil {
+			return nil
+		}
+		out := make([]Expr, len(es))
+		for i, e := range es {
+			out[i] = rw(e)
+		}
+		return out
+	}
+	rw = func(e Expr) Expr {
+		switch x := e.(type) {
+		case FuncExpr:
+			if x.Over != nil {
+				spec, err := resolveWindowSpec(x.Over, stmt.Windows, 0)
+				if err != nil || spec == nil {
+					ok = false
+					return e
+				}
+				x.Over = spec
+			}
+			x.Args, x.Filter = list(x.Args), rw(x.Filter)
+			return x
+		case UnaryExpr:
+			x.X = rw(x.X)
+			return x
+		case IsNullExpr:
+			x.X = rw(x.X)
+			return x
+		case CollateExpr:
+			x.X = rw(x.X)
+			return x
+		case CastExpr:
+			x.X = rw(x.X)
+			return x
+		case BinaryExpr:
+			x.L, x.R = rw(x.L), rw(x.R)
+			return x
+		case BetweenExpr:
+			x.X, x.Lo, x.Hi = rw(x.X), rw(x.Lo), rw(x.Hi)
+			return x
+		case LikeExpr:
+			x.X, x.Pattern, x.Escape = rw(x.X), rw(x.Pattern), rw(x.Escape)
+			return x
+		case GlobExpr:
+			x.X, x.Pattern = rw(x.X), rw(x.Pattern)
+			return x
+		case MatchExpr:
+			x.X, x.Pattern = rw(x.X), rw(x.Pattern)
+			return x
+		case RowExpr:
+			x.Elems = list(x.Elems)
+			return x
+		case InExpr:
+			x.X, x.List = rw(x.X), list(x.List)
+			return x
+		case CaseExpr:
+			x.Base, x.Else = rw(x.Base), rw(x.Else)
+			whens := make([]WhenClause, len(x.Whens))
+			for i, w := range x.Whens {
+				whens[i] = WhenClause{When: rw(w.When), Then: rw(w.Then)}
+			}
+			x.Whens = whens
+			return x
+		}
+		return e
+	}
+	out := *stmt
+	out.Windows = nil
+	out.Columns = append([]SelectColumn(nil), stmt.Columns...)
+	for i := range out.Columns {
+		if !out.Columns[i].Star {
+			out.Columns[i].Expr = rw(out.Columns[i].Expr)
+		}
+	}
+	out.OrderBy = append([]OrderTerm(nil), stmt.OrderBy...)
+	for i := range out.OrderBy {
+		out.OrderBy[i].Expr = rw(out.OrderBy[i].Expr)
+	}
+	var named func(e Expr)
+	named = func(e Expr) {
+		if x, isFunc := e.(FuncExpr); isFunc && x.Over != nil {
+			if x.Over.Ref != "" {
+				ok = false
+			}
+			for _, k := range x.Over.PartitionBy {
+				named(k)
+			}
+			for _, t := range x.Over.OrderBy {
+				named(t.Expr)
+			}
+		}
+		walkExprOperands(e, named)
+	}
+	for _, c := range out.Columns {
+		named(c.Expr)
+	}
+	for _, t := range out.OrderBy {
+		named(t.Expr)
+	}
+	named(out.Where)
+	named(out.Having)
+	for _, g := range out.GroupBy {
+		named(g)
+	}
+	if !ok {
+		return stmt
+	}
+	return &out
+}
+
 // findWindowDef is windowFind: the latest definition of name.
 func findWindowDef(windows []NamedWindow, name string) *WindowSpec {
 	for i := len(windows) - 1; i >= 0; i-- {

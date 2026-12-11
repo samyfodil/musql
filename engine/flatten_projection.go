@@ -28,7 +28,7 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(stmt)))), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(inlineNamedWindows(stmt))))), true)
 	p.r41Counted = p.r41Counted[:mark]
 	return out
 }
@@ -1711,12 +1711,23 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 	if bName == "" {
 		bName = b.Table
 	}
+	outerOK := false
 	inBody := func(ce ColumnExpr) (Expr, bool) {
 		if ce.Schema != "" || ce.UsingRepr || ce.UsingPinned {
 			return nil, false
 		}
 		if ce.Qualifier != "" && !equalFoldName(ce.Qualifier, bName) {
-			return nil, false // correlated to an enclosing query
+			// Correlated to an enclosing query. C binds it before it
+			// flattens; in the WHERE of a body taken under a window it keeps
+			// binding outward where nothing of stmt takes its qualifier.
+			// Only under reverse_unordered_selects, which the proof that a
+			// body kept apart reads its table as C's flattened sub-select
+			// does (windowFlattenedPlansAlike) does not reach; a nested
+			// compile's plan is not followed (markWherePlanIndexEligibility).
+			if !outerOK || f.scopes[r33sFoldIdent(ce.Qualifier)] || equalFoldName(ce.Qualifier, f.alias) {
+				return nil, false
+			}
+			return ce, true
 		}
 		decl, ok := f.base[r33sFoldIdent(ce.Name)]
 		if !ok {
@@ -1885,7 +1896,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			}
 			return r41Rewrite(e, inBody)
 		}
+		outerOK = p.r41WinParent && p.ReverseUnorderedSelects()
 		w, ok := r41RewriteS(body.Where, inWhere, f.bodySub(bName))
+		outerOK = false
 		if !ok {
 			return nil, false
 		}

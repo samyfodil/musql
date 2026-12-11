@@ -3934,7 +3934,7 @@ func groupPlanRefs(gp *groupByPlan) ([]*aggItem, []Expr) {
 // an index or nest joins differently. Checked: the access path per table
 // (anchorNoIndexInPlay) and the join nesting (anchorLoopOrderProvable).
 func anchorPlanOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
-	if cPlanDecidedAll(srcs) || wherePlanIndexOrderDecided(p, c, srcs, stmt) {
+	if cPlanDecidedAll(srcs) || wherePlanIndexOrderDecided(p, c, srcs, stmt) || anchorBodyAloneProved(p, c, srcs, scopes, stmt) {
 		return true
 	}
 	// anchorNoIndexInPlay is a proxy; an index that yields no WhereLoop leaves the
@@ -3950,6 +3950,33 @@ func anchorPlanOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	}
 	return (anchorNoIndexInPlay(p, srcs, scopes, stmt) || wherePlanIndexesProvablyInert(p, c, srcs, stmt, nil)) &&
 		anchorLoopOrderProvable(srcs, scopes, stmt.Where)
+}
+
+// anchorBodyAloneProved is whether the one FROM item of an aggregate query is
+// a subquery, view or CTE that C codes by a plan of its own, as a co-routine
+// or a table, and that this engine's body follows (derivedOrderAlone): the
+// rows reach the aggregate in the order the body makes them. A WHERE may be
+// pushed into the body and plan it otherwise, except into a MATERIALIZED CTE
+// (tag-select-0420). A body with an ORDER BY may hand its order to the loop
+// reading it (wherePathMatchSubqueryOB), which then walks it backwards for a
+// max() or stops at its first row, and a nested compile's body plan is not
+// followed.
+func anchorBodyAloneProved(p *ReadOnlyPager, c *compiler, srcs []joinSource, scopes []tableScope, stmt *SelectStmt) bool {
+	if p == nil || c == nil || c.outer != nil || c.rowOuter != nil || len(srcs) != 1 || len(stmt.From) != 1 || len(stmt.Compound) != 0 {
+		return false
+	}
+	s := &srcs[0]
+	m10d := s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.m10d == cteM10dYes
+	if !(s.derived != nil && s.derivedOrderAlone) && !(s.cteItem != nil && s.cteItem.orderAlone) ||
+		stmt.Where != nil && !m10d || anchorAutoIndexPossible(p, c, srcs, scopes, stmt) {
+		return false
+	}
+	body, _, _, ok := p.cSubqueryBody(stmt.From[0])
+	if !ok || body == nil || len(body.OrderBy) != 0 || len(body.Compound) != 0 {
+		return false
+	}
+	flat, certain := p.cFlattens(stmt, stmt.From, 0)
+	return certain && !flat
 }
 
 // anchorAutoIndexPossible reports whether C could walk a table through an

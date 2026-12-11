@@ -654,17 +654,29 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 		return nil, true
 	}
 	if !stmt.winSubSelect && cHasWindow(stmt) {
-		// The sub-select sqlite3WindowRewrite moves a MATERIALIZED CTE into
-		// is ordered by the keys of a window (window.c:1011): that order is
-		// pOrderBy wherever every window has keys, and the table is walked
-		// forwards. Where no window has keys the sub-select, the innermost
-		// of any nesting, asks no order and walks it backwards.
-		m10d := s.cteItem != nil && s.cteItem.binding != nil && s.cteItem.binding.m10d == cteM10dYes
+		// The sub-select sqlite3WindowRewrite moves a CTE C materializes
+		// into is ordered by the keys of a window (window.c:1011): that order
+		// is pOrderBy wherever every window has keys, and the table is walked
+		// forwards. Where no window has keys the sub-select asks no order and
+		// walks it backwards. Windows of several classes nest a sub-select
+		// per class (windowLayout), and only the innermost reads the table.
 		all, none := windowsKeyed(stmt)
-		if m10d && none && !all {
+		var inner *WindowSpec
+		if !all && !none {
+			var known bool
+			if inner, known = windowInnermostSpec(stmt, srcs); !known {
+				return nil, false
+			}
+			k := len(inner.PartitionBy)+len(inner.OrderBy) != 0
+			all, none = k, !k
+		}
+		if s.cteItem == nil || s.cteItem.binding == nil || s.cteItem.binding.m10d != cteM10dYes && !p.windowCTEMaterialized(stmt, srcs, inner) {
+			return nil, false
+		}
+		if none {
 			return whereReversedScanKey(nil), true
 		}
-		return nil, m10d && all
+		return nil, all
 	}
 	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
@@ -705,6 +717,47 @@ func distinctSumWalk(stmt *SelectStmt, key *autoIndexKey) bool {
 	}
 	walk(stmt.Having)
 	return name == "sum" || name == "total" || name == "avg"
+}
+
+// windowInnermostSpec is the window of the innermost sub-select
+// sqlite3WindowRewrite nests for stmt, the one that scans the FROM clause.
+// known is false where the nest is not known: an ORDER BY of the statement's
+// own, which may copy a window into the sub-select, is not followed.
+func windowInnermostSpec(stmt *SelectStmt, srcs []joinSource) (spec *WindowSpec, known bool) {
+	if len(stmt.OrderBy) != 0 {
+		return nil, false
+	}
+	plan := &windowPlan{scopes: tableScopesOf(srcs)}
+	for _, sc := range stmt.Columns {
+		if !sc.Star {
+			plan.outs = append(plan.outs, rewriteWindowCalls(sc.Expr, &plan.calls))
+		}
+	}
+	for ci := range plan.calls {
+		spec, err := resolveWindowSpec(plan.calls[ci].spec, stmt.Windows, 0)
+		if err != nil || spec == nil {
+			return nil, false
+		}
+		plan.calls[ci].spec = spec
+	}
+	lay := windowLayoutOf(plan)
+	if !lay.ok || lay.n == 0 || len(lay.heads) != lay.n {
+		return nil, false
+	}
+	return lay.heads[lay.n-1].spec, true
+}
+
+// windowCTEMaterialized is whether C codes the one FROM item of window query
+// stmt, a CTE, as a table of its own: it is flattened into neither the
+// innermost sub-select, ordered by inner's keys, nor coded as a co-routine
+// there, which leaves a CTE read more than once.
+func (p *ReadOnlyPager) windowCTEMaterialized(stmt *SelectStmt, srcs []joinSource, inner *WindowSpec) bool {
+	asked := windowSubSelectShape(stmt, inner)
+	if flat, certain := p.cFlattens(asked, asked.From, 0); flat || !certain {
+		return false
+	}
+	co, certain := p.cCoroutineVerdict(asked, asked.From, 0, cPushDownFree(asked, srcs))
+	return !co && certain
 }
 
 // windowsKeyed is whether every window function of stmt has a PARTITION BY
