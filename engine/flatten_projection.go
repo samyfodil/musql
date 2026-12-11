@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -215,6 +216,12 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 	if len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 || len(stmt.GroupBy) != 0 ||
 		stmt.Having != nil || selectIsAggregateQuery(stmt) || p.fullColumnNames || p.shortColumnNamesOff ||
 		!p.r41HoldsSubquery(stmt) {
+		return stmt
+	}
+	if u := p.r41UsingAsOn(stmt); u != stmt {
+		if out := p.windowFlattenItems(u); out != u {
+			return out
+		}
 		return stmt
 	}
 	// Reducing the joins resolves every item's columns; it is asked only
@@ -583,6 +590,21 @@ func (p *ReadOnlyPager) r41Flatten(stmt *SelectStmt, expand bool) *SelectStmt {
 		}
 		return stmt
 	}
+	if len(stmt.From) > 1 && !cSelectIsAggregate(stmt) &&
+		slices.ContainsFunc(stmt.Columns, func(c SelectColumn) bool { return c.Star && c.StarQualifier == "" }) {
+		// "*" over several items is each item's columns in turn, which the
+		// flattener spells; a body C flattens and this keeps apart is planned,
+		// and under reverse_unordered_selects walked, apart from C's loops. An
+		// aggregate's row order reaches its answer only through the anchor row,
+		// which the unflattened plan proves C's in shapes the flattened one is
+		// not yet proven for: an indexed table beside a derived one.
+		cp := *stmt
+		if planStarsByItem(&cp) {
+			if out := p.r41Flatten(&cp, expand); out != &cp {
+				return out
+			}
+		}
+	}
 	ok, left := p.r41ParentOKLeft(stmt)
 	if !ok {
 		return stmt
@@ -915,42 +937,137 @@ func (p *ReadOnlyPager) r41HoldsSubquery(stmt *SelectStmt) bool {
 	return false
 }
 
-// r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
-// for, "l.c = r.c" (sqlite3ProcessJoin), so that the flattener takes a
-// statement C flattens. The two differ in what "*" shows and in what an
-// unqualified name of a USING column reads, so a statement holding either is
-// left alone, as is a column more than one earlier item has. Only where the
-// database can hold a REAL generated column's integer value, which is what
-// an unflattened subquery reads differently.
-func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
-	using := map[string]bool{}
-	for _, it := range stmt.From {
-		for _, c := range it.Using {
-			using[r33sFoldIdent(c)] = true
-		}
-	}
-	if len(using) == 0 || len(stmt.Compound) != 0 || !p.mayHoldIntReal() {
-		return stmt
+// r41UsingQualified is stmt with each unqualified name of a USING column in
+// its result, WHERE, GROUP BY, HAVING and ORDER BY qualified by the leftmost
+// item that has the column, the one an INNER or LEFT join reads (lookupName).
+// It refuses where a later item has the column outside its own USING, which
+// C reports as ambiguous, under a RIGHT or FULL JOIN, where a result alias
+// shares the name, and where the statement holds a subquery or a named window.
+func (p *ReadOnlyPager) r41UsingQualified(stmt *SelectStmt, names []string, cols []map[string]bool, usingOf [][]string,
+	using map[string]bool, rightJoin bool) (*SelectStmt, bool) {
+	if rightJoin || len(stmt.Windows) != 0 {
+		return nil, false
 	}
 	for _, c := range stmt.Columns {
-		if c.Star && c.StarQualifier == "" {
-			return stmt
+		if c.HasAlias && using[r33sFoldIdent(c.Alias)] {
+			return nil, false
 		}
+	}
+	qual := map[string]string{}
+	for n := range using {
+		first := -1
+		for k := range names {
+			if !cols[k][n] {
+				continue
+			}
+			if first < 0 {
+				first = k
+				continue
+			}
+			if !slices.ContainsFunc(usingOf[k], func(u string) bool { return r33sFoldIdent(u) == n }) {
+				return nil, false
+			}
+		}
+		if first < 0 {
+			return nil, false
+		}
+		qual[n] = names[first]
+	}
+	fn := func(ce ColumnExpr) (Expr, bool) {
+		if q, ok := qual[r33sFoldIdent(ce.Name)]; ok && ce.Qualifier == "" && ce.Schema == "" {
+			ce.Qualifier = q
+		}
+		return ce, true
+	}
+	rw := func(e Expr) (Expr, bool) {
+		if e == nil {
+			return nil, true
+		}
+		return r41RewriteW(e, fn, nil, true)
+	}
+	out := *stmt
+	var ok bool
+	out.Columns = slices.Clone(stmt.Columns)
+	for i, c := range out.Columns {
+		if !c.Star {
+			if out.Columns[i].Expr, ok = rw(c.Expr); !ok {
+				return nil, false
+			}
+		}
+	}
+	if out.Where, ok = rw(stmt.Where); !ok {
+		return nil, false
+	}
+	if out.Having, ok = rw(stmt.Having); !ok {
+		return nil, false
+	}
+	out.GroupBy = slices.Clone(stmt.GroupBy)
+	for i, e := range out.GroupBy {
+		if out.GroupBy[i], ok = rw(e); !ok {
+			return nil, false
+		}
+	}
+	out.OrderBy = slices.Clone(stmt.OrderBy)
+	for i, ot := range out.OrderBy {
+		if out.OrderBy[i].Expr, ok = rw(ot.Expr); !ok {
+			return nil, false
+		}
+	}
+	return &out, true
+}
+
+// r41UsingAsOn spells each INNER or LEFT join's USING as the ON it stands
+// for, "l.c = r.c" with l the leftmost earlier item that has c
+// (sqlite3ProcessJoin), so that the flattener takes a statement C flattens,
+// and plans it as C does; a NATURAL join's USING is the right item's columns
+// an earlier item also has, in its own order. "*" is spelled without each
+// item's own USING columns (selectExpander), an unqualified name of one as
+// the leftmost item's (r41UsingQualified). Under a RIGHT or FULL JOIN, which
+// reads such a column through coalesce(), only a column one earlier item has.
+func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
+	if len(stmt.Compound) != 0 || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return len(it.Using) != 0 || it.Natural }) {
+		return stmt
+	}
+	star := slices.ContainsFunc(stmt.Columns, func(c SelectColumn) bool { return c.Star && c.StarQualifier == "" })
+	// A RIGHT or FULL JOIN reads a USING column through coalesce() of every
+	// earlier item that has it (sqlite3ProcessJoin), others the leftmost.
+	rightJoin := slices.ContainsFunc(stmt.From, func(it FromItem) bool { return it.Join == JoinRight || it.Join == JoinFull })
+	if star && rightJoin {
+		return stmt
 	}
 	names := make([]string, len(stmt.From))
 	cols := make([]map[string]bool, len(stmt.From))
+	colsOf := make([][]string, len(stmt.From))
+	usingOf := make([][]string, len(stmt.From))
+	using := map[string]bool{}
 	seen := map[string]bool{}
 	for i, it := range stmt.From {
 		bare := it
-		bare.Using = nil
+		bare.Using, bare.Natural = nil, false
 		name, cs, ok := p.r41ItemNames(bare)
 		if !ok || name == "" || seen[r33sFoldIdent(name)] || it.Schema != "" {
 			return stmt
 		}
 		seen[r33sFoldIdent(name)] = true
-		names[i], cols[i] = name, map[string]bool{}
+		names[i], cols[i], colsOf[i], usingOf[i] = name, map[string]bool{}, cs, it.Using
+		if it.Natural {
+			if len(it.Using) != 0 || it.On != nil || it.TableFunc || len(it.TableFuncArgs) != 0 {
+				return stmt
+			}
+			for _, c := range cs {
+				if slices.ContainsFunc(cols[:i], func(m map[string]bool) bool { return m[r33sFoldIdent(c)] }) {
+					usingOf[i] = append(usingOf[i], c)
+				}
+			}
+		}
 		for _, c := range cs {
+			if cols[i][r33sFoldIdent(c)] {
+				return stmt
+			}
 			cols[i][r33sFoldIdent(c)] = true
+		}
+		for _, c := range usingOf[i] {
+			using[r33sFoldIdent(c)] = true
 		}
 	}
 	own := *stmt
@@ -959,29 +1076,38 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 	for i := range own.From {
 		own.From[i].Subquery = nil
 	}
-	if !r41WalkStmt(&own, func(ce ColumnExpr) bool {
-		return ce.Qualifier != "" || !using[r33sFoldIdent(ce.Name)]
-	}, func(string) bool { return true }) {
-		return stmt
-	}
+	bare := func(ce ColumnExpr) bool { return ce.Qualifier != "" || !using[r33sFoldIdent(ce.Name)] }
 	out := *stmt
+	if !r41WalkStmt(&own, bare, func(string) bool { return true }) {
+		q, ok := p.r41UsingQualified(stmt, names, cols, usingOf, using, rightJoin)
+		if !ok {
+			return stmt
+		}
+		out = *q
+		own.Columns, own.Where, own.GroupBy, own.Having, own.OrderBy = q.Columns, q.Where, q.GroupBy, q.Having, q.OrderBy
+		if !r41WalkStmt(&own, bare, func(string) bool { return true }) {
+			return stmt
+		}
+	}
 	out.From = append([]FromItem(nil), stmt.From...)
 	for i, it := range stmt.From {
-		if len(it.Using) == 0 {
+		if len(it.Using) == 0 && !it.Natural {
 			continue
 		}
-		if it.Join != JoinInner && it.Join != JoinLeft || it.On != nil || it.Natural {
+		if it.Join != JoinInner && it.Join != JoinCross && it.Join != JoinLeft || it.On != nil {
 			return stmt
 		}
 		var on Expr
-		for _, c := range it.Using {
+		for _, c := range usingOf[i] {
 			lc, left := r33sFoldIdent(c), -1
 			for k := 0; k < i; k++ {
 				if cols[k][lc] {
-					if left >= 0 {
+					if left >= 0 && rightJoin {
 						return stmt
 					}
-					left = k
+					if left < 0 {
+						left = k
+					}
 				}
 			}
 			if left < 0 || !cols[i][lc] {
@@ -993,7 +1119,31 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 			}
 			on = eq
 		}
-		out.From[i].On, out.From[i].Using = on, nil
+		out.From[i].On, out.From[i].Using, out.From[i].Natural = on, nil, false
+	}
+	if star {
+		// "*" leaves out each item's own USING columns (selectExpander).
+		var stars []SelectColumn
+		for i := range stmt.From {
+			if len(usingOf[i]) == 0 {
+				stars = append(stars, SelectColumn{Star: true, StarQualifier: names[i]})
+				continue
+			}
+			for _, c := range colsOf[i] {
+				if !slices.ContainsFunc(usingOf[i], func(u string) bool { return equalFoldName(u, c) }) {
+					stars = append(stars, SelectColumn{Expr: ColumnExpr{Qualifier: names[i], Name: c}, Text: c})
+				}
+			}
+		}
+		named := out.Columns
+		out.Columns = nil
+		for _, c := range named {
+			if c.Star && c.StarQualifier == "" {
+				out.Columns = append(out.Columns, stars...)
+				continue
+			}
+			out.Columns = append(out.Columns, c)
+		}
 	}
 	return &out
 }
@@ -1756,50 +1906,38 @@ func (p *ReadOnlyPager) r41BodyRowidRefused(body *SelectStmt) bool {
 	return !p.r41RowidsBoundInside(&SelectStmt{Columns: body.Columns, Where: body.Where}, nil, func(ColumnExpr) bool { return true })
 }
 
-// collOf returns whether an operand of stmt's comparisons collates BINARY
-// without saying so: sqlite3ExprCollSeq through CAST and unary plus to a
-// column whose declared sequence is BINARY, or no column at all (an explicit
-// COLLATE is answered by the operand itself, either way). FROM item i is the
+// columnColl is sqlite3ExprCollSeq of a column of stmt that is no reference
+// to an expression column: "" for one with no sequence. FROM item i is the
 // subquery being flattened; a column of its base table, or of another
 // ordinary table of stmt, is looked up, and anything else is not known.
-func (a *r41ArmFlat) collOf(stmt *SelectStmt, i int) func(Expr) bool {
-	return func(e Expr) bool {
-		for {
-			switch x := e.(type) {
-			case CastExpr:
-				e = x.X
-				continue
-			case UnaryExpr:
-				if x.Op == "+" {
-					e = x.X
-					continue
-				}
-			}
-			break
+func (a *r41ArmFlat) columnColl(stmt *SelectStmt, i int) func(ColumnExpr) (string, bool) {
+	seq := func(c columnInfo) string {
+		if c.NoCollation {
+			return ""
 		}
-		ce, ok := e.(ColumnExpr)
-		if !ok {
-			// No column under CAST/plus: no sequence of its own, or an
-			// explicit one (EP_Collate), which wins on either side alike.
-			return true
+		if c.Collation == "" {
+			return "BINARY"
 		}
+		return c.Collation
+	}
+	return func(ce ColumnExpr) (string, bool) {
 		if ce.Schema != "" || ce.UsingRepr || ce.UsingPinned {
-			return false
-		}
-		binary := func(c columnInfo) bool {
-			return c.NoCollation || c.Collation == "" || equalFoldName(c.Collation, "BINARY")
+			return "", false
 		}
 		// A bare derived column: the base table's own column after the flatten.
-		if k, ok := a.f.derivedCol(ce); ok && a.f.cols[k].expr == nil {
+		if k, ok := a.f.derivedCol(ce); ok {
+			if a.f.cols[k].expr != nil {
+				return a.copyCollation(a.f.cols[k].expr)
+			}
 			if a.baseTbl == nil {
-				return false
+				return "", false
 			}
 			for _, c := range a.baseTbl.cols {
 				if equalFoldName(c.Name, a.f.cols[k].base) {
-					return binary(c)
+					return seq(c), true
 				}
 			}
-			return false
+			return "", false
 		}
 		match, found := columnInfo{}, 0
 		for j, o := range stmt.From {
@@ -1817,7 +1955,7 @@ func (a *r41ArmFlat) collOf(stmt *SelectStmt, i int) func(Expr) bool {
 				continue
 			}
 			if !ok {
-				return false
+				return "", false
 			}
 			for _, c := range tbl.cols {
 				if equalFoldName(c.Name, ce.Name) {
@@ -1826,7 +1964,10 @@ func (a *r41ArmFlat) collOf(stmt *SelectStmt, i int) func(Expr) bool {
 				}
 			}
 		}
-		return found == 1 && binary(match)
+		if found != 1 {
+			return "", false
+		}
+		return seq(match), true
 	}
 }
 
@@ -1899,17 +2040,21 @@ func (a *r41ArmFlat) copyCollation(e Expr) (string, bool) {
 func (a *r41ArmFlat) parent(stmt *SelectStmt, i int, it FromItem) (*SelectStmt, bool) {
 	f, b, bodyWhere, bodyOrder := a.f, a.b, a.where, a.order
 	if f.hasExprCol() {
-		binaryColl := a.collOf(stmt, i)
-		decline, wrap := f.exprColCompared(stmt, binaryColl)
+		// Item i's ON is it.On, which the flattened item takes.
+		withOn := *stmt
+		withOn.From = slices.Clone(stmt.From)
+		withOn.From[i].On = it.On
+		colls := r41OperandColls{copy: a.copyCollation, column: a.columnColl(stmt, i)}
+		decline, wrap := f.exprColCompared(&withOn, colls)
 		if decline {
 			return nil, false
 		}
 		if wrap {
-			ws, ok := f.wrapComparedLeft(stmt, binaryColl)
+			ws, ok := f.wrapComparedLeft(&withOn, colls)
 			if !ok {
 				return nil, false
 			}
-			stmt = ws
+			stmt, it.On = ws, ws.From[i].On
 		}
 	}
 	f.aliasExpr, f.aliasOn = map[string]Expr{}, false
@@ -2496,24 +2641,23 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		}
 		return f.colExpr(k), true
 	}
-	// innerBinary is binaryColl for an operand inside s, whose columns are
-	// not looked up: only one naming no column is known.
-	innerBinary := func(e Expr) bool {
-		for {
-			switch x := e.(type) {
-			case CastExpr:
-				e = x.X
-				continue
-			case UnaryExpr:
-				if x.Op == "+" {
-					e = x.X
-					continue
-				}
+	// inner names the sequences of operands inside s, whose columns are not
+	// looked up: a copy's column is one of the base table, which has a
+	// sequence, named here by the column alone.
+	inner := r41OperandColls{
+		copy: func(e Expr) (string, bool) {
+			switch x := r41SkipCastPlus(e).(type) {
+			case CollateExpr:
+				return x.Name, true
+			case ColumnExpr:
+				return "\x00" + r33sFoldIdent(x.Name), true
 			}
-			break
-		}
-		_, isCol := e.(ColumnExpr)
-		return !isCol
+			if exprHasCollate(e) {
+				return "", false
+			}
+			return "BINARY", true
+		},
+		column: func(ColumnExpr) (string, bool) { return "", false },
 	}
 	var walk func(s *SelectStmt, fromItem bool) (*SelectStmt, bool)
 	expr := func(e Expr) (Expr, bool) {
@@ -2524,7 +2668,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		// A renamed base column collates as it did; only a copy can move a
 		// sequence (copyColl).
 		if !inBody && (!r41WalkQ(e, func(n Expr) {
-			if w, d := f.copyColl(n, innerBinary); w || d {
+			if c, d := f.copyColl(n, inner); c != "" || d {
 				ok = false
 			}
 		}, func(*SelectStmt) bool { return true }) || !ok) {
@@ -3170,6 +3314,15 @@ func (p *ReadOnlyPager) r41ItemNames(o FromItem) (string, []string, bool) {
 // r41ItemNamesWith also names a MATERIALIZED CTE's columns when m10d is set:
 // for a caller that leaves the item where it is.
 func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []string, bool) {
+	return p.r41ItemNamesDepth(o, m10d, 0)
+}
+
+// r41ItemNamesDepth bounds the walk through "SELECT *" bodies: a CTE whose
+// body reads its own name finds itself again through the pager's CTE scopes.
+func (p *ReadOnlyPager) r41ItemNamesDepth(o FromItem, m10d bool, depth int) (string, []string, bool) {
+	if depth > 32 {
+		return "", nil, false
+	}
 	name := o.Alias
 	if o.Subquery == nil {
 		if name == "" {
@@ -3205,7 +3358,7 @@ func (p *ReadOnlyPager) r41ItemNamesWith(o FromItem, m10d bool) (string, []strin
 			if c.StarQualifier != "" || len(body.From) != 1 {
 				return "", nil, false
 			}
-			_, inner, ok := p.r41ItemNamesWith(body.From[0], m10d)
+			_, inner, ok := p.r41ItemNamesDepth(body.From[0], m10d, depth+1)
 			if !ok {
 				return "", nil, false
 			}
@@ -3381,20 +3534,20 @@ func (f *r41Flat) hasExprCol() bool {
 }
 
 // exprColCompared reports a reference to an expression column of the derived
-// table that is an operand of a comparison. substExpr gives the copy the
+// table within an operand of a comparison. substExpr gives the copy the
 // column's own implicit collating sequence (an un-flagged COLLATE, BINARY for
-// an expression that has none), which a comparison then prefers over the other
-// operand's -- a node this AST has no spelling for. Everywhere else the copy
-// and the bare expression collate alike, BINARY being the default.
+// an expression that has none, select.c:3858-3866), where the copy spelled
+// here carries the body's COLLATE as an explicit one, or no sequence at all --
+// a node this AST has no spelling for. Everywhere else the copy and the bare
+// expression collate alike, BINARY being the default.
 //
-// wrap reports a comparison where the copy's sequence decides and the bare
-// expression would take another operand's sequence instead:
-// wrapComparedLeft spells the copy's BINARY out there. decline reports one
-// this does not follow at all.
-func (f *r41Flat) exprColCompared(stmt *SelectStmt, binaryColl func(Expr) bool) (decline, wrap bool) {
+// wrap reports a comparison whose sequence the spelled copy would change:
+// wrapComparedLeft spells C's sequence out on the operand that decides it.
+// decline reports one this does not follow at all.
+func (f *r41Flat) exprColCompared(stmt *SelectStmt, colls r41OperandColls) (decline, wrap bool) {
 	visit := func(e Expr) {
-		w, d := f.copyColl(e, binaryColl)
-		wrap = wrap || w
+		c, d := f.copyColl(e, colls)
+		wrap = wrap || c != ""
 		decline = decline || d
 	}
 	walk := func(e Expr) {
@@ -3427,20 +3580,187 @@ func (f *r41Flat) exprColCompared(stmt *SelectStmt, binaryColl func(Expr) bool) 
 	return decline, wrap
 }
 
-// copyColl is exprColCompared for one node: wrap when the operand whose
-// sequence the node's comparisons take first is a copy, the bare expression
-// would defer to another operand's sequence there, and that sequence is not
-// BINARY; decline for a shape that is not followed.
+// r41OperandColls names the sequences sqlite3ExprCollSeq gives the operands
+// of a comparison in the parent: copy is a copy's (an expression column of
+// the derived table), column any other column's, "" for one with none. A
+// false ok is a sequence not known; guess, set by copyColl, then stands in
+// for that column's.
+type r41OperandColls struct {
+	copy   func(Expr) (string, bool)
+	column func(ColumnExpr) (string, bool)
+	guess  func(ColumnExpr) r41OperandColl
+}
+
+// r41OperandColl is one operand's sequence for sqlite3BinaryCompareCollSeq:
+// explicit for an operand carrying a COLLATE (EP_Collate), name "" for one
+// with no sequence at all.
+type r41OperandColl struct {
+	explicit bool
+	name     string
+}
+
+func r41SkipCastPlus(e Expr) Expr {
+	for {
+		switch x := e.(type) {
+		case CastExpr:
+			e = x.X
+			continue
+		case UnaryExpr:
+			if x.Op == "+" {
+				e = x.X
+				continue
+			}
+		}
+		return e
+	}
+}
+
+// operandColl is operand o's sequence as C reads it, the copy of an
+// expression column carrying its sequence unflagged, or, spelled, as this
+// reads o once each copy is the expression written in the body.
+func (f *r41Flat) operandColl(o Expr, colls r41OperandColls, spelled bool) (r41OperandColl, bool) {
+	ex := o
+	if spelled {
+		holds, ok := f.holdsExprColRef(o)
+		if !ok {
+			return r41OperandColl{}, false
+		}
+		if holds {
+			if ex, ok = r41RewriteW(o, func(ce ColumnExpr) (Expr, bool) {
+				if f.isExprColRef(ce) {
+					k, _ := f.derivedCol(ce)
+					return f.cols[k].expr, true
+				}
+				return ce, true
+			}, nil, true); !ok {
+				return r41OperandColl{}, false
+			}
+		}
+	}
+	if n, ok := exprCollation(ex); ok {
+		return r41OperandColl{explicit: true, name: n}, true
+	}
+	ce, ok := r41SkipCastPlus(o).(ColumnExpr)
+	if !ok {
+		return r41OperandColl{}, true
+	}
+	if !f.isExprColRef(ce) {
+		n, ok := colls.column(ce)
+		if !ok {
+			return colls.guess(ce), true
+		}
+		return r41OperandColl{name: n}, true
+	}
+	k, _ := f.derivedCol(ce)
+	cp := f.cols[k].expr
+	if spelled {
+		// No COLLATE in it (exprCollation above): a column's own sequence
+		// through CAST and unary plus, else none.
+		if _, ok := r41SkipCastPlus(cp).(ColumnExpr); !ok {
+			return r41OperandColl{}, true
+		}
+	}
+	n, ok := colls.copy(cp)
+	return r41OperandColl{name: n}, ok
+}
+
+// holdsExprColRef reports a reference to an expression column anywhere in e;
+// false ok for a node the walk does not enter.
+func (f *r41Flat) holdsExprColRef(e Expr) (holds, ok bool) {
+	ok = r41WalkQ(e, func(n Expr) {
+		if ce, isCol := n.(ColumnExpr); isCol && f.isExprColRef(ce) {
+			holds = true
+		}
+	}, f.subqueryUntouched)
+	return holds, ok
+}
+
+// copyColl is exprColCompared for one node: coll, when not "", is the
+// sequence C compares the node's operands under where the spelled copies
+// would give another, for wrapComparedLeft to spell on the operand that
+// decides; decline for a shape that is not followed.
 //
-// The operand that decides is the comparison's left one (sqlite3BinaryCompareCollSeq,
+// That operand is the comparison's left one (sqlite3BinaryCompareCollSeq,
 // expr.c:430: an explicit COLLATE on either side first, then the left
 // operand's sequence, then the right's), BETWEEN's X (coded as two comparisons
 // with X on the left), a CASE's base (compared with each WHEN on the right),
 // and IN's X: a list takes X's sequence alone (sqlite3CodeRhsOfIN), a
-// subquery compares X with its result column as a comparison does. The copy's
-// sequence carries no EP_Collate, so an explicit COLLATE on another operand
-// still beats it; binaryColl answers true for one.
-func (f *r41Flat) copyColl(e Expr, binaryColl func(Expr) bool) (wrap, decline bool) {
+// subquery compares X with its result column as a comparison does. An
+// explicit COLLATE on it decides every comparison the node makes.
+//
+// A column whose sequence is not known has one of its own, none (a rowid), or
+// an explicit one (an alias of an expression carrying a COLLATE): the node is
+// followed only where each of these, for each such column, gives one answer.
+func (f *r41Flat) copyColl(e Expr, colls r41OperandColls) (coll string, decline bool) {
+	var unknown []ColumnExpr
+	var state []int
+	stray := false
+	colls.guess = func(ce ColumnExpr) r41OperandColl {
+		ce.authRef = 0
+		i := slices.Index(unknown, ce)
+		if state == nil {
+			if i < 0 {
+				unknown = append(unknown, ce)
+			}
+			return r41OperandColl{}
+		}
+		if i < 0 {
+			stray = true
+			return r41OperandColl{}
+		}
+		own := "\x00\x02" + strconv.Itoa(i)
+		return [...]r41OperandColl{{}, {name: own}, {explicit: true, name: own}}[state[i]]
+	}
+	coll, _, decline = f.copyCollUnder(e, colls)
+	if len(unknown) == 0 || decline {
+		return coll, decline
+	}
+	if len(unknown) > 3 {
+		return "", true
+	}
+	// Only an unqualified name can be a result alias.
+	last := make([]int, len(unknown))
+	for i, ce := range unknown {
+		last[i] = 1
+		if ce.Qualifier == "" && ce.Schema == "" {
+			last[i] = 2
+		}
+	}
+	// A state the spelled copy compares alike in takes the wrap only where
+	// C compares under the wrap's sequence there too.
+	var plain []string
+	state = make([]int, len(unknown))
+	for coll = ""; ; {
+		c, cAll, d := f.copyCollUnder(e, colls)
+		if d || stray || c != "" && coll != "" && !equalFoldName(c, coll) {
+			return "", true
+		}
+		if c == "" {
+			plain = append(plain, cAll)
+		} else {
+			coll = c
+		}
+		i := 0
+		for ; i < len(state) && state[i] == last[i]; i++ {
+			state[i] = 0
+		}
+		if i == len(state) {
+			break
+		}
+		state[i]++
+	}
+	for _, c := range plain {
+		if coll != "" && !equalFoldName(c, coll) {
+			return "", true
+		}
+	}
+	return coll, false
+}
+
+// copyCollUnder is copyColl with every column's sequence named; cAll is the
+// one sequence C compares each of the node's comparisons under, "\x00" for
+// none known.
+func (f *r41Flat) copyCollUnder(e Expr, colls r41OperandColls) (coll, cAll string, decline bool) {
 	isRef := f.isExprColRef
 	var x Expr
 	var others []Expr
@@ -3449,14 +3769,14 @@ func (f *r41Flat) copyColl(e Expr, binaryColl func(Expr) bool) (wrap, decline bo
 		switch strings.ToUpper(n.Op) {
 		case "=", "==", "<", "<=", ">", ">=", "!=", "<>", "IS", "IS NOT":
 		default:
-			return false, false
+			return "", "\x00", false
 		}
 		x, others = n.L, []Expr{n.R}
 	case BetweenExpr:
 		x, others = n.X, []Expr{n.Lo, n.Hi}
 	case CaseExpr:
 		if n.Base == nil {
-			return false, false
+			return "", "\x00", false
 		}
 		x = n.Base
 		for _, w := range n.Whens {
@@ -3465,16 +3785,17 @@ func (f *r41Flat) copyColl(e Expr, binaryColl func(Expr) bool) (wrap, decline bo
 	case InExpr:
 		x, others = n.X, n.List
 	default:
-		return false, false
+		return "", "\x00", false
 	}
 	operands := append([]Expr{x}, others...)
+	holds := false
 	for _, o := range operands {
 		// A row value compares element by element, each with its own
 		// sequence; not followed.
 		if r, ok := o.(RowExpr); ok {
 			for _, el := range r.Elems {
 				if isRef(el) {
-					return false, true
+					return "", "", true
 				}
 			}
 		}
@@ -3483,45 +3804,110 @@ func (f *r41Flat) copyColl(e Expr, binaryColl func(Expr) bool) (wrap, decline bo
 		// here has none, so it stands in only for an expression that has
 		// none either.
 		if f.outerRowid != "" && isRef(o) && f.refMayHaveAffinity(o) {
-			return false, true
+			return "", "", true
 		}
-	}
-	if !isRef(x) {
-		return false, false
-	}
-	if in, ok := e.(InExpr); ok {
-		if in.Sub == nil {
-			return true, false
+		h, ok := f.holdsExprColRef(o)
+		if !ok {
+			return "", "", true
 		}
-		// A result column with an explicit COLLATE beats the copy's
-		// sequence and would lose to the spelled one.
+		holds = holds || h
+	}
+	if !holds {
+		return "", "\x00", false
+	}
+	in, isIn := e.(InExpr)
+	cx, ok := f.operandColl(x, colls, false)
+	if !ok {
+		return "", "", true
+	}
+	mx, ok := f.operandColl(x, colls, true)
+	if !ok {
+		return "", "", true
+	}
+	choose := func(l, r r41OperandColl) string {
+		switch {
+		case l.explicit:
+			return l.name
+		case r.explicit:
+			return r.name
+		case l.name != "":
+			return l.name
+		case r.name != "":
+			return r.name
+		}
+		return "BINARY"
+	}
+	known := func(c string) bool { return !strings.HasPrefix(c, "\x00") }
+	same := equalFoldName
+	if isIn && in.Sub != nil {
+		// The result column's sequence is not looked up: only where X's
+		// decides, both ways, is the node followed.
+		rhsExplicit := false
 		for _, arm := range append([]*SelectStmt{in.Sub}, compoundArmStmts(in.Sub)...) {
 			for _, c := range arm.Columns {
 				if c.Star || exprHasCollate(c.Expr) {
-					return false, true
+					rhsExplicit = true
 				}
 			}
 		}
-		return true, false
+		picks := func(o r41OperandColl) bool { return o.explicit || !rhsExplicit && o.name != "" }
+		cAll = "\x00"
+		if picks(cx) {
+			cAll = cx.name
+		}
+		switch {
+		case !picks(cx) && !picks(mx):
+			return "", cAll, false
+		case picks(cx) && picks(mx) && mx.explicit == cx.explicit && same(cx.name, mx.name):
+			return "", cAll, false
+		case picks(cx) && known(cx.name):
+			return cx.name, cAll, false
+		}
+		return "", "", true
 	}
-	need, explicit := false, false
+	xHolds, _ := f.holdsExprColRef(x)
+	var cs []string
+	differ := false
+	if isIn {
+		// A list compares under X's sequence alone, BINARY where it has none,
+		// which is spelled out for a copy as well.
+		if !xHolds {
+			return "", "\x00", false
+		}
+		others = nil
+		c := choose(cx, r41OperandColl{})
+		cs, differ = []string{c}, !same(c, mx.name)
+	}
 	for _, o := range others {
-		if isRef(o) {
-			continue
+		co, ok := f.operandColl(o, colls, false)
+		if !ok {
+			return "", "", true
 		}
-		if !binaryColl(o) {
-			need = true
+		mo, ok := f.operandColl(o, colls, true)
+		if !ok {
+			return "", "", true
 		}
-		if exprHasCollate(o) {
-			explicit = true
+		c := choose(cx, co)
+		cs = append(cs, c)
+		// A comparison of no copy compares alike either way.
+		if h, _ := f.holdsExprColRef(o); (xHolds || h) && !same(c, choose(mx, mo)) {
+			differ = true
 		}
 	}
-	if need && explicit {
-		// One operand's explicit COLLATE beats the copy and another's
-		// declared sequence loses to it: one spelling cannot say both.
-		return false, true
+	// An explicit COLLATE on X decides every comparison the node makes.
+	cAll = cs[0]
+	for _, c := range cs {
+		if !known(c) || !equalFoldName(c, cs[0]) {
+			cAll = "\x00"
+		}
 	}
-	return need, false
+	if !differ {
+		return "", cAll, false
+	}
+	if cAll == "\x00" {
+		return "", "", true
+	}
+	return cAll, cAll, false
 }
 
 // exprHasCollate reports a COLLATE anywhere in e (EP_Collate propagates up
@@ -3601,18 +3987,17 @@ func (f *r41Flat) isExprColRef(e Expr) bool {
 	return ok && f.cols[k].expr != nil && !f.cols[k].colRef
 }
 
-// wrapComparedLeft returns stmt with every operand copyColl flagged for wrap
-// given an explicit COLLATE BINARY. That is the copy's implicit BINARY
-// (substExpr, select.c:3858-3866), and spelled explicitly it decides the
-// comparison the same way, since no other operand carries an explicit COLLATE
-// there (copyColl declines that). false for a clause holding such a node
-// inside one this does not rebuild.
-func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool) (*SelectStmt, bool) {
-	needs := func(e Expr) bool {
-		w, _ := f.copyColl(e, binaryColl)
-		return w
+// wrapComparedLeft returns stmt with the deciding operand of every node
+// copyColl names a sequence for given an explicit COLLATE of it: the
+// sequence C compares under, which spelled on that operand decides every
+// comparison the node makes. false for a clause holding such a node inside
+// one this does not rebuild.
+func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, colls r41OperandColls) (*SelectStmt, bool) {
+	needs := func(e Expr) string {
+		coll, _ := f.copyColl(e, colls)
+		return coll
 	}
-	wrapped := func(e Expr) Expr { return CollateExpr{X: e, Name: "BINARY"} }
+	wrapped := func(e Expr, coll string) Expr { return CollateExpr{X: e, Name: coll} }
 	ok := true
 	var rw func(Expr) Expr
 	list := func(es []Expr) []Expr {
@@ -3635,8 +4020,8 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 			return e
 		case BinaryExpr:
 			x.L, x.R = rw(x.L), rw(x.R)
-			if wrap {
-				x.L = wrapped(x.L)
+			if wrap != "" {
+				x.L = wrapped(x.L, wrap)
 			}
 			return x
 		case UnaryExpr:
@@ -3656,14 +4041,14 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 				break
 			}
 			x.X, x.List = rw(x.X), list(x.List)
-			if wrap {
-				x.X = wrapped(x.X)
+			if wrap != "" {
+				x.X = wrapped(x.X, wrap)
 			}
 			return x
 		case BetweenExpr:
 			x.X, x.Lo, x.Hi = rw(x.X), rw(x.Lo), rw(x.Hi)
-			if wrap {
-				x.X = wrapped(x.X)
+			if wrap != "" {
+				x.X = wrapped(x.X, wrap)
 			}
 			return x
 		case LikeExpr:
@@ -3682,8 +4067,8 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 				whens[k] = WhenClause{When: rw(w.When), Then: rw(w.Then)}
 			}
 			x.Whens = whens
-			if wrap {
-				x.Base = wrapped(x.Base)
+			if wrap != "" {
+				x.Base = wrapped(x.Base, wrap)
 			}
 			return x
 		case FuncExpr:
@@ -3697,7 +4082,7 @@ func (f *r41Flat) wrapComparedLeft(stmt *SelectStmt, binaryColl func(Expr) bool)
 		// subquery naming nothing of the derived table holds none.
 		hit := false
 		if !r41WalkQ(e, func(n Expr) {
-			if needs(n) {
+			if needs(n) != "" {
 				hit = true
 			}
 		}, f.subqueryUntouched) || hit {

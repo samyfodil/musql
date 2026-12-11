@@ -162,6 +162,7 @@ func TestIntRealMoreShapes(t *testing.T) {
 		{`SELECT * FROM gc a JOIN gc b USING (k) UNION SELECT *, 1, 1 FROM gc`, `1|a|1.0|1|1 1|a|1.0|a|1.0 2|B|2.0|1|1 2|B|2.0|B|2.0`},
 		{`WITH c AS (SELECT * FROM v), d AS (SELECT * FROM c ORDER BY k+10) SELECT quote(lag(y/2) OVER ()), quote(lag(x) OVER ()) FROM d`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
 		{`WITH c AS (SELECT * FROM v), d AS (SELECT * FROM c ORDER BY k+10) SELECT quote(y/2), quote(x) FROM d`, `0|1.0 1|2.0 1|3.0 0|NULL 1.25|2.5 2|4.0`},
+		{`SELECT * FROM v JOIN gc USING (k) ORDER BY 1`, `1|1.0|1.0|1|a|1.0 2|2.0|2.0|1|B|2.0`},
 	}, []string{
 		`SELECT x, v.k, (SELECT b) FROM v JOIN gc ON v.k=gc.k ORDER BY 2`,
 		`SELECT y, v.k, (SELECT b) FROM v JOIN gc ON v.k=gc.k ORDER BY v.k`,
@@ -171,7 +172,6 @@ func TestIntRealMoreShapes(t *testing.T) {
 		`SELECT quote(v.y/2), (SELECT max(1) OVER (ORDER BY v.y) FROM g LIMIT 1) FROM v GROUP BY k`,
 		`SELECT quote(v.y/2), (SELECT max(1) OVER (ORDER BY v.y) FROM g LIMIT 1) FROM v GROUP BY p`,
 		`SELECT * FROM v JOIN gc USING (k) UNION SELECT * FROM v JOIN gc USING (k)`,
-		`SELECT * FROM v JOIN gc USING (k) ORDER BY 1`,
 		`SELECT quote(c) FROM (SELECT k, coalesce(b,0) c FROM gn UNION SELECT k, 7 FROM gn ORDER BY c COLLATE RTRIM, 1)`,
 		`SELECT quote(c) FROM (SELECT k, coalesce(b,0) c FROM gn UNION SELECT k+10, coalesce(b,0) FROM gn ORDER BY c COLLATE RTRIM, 1)`,
 		`WITH z AS (SELECT k, coalesce(b,0) c FROM gn UNION SELECT k+10, coalesce(b,0) FROM gn ORDER BY c COLLATE RTRIM, 1) SELECT quote(c) FROM z`,

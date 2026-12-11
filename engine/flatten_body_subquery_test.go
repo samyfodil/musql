@@ -43,3 +43,24 @@ func TestFlattenBodyWhereSubquery(t *testing.T) {
 		}
 	}
 }
+
+// TestNaturalJoinOverShadowedCTE: naming a NATURAL join's columns walks the
+// "SELECT *" bodies of CTEs, and an inner CTE that shadows the outer one's
+// name found the outer one again without end (with1.test 21.2).
+func TestNaturalJoinOverShadowedCTE(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.musq")
+	buildDB(t, path, "CREATE TABLE t(a)")
+	p, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := `SELECT printf('', EXISTS (WITH RECURSIVE Table0 AS (WITH Table0 AS (SELECT DISTINCT 1) SELECT *, * FROM Table0 ORDER BY 1 DESC) SELECT * FROM Table0 NATURAL JOIN Table0))`
+	_, rows, err := p.Query(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renderShell(rows); got != "" {
+		t.Fatalf("got %q, want an empty string", got)
+	}
+}

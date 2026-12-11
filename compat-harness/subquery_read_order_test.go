@@ -186,10 +186,7 @@ var subqueryReadOrderShapes = []string{
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite
 // answers each.
 var subqueryReadOrderDeclinedPlain = map[string]bool{
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x USING (a)`: true,
-	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:       true,
-	`SELECT * FROM u LEFT JOIN (SELECT b+0 v, c s, a FROM t) x ON x.a=u.a`:                        true,
-	`SELECT * FROM u, (SELECT b+0 v, c s, a FROM t) x WHERE x.a=u.a`:                              true,
+	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
 }
 
 // subqueryReadOrderOpenPlain are shapes left out without the indexes: a window's tied rows
@@ -203,9 +200,8 @@ var subqueryReadOrderDeclinedIndexed = map[string]bool{
 	`SELECT x, lag(b) OVER (ORDER BY x) FROM (SELECT a+0 y, c x, b FROM t LIMIT 7 OFFSET 1)`:                  true,
 	`SELECT x, b, row_number() OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                   true,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`: true,
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x USING (a)`:             true,
-	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:                   true,
 	`SELECT x, b, lag(b) OVER () FROM vq`:                                                                     true,
+	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:                   true,
 }
 
 // subqueryReadOrderOpenIndexed are shapes left out with the indexes: a window's tied rows

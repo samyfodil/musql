@@ -1377,10 +1377,10 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	p.r41PlanOnly = true
 	flat := *sub
 	flat.From = items
-	if !planStarsByItem(&flat) {
+	cur := p.r41UsingAsOn(&flat)
+	if !planStarsByItem(cur) {
 		return fail()
 	}
-	cur := &flat
 	for i := range items {
 		if _, isSub := cte[i]; !isSub {
 			continue

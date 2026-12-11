@@ -522,7 +522,8 @@ func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *Sele
 	if stmt.Where != nil && (s.cteItem == nil || s.cteItem.binding == nil || s.cteItem.binding.m10d != cteM10dYes) {
 		return false
 	}
-	if s.cteItem != nil && p.ReverseUnorderedSelects() && (inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0) {
+	if s.cteItem != nil && p.ReverseUnorderedSelects() && (inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0) &&
+		!s.idxOrderKey.reversedRowidScan() && !whereReverseKeepsM10d(s) {
 		return false
 	}
 	asked := windowSubSelectShape(stmt, inner)
