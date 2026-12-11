@@ -1546,17 +1546,26 @@ type indexRangePlan struct {
 	lo, hi         Expr
 	loIncl, hiIncl bool
 	loAff, hiAff   affinity
+	// loNotNull marks lo as "x IS NOT NULL"'s bound, which any other lower
+	// bound on the column replaces.
+	loNotNull bool
 }
 
+// notNullBound is the lower bound "x IS NOT NULL" seeks from, C's "x > NULL"
+// (TERM_VNULL, whereexpr.c): no number is below it, a TEXT or BLOB is above
+// every number, and a NULL is in no range.
+var notNullBound = LiteralExpr{Val: Value{Typ: Float, F: math.Inf(-1)}}
+
 // rangeSeekPlans is a seek for each column of s the conjuncts bound -- "x >
-// k", "k >= x", "x BETWEEN lo AND hi", a key a literal or a parameter --
-// taking each column's first lower and first upper bound. Either alone, or
-// both, bound the rows; the conjuncts stay in WHERE, so the seek only prunes.
-// keep says whether a bound at a WHERE position may prune (seekGuard).
+// k", "k >= x", "x BETWEEN lo AND hi", a key a literal or a parameter, and
+// "x IS NOT NULL" -- taking each column's first lower and first upper bound.
+// Either alone, or both, bound the rows; the conjuncts stay in WHERE, so the
+// seek only prunes. keep says whether a bound at a WHERE position may prune
+// (seekGuard).
 func rangeSeekPlans(c *compiler, s joinSource, cands []indexSeekCandidate, conjuncts []Expr, at []int, keep func(col, pos int) bool) []*indexSeekPlan {
 	var plans []*indexSeekPlan
 	byCol := map[int]*indexSeekPlan{}
-	bound := func(colExpr, key Expr, lower, incl bool, pos int) {
+	bound := func(colExpr, key Expr, lower, incl, notNull bool, pos int) {
 		colIdx, ok := scopeColumnIndex(c, s, colExpr)
 		if !ok || colIdx == s.tbl.ipkIndex || !isSeekKeyCandidate(key) {
 			return
@@ -1574,10 +1583,13 @@ func rangeSeekPlans(c *compiler, s joinSource, cands []indexSeekCandidate, conju
 		} else if !keep(colIdx, pos) {
 			return
 		}
-		aff := comparisonAffinity(c.affCtx(), colExpr, key)
+		aff := affNone
+		if !notNull {
+			aff = comparisonAffinity(c.affCtx(), colExpr, key)
+		}
 		switch r := plan.rng; {
-		case lower && r.lo == nil:
-			r.lo, r.loIncl, r.loAff = key, incl, aff
+		case lower && (r.lo == nil || r.loNotNull && !notNull):
+			r.lo, r.loIncl, r.loAff, r.loNotNull = key, incl, aff, notNull
 		case !lower && r.hi == nil:
 			r.hi, r.hiIncl, r.hiAff = key, incl, aff
 		}
@@ -1587,16 +1599,20 @@ func rangeSeekPlans(c *compiler, s joinSource, cands []indexSeekCandidate, conju
 		case BinaryExpr:
 			switch e.Op {
 			case ">", ">=":
-				bound(e.L, e.R, true, e.Op == ">=", at[n])
-				bound(e.R, e.L, false, e.Op == ">=", at[n])
+				bound(e.L, e.R, true, e.Op == ">=", false, at[n])
+				bound(e.R, e.L, false, e.Op == ">=", false, at[n])
 			case "<", "<=":
-				bound(e.L, e.R, false, e.Op == "<=", at[n])
-				bound(e.R, e.L, true, e.Op == "<=", at[n])
+				bound(e.L, e.R, false, e.Op == "<=", false, at[n])
+				bound(e.R, e.L, true, e.Op == "<=", false, at[n])
 			}
 		case BetweenExpr:
 			if !e.Not {
-				bound(e.X, e.Lo, true, true, at[n])
-				bound(e.X, e.Hi, false, true, at[n])
+				bound(e.X, e.Lo, true, true, false, at[n])
+				bound(e.X, e.Hi, false, true, false, at[n])
+			}
+		case IsNullExpr:
+			if e.Not {
+				bound(e.X, notNullBound, true, true, true, at[n])
 			}
 		}
 	}

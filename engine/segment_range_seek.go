@@ -32,6 +32,12 @@ func (r idxSeekRange) numeric() bool {
 	return num(r.lo) && num(r.hi) && (r.lo.Typ != Null || r.hi.Typ != Null)
 }
 
+// notNull reports whether r is "x IS NOT NULL"'s range (notNullBound): every
+// value but NULL.
+func (r idxSeekRange) notNull() bool {
+	return r.lo.Typ == Float && math.IsInf(r.lo.F, -1) && r.loIncl && r.hi.Typ == Null
+}
+
 // below reports whether v is below the range's lower bound, and above whether
 // it is past its upper one, for a numeric v.
 func (r idxSeekRange) below(v Value) bool {
