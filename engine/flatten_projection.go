@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +29,7 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(inlineNamedWindows(stmt))))), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowKeyBody(p.windowNarrowBody(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(inlineNamedWindows(stmt))))))), true)
 	p.r41Counted = p.r41Counted[:mark]
 	return out
 }
@@ -83,6 +84,165 @@ func (p *ReadOnlyPager) windowPassThrough(stmt *SelectStmt) *SelectStmt {
 		out = &cp
 	}
 	return out
+}
+
+// windowFlatBody is the one FROM item of window query stmt where it is a
+// subquery reading one item, with no compound, DISTINCT, aggregate or window,
+// that this engine runs on its own and C flattens into the sub-select
+// sqlite3WindowRewrite builds, ordered by inner's keys: its body, the body's
+// result columns, and the name the statement reads them under.
+func (p *ReadOnlyPager) windowFlatBody(stmt *SelectStmt) (body *SelectStmt, inner *WindowSpec, cols []columnInfo, display string, ok bool) {
+	if p == nil || len(stmt.From) != 1 || len(stmt.Compound) != 0 || !cHasWindow(stmt) || len(stmt.Windows) != 0 ||
+		len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) ||
+		p.fullColumnNames || p.shortColumnNamesOff {
+		return nil, nil, nil, "", false
+	}
+	it := stmt.From[0]
+	body = it.Subquery
+	if body == nil || len(body.Compound) != 0 || len(body.CTEs) != 0 || len(body.From) != 1 || body.Distinct ||
+		len(body.GroupBy) != 0 || body.Having != nil || len(body.Windows) != 0 || body.ValuesArms != 0 ||
+		cSelectIsAggregate(body) || cHasWindow(body) {
+		return nil, nil, nil, "", false
+	}
+	for _, sc := range body.Columns {
+		if sc.Star || exprContainsSubquery(sc.Expr) {
+			return nil, nil, nil, "", false
+		}
+	}
+	inner, known := windowInnermostSpec(stmt, nil)
+	if !known {
+		return nil, nil, nil, "", false
+	}
+	if flat, certain := p.cFlattens(windowSubSelectShape(stmt, inner), stmt.From, 0); !flat || !certain {
+		return nil, nil, nil, "", false
+	}
+	cols, ok = p.plainDerivedCols(body)
+	if !ok {
+		cols, ok = p.derivedSchemaColsOnly(body)
+	}
+	if !ok || len(cols) != len(body.Columns) {
+		return nil, nil, nil, "", false
+	}
+	display = it.Alias
+	if display == "" {
+		display = it.Table
+	}
+	return body, inner, cols, display, true
+}
+
+// windowNarrowBody makes NULL each result column of windowFlatBody's body
+// that the statement never names. C plans the flattened table reading only
+// the columns the sub-select names (recomputeColumnsUsed, select.c:4700), so
+// an index covering those columns and no other may be the walk that delivers
+// the rows the body's ORDER BY leaves tied, or that its LIMIT counts. A
+// column the body's own ORDER BY, WHERE, GROUP BY or HAVING may read by its
+// alias stays. The column is not marked blanked: the plan is made without
+// it, as C's is.
+func (p *ReadOnlyPager) windowNarrowBody(stmt *SelectStmt) *SelectStmt {
+	body, _, cols, display, ok := p.windowFlatBody(stmt)
+	if !ok {
+		return stmt
+	}
+	refs := newColumnRefSet()
+	for _, sc := range stmt.Columns {
+		if sc.Star {
+			refs.star(sc.StarQualifier)
+		}
+	}
+	refs.walk(reflect.ValueOf(stmt), map[uintptr]bool{reflect.ValueOf(body).Pointer(): true}, map[uintptr]bool{})
+	var cs []SelectColumn
+	for j, sc := range body.Columns {
+		if refs.used(display, cols[j].Name) || orderByNamesColumn(body, cols[j].Name, j) ||
+			sc.HasAlias && armNamesAlias(body, sc.Alias) {
+			continue
+		}
+		if lit, isLit := sc.Expr.(LiteralExpr); isLit && lit.Val.Typ == Null {
+			continue
+		}
+		if cs == nil {
+			cs = slices.Clone(body.Columns)
+		}
+		cs[j].Expr = LiteralExpr{Val: Value{Typ: Null}}
+		cs[j].Text = "NULL"
+		if !sc.HasAlias {
+			cs[j].Alias, cs[j].HasAlias = cols[j].Name, true
+		}
+	}
+	if cs == nil {
+		return stmt
+	}
+	nb := *body
+	nb.Columns = cs
+	return windowWithBody(stmt, &nb)
+}
+
+// windowKeyBody gives windowFlatBody's body, where it has no ORDER BY or
+// LIMIT, the keys of the innermost window as its ORDER BY, each naming its
+// result column by position. C's sub-select is ordered by those keys
+// (window.c:1011) and reads the body's table with the columns the statement
+// names, which windowNarrowBody left the body: the body ordered so is
+// planned as C plans the sub-select, and its rows reach the window in C's
+// order, the ties included. The window's own sort leaves them so. Only a
+// body reading one table, with no expression where a MEM_IntReal may come to
+// one (windowBareBody), and only keys that name a column of the item, under
+// no WHERE, are taken.
+func (p *ReadOnlyPager) windowKeyBody(stmt *SelectStmt) *SelectStmt {
+	if stmt.Where != nil {
+		return stmt
+	}
+	body, inner, cols, display, ok := p.windowFlatBody(stmt)
+	if !ok || inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0 || len(body.OrderBy) != 0 ||
+		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil {
+		return stmt
+	}
+	if tbl, ok := p.r37cOrdinaryBase(body.From[0]); !ok || tbl == nil || p.mayHoldIntReal() && !p.windowBareBody(stmt.From[0], 0) {
+		return stmt
+	}
+	ordinal := func(e Expr) (Expr, bool) {
+		ce, isCol := e.(ColumnExpr)
+		if !isCol || ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, display) {
+			return nil, false
+		}
+		at := -1
+		for j, col := range cols {
+			if equalFoldName(col.Name, ce.Name) {
+				if at >= 0 {
+					return nil, false
+				}
+				at = j
+			}
+		}
+		if at < 0 {
+			return nil, false
+		}
+		return LiteralExpr{Val: Value{Typ: Int, I: int64(at + 1)}}, true
+	}
+	var order []OrderTerm
+	for _, e := range inner.PartitionBy {
+		o, ok := ordinal(e)
+		if !ok {
+			return stmt
+		}
+		order = append(order, OrderTerm{Expr: o})
+	}
+	for _, ot := range inner.OrderBy {
+		o, ok := ordinal(ot.Expr)
+		if !ok {
+			return stmt
+		}
+		order = append(order, OrderTerm{Expr: o, Desc: ot.Desc, Nulls: ot.Nulls})
+	}
+	nb := *body
+	nb.OrderBy = order
+	return windowWithBody(stmt, &nb)
+}
+
+// windowWithBody is stmt with the subquery of its one FROM item replaced.
+func windowWithBody(stmt *SelectStmt, body *SelectStmt) *SelectStmt {
+	cp := *stmt
+	cp.From = []FromItem{stmt.From[0]}
+	cp.From[0].Subquery = body
+	return &cp
 }
 
 // windowFlattenJoin takes the one FROM item of a window query, a subquery
