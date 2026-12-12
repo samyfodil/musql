@@ -258,16 +258,15 @@ func (s *segment) segIndexSumOwn(preds []segPred, cols []columnInfo, ipk int) (s
 }
 
 // segIndexEach calls take for each row of s preds keep, from its index
-// (segPredsSpan), where they are few enough that reading them one by one
-// beats a pass over s: false, having called nothing, where they are not. It
-// reports what the takes did.
-func (s *segment) segIndexEach(preds []segPred, cols []columnInfo, ipk int, take func(i int) bool) (served, ok bool) {
+// (segPredsSpan), where they are at most a ratio-th of s: false, having called
+// nothing, where they are more. It reports what the takes did.
+func (s *segment) segIndexEach(preds []segPred, cols []columnInfo, ipk, ratio int, take func(i int) bool) (served, ok bool) {
 	x, lo, hi, exc, found := s.segPredsSpan(preds, cols, ipk)
 	if !found {
 		return false, false
 	}
 	from, to := x.start(lo), x.start(hi)
-	if int(to-from)+len(exc) > s.nRows/segIndexEachRatio {
+	if int(to-from)+len(exc) > s.nRows/ratio {
 		return false, false
 	}
 	segIndexAggsServed.Add(1)
@@ -285,7 +284,8 @@ func (s *segment) segIndexEach(preds []segPred, cols []columnInfo, ipk int, take
 }
 
 // segIndexEachRatio is the largest share of a segment, as 1/n, whose rows
-// segIndexEach reads one by one rather than leave to a pass over them all.
+// segIndexEach reads one by one rather than a pass over them all, where the
+// pass can answer.
 const segIndexEachRatio = 16
 
 // seekIndexRangeRowids is seekIndexRowids for a range: the rows of every

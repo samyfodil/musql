@@ -38,6 +38,12 @@ func TestIndexRangeMatchesC(t *testing.T) {
 			)
 		}
 	}
+	for _, tbl := range []string{"t", "u"} {
+		queries = append(queries,
+			"SELECT count(*), sum(b), sum(a) FROM "+tbl+" WHERE b > -2000",
+			"SELECT sum(a) FROM "+tbl+" WHERE b >= -2400 AND b < 2400",
+		)
+	}
 	later := []string{
 		"INSERT INTO t VALUES (300001,2495,1), (300002,'x2',2), (300003,-2497,3)",
 		"UPDATE t SET b = 2499 WHERE a IN (5, 6)",

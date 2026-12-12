@@ -37,6 +37,7 @@ func TestIndexRangeMatchesPlain(t *testing.T) {
 		`b <= -2499.5`,
 		`b >= 2.5 AND b < 5`,
 		`b > 100000`,
+		`b > -2000`,
 		`b < -100000`,
 		`b > 'a'`,
 		`b IS NOT NULL AND b > 2495`,

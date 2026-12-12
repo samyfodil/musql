@@ -513,7 +513,7 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 			pt.matched++
 			return true
 		}
-		if served, ok := s.segIndexEach(preds, tblCols, ipk, take); served {
+		if served, ok := s.segIndexEach(preds, tblCols, ipk, segIndexEachRatio, take); served {
 			return ok
 		}
 		// The column's range proves the sum cannot overflow: no per-row check,
@@ -531,7 +531,10 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 			// (segFilterCount); the loop a service block would otherwise run
 			// for every row is several times slower.
 			if !segPredColsNullable(s, preds, tblCols, ipk) {
-				return false
+				// The loop this leaves sorts every row in the index's order
+				// first: the index's rows, however many, are read sooner.
+				served, ok := s.segIndexEach(preds, tblCols, ipk, 1, take)
+				return served && ok
 			}
 			// The integer bounds first: they are the cheap ones, and a row
 			// they rule out is not compared as text.
