@@ -114,3 +114,94 @@ func TestIndexRangeSeekMatchesScan(t *testing.T) {
 		})
 	}
 }
+
+// TestNotNullSeekMatchesScan: "x IS NOT NULL" seeks x's index from below every
+// number (C's x>NULL), so the rows a mostly-NULL column holds a value in are
+// read, of every kind: INTEGERs, REALs down to -Inf, TEXT and BLOBs. The seek
+// answers as the scan does, rows and order, beside other bounds and after
+// rows are written over the segments.
+func TestNotNullSeekMatchesScan(t *testing.T) {
+	queries := []string{
+		`SELECT id FROM t WHERE a IS NOT NULL`,
+		`SELECT id, a FROM t WHERE a NOTNULL ORDER BY a`,
+		`SELECT id, a FROM t WHERE a IS NOT NULL ORDER BY a DESC LIMIT 7`,
+		`SELECT id FROM t WHERE r IS NOT NULL`,
+		`SELECT id, m FROM t WHERE m IS NOT NULL`,
+		`SELECT id FROM t WHERE m IS NOT NULL AND m > 20000`,
+		`SELECT id FROM t WHERE m > 20000 AND m IS NOT NULL`,
+		`SELECT id FROM t WHERE m IS NOT NULL AND m < 0`,
+		`SELECT id FROM t WHERE a IS NOT NULL AND r IS NOT NULL`,
+		`SELECT DISTINCT a FROM t WHERE a IS NOT NULL ORDER BY a`,
+		`SELECT count(*) FROM t WHERE m IS NOT NULL`,
+	}
+	const fill = `INSERT INTO t SELECT value,
+		CASE WHEN value %% 400 = 0 THEN value %% 500 END,
+		CASE WHEN value %% 600 = 0 THEN value * 0.37 WHEN value = 7 THEN -1e999 END,
+		CASE WHEN value %% 300 <> 0 THEN NULL WHEN value %% 900 = 0 THEN 'm' || value WHEN value %% 1200 = 0 THEN x'01' ELSE value * 1.5 END
+		FROM generate_series(%d, %d)`
+	for _, layout := range []string{"segments", "both", "delta"} {
+		t.Run(layout, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "n.musq")
+			db, err := Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { db.Close() }()
+			for _, q := range []string{
+				`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, m)`,
+				`CREATE INDEX ta ON t(a)`, `CREATE INDEX tr ON t(r)`, `CREATE INDEX tm ON t(m)`,
+				fmt.Sprintf(fill, 1, 20000),
+			} {
+				if err := db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if layout != "delta" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if db, err = OpenWrite(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if layout == "both" {
+				for _, q := range []string{
+					fmt.Sprintf(fill, 20001, 20100),
+					`UPDATE t SET a = 3 WHERE id IN (5, 6, 7)`,
+					`UPDATE t SET a = NULL WHERE id = 400`,
+					`UPDATE t SET m = 'z' WHERE id = 11`,
+					`DELETE FROM t WHERE id IN (800, 900, 1200)`,
+				} {
+					if err := db.Exec(q); err != nil {
+						t.Fatal(q, err)
+					}
+				}
+				if _, err := db.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(off bool) []string {
+				saved := indexSeeksOffForTest
+				indexSeeksOffForTest = off
+				defer func() { indexSeeksOffForTest = saved }()
+				var out []string
+				for _, q := range queries {
+					_, rows, err := db.Query(fmt.Sprintf("%s -- %v", q, off), nil)
+					out = append(out, fmt.Sprint(rows, err))
+				}
+				return out
+			}
+			want := run(true)
+			before := segRangeSeeksServed.Load()
+			got := run(false)
+			if layout != "delta" && segRangeSeeksServed.Load() == before {
+				t.Fatal("no range seek was served: the test checks the scan against itself")
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("%s:\n seek %.300s\n scan %.300s", queries[i], got[i], want[i])
+				}
+			}
+		})
+	}
+}

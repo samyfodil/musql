@@ -292,8 +292,9 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		distinctRecReg = c.allocRec()
 		// A DISTINCT C rewrote into a GROUP BY dedups in its GROUP BY sorter,
 		// which C names for the DISTINCT, or in the loop that delivers it.
+		// One C finds redundant, or whose loop delivers it ordered, has none.
 		var tempBTree uint16
-		if !srcs[0].groupOrderSat {
+		if !srcs[0].groupOrderSat && !srcs[0].distinctSat {
 			tempBTree = p5TempBTree
 		}
 		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols), P5: tempBTree})

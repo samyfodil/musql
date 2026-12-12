@@ -1496,6 +1496,11 @@ func (cur *vdbeCursor) rewind() error {
 		if cur.idxSeekConfigured && cur.tbl.withoutRowid && pkListsOffForTest {
 			cur.idxSeekConfigured = false
 		}
+		// So is "x IS NOT NULL" over most of the rows wherever its rows would
+		// be fetched one by one: the scan built them faster.
+		if cur.idxSeekConfigured && cur.idxSeekRaiseFree && cur.idxSeekRange != nil && cur.idxSeekRange.notNull() && cur.seekIsWide() {
+			cur.idxSeekConfigured = false
+		}
 		if cur.idxSeekConfigured && prunesOnly && cur.seekIsWide() {
 			if n, ok := cur.seekEstimate(); ok && cur.idxSeekDeclared {
 				cur.walkCap = int64(n) + 1

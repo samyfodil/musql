@@ -1742,6 +1742,17 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 				ctl.ob = append(ctl.ob, t)
 			}
 			ctl.distinctCandidate = true
+		} else if ctl.wantDistinct {
+			rs := make([]whereSortTerm, 0, len(outExprs))
+			for _, e := range outExprs {
+				t, ok := term(e, false, false)
+				if !ok {
+					rs = nil
+					break
+				}
+				rs = append(rs, t)
+			}
+			ctl.resultSet = rs
 		}
 	}
 	return ctl, true

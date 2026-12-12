@@ -1904,6 +1904,11 @@ type whereSortCtl struct {
 	// wherePlanIdxBuild.plan, the first place holding the index list
 	// isDistinctRedundant needs.
 	distinctCandidate bool
+	// resultSet is a DISTINCT's pResultSet beside an ORDER BY, which
+	// isDistinctRedundant reads and, failing it, the final path is asked to
+	// deliver (WHERE_DISTINCT_ORDERED). nil where the list is not a plain
+	// SELECT DISTINCT's or a term of it is not resolvable.
+	resultSet []whereSortTerm
 }
 
 // nOrderBy is pOrderBy->nExpr, or 0 when the statement asks no ordering
@@ -2949,12 +2954,14 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		} else {
 			b.sort.distinctBy = true
 		}
+	} else if b.sort != nil && b.sort.resultSet != nil {
+		redundant = len(b.items) == 1 && b.whereIdxIsDistinctRedundant(b.items[0].idxs, b.sort.resultSet)
 	}
 	// "if( nTabList!=1 || whereShortCut(&sWLB)==0 )" (where.c): a one-table
 	// equality on the rowid or on every column of a UNIQUE index is planned
 	// before, and instead of, every other loop.
 	if res, ok := b.shortCut(); ok {
-		res.distinctSat = b.sort != nil && b.sort.distinctCandidate
+		res.distinctSat = b.sort != nil && (b.sort.distinctCandidate || b.sort.resultSet != nil)
 		return res, true
 	}
 	if b.cache != nil && b.cache.populated {
@@ -3049,6 +3056,12 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		// wherePathSolver's WHERE_DISTINCTBY arm: a path ordered by the
 		// result set makes the DISTINCT ORDERED.
 		distinctSat: redundant || b.sort != nil && b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
+	}
+	if !res.distinctSat && b.sort != nil && b.sort.resultSet != nil && nLoop > 0 {
+		// Beside an ORDER BY, the second pass's path is asked whether it
+		// delivers the result set in order (where.c:6186).
+		n, _ := b.wherePathSatisfiesOrderBy(b.sort.resultSet, best.loops[:nLoop-1], best.loops[nLoop-1], false, true, false, false)
+		res.distinctSat = int(n) == len(b.sort.resultSet)
 	}
 	for i := range res.rev {
 		res.rev[i] = revMask&(whereMask(1)<<uint(i)) != 0
