@@ -569,7 +569,7 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 					// indexProvablyIrrelevant never reads joinSource.on, so it could
 					// drop an index an ON clause would have made usable. Multi-table
 					// callers keep the whole-table decline.
-					if len(stmt.From) > 1 || !indexProvablyIrrelevant(ixStmt, stmt) {
+					if len(stmt.From) > 1 || !indexProvablyIrrelevant(ixStmt, stmt, tbl) {
 						return nil, 0, false
 					}
 					continue
@@ -581,6 +581,13 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 				// comment for exactly what this reproduces and this file's
 				// own SCOPE note above for the one piece that stays a
 				// missed optimization rather than a correctness gap.
+			}
+			if ixStmt.where == nil && stmt != nil && stmtTermsMightUseIndexExpr(stmt, ixStmt.exprs) {
+				// A WHERE/ON term on a key expression drives an expression seek
+				// (exprMightBeIndexed's second arm, whereScanInitIndexExpr), which
+				// wherePlanTermsFrom does not build: C may walk this index where the
+				// solver would answer the rowid scan, a wrong order, not a decline.
+				return nil, 0, false
 			}
 			cols, colls, desc, unique, exprs = ixStmt.cols, ixStmt.collate, ixStmt.desc, ixStmt.unique, ixStmt.exprs
 		}
