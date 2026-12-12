@@ -187,17 +187,19 @@ type namedPosCache struct {
 // segDeltaSum is the delta's correction to a filtered sum: the matching
 // segment copies it superseded or removed (sub), its own matching rows (add),
 // and the sum of every one of their absolute values, for the caller's overflow
-// bound. A NULL value counts toward neither, as sum() skips it.
+// bound. A NULL value counts toward neither, as sum() skips it. subApprox and
+// addApprox count the values that make C's sum a REAL (segSumAdd).
 type segDeltaSum struct {
-	subSum, addSum int64
-	subN, addN     int
-	abs            uint64
+	subSum, addSum       int64
+	subN, addN           int
+	subApprox, addApprox int
+	abs                  uint64
 }
 
 // segDeltaSumCorrection is segDeltaCorrection for sum(col): which rows the
 // delta takes away from and adds to the segments' answer, and by how much.
 // served is false where the exact answer is out of reach -- a value that is
-// not an integer, a column a row does not reach, an absolute sum past int64.
+// not a whole number, a column a row does not reach, an absolute sum past int64.
 func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, preds []segPred, col int) (segDeltaSum, bool) {
 	var dc segDeltaSum
 	if src.delta == nil {
@@ -212,7 +214,7 @@ func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, pr
 		return dc, true
 	}
 	// take folds one row's value into sum, n and dc.abs, if it matches.
-	take := func(vals []Value, sum *int64, n *int) bool {
+	take := func(vals []Value, sum *int64, n, approx *int) bool {
 		matched, ok := rowMatchesPreds(vals, preds)
 		if !ok {
 			return false
@@ -224,22 +226,12 @@ func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, pr
 			return false
 		}
 		v := vals[col]
-		switch v.Typ {
-		case Null:
+		if v.Typ == Null {
 			return true
-		case Int:
-		default:
+		}
+		if !segSumAdd(v, sum, &dc.abs, approx) {
 			return false
 		}
-		u := uint64(v.I)
-		if v.I < 0 {
-			u = -u
-		}
-		if dc.abs+u < dc.abs || dc.abs+u > 1<<63-1 {
-			return false
-		}
-		dc.abs += u
-		*sum += v.I
 		*n++
 		return true
 	}
@@ -249,13 +241,13 @@ func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, pr
 	pos := src.delta.namedPositions(ti, segs)
 	for si, sg := range segs {
 		for _, i := range pos[si] {
-			if !take(sg.rowAt(i), &dc.subSum, &dc.subN) {
+			if !take(sg.rowAt(i), &dc.subSum, &dc.subN, &dc.subApprox) {
 				return dc, false
 			}
 		}
 	}
 	for _, vals := range live {
-		if !take(vals, &dc.addSum, &dc.addN) {
+		if !take(vals, &dc.addSum, &dc.addN, &dc.addApprox) {
 			return dc, false
 		}
 	}
