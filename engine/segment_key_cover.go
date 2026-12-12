@@ -53,6 +53,42 @@ func (s *segment) keyCover(cols []int, src []*segment) *segKeyCover {
 	return nil
 }
 
+// segKeyCoverReady reports whether a walk of tbl in key's order that reads
+// the key's columns alone would scan an order the file stores (the cover
+// segKeyOrderList takes) rather than sort the table's rows.
+func (p *ReadOnlyPager) segKeyCoverReady(tbl *resolvedTable, key *autoIndexKey) bool {
+	if !segLazyRows || p == nil || p.segs == nil || tbl == nil || tbl.withoutRowid || hasGeneratedCols(tbl.cols) ||
+		key == nil || key.multiOr != nil || !p.segs.cleanFor(tbl.root) {
+		return false
+	}
+	n := len(key.cols) - 1
+	if n < 1 || len(key.desc) != n+1 || key.cols[n] != -1 {
+		return false
+	}
+	for j := range n {
+		if key.cols[j] < 0 || key.desc[j] != key.desc[n] {
+			return false
+		}
+	}
+	segs := p.segs.byRoot[tbl.root]
+	if p.segs.isLive(tbl.root) {
+		var ok bool
+		if segs, ok = p.segs.liveBaseSegments(tbl.root); !ok {
+			return false
+		}
+	}
+	var src []*segment
+	for _, s := range segs {
+		if s == nil || len(s.cols) != len(tbl.cols) || !s.fullWidth {
+			return false
+		}
+		if s.nRows > 0 {
+			src = append(src, s)
+		}
+	}
+	return len(src) > 0 && src[0].keyCover(key.cols[:n], src) != nil
+}
+
 // attachKeyOrders makes each of orders the cover of segs, a table's segments
 // as its file holds them. An order that does not open, or holds another
 // count of rows, is left out: its walk merges.

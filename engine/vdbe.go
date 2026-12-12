@@ -4943,6 +4943,12 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		if rng == nil || len(key.cols) > 0 && key.cols[0] == cur.idxSeekCol {
 			src = cur.pager.segKeyOrderList(cur, key, &cur.pointSrc, rng)
 		}
+		if src == nil && op.P2 != 0 {
+			// No order can show and the stored one is gone: the rows are
+			// read as the table holds them.
+			cur.streamable, cur.colMask = true, cur.scanMask.widenIfTotal(len(cur.tbl.cols))
+			return nil
+		}
 		if src != nil {
 			cur.seekGen = seekGens.Add(1)
 			cur.rowids, cur.rows = cur.rowids[:0], cur.rows[:0]
@@ -4953,6 +4959,9 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 			cur.keyListReady = true
 			return nil
 		}
+	}
+	if op.P2 != 0 {
+		return nil
 	}
 	if !cur.materialized && !cur.seekConfigured && !cur.seekSetConfigured {
 		// C builds an automatic index under OP_Once where its loop begins, so
