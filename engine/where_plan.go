@@ -243,6 +243,8 @@ type wherePlanWinner struct {
 	groupsKnown, groupsSorted bool
 	// groupOrderSat, groupSorter and distinctSat are wherePlanResult's.
 	groupOrderSat, groupSorter, distinctSat bool
+	// distinctUnique is wherePlanResult.distinctUnique.
+	distinctUnique bool
 	// nOBSat is select.c's sSort.nOBSat where the loop delivers only the
 	// leading terms of a written ORDER BY, 0 otherwise.
 	nOBSat int

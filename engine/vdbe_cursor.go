@@ -548,6 +548,26 @@ func (cur *vdbeCursor) seekIsWide() bool {
 	return ok && n > total/seekNarrowRatio
 }
 
+// notNullScanned reports whether cur's "x IS NOT NULL" seek is left to the
+// scan, as if never sought: no row it skips could raise, and it reads more
+// rows than the scan costs. Where the rows must come in the key's order
+// (ordered), the scan walks or sorts every row in it, so the seek loses only
+// when it reads most of them; otherwise the plain scan wins for any wide seek.
+func (cur *vdbeCursor) notNullScanned(ordered bool) bool {
+	if !cur.idxSeekRaiseFree || cur.idxSeekRange == nil || !cur.idxSeekRange.notNull() {
+		return false
+	}
+	if !ordered {
+		return cur.seekIsWide()
+	}
+	n, ok := cur.seekEstimate()
+	if !ok {
+		return false
+	}
+	total, ok := cur.pager.segs.segTableRows(cur.tbl.root)
+	return ok && n > total/2
+}
+
 // seekEstimate is the rows cur's index seek is estimated to read: the served
 // key with the smallest estimate.
 func (cur *vdbeCursor) seekEstimate() (int, bool) {
@@ -1496,9 +1516,9 @@ func (cur *vdbeCursor) rewind() error {
 		if cur.idxSeekConfigured && cur.tbl.withoutRowid && pkListsOffForTest {
 			cur.idxSeekConfigured = false
 		}
-		// So is "x IS NOT NULL" over most of the rows wherever its rows would
-		// be fetched one by one: the scan built them faster.
-		if cur.idxSeekConfigured && cur.idxSeekRaiseFree && cur.idxSeekRange != nil && cur.idxSeekRange.notNull() && cur.seekIsWide() {
+		// So is a wide "x IS NOT NULL" wherever its rows would be fetched one
+		// by one: the scan built them faster.
+		if cur.idxSeekConfigured && cur.notNullScanned(cur.ordering || cur.idxSeekOrder != nil) {
 			cur.idxSeekConfigured = false
 		}
 		if cur.idxSeekConfigured && prunesOnly && cur.seekIsWide() {

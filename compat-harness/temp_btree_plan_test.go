@@ -292,3 +292,74 @@ func TestCountStarPlanSaysWhatItScans(t *testing.T) {
 		}
 	}
 }
+
+// TestDistinctUniqueAndSparseNotNullMatchC: a SELECT DISTINCT that cannot
+// repeat a row (the rowid, or a UNIQUE NOT NULL column, in its result set) runs
+// with no DISTINCT test, as C SQLite's WHERE_DISTINCT_UNIQUE does, so its LIMIT
+// stops the walk; and "x IS NOT NULL" over a mostly-NULL column seeks past the
+// NULLs where the rows must come in the index's order (#634). The answers,
+// LIMIT and OFFSET included, and the plans are C's, before and after the rows
+// move into segments.
+func TestDistinctUniqueAndSparseNotNullMatchC(t *testing.T) {
+	setup := []string{
+		"CREATE TABLE r (k INTEGER PRIMARY KEY, a INT, b REAL)",
+		"CREATE TABLE un (p INTEGER NOT NULL, q TEXT UNIQUE, z REAL, p2 INT, c INT NOT NULL)",
+		"CREATE UNIQUE INDEX un_p ON un(p)",
+		"CREATE UNIQUE INDEX un_pc ON un(p2, c)",
+		"CREATE TABLE s (x INTEGER, y INTEGER, w)",
+		"CREATE INDEX s_x ON s(x)",
+		"CREATE INDEX s_w ON s(w)",
+		"WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM g WHERE i<4000) " +
+			"INSERT INTO r SELECT i, i%101, (i%50)*0.5 FROM g",
+		"WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM g WHERE i<500) " +
+			"INSERT INTO un SELECT i, CASE WHEN i%7=0 THEN NULL WHEN i%2=0 THEN 'a'||i ELSE 'A'||(i-1) END, (i%9)*1.5, i%5, i/5 FROM g",
+		"WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM g WHERE i<4000) " +
+			"INSERT INTO s SELECT CASE WHEN i%20=0 THEN (i*37)%1009 END, i%7, " +
+			"CASE WHEN i%5<>0 THEN NULL WHEN i%45=0 THEN 'w'||i WHEN i%35=0 THEN x'0102' WHEN i%25=0 THEN i*0.25 ELSE i%300 END FROM g",
+		"ANALYZE",
+	}
+	queries := []string{
+		"SELECT DISTINCT k, b FROM r ORDER BY k DESC LIMIT 2",
+		"SELECT DISTINCT k, b FROM r ORDER BY k DESC LIMIT 3 OFFSET 5",
+		"SELECT DISTINCT k, b FROM r ORDER BY k LIMIT 3",
+		"SELECT DISTINCT k, b FROM r ORDER BY b, k",
+		"SELECT DISTINCT k, b FROM r ORDER BY b DESC, k DESC LIMIT 7",
+		"SELECT DISTINCT rowid, a FROM r WHERE a < 3 ORDER BY k DESC LIMIT 5 OFFSET 2",
+		"SELECT DISTINCT p, z FROM un ORDER BY z, p",
+		"SELECT DISTINCT p, z FROM un ORDER BY p DESC LIMIT 4",
+		"SELECT DISTINCT c, z FROM un WHERE p2 = 3 ORDER BY c LIMIT 6",
+		"SELECT DISTINCT q, z FROM un ORDER BY z, q",
+		"SELECT DISTINCT z FROM un ORDER BY z DESC LIMIT 3",
+		"SELECT DISTINCT a, b FROM r ORDER BY a, b LIMIT 7",
+		"SELECT x FROM s WHERE x IS NOT NULL",
+		"SELECT x FROM s WHERE x IS NOT NULL ORDER BY x DESC",
+		"SELECT DISTINCT x FROM s WHERE x IS NOT NULL ORDER BY x",
+		"SELECT x, count(*) FROM s WHERE x IS NOT NULL GROUP BY x",
+		"SELECT x, y FROM s WHERE x IS NOT NULL",
+		"SELECT w FROM s WHERE w IS NOT NULL",
+		"SELECT w FROM s WHERE w IS NOT NULL ORDER BY w DESC LIMIT 10",
+		"SELECT DISTINCT w FROM s WHERE w IS NOT NULL ORDER BY w",
+		"SELECT w, count(*) FROM s WHERE w IS NOT NULL GROUP BY w",
+		"SELECT y FROM s WHERE w IS NOT NULL AND y = 3",
+	}
+	// Plans musql does not yet print as C does, none of them this test's
+	// shapes: the DISTINCT C rewrites into a GROUP BY, a rowid range beside
+	// a DISTINCT, a covering scan for a collated DISTINCT, and an aggregate
+	// over "x IS NOT NULL". Only their answers are held to C's.
+	answers := []string{
+		"SELECT DISTINCT b, k FROM r WHERE a = 7 ORDER BY b, k",
+		"SELECT DISTINCT k, a FROM r WHERE k BETWEEN 100 AND 120",
+		"SELECT DISTINCT q COLLATE NOCASE FROM un ORDER BY 1",
+		"SELECT count(*), sum(x) FROM s WHERE x IS NOT NULL",
+	}
+	for _, vacuum := range []bool{false, true} {
+		s := setup
+		if vacuum {
+			s = append(slices.Clone(setup), "VACUUM")
+		}
+		if _, declined, _ := compareWithC(t, "distinct-unique", s, slices.Concat(queries, answers)); declined != 0 {
+			t.Errorf("%d statements declined where C answers", declined)
+		}
+		plansMatchC(t, s, queries)
+	}
+}

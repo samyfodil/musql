@@ -601,6 +601,8 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 		!anchorPlanOrderProvable(c.pager, c, srcs, tableScopesOf(srcs), stmt)
 	// LIMIT 0 keeps no row whatever order they arrive in.
 	limitZero := stmt.Limit != nil && *stmt.Limit == 0
+	// A DISTINCT whose rows cannot repeat tests nothing, as in C.
+	distinct := stmt.Distinct && !srcs[0].distinctUnique
 	if unproven && !limitZero && (stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil) {
 		return nil, fmt.Errorf("%w: LIMIT/OFFSET with no ORDER BY over rows whose arrival order is not provably C SQLite's (see anchorPlanOrderProvable)", errVDBEUnsupported)
 	}
@@ -703,7 +705,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 			c.emit(literalIntInstr(off, offsetReg))
 			if stmt.LimitParam == nil && oneVtabSource(srcs) {
 				srcs[0].vtabOffset = &vtabOffsetPush{n: off, reg: offsetReg}
-			} else if len(srcs) == 1 && stmt.Where == nil && !stmt.Distinct {
+			} else if len(srcs) == 1 && stmt.Where == nil && !distinct {
 				skip = &offsetSkip{reg: offsetReg, at: -1}
 				srcs[0].skipOffset = skip
 			}
@@ -722,11 +724,11 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	resultBase := c.allocN(len(outCols))
 
 	var distinctNum, distinctRecReg, distinctPrev, distinctHaveReg int
-	distinctOrdered := stmt.Distinct && len(srcs) == 1 && srcs[0].distinctOrdered
+	distinctOrdered := distinct && len(srcs) == 1 && srcs[0].distinctOrdered
 	if distinctOrdered {
 		distinctPrev, distinctHaveReg = c.allocN(len(outCols)), c.alloc()
 		c.emit(literalIntInstr(0, distinctHaveReg))
-	} else if stmt.Distinct {
+	} else if distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
 		var tempBTree uint16
@@ -782,7 +784,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 		// -- see this function's doc comment) and skip straight to bodyEnd
 		// on a duplicate, before OFFSET/LIMIT are ever consulted.
 		distinctJump := -1
-		if stmt.Distinct {
+		if distinct {
 			for i, oc := range outCols {
 				reg, cerr := c.compileExpr(oc.expr)
 				if cerr != nil {
@@ -839,7 +841,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 			c.patch(limHas, c.here())
 		}
 
-		if !stmt.Distinct {
+		if !distinct {
 			// The body of an EXISTS only asks whether a row arrives: C resolves the
 			// result list (a bad name is still an error) and never evaluates it.
 			skipList := c.outer != nil && c.outer.existsStmt == stmt

@@ -2544,6 +2544,9 @@ type wherePlanResult struct {
 	// WHERE_DISTINCT_UNIQUE or WHERE_DISTINCT_ORDERED: the loop delivers the
 	// rows distinct, so C opens no temp b-tree for them.
 	distinctSat bool
+	// distinctUnique is isDistinctRedundant's WHERE_DISTINCT_UNIQUE: no two
+	// rows can repeat, so C codes no DISTINCT test at all.
+	distinctUnique bool
 	// nRow is pWInfo->nRowOut as sqlite3WhereBegin leaves it once planning is
 	// done: the winning path's own row-count accumulator (wherePath.nRow),
 	// reduced by the DISTINCT-without-ORDER-BY heuristic where.c applies on
@@ -3055,7 +3058,8 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 		nRow:   b.reportedRowEstimate(best),
 		// wherePathSolver's WHERE_DISTINCTBY arm: a path ordered by the
 		// result set makes the DISTINCT ORDERED.
-		distinctSat: redundant || b.sort != nil && b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
+		distinctSat:    redundant || b.sort != nil && b.sort.distinctBy && nLoop > 0 && int(best.isOrdered) == b.sort.nOrderBy(),
+		distinctUnique: redundant,
 	}
 	if !res.distinctSat && b.sort != nil && b.sort.resultSet != nil && nLoop > 0 {
 		// Beside an ORDER BY, the second pass's path is asked whether it
@@ -3227,7 +3231,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		}
 		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 		in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
-		in.winner.distinctSat = res.distinctSat
+		in.winner.distinctSat, in.winner.distinctUnique = res.distinctSat, res.distinctUnique
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)

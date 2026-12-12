@@ -165,12 +165,14 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// reads materialized records), so a correlated subquery beneath this body
 	// may read these cursors as its live outer source -- see compiler.rowLive.
 	c.rowLive = true
+	// A DISTINCT whose rows cannot repeat tests nothing, as in C.
+	distinct := stmt.Distinct && !srcs[0].distinctUnique
 	sorterNum := c.allocSorter()
 	// C codes no sorter: a rowid scan walked backward, a join whose path
 	// delivers the ORDER BY, or a DISTINCT it rewrote into a GROUP BY whose
 	// groups arrive in it.
 	revSat := len(srcs) == 1 && srcs[0].revSat || len(srcs) > 1 && srcs[0].pathOrderSat ||
-		stmt.Distinct && srcs[0].groupOrderSat
+		distinct && srcs[0].groupOrderSat
 	defers := c.pager != nil && c.pager.sortDefers == stmt
 
 	// The seeks a constant key allows, as compileScanPlain plans them: they
@@ -251,7 +253,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		}
 	}
 	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound}
-	if !revSat && !(stmt.Distinct && srcs[0].distinctGroupSorter) {
+	if !revSat && !(distinct && srcs[0].distinctGroupSorter) {
 		ki.explain = "ORDER BY"
 		n := 0
 		for _, s := range srcs {
@@ -278,7 +280,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	recReg := c.allocRec()
 
 	var best *distinctBestPlan
-	if stmt.Distinct {
+	if distinct {
 		best = srcs[0].distinctBest
 	}
 	var bestBase int
@@ -287,7 +289,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		bestBase = c.allocN(len(best.cols))
 	}
 	var distinctNum, distinctRecReg int
-	if stmt.Distinct {
+	if distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
 		// A DISTINCT C rewrote into a GROUP BY dedups in its GROUP BY sorter,
@@ -382,7 +384,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 				}
 			}
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: resultBase, P4: best, P5: uint16(len(outCols))})
-		} else if stmt.Distinct {
+		} else if distinct {
 			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
 		}
@@ -547,7 +549,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
-	groupRead := stmt.Distinct && srcs[0].distinctGroupSorter
+	groupRead := distinct && srcs[0].distinctGroupSorter
 	for i := range outCols {
 		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
 		if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {

@@ -183,6 +183,10 @@ type joinSource struct {
 	distinctGroupSorter bool
 	// distinctSat is wherePlanResult.distinctSat, for a one-table DISTINCT.
 	distinctSat bool
+	// distinctUnique is a one-table SELECT DISTINCT whose rows cannot repeat
+	// (wherePlanResult.distinctUnique), run with no DISTINCT test as C runs
+	// it, where the DISTINCT is not the GROUP BY C rewrites it into.
+	distinctUnique bool
 	// distinctOrdered is a one-table DISTINCT whose loop is the index walk of
 	// the GROUP BY C rewrites it into: duplicates arrive together
 	// (WHERE_DISTINCT_ORDERED), so each row is tested against the one before.

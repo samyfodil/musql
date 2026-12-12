@@ -4873,9 +4873,10 @@ func (m *vdbe) execSeekIndexHint(op *Instruction) error {
 				cur.idxSeekConfigured = true
 				cur.idxSeekProbe, cur.idxSeekColl, cur.idxSeekCol, cur.idxSeekSet = probe, h.coll, h.leadingCol, set
 				cur.idxSeekRange, cur.idxSeekStrict = rng, h.aff == affNone
-				// "x IS NOT NULL" over most of the rows is left to the scan,
-				// as if never sought, where no row it skips could raise.
-				if rng != nil && rng.notNull() && h.order == nil && cur.idxSeekRaiseFree && cur.seekIsWide() {
+				// "x IS NOT NULL" over most of the rows is left to the scan
+				// whatever order the rows come in; a narrower one waits for
+				// the rewind, which knows.
+				if rng != nil && h.order == nil && cur.notNullScanned(true) {
 					cur.idxSeekConfigured, cur.idxSeekRange = false, nil
 				}
 			default:
@@ -4927,7 +4928,7 @@ func (m *vdbe) execAutoIndexOrder(op *Instruction) error {
 		// "x IS NOT NULL" over most of the rows is the walk of the key's
 		// order, its NULLs tested away, where no row it skips could raise.
 		var rng *idxSeekRange
-		if rangeOnly && !(cur.idxSeekRange.notNull() && cur.idxSeekRaiseFree && cur.seekIsWide()) {
+		if rangeOnly && !cur.notNullScanned(true) {
 			rng = cur.idxSeekRange
 		} else if cur.pager.segRowsInKeyOrder(cur.tbl.root, key) {
 			// The rows already run in the key's order: the outermost scan
