@@ -124,10 +124,7 @@ func segPeephole(prog *Program) bool {
 	// The guard goes before the whole prologue, since positioning and
 	// materializing the cursor is the cost it avoids. The list is a
 	// whitelist: an unknown opcode here might matter.
-	rewindAt := 3
-	for rewindAt < len(in) && segIsScanPrologue(in[rewindAt].Op) {
-		rewindAt++
-	}
+	rewindAt := segAggRewindAt(in, 3)
 	if rewindAt >= len(in) || in[rewindAt].Op != OpRewind {
 		return false
 	}
@@ -718,6 +715,25 @@ func segIsScanPrologue(op OpCode) bool {
 		return true
 	}
 	return false
+}
+
+// segAggRewindAt is where the prologue from in[from] ends, for a whole-table
+// aggregate's scan. A range seek's key may load any literal (a NULL for an
+// open bound, -Inf for "x IS NOT NULL"): the kernels answer the aggregate as
+// they did before it had a seek, and the seek serves the loop they hand back.
+func segAggRewindAt(in []Instruction, from int) int {
+	at, ranged, literal := from, false, false
+	for at < len(in) && segGroupPrologue(in[at].Op) && in[at].Op != OpSeekRowidSetHint {
+		if h, ok := in[at].P4.(*indexSeekHint); ok && in[at].Op == OpSeekIndexHint && h.rng != nil {
+			ranged = true
+		}
+		literal = literal || !segIsScanPrologue(in[at].Op)
+		at++
+	}
+	if literal && !ranged {
+		return from
+	}
+	return at
 }
 
 // segPlanIsPlainSum is segPlanIsPlainCountStar for sum(<expr>): one aggregate,
