@@ -1993,11 +1993,9 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		if ce.Qualifier != "" && !equalFoldName(ce.Qualifier, bName) {
 			// Correlated to an enclosing query. C binds it before it
 			// flattens; in the WHERE of a body taken under a window it keeps
-			// binding outward where nothing of stmt takes its qualifier.
-			// Only under reverse_unordered_selects, which the proof that a
-			// body kept apart reads its table as C's flattened sub-select
-			// does (windowFlattenedPlansAlike) does not reach; a nested
-			// compile's plan is not followed (markWherePlanIndexEligibility).
+			// binding outward where nothing of stmt takes its qualifier,
+			// and the window's sub-select is planned as C plans it, under
+			// the nQueryLoop its query started with.
 			if !outerOK || f.scopes[r33sFoldIdent(ce.Qualifier)] || equalFoldName(ce.Qualifier, f.alias) {
 				return nil, false
 			}
@@ -2170,7 +2168,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			}
 			return r41Rewrite(e, inBody)
 		}
-		outerOK = p.r41WinParent && p.ReverseUnorderedSelects()
+		outerOK = p.r41WinParent
 		w, ok := r41RewriteS(body.Where, inWhere, f.bodySub(bName))
 		outerOK = false
 		if !ok {
