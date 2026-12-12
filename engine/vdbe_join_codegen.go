@@ -3487,11 +3487,12 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 		// (automaticSeekCandidates) -- instead of materializing the table.
 		if s.derived == nil && s.vtabItem == nil && s.cteItem == nil && s.catalogScope == scopeAny &&
 			!s.rightOuter && !s.tbl.withoutRowid &&
-			(len(plan.autoIdxKeys) <= lead || plan.autoIdxKeys[lead] == nil || c.rowOrderFree) {
+			(len(plan.autoIdxKeys) <= lead || plan.autoIdxKeys[lead] == nil || c.rowOrderFree && !plan.autoIdxKeys[lead].orderFreeWalk(c.pager, s.tbl)) {
 			// A level carrying an index-order key must MATERIALIZE: the key is
 			// a permutation of the whole row set, which a one-row-at-a-time
 			// b-tree pull has nothing to permute. See OpAutoIndexOrder. Not when
-			// no order can show (compiler.rowOrderFree): the key is not applied.
+			// no order can show (compiler.rowOrderFree): the key is not applied,
+			// unless the walk reads an order the file stores (orderFreeWalk).
 			streamOuter = o
 		}
 		// One whose key orders it may still stream: when its rows already run
@@ -3671,12 +3672,12 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	// rows before any loop. Never for execOrder[0] (nRow 0 fails "nRow < 3"). See
 	// OpAutoIndexOrder and autoIndexKey.
 	for level, key := range plan.autoIdxKeys {
-		if c.rowOrderFree {
-			break
-		}
 		if key == nil || key.multiOr != nil && key.multiOr.passes != nil {
 			// A multi-table WHERE_MULTI_OR level is ordered inside its own loop,
 			// once per outer row: see emitMultiOrGroups.
+			continue
+		}
+		if c.rowOrderFree && !key.orderFreeWalk(c.pager, srcs[plan.execOrder[level]].tbl) {
 			continue
 		}
 		if key.scanOrder {
@@ -3689,7 +3690,11 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			// seek, read and sorted every row of it to no effect.
 			continue
 		}
-		c.emit(Instruction{Op: OpAutoIndexOrder, P1: srcs[plan.execOrder[level]].scope.cursor, P4: key})
+		free := 0
+		if c.rowOrderFree {
+			free = 1
+		}
+		c.emit(Instruction{Op: OpAutoIndexOrder, P1: srcs[plan.execOrder[level]].scope.cursor, P2: free, P4: key})
 	}
 	// The constant WHERE terms, once, before the first loop: a false or NULL
 	// one leaves every loop (and RIGHT/FULL sweep) without scanning, and an

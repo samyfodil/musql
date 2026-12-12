@@ -996,6 +996,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	if a := c.planWinner.access; key.index != "" && len(a.eq) == 0 && !a.hasRange {
 		key.plan = srcs[0].planExplain
+		key.distinctWalk = c.planWinner.distinctSat && len(stmt.GroupBy) == 0 && wherePlanSingleDistinctAgg(stmt)
 	}
 	srcs[0].idxOrderKey = key
 }

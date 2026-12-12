@@ -150,3 +150,13 @@ func (b *wherePlanIdxBuild) explainLoop(w *whereIdxLoop) wherePlanExplain {
 	e.using += r + ")"
 	return e
 }
+
+// orderFreeWalk is whether a loop whose rows may arrive in any order still
+// walks k, the index C SQLite scans: a whole covering index delivering a lone
+// DISTINCT aggregate's values in order, where tbl holds that order stored, so
+// the walk reads it instead of sorting the rows. Elsewhere the rows are read
+// as the table holds them, which is no slower.
+func (k *autoIndexKey) orderFreeWalk(p *ReadOnlyPager, tbl *resolvedTable) bool {
+	return k != nil && k.distinctWalk && k.multiOr == nil && k.index != "" && k.plan.verb == "SCAN" &&
+		strings.HasPrefix(k.plan.using, " USING COVERING INDEX ") && p.segKeyCoverReady(tbl, k)
+}

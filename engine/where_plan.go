@@ -682,6 +682,9 @@ type autoIndexKey struct {
 	// its first row, for min() or max()), which the OpAutoIndexOrder carrying
 	// this key is: no seek narrows the walk, so no SEARCH range is claimed.
 	plan wherePlanExplain
+	// distinctWalk is set on a whole-table walk that delivers its lone
+	// DISTINCT aggregate's values in order (WHERE_DISTINCTBY).
+	distinctWalk bool
 }
 
 // wherePlanAutoIndexKey ports constructAutomaticIndex's key construction
