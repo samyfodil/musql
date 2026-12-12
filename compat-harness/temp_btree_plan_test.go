@@ -341,16 +341,16 @@ func TestDistinctUniqueAndSparseNotNullMatchC(t *testing.T) {
 		"SELECT DISTINCT w FROM s WHERE w IS NOT NULL ORDER BY w",
 		"SELECT w, count(*) FROM s WHERE w IS NOT NULL GROUP BY w",
 		"SELECT y FROM s WHERE w IS NOT NULL AND y = 3",
+		"SELECT count(*), sum(x) FROM s WHERE x IS NOT NULL",
 	}
 	// Plans musql does not yet print as C does, none of them this test's
 	// shapes: the DISTINCT C rewrites into a GROUP BY, a rowid range beside
-	// a DISTINCT, a covering scan for a collated DISTINCT, and an aggregate
-	// over "x IS NOT NULL". Only their answers are held to C's.
+	// a DISTINCT, and a covering scan for a collated DISTINCT. Only their
+	// answers are held to C's.
 	answers := []string{
 		"SELECT DISTINCT b, k FROM r WHERE a = 7 ORDER BY b, k",
 		"SELECT DISTINCT k, a FROM r WHERE k BETWEEN 100 AND 120",
 		"SELECT DISTINCT q COLLATE NOCASE FROM un ORDER BY 1",
-		"SELECT count(*), sum(x) FROM s WHERE x IS NOT NULL",
 	}
 	for _, vacuum := range []bool{false, true} {
 		s := setup
