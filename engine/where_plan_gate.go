@@ -692,21 +692,28 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 
 // distinctSumWalk reports a whole-table sum, total or avg of DISTINCT values
 // whose loop walks an index, which WHERE_DISTINCTBY makes it do to meet the
-// values in order. The order changes such a sum only where its accumulator's
-// arming catches it (orderRiskErr), while following the walk sorts the rows,
-// so the loop is left unplanned, the rowid scan it was before the planner
-// followed a DISTINCT aggregate. A MULTI-INDEX OR's union is planned.
-func distinctSumWalk(stmt *SelectStmt, key *autoIndexKey) bool {
+// values in order. Following the walk sorts the rows, so the loop is left
+// unplanned, the rowid scan it was before the planner followed a DISTINCT
+// aggregate, where the order can rarely choose which of two equal values
+// survives: the argument is an INTEGER or NUMERIC column, which stores a value
+// equal to an INTEGER as that INTEGER, compared under BINARY. Elsewhere C's
+// walk decides between 1 and 1.0, or 'a' and 'A' under NOCASE, and is
+// followed. The unplanned order is not C's (wherePlanIndexOrderDecided), so
+// the accumulator is armed and declines where the order changed its rounding
+// or its survivor (orderRiskErr): the affinity keeps -9223372036854775808.0 a
+// REAL (sqlite3VdbeIntegerAffinity), beside the equal INTEGER. A MULTI-INDEX
+// OR's union is planned.
+func distinctSumWalk(srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) bool {
 	if key == nil || key.multiOr != nil || len(stmt.GroupBy) != 0 || !wherePlanSingleDistinctAgg(stmt) {
 		return false
 	}
-	name := ""
+	var call *FuncExpr
 	var walk func(Expr)
 	walk = func(e Expr) {
-		if f, ok := e.(FuncExpr); ok && f.Distinct && name == "" {
-			name = r33sFoldIdent(f.Name)
+		if f, ok := e.(FuncExpr); ok && f.Distinct && call == nil {
+			call = &f
 		}
-		if e != nil && name == "" {
+		if e != nil && call == nil {
 			wherePlanWalkChildren(e, walk)
 		}
 	}
@@ -716,7 +723,26 @@ func distinctSumWalk(stmt *SelectStmt, key *autoIndexKey) bool {
 		}
 	}
 	walk(stmt.Having)
-	return name == "sum" || name == "total" || name == "avg"
+	if call == nil || len(call.Args) != 1 {
+		return false
+	}
+	switch r33sFoldIdent(call.Name) {
+	case "sum", "total", "avg":
+	default:
+		return false
+	}
+	ce, ok := call.Args[0].(ColumnExpr)
+	if !ok || ce.Schema != "" || len(srcs) != 1 || srcs[0].tbl == nil {
+		return false
+	}
+	name := r33sFoldIdent(ce.Name)
+	ci, hit := tableScopesOf(srcs)[0].colIndex[name]
+	if !hit {
+		return isRowidName(name)
+	}
+	col := srcs[0].tbl.cols[ci]
+	return (col.Aff == affInteger || col.Aff == affNumeric) && !col.IsGenerated() &&
+		(col.Collation == "" || strings.EqualFold(col.Collation, "BINARY"))
 }
 
 // windowInnermostSpec is the window of the innermost sub-select
@@ -862,8 +888,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
-	if ok && distinctSumWalk(stmt, key) {
-		ok = false
+	if ok && distinctSumWalk(srcs, stmt, key) {
+		ok, srcs[0].sumWalkLeft = false, true
 	}
 	var g *SelectStmt
 	if !ok {
@@ -1096,6 +1122,9 @@ func wherePlanIndexOrderDecided(p *ReadOnlyPager, c *compiler, srcs []joinSource
 		return ok && !ej.distinctGroup
 	}
 	if len(srcs) == 1 {
+		if srcs[0].sumWalkLeft {
+			return false
+		}
 		if srcs[0].singlePlanOK && !srcs[0].cPlanDecided {
 			if wherePlanHandOffCheckForTest.on {
 				wherePlanHandOffCheckForTest.hits++

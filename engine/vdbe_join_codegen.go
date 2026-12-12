@@ -159,6 +159,9 @@ type joinSource struct {
 	// singlePlanOK marks the one source of a single-table FROM whose scan
 	// markWherePlanIndexEligibility had the planner decide.
 	singlePlanOK bool
+	// sumWalkLeft marks a scan distinctSumWalk left unplanned: its rows do
+	// not arrive in the order of the walk C SQLite runs.
+	sumWalkLeft bool
 	// orderSat is the planner's verdict that this source's scan walks its rows
 	// in the statement's ORDER BY (wherePlanWinner.orderSat).
 	orderSat bool
