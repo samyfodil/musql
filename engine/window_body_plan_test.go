@@ -123,9 +123,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`SELECT row_number() OVER (ORDER BY v DESC), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`, `1|18| 2|18|x 3|18|w 4|18|y 5|14|x 6|12|X 7|10|w 8|6|w 9|4|X 10|4|y 11|4|y 12|4|w 13|4|X 14|2|X`},
 			{`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`, `|18 w|18 x|18 |14 x|12 X|10 w|6 w|4 X|4`},
 			{`SELECT row_number() OVER (), v, s FROM (SELECT b*2 v, c s FROM t ORDER BY v)`, `1|2|X 2|4|X 3|4|y 4|4|y 5|4|w 6|4|X 7|6|w 8|10|w 9|12|X 10|14|x 11|18| 12|18|x 13|18|w 14|18|y`},
-		}, []string{
-			`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t)`,
-		})
+			{`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t)`, `1|2|X 2|4|X 3|4|y 4|4|y 5|4|w 6|4|X 7|6|w 8|10|w 9|12|X 10|14|x 11|18| 12|18|x 13|18|w 14|18|y`},
+		}, nil)
 	})
 	t.Run("expression index", func(t *testing.T) {
 		setup := append(append([]string{}, base...),

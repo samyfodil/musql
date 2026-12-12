@@ -1684,15 +1684,14 @@ func (p *ReadOnlyPager) derivedPlainScanOrderProvable(c *compiler, stmt *SelectS
 
 // derivedOrderAlone is whether stmt, the body of a subquery or CTE, reads one
 // table by the plan where.c makes of stmt on its own, DISTINCT, ORDER BY,
-// LIMIT and OFFSET included: the rows of a body C does not flatten. A NULL in the result list
-// may stand for a column nullUnusedSubqueryColumns blanked, which C plans
-// with the columns it read as written.
+// LIMIT and OFFSET included: the rows of a body C does not flatten. A column
+// nullUnusedSubqueryColumns blanked is one C plans with as written.
 func (p *ReadOnlyPager) derivedOrderAlone(c *compiler, stmt *SelectStmt) bool {
 	if stmt == nil || len(stmt.From) != 1 || stmt.LimitParam != nil || stmt.OffsetParam != nil {
 		return false
 	}
 	for _, sc := range stmt.Columns {
-		if lit, isLit := sc.Expr.(LiteralExpr); isLit && !sc.Star && lit.Val.Typ == Null {
+		if sc.blanked != nil {
 			return false
 		}
 	}
