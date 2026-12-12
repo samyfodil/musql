@@ -1,10 +1,64 @@
 package engine
 
 import (
+	"cmp"
+	"math"
 	"math/rand"
 	"slices"
 	"testing"
 )
+
+// TestSorterRadixMatchesStableSort: a sorter of INTEGER keys long enough to
+// sort by radix orders them, ascending and descending, ties in arrival order,
+// exactly as a stable sort on the keys does.
+func TestSorterRadixMatchesStableSort(t *testing.T) {
+	edges := []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64}
+	for seed := int64(0); seed < 40; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		nKey := 1 + rng.Intn(3)
+		ki := sorterKeyInfo{nKey: nKey, desc: make([]bool, nKey), nulls: make([]NullsOrder, nKey), coll: slices.Repeat([]string{"BINARY"}, nKey)}
+		for i := range ki.desc {
+			ki.desc[i] = rng.Intn(2) == 0
+		}
+		var recs [][]Value
+		for row := range sortKeyRadixMin + rng.Intn(3000) {
+			rec := make([]Value, nKey+1)
+			for k := range nKey {
+				v := int64(rng.Intn(50)) - 25
+				switch rng.Intn(4) {
+				case 0:
+					v = edges[rng.Intn(len(edges))]
+				case 1:
+					v = rng.Int63() - rng.Int63()
+				}
+				rec[k] = Value{Typ: Int, I: v}
+			}
+			rec[nKey] = Value{Typ: Int, I: int64(row)}
+			recs = append(recs, rec)
+		}
+		s := newSorter(&ki, UTF8)
+		for _, r := range recs {
+			s.insert(slices.Clone(r))
+		}
+		s.sort(nil)
+		slices.SortStableFunc(recs, func(a, b []Value) int {
+			for k := range nKey {
+				if c := cmp.Compare(a[k].I, b[k].I); c != 0 {
+					if ki.desc[k] {
+						return -c
+					}
+					return c
+				}
+			}
+			return 0
+		})
+		for i := range recs {
+			if got, want := s.entries[i].row[0].I, recs[i][nKey].I; got != want {
+				t.Fatalf("seed %d: row %d is %d, the stable sort's %d", seed, i, got, want)
+			}
+		}
+	}
+}
 
 // TestSorterRunsMatchFullSort: a sorter told its loop delivers the leading
 // ORDER BY terms in order (nOBSat) sorts each run of them on its own, and
