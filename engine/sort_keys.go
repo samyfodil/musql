@@ -97,17 +97,13 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 	}
 	// Each row's first sixteen key bytes, compared as two integers, decide
 	// most comparisons without reading the key.
-	type rec struct {
-		hi, lo uint64
-		i      int
-	}
-	recs := make([]rec, n)
+	recs := make([]sortKeyRec, n)
 	for j, i := range perm {
 		var pre [16]byte
 		copy(pre[:], key(i))
-		recs[j] = rec{binary.BigEndian.Uint64(pre[:8]), binary.BigEndian.Uint64(pre[8:]), i}
+		recs[j] = sortKeyRec{binary.BigEndian.Uint64(pre[:8]), binary.BigEndian.Uint64(pre[8:]), i}
 	}
-	slices.SortFunc(recs, func(a, b rec) int {
+	full := func(a, b sortKeyRec) int {
 		if stop.now() {
 			return 0
 		}
@@ -121,9 +117,80 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 			return c
 		}
 		return a.i - b.i
-	})
+	}
+	if n < sortKeyRadixMin {
+		slices.SortFunc(recs, full)
+	} else {
+		// Sorted on the sixteen bytes first, then each run they leave tied
+		// on the whole key.
+		recs = radixSortKeyRecs(recs, stop)
+		for lo := 0; lo < n; {
+			hi := lo + 1
+			for hi < n && recs[hi].hi == recs[lo].hi && recs[hi].lo == recs[lo].lo {
+				hi++
+			}
+			if hi-lo > 1 {
+				slices.SortFunc(recs[lo:hi], full)
+			}
+			lo = hi
+		}
+	}
 	for j, r := range recs {
 		perm[j] = r.i
 	}
 	return true
+}
+
+// sortKeyRec is a row's first sixteen sort key bytes and its index.
+type sortKeyRec struct {
+	hi, lo uint64
+	i      int
+}
+
+// sortKeyRadixMin is the fewest rows sortBySortKeys sorts by radix.
+const sortKeyRadixMin = 512
+
+// radixSortKeyRecs sorts recs on (hi, lo), a byte at a time from the last,
+// passing over every byte all of them share; rows equal on both keep their
+// order.
+func radixSortKeyRecs(recs []sortKeyRec, stop *sortStop) []sortKeyRec {
+	var counts [16][256]int
+	for _, r := range recs {
+		for b := range 8 {
+			counts[b][byte(r.lo>>(8*b))]++
+			counts[8+b][byte(r.hi>>(8*b))]++
+		}
+	}
+	tmp := make([]sortKeyRec, len(recs))
+	for b := range 16 {
+		c := &counts[b]
+		var pos [256]int
+		at, one := 0, false
+		for d, k := range c {
+			if k == len(recs) {
+				one = true
+				break
+			}
+			pos[d] = at
+			at += k
+		}
+		if one {
+			continue
+		}
+		if stop.now() {
+			return recs
+		}
+		shift := uint(8 * (b % 8))
+		for _, r := range recs {
+			w := r.lo
+			if b >= 8 {
+				w = r.hi
+			}
+			d := byte(w >> shift)
+			tmp[pos[d]] = r
+			pos[d]++
+		}
+		recs, tmp = tmp, recs
+	}
+	return recs
 }
