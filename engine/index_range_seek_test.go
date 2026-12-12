@@ -118,8 +118,9 @@ func TestIndexRangeSeekMatchesScan(t *testing.T) {
 // TestNotNullSeekMatchesScan: "x IS NOT NULL" seeks x's index from below every
 // number (C's x>NULL), so the rows a mostly-NULL column holds a value in are
 // read, of every kind: INTEGERs, REALs down to -Inf, TEXT and BLOBs. The seek
-// answers as the scan does, rows and order, beside other bounds and after
-// rows are written over the segments.
+// answers as the scan does, rows and order, beside other bounds, in the
+// index's order where the rows must come in it (a covering walk, an ORDER BY,
+// a GROUP BY), and after rows are written over the segments.
 func TestNotNullSeekMatchesScan(t *testing.T) {
 	queries := []string{
 		`SELECT id FROM t WHERE a IS NOT NULL`,
@@ -133,11 +134,21 @@ func TestNotNullSeekMatchesScan(t *testing.T) {
 		`SELECT id FROM t WHERE a IS NOT NULL AND r IS NOT NULL`,
 		`SELECT DISTINCT a FROM t WHERE a IS NOT NULL ORDER BY a`,
 		`SELECT count(*) FROM t WHERE m IS NOT NULL`,
+		`SELECT a FROM t WHERE a IS NOT NULL`,
+		`SELECT m FROM t WHERE m IS NOT NULL ORDER BY m DESC`,
+		`SELECT DISTINCT a FROM t WHERE a IS NOT NULL ORDER BY a DESC`,
+		`SELECT a, count(*) FROM t WHERE a IS NOT NULL GROUP BY a`,
+		`SELECT w FROM t WHERE w IS NOT NULL`,
+		`SELECT id, w FROM t WHERE w IS NOT NULL ORDER BY w DESC LIMIT 20`,
+		`SELECT w, count(*) FROM t WHERE w IS NOT NULL GROUP BY w`,
+		`SELECT DISTINCT w FROM t WHERE w IS NOT NULL ORDER BY w`,
+		`SELECT id FROM t WHERE w IS NOT NULL AND id % 7 = 0`,
 	}
 	const fill = `INSERT INTO t SELECT value,
 		CASE WHEN value %% 400 = 0 THEN value %% 500 END,
 		CASE WHEN value %% 600 = 0 THEN value * 0.37 WHEN value = 7 THEN -1e999 END,
-		CASE WHEN value %% 300 <> 0 THEN NULL WHEN value %% 900 = 0 THEN 'm' || value WHEN value %% 1200 = 0 THEN x'01' ELSE value * 1.5 END
+		CASE WHEN value %% 300 <> 0 THEN NULL WHEN value %% 900 = 0 THEN 'm' || value WHEN value %% 1200 = 0 THEN x'01' ELSE value * 1.5 END,
+		CASE WHEN value %% 5 = 0 THEN value %% 977 END
 		FROM generate_series(%d, %d)`
 	for _, layout := range []string{"segments", "both", "delta"} {
 		t.Run(layout, func(t *testing.T) {
@@ -148,8 +159,8 @@ func TestNotNullSeekMatchesScan(t *testing.T) {
 			}
 			defer func() { db.Close() }()
 			for _, q := range []string{
-				`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, m)`,
-				`CREATE INDEX ta ON t(a)`, `CREATE INDEX tr ON t(r)`, `CREATE INDEX tm ON t(m)`,
+				`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, m, w INT)`,
+				`CREATE INDEX ta ON t(a)`, `CREATE INDEX tr ON t(r)`, `CREATE INDEX tm ON t(m)`, `CREATE INDEX tw ON t(w)`,
 				fmt.Sprintf(fill, 1, 20000),
 			} {
 				if err := db.Exec(q); err != nil {
