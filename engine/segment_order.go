@@ -764,6 +764,12 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 		}
 	}
 	desc, tie := plan.keyDesc[0], plan.tie
+	if isRowid {
+		if h, ok := segOrderRowidEnd(segs, plan.limit, desc); ok {
+			segOrderBytesServed.Add(1)
+			return segOrderBytesRows(plan, h, ipkCol), true
+		}
+	}
 	h := make([]segOrderEntryBytes, 0, plan.limit)
 	before := func(i, j int) bool { return segOrderBeforeBytes(tie, desc, &h[i], &h[j]) }
 	siftDown := func(i int) {
@@ -854,6 +860,45 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 	}
 	sort.SliceStable(h, func(i, j int) bool { return segOrderBeforeBytes(tie, desc, &h[i], &h[j]) })
 	segOrderBytesServed.Add(1)
+	return segOrderBytesRows(plan, h, ipkCol), true
+}
+
+// segOrderRowidEnd is ORDER BY rowid LIMIT n read from the end of segs it
+// starts at: each segment holds its rows in rowid order, so where every
+// segment's rowids follow the one's before it, the first n rows from that end
+// are the answer, as C SQLite's walk of the table b-tree finds them. false
+// where the segments overlap.
+func segOrderRowidEnd(segs []*segment, limit int, desc bool) ([]segOrderEntryBytes, bool) {
+	var prev *segment
+	for _, s := range segs {
+		if s.nRows == 0 {
+			continue
+		}
+		if prev != nil && int64(s.Rowid(0)) <= int64(prev.Rowid(prev.nRows-1)) {
+			return nil, false
+		}
+		prev = s
+	}
+	h := make([]segOrderEntryBytes, 0, limit)
+	for i := range segs {
+		s := segs[i]
+		if desc {
+			s = segs[len(segs)-1-i]
+		}
+		for j := 0; j < s.nRows && len(h) < limit; j++ {
+			r := j
+			if desc {
+				r = s.nRows - 1 - j
+			}
+			h = append(h, segOrderEntryBytes{seg: s, row: r, seq: len(h)})
+		}
+	}
+	return h, true
+}
+
+// segOrderBytesRows reads plan's output columns of the rows h names, in h's
+// order.
+func segOrderBytesRows(plan *segOrderPlan, h []segOrderEntryBytes, ipkCol int) [][]Value {
 	rows := make([][]Value, len(h))
 	readers := map[*segment][]segColReader{}
 	for i, e := range h {
@@ -868,7 +913,7 @@ func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol
 		}
 		rows[i] = out
 	}
-	return rows, true
+	return rows
 }
 
 // floatOrderKey maps f to a uint64 that orders as f does: a non-negative
