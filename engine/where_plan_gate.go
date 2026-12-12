@@ -694,13 +694,15 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 // whose loop walks an index, which WHERE_DISTINCTBY makes it do to meet the
 // values in order. Following the walk sorts the rows, so the loop is left
 // unplanned, the rowid scan it was before the planner followed a DISTINCT
-// aggregate, where the order cannot choose which of two equal values
+// aggregate, where the order can rarely choose which of two equal values
 // survives: the argument is an INTEGER or NUMERIC column, which stores a value
 // equal to an INTEGER as that INTEGER, compared under BINARY. Elsewhere C's
 // walk decides between 1 and 1.0, or 'a' and 'A' under NOCASE, and is
 // followed. The unplanned order is not C's (wherePlanIndexOrderDecided), so
 // the accumulator is armed and declines where the order changed its rounding
-// (orderRiskErr). A MULTI-INDEX OR's union is planned.
+// or its survivor (orderRiskErr): the affinity keeps -9223372036854775808.0 a
+// REAL (sqlite3VdbeIntegerAffinity), beside the equal INTEGER. A MULTI-INDEX
+// OR's union is planned.
 func distinctSumWalk(srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) bool {
 	if key == nil || key.multiOr != nil || len(stmt.GroupBy) != 0 || !wherePlanSingleDistinctAgg(stmt) {
 		return false
