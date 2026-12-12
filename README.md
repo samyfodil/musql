@@ -399,6 +399,20 @@ uses `time.Local`; a named time zone can be supplied instead. The
 [driver compatibility notes](docs/swap-readiness.md#the-one-driver-level-difference-and-the-flag-that-closes-it)
 describe the conversion rules.
 
+A `LIMIT` or `OFFSET` with no `ORDER BY` keeps whichever rows arrive first.
+When musql cannot prove its scan order is the one C SQLite would use, it
+declines the statement ("LIMIT/OFFSET with no ORDER BY over rows whose arrival
+order is not provably C SQLite's") rather than risk keeping different rows. SQL
+leaves that order unspecified, so add an `ORDER BY`, or opt in to musql's own
+scan order for the whole connection:
+
+```go
+db, err := sql.Open("sqlite", "app.musq?_unordered_limit=1")
+```
+
+With the flag, such a query returns rows that satisfy its `WHERE`, but not
+necessarily the same rows C SQLite would return.
+
 ## Vector search
 
 musql speaks libSQL's vector SQL: `vector()`, `vector32()` and the other

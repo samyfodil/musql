@@ -154,8 +154,7 @@ func (c *Conn) applyDSNPragmas(dsn string) error {
 func (c *connector) Driver() driver.Driver { return c.driver }
 
 // applyDSNParams reads the query parameters that configure the CONNECTION
-// rather than which file it opens. Two today, both mattn-compatible spellings
-// and both off by default:
+// rather than which file it opens. All off by default:
 //
 //	_time_decltype=1   coerce a "timestamp"/"datetime"/"date" column to a Go
 //	                   time.Time, exactly as mattn/go-sqlite3 does -- see
@@ -163,6 +162,10 @@ func (c *connector) Driver() driver.Driver { return c.driver }
 //	                   is opt-in
 //	_loc=<name>        the location such a value is placed in; "auto" is
 //	                   time.Local (mattn's own spelling, sqlite3.go)
+//	_busy_timeout=<ms> mattn's spelling of sqlite3_busy_timeout
+//	_unordered_limit=1 musql's own: a LIMIT/OFFSET with no ORDER BY that musql
+//	                   cannot prove keeps C's rows returns musql's scan order
+//	                   instead of an "unsupported" error
 //
 // An unparseable _loc is an ERROR from Open, like mattn's, rather than a
 // silently ignored parameter: a connection that quietly used UTC where the
@@ -202,6 +205,20 @@ func (c *Conn) applyDSNParams(dsn string) error {
 			c.pragmaState.Values = map[string]int64{}
 		}
 		c.pragmaState.Values["busy_timeout"] = max(ms, 0)
+	}
+	// _unordered_limit=1 (musql's own, off by default): see
+	// engine.PragmaConnState.UnorderedLimit.
+	if s := v.Get("_unordered_limit"); s != "" {
+		switch strings.ToLower(s) {
+		case "1", "true", "yes", "on":
+			if c.pragmaState == nil {
+				c.pragmaState = &engine.PragmaConnState{}
+			}
+			if c.pragmaState.Values == nil {
+				c.pragmaState.Values = map[string]int64{}
+			}
+			c.pragmaState.Values[engine.UnorderedLimitKey] = 1
+		}
 	}
 	if s := v.Get("_loc"); s != "" {
 		if strings.EqualFold(s, "auto") {

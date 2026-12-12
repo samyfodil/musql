@@ -3221,6 +3221,11 @@ func (p *ReadOnlyPager) ReverseUnorderedSelects() bool {
 	return p != nil && p.pragmaState.ReverseUnorderedSelects()
 }
 
+// UnorderedLimit is PragmaConnState.UnorderedLimit for this pager. Nil-tolerant.
+func (p *ReadOnlyPager) UnorderedLimit() bool {
+	return p != nil && p.pragmaState.UnorderedLimit()
+}
+
 // SetTempJournalMode carries the connection's TEMP-database journal mode onto a
 // read-only view, so "PRAGMA temp.journal_mode" answers what the connection set.
 // The write-path counterpart is DB.SetTempJournalMode.
