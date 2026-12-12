@@ -203,7 +203,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	// a no-op outside that one rewritable shape -- see flatten_limit_r35c.go.
 	stmt = r35cFlattenSubqueryLimit(stmt)
 	if len(hoisted) == 0 {
-		lifted, lerr := p.windowSubSelectLimit(stmt)
+		lifted, lerr := p.windowSubSelectLimit(inlineNamedWindows(stmt))
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -323,7 +323,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 		return nil, err
 	}
 	if p.ReverseUnorderedSelects() && len(srcs) > 1 && !srcs[0].wherePlanOK && len(stmt.OrderBy) == 0 &&
-		len(stmt.GroupBy) == 0 && !stmt.Distinct && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.derived != nil || s.cteItem != nil }) {
+		len(stmt.GroupBy) == 0 && !stmt.Distinct && !selectHasWindow(stmt) && slices.ContainsFunc(srcs, func(s joinSource) bool { return s.derived != nil || s.cteItem != nil }) {
 		// whereReverseScanOrder walks C's loops backwards, and which loops
 		// those are is not known here.
 		return nil, fmt.Errorf("%w: reverse_unordered_selects over a join whose plan is not followed", errVDBEUnsupported)

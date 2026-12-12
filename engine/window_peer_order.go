@@ -508,7 +508,8 @@ func windowSubSelectShape(stmt *SelectStmt, inner *WindowSpec) *SelectStmt {
 //
 // Under reverse_unordered_selects a sub-select with no keys walks the table
 // a CTE was materialized into backwards (whereReverseScanOrder), where a
-// subquery is a co-routine whose rows come as the body makes them.
+// subquery, or a CTE C codes as one, is a co-routine whose rows come as the
+// body makes them.
 func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, inner *WindowSpec) bool {
 	if len(srcs) != 1 || len(stmt.From) != 1 || stmt.winOverGroups ||
 		len(stmt.Compound) != 0 || len(stmt.GroupBy) != 0 || stmt.Having != nil || selectIsAggregateQuery(stmt) {
@@ -522,14 +523,18 @@ func windowUnflattenedBodyProved(p *ReadOnlyPager, srcs []joinSource, stmt *Sele
 	if stmt.Where != nil && (s.cteItem == nil || s.cteItem.binding == nil || s.cteItem.binding.m10d != cteM10dYes) {
 		return false
 	}
-	if s.cteItem != nil && p.ReverseUnorderedSelects() && (inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0) &&
-		!s.idxOrderKey.reversedRowidScan() && !whereReverseKeepsM10d(s) {
-		return false
-	}
 	asked := windowSubSelectShape(stmt, inner)
 	asked.Limit, asked.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
 	flat, certain := p.cFlattens(asked, asked.From, 0)
-	return certain && !flat
+	if !certain || flat {
+		return false
+	}
+	if s.cteItem != nil && p.ReverseUnorderedSelects() && (inner == nil || len(inner.PartitionBy)+len(inner.OrderBy) == 0) &&
+		!s.idxOrderKey.reversedRowidScan() && !whereReverseKeepsM10d(s) {
+		co, certain := p.cCoroutineVerdict(asked, asked.From, 0, cPushDownFree(asked, srcs))
+		return co && certain
+	}
+	return true
 }
 
 // windowBodyOrderTotal is whether body, a DISTINCT subquery C codes by a plan
