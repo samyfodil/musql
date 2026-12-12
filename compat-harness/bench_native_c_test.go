@@ -142,6 +142,9 @@ func runNative(t *testing.T, name, dbPath string, ws []nativeWorkload, ccArgs ..
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", name, err, stderr.Bytes())
 	}
+	if stderr.Len() > 0 {
+		t.Logf("%s:\n%s", name, stderr.Bytes())
+	}
 	out := map[string]nativeResult{}
 	sc := bufio.NewScanner(bytes.NewReader(res))
 	for sc.Scan() {

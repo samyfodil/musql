@@ -49,6 +49,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         time_workload(st, &ws[k], run);
+        sqlite3_reset(st);
+        int rc = sqlite3_stmt_explain(st, 2); /* EXPLAIN QUERY PLAN */
+        if (rc == SQLITE_OK) {
+            fprintf(stderr, "%s: %s\n", ws[k].name, ws[k].sql);
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+                fprintf(stderr, "  %s\n", sqlite3_column_text(st, 3));
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "%s: %s\n", ws[k].name, sqlite3_errmsg(db));
+            return 1;
+        }
         sqlite3_finalize(st);
     }
     sqlite3_close(db);
