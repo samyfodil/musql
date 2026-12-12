@@ -29,7 +29,7 @@ func (p *ReadOnlyPager) r41FlattenProjection(stmt *SelectStmt) *SelectStmt {
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = stmt.mergedArm
 	mark := len(p.r41Counted)
-	out := p.r41Flatten(spliceMatchGroups(p.windowKeyBody(p.windowNarrowBody(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(inlineNamedWindows(stmt))))))), true)
+	out := p.r41Flatten(spliceMatchGroups(p.windowKeyBody(p.windowNarrowBody(p.windowWhereIntoBody(p.windowFlattenScan(p.windowFlattenJoin(p.windowPassThrough(inlineNamedWindows(stmt)))))))), true)
 	p.r41Counted = p.r41Counted[:mark]
 	return out
 }
@@ -128,6 +128,58 @@ func (p *ReadOnlyPager) windowFlatBody(stmt *SelectStmt) (body *SelectStmt, inne
 		display = it.Table
 	}
 	return body, inner, cols, display, true
+}
+
+// windowWhereIntoBody moves the WHERE of a window query into windowFlatBody's
+// body, written over the body's table as flattenSubquery writes it: C takes
+// the body into the sub-select sqlite3WindowRewrite moved the WHERE to, and
+// plans its table under that WHERE, so the body run on its own walks the
+// table as C's sub-select does only with the WHERE in it. Where the body
+// stays a subquery (windowFlattenScanItem), its rows would otherwise come in
+// the order of a plan made without the WHERE.
+func (p *ReadOnlyPager) windowWhereIntoBody(stmt *SelectStmt) *SelectStmt {
+	if stmt.Where == nil || exprContainsSubquery(stmt.Where) || stmt.From[0].Subquery == nil {
+		return stmt
+	}
+	body, _, _, _, ok := p.windowFlatBody(stmt)
+	if !ok || body.From[0].Subquery != nil || body.From[0].TableFunc {
+		return stmt
+	}
+	asked := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: stmt.From, Where: stmt.Where}
+	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
+	p.r41Counting = false
+	flat := p.r41Flatten(&asked, true)
+	if in := body.From[0]; flat == &asked || len(flat.From) != 1 || flat.From[0].Subquery != nil ||
+		!equalFoldName(flat.From[0].Table, in.Table) || !equalFoldName(flat.From[0].Schema, in.Schema) {
+		return stmt
+	}
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil {
+		return stmt
+	}
+	// The flattener names the table as the statement named the subquery; in
+	// the body, the one table it reads, a name needs no qualifier. A WHERE
+	// naming anything else stays.
+	was := flat.From[0].Alias
+	if was == "" {
+		was = flat.From[0].Table
+	}
+	where := nfMapExpr(flat.Where, func(ce ColumnExpr) Expr {
+		if ce.Schema != "" || ce.Qualifier != "" && !equalFoldName(ce.Qualifier, was) ||
+			!isRowidName(r33sFoldIdent(ce.Name)) && !slices.ContainsFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, ce.Name) }) {
+			ok = false
+		}
+		ce.Qualifier = ""
+		return ce
+	}, func(s *SelectStmt) *SelectStmt { return s })
+	if !ok {
+		return stmt
+	}
+	nb := *body
+	nb.Where = where
+	out := windowWithBody(stmt, &nb)
+	out.Where = nil
+	return out
 }
 
 // windowNarrowBody makes NULL each result column of windowFlatBody's body
