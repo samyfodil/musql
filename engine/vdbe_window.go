@@ -2198,8 +2198,13 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	moved, movedItem, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
 	c.winSubReordered = false
+	// The sub-select is a FROM item of this query, coded ahead of its loop,
+	// so C plans it under the nQueryLoop this query started with.
+	nql, nqlKnown := c.nQueryLoop, c.nQueryLoopKnown
+	c.nQueryLoop, c.nQueryLoopKnown = preNQL, preNQLKnown
 	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan, -1) || windowFollowScanPlan(c, stmt, srcs, plan))
 	movedFollowed := moved != nil && windowFollowSubqueryPlan(c, stmt, srcs, plan, movedItem)
+	c.nQueryLoop, c.nQueryLoopKnown = nql, nqlKnown
 	calls, heads := plan.calls, plan.levelHeads
 	if moved != nil {
 		// The sub-select is ordered by the moved terms, as by a window's keys.

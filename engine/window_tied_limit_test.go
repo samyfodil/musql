@@ -104,11 +104,12 @@ func TestWindowTiedRowsKnownOrder(t *testing.T) {
 			{`SELECT (SELECT max(r) FROM (SELECT row_number() OVER () AS r, (SELECT z FROM t2 WHERE w = t1.c LIMIT 1) AS q FROM t1 WHERE t1.g = o.y)) FROM t2 AS o WHERE o.x < 5`, `14 13  `},
 			{`SELECT sum(r), count(*) FROM (SELECT row_number() OVER (PARTITION BY g) AS r, (SELECT z FROM t2 WHERE w = t1.c LIMIT 1) AS q FROM t1 WHERE t1.g = 1)`, `105|14`},
 			{`SELECT o.x, (SELECT group_concat(r) FROM (SELECT row_number() OVER (ORDER BY b) AS r, c AS q FROM t1 WHERE t1.g = o.y) WHERE r < 4) FROM t2 AS o WHERE o.x < 4`, `1|1,2,3 2|1,2,3 3|`},
-		}, []string{
-			// The enclosing query reads q, which follows the order of the tie.
-			`SELECT (SELECT group_concat(r||':'||q) FROM (SELECT row_number() OVER () AS r, c AS q FROM t1 WHERE t1.g = o.y)) FROM t2 AS o WHERE o.x < 5`,
-			`SELECT (SELECT max(r) FROM (SELECT row_number() OVER () AS r, c AS q FROM t1 WHERE t1.g = o.y) WHERE q > 1) FROM t2 AS o WHERE o.x < 5`,
-		})
+			// The enclosing query reads q, which follows the order of the tie:
+			// the window's sub-select is planned under the enclosing loop's
+			// nQueryLoop, which is known.
+			{`SELECT (SELECT group_concat(r||':'||q) FROM (SELECT row_number() OVER () AS r, c AS q FROM t1 WHERE t1.g = o.y)) FROM t2 AS o WHERE o.x < 5`, `1:1,2:4,3:2,4:0,5:3,6:1,7:4,8:2,9:0,10:3,11:1,12:4,13:2,14:0 1:2,2:0,3:3,4:1,5:4,6:2,7:0,8:3,9:1,10:4,11:2,12:0,13:3  `},
+			{`SELECT (SELECT max(r) FROM (SELECT row_number() OVER () AS r, c AS q FROM t1 WHERE t1.g = o.y) WHERE q > 1) FROM t2 AS o WHERE o.x < 5`, `13 13  `},
+		}, nil)
 	})
 	t.Run("S", func(t *testing.T) {
 		intRealAnswers(t, []string{

@@ -152,6 +152,9 @@ func windowIndexedBodyCases() (base []string, configs []windowIndexedBodyConfig,
 		`SELECT lag(v) OVER (ORDER BY v), v FROM (SELECT a v FROM t UNION ALL SELECT a FROM u)`,
 		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT b v FROM t WHERE t.a=u.a))) FROM u`,
 		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT DISTINCT b v FROM t WHERE t.a=u.a))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT b v FROM t WHERE t.a=u.a AND c>'X'))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT lag(v) OVER () n, v FROM (SELECT b v FROM t WHERE t.a>u.a))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||s) FROM (SELECT row_number() OVER () n, s FROM (SELECT c s FROM t WHERE t.b>u.a))) FROM u`,
 		`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`,
 		`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT DISTINCT a, b v FROM t) x ON x.a=u.a`,
 		`SELECT row_number() OVER (ORDER BY u.id), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t ORDER BY c LIMIT 6) x ON x.a=u.a`,
@@ -238,7 +241,7 @@ func windowIndexedBodyRun(t *testing.T, base []string, configs []windowIndexedBo
 
 // windowIndexedBodyReverseDeclines is how many queries of
 // TestWindowIndexedBodyMatrixReverse the engine declines where C answers.
-const windowIndexedBodyReverseDeclines = 2
+const windowIndexedBodyReverseDeclines = 0
 
 // TestWindowIndexedBodyMatrixReverse is TestWindowIndexedBodyMatrix under
 // PRAGMA reverse_unordered_selects, which walks every loop of a statement
