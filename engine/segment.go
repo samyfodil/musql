@@ -155,6 +155,9 @@ type segment struct {
 	// keyFirst is, per list of int64 columns, the first one's values in
 	// keyPerm's order (sortedFirst).
 	keyFirst map[string][]int64
+	// keyMixed is, per column holding more than INTEGERs, its rows by class
+	// and its INTEGERs in order (mixedOn); nil where a REAL is among them.
+	keyMixed map[int]*segMixedKey
 	// pkOrder is a WITHOUT ROWID table's rows in PRIMARY KEY order, on its
 	// first segment with rows (segPKOrderOf).
 	pkOrder *segPKOrder
