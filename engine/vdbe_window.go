@@ -2197,6 +2197,9 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// decides at run time whether the rows actually tied.
 	moved, movedItem, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
+	if moved != nil {
+		c.pager.windowMoveBodyOrder(c, stmt, srcs, movedItem)
+	}
 	c.winSubReordered = false
 	// The sub-select is a FROM item of this query, coded ahead of its loop,
 	// so C plans it under the nQueryLoop this query started with.

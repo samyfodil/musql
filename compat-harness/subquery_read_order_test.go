@@ -191,6 +191,18 @@ var subqueryReadOrderShapes = []string{
 	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a, id FROM t) USING (a, id)`,
 	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT t.id, lag(v) OVER (), s FROM t LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT t.id, lag(v) OVER (), s, a FROM t JOIN (SELECT b v, c s, a FROM t WHERE b>2) USING (a)`,
+	`SELECT t.id, row_number() OVER (ORDER BY s), v FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v), s FROM u JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(x.b) OVER (), (SELECT count(*) FROM t WHERE t.b=x.b) FROM u LEFT JOIN t x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), (SELECT max(c) FROM t WHERE t.b=x.v AND t.a=u.a) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (ORDER BY x.s), EXISTS (SELECT 1 FROM t WHERE t.b=x.v+1) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT u.id, row_number() OVER (PARTITION BY u.d), (SELECT count(*) FROM t WHERE t.c=x.s) FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), (SELECT count(*) FROM u w WHERE w.a=x.a) FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), (SELECT count(*) FROM t WHERE t.b=x.v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c DESC) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY b) x ON x.a=u.a`,
 	`SELECT DISTINCT u.id, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 	`SELECT DISTINCT x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
 	`SELECT DISTINCT u.id, row_number() OVER (ORDER BY x.s) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
@@ -216,14 +228,16 @@ var subqueryReadOrderReverseShapes = []string{
 	`SELECT DISTINCT u.d, lag(x.v) OVER (PARTITION BY u.d) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
 	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a LIMIT 4`,
 	`SELECT u.id, lag(x.v) OVER w, lead(x.s) OVER w FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a WINDOW w AS (PARTITION BY u.a)`,
+	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(x.b) OVER (), (SELECT count(*) FROM t WHERE t.b=x.b) FROM u LEFT JOIN t x ON x.a=u.a`,
+	`SELECT u.id, row_number() OVER (PARTITION BY u.d), (SELECT count(*) FROM t WHERE t.c=x.s) FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT t.id, lag(v) OVER (), s FROM t LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite
 // answers each.
-var subqueryReadOrderDeclinedPlain = map[string]bool{
-	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
-	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`:                                         true,
-}
+var subqueryReadOrderDeclinedPlain = map[string]bool{}
 
 // subqueryReadOrderOpenPlain are shapes left out without the indexes: a window's tied rows
 // come out in another order than C SQLite's.
@@ -231,11 +245,7 @@ var subqueryReadOrderOpenPlain = map[string]bool{}
 
 // subqueryReadOrderDeclinedIndexed are the shapes still declined with the indexes; C SQLite
 // answers each.
-var subqueryReadOrderDeclinedIndexed = map[string]bool{
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`:                  true,
-	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
-	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`:                                         true,
-}
+var subqueryReadOrderDeclinedIndexed = map[string]bool{}
 
 // subqueryReadOrderOpenIndexed are shapes left out with the indexes: a window's tied rows
 // come out in another order than C SQLite's.

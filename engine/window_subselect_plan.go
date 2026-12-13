@@ -311,9 +311,19 @@ func windowSubSelectStmt(p *ReadOnlyPager, stmt *SelectStmt, calls []windowCall,
 			}
 			walkExprOperands(e, named)
 		case SubqueryExpr, ExistsExpr:
-			outside := false
-			if p == nil || !wherePlanSubqueryNames(p, e, func(ColumnExpr) bool { outside = true; return true }) || outside {
+			// A column of this FROM clause a subquery reads is one more of
+			// the sub-select's (selectWindowRewriteExprCb).
+			var outside []ColumnExpr
+			if p == nil || !wherePlanSubqueryNames(p, e, func(ce ColumnExpr) bool { outside = append(outside, ce); return true }) {
 				ok = false
+			}
+			for _, ce := range outside {
+				if ce.Schema != "" || !slices.ContainsFunc(stmt.From, func(it FromItem) bool {
+					return ce.Qualifier != "" && (equalFoldName(it.Alias, ce.Qualifier) || it.Alias == "" && equalFoldName(it.Table, ce.Qualifier))
+				}) {
+					ok = false
+				}
+				named(ce)
 			}
 		case InExpr:
 			ok = false
@@ -691,6 +701,39 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, i, false
 	}
 	return nil, -1, false
+}
+
+// windowMoveBodyOrder runs item i, the subquery whose ORDER BY
+// windowMovedOrder moved onto the sub-select, without that ORDER BY: C sorts
+// the joined rows by it once, ties in the order its loops hand them over, and
+// the body's own sort, an index walked for it among them, would reorder the
+// rows of a probe first.
+func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, i int) {
+	if i < 0 || i >= len(stmt.From) || len(srcs) != len(stmt.From) {
+		return
+	}
+	it, s := stmt.From[i], &srcs[i]
+	if it.Subquery == nil || s.derived == nil || s.cteItem != nil || s.vtabItem != nil || len(it.Subquery.OrderBy) == 0 ||
+		len(it.Subquery.Compound) != 0 || it.Subquery.Limit != nil || it.Subquery.LimitParam != nil {
+		return
+	}
+	bare := *it.Subquery
+	bare.OrderBy = nil
+	leave := p.enterFromBody()
+	p.sortDeferArmed = true
+	prog, err := compileSubProgram(p, &bare, derivedOuterBarrier(c))
+	leave()
+	if err != nil || !slices.Equal(prog.ColNames, s.derived.ColNames) {
+		return
+	}
+	popSubCTEs := func() {}
+	if len(bare.CTEs) > 0 {
+		popSubCTEs = p.pushCTEScope(bare.CTEs)
+	}
+	s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &bare)
+	s.derivedOrderAlone = p.derivedOrderAlone(c, &bare)
+	popSubCTEs()
+	s.derived, s.orderMoved = prog, true
 }
 
 // windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts

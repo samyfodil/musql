@@ -13,9 +13,9 @@ import "testing"
 // over by rowid. Without them, and with an index covering the outer table's
 // columns, C reads the subquery's table through an automatic index ordered
 // by d, a column the subquery does not hand out: the subquery is flattened
-// here too, its column copied into the window's key. A body that serves its
-// own ORDER BY by walking an index hands its tied rows over in that order
-// and declines.
+// here too, its column copied into the window's key. A body whose ORDER BY
+// the sub-select sorts by runs without it, so an index it would walk for
+// that order does not reorder a probe's rows.
 func TestWindowJoinScanOrder(t *testing.T) {
 	base := []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
@@ -30,9 +30,9 @@ func TestWindowJoinScanOrder(t *testing.T) {
 			{partitioned, `13||7 3||7 11||7 7||7 9||7 12||7 4||7 10|p|2 1|p|2 2|q|5 14|q|5 5|q|5 6|q|5 8|q|5 10|r|1`},
 			{`SELECT u.id, lag(x.k) OVER (), x.k FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
 				`13|| 10||p 10|p|r 2|r|q 14|q|q 3|q| 5||q 1|q|p 11|p| 7|| 9|| 12|| 6||q 8|q|q 4|q|`},
-		}, []string{
-			`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
-		})
+			{`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
+				`3|| 1|9|X 1|2|X 4|6|X 4|2|X 2|6|X 2|1|X 1|2|w 1|2|w 4|9|w 4|2|w 2|9|w 3|5|w 1|3|x 4|7|x 2|7|x 1|9|y 1|9|y 4|2|y 4|9|y`},
+		}, nil)
 	})
 	t.Run("no index", func(t *testing.T) {
 		intRealAnswers(t, base, []intRealCase{

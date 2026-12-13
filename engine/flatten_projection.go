@@ -1254,7 +1254,8 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 // r41UsingAsOnAnon is r41UsingAsOn that also takes a subquery written without
 // a name, which C names "(subquery-N)", for a caller that flattens it away.
 // Such a subquery of one table is given that table's name, where the
-// statement names it nowhere else; named holds the names given.
+// statement names it nowhere else, and a name no SQL can write where it
+// does; named holds the names given.
 func (p *ReadOnlyPager) r41UsingAsOnAnon(stmt *SelectStmt) (*SelectStmt, map[string]bool) {
 	named := map[string]bool{}
 	return p.r41UsingAsOnNamed(stmt, named), named
@@ -1280,7 +1281,9 @@ func r41AnonName(stmt *SelectStmt, i int) string {
 	rest.From[i].Subquery = nil
 	other := func(q string) bool { return !equalFoldName(q, name) }
 	if !r41WalkStmt(&rest, func(ce ColumnExpr) bool { return other(ce.Qualifier) }, other) {
-		return ""
+		// The statement names the table elsewhere: a name no SQL can
+		// write stands for the subquery instead.
+		return "\x00sub" + strconv.Itoa(i)
 	}
 	return name
 }
