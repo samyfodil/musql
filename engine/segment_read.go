@@ -395,6 +395,10 @@ func (p *ReadOnlyPager) segFilterCountTable(rootPage uint32, preds []segPred, tb
 	counts := make([]int, len(segs))
 	scanned := segEach(len(segs), func(i int) bool {
 		s := segs[i]
+		if n, ok := s.segIndexCount(preds, tblCols, ipk); ok {
+			counts[i] = n
+			return true
+		}
 		// Refuse columns whose NULLs might not be NULLs (ALTER TABLE ADD COLUMN
 		// leaves older records short and synthesizes DEFAULT at read time).
 		if !segPredColsNullable(s, preds, tblCols, ipk) {
@@ -465,13 +469,11 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 	ok = segEach(len(segs), func(si int) bool {
 		s := segs[si]
 		pt := &parts[si]
-		// The column's range proves the sum cannot overflow: no per-row check,
-		// and runs the zone maps rule out are not read at all.
-		if sum, n, ok := segFilterSumZoned(s, preds, col); ok {
-			vz, _ := s.intZones(col)
-			pt.sum, pt.matched = sum, n
-			pt.abs = uint64(s.nRows) * uint64(max(-(vz.min+1), vz.max)+1)
-			return true
+		if len(preds) > 0 && preds[0].Col == col {
+			if sum, abs, n, approx, ok := s.segIndexSumOwn(preds, tblCols, ipk); ok {
+				pt.sum, pt.abs, pt.matched, pt.approx = sum, abs, n, approx
+				return true
+			}
 		}
 		vals, okCol := segCleanInt64Column(s, col)
 		// Off the block, a row is read as it is stored: never the rowid an
@@ -511,6 +513,17 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 			pt.matched++
 			return true
 		}
+		if served, ok := s.segIndexEach(preds, tblCols, ipk, segIndexEachRatio, take); served {
+			return ok
+		}
+		// The column's range proves the sum cannot overflow: no per-row check,
+		// and runs the zone maps rule out are not read at all.
+		if sum, n, ok := segFilterSumZoned(s, preds, col); ok {
+			vz, _ := s.intZones(col)
+			pt.sum, pt.matched = sum, n
+			pt.abs = uint64(s.nRows) * uint64(max(-(vz.min+1), vz.max)+1)
+			return true
+		}
 		cols, okPreds := segPredColumns(s, preds)
 		if !okPreds {
 			// A bound on a column that is not an int64 block -- a TEXT one, or
@@ -518,7 +531,10 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 			// (segFilterCount); the loop a service block would otherwise run
 			// for every row is several times slower.
 			if !segPredColsNullable(s, preds, tblCols, ipk) {
-				return false
+				// The loop this leaves sorts every row in the index's order
+				// first: the index's rows, however many, are read sooner.
+				served, ok := s.segIndexEach(preds, tblCols, ipk, 1, take)
+				return served && ok
 			}
 			// The integer bounds first: they are the cheap ones, and a row
 			// they rule out is not compared as text.

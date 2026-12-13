@@ -1353,11 +1353,15 @@ func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange
 // trivially evaluable before the scan starts (no cursor row is positioned yet)
 // and independent of the row being sought -- "rowid = othercol" (a per-row
 // value, never a single seek key) is thereby excluded. The literal's/parameter's
-// actual storage class is read at runtime by the seek opcodes.
+// actual storage class is read at runtime by the seek opcodes. A signed number,
+// "-5", is a literal too, as it is to C SQLite.
 func isSeekKeyCandidate(e Expr) bool {
-	switch e.(type) {
+	switch x := e.(type) {
 	case LiteralExpr, ParamExpr:
 		return true
+	case UnaryExpr:
+		lit, ok := x.X.(LiteralExpr)
+		return (x.Op == "-" || x.Op == "+") && ok && (lit.Val.Typ == Int || lit.Val.Typ == Float)
 	}
 	return false
 }

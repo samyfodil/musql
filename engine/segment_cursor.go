@@ -351,19 +351,24 @@ func oneSegment(segs []*segment) *segment {
 }
 
 // segListSeekIndex is segListSeek of cur's index seek straight from the
-// segments' equality indexes, where they are the whole answer: one key, a
+// segments' indexes, an equality's or a numeric range's (segRangeRows), where
+// they are the whole answer: one key, a
 // table with nothing in the log, and nothing in the session's store over it
 // (liveBaseSegments), every segment as wide as the table. Their hits are already segment rows, in rowid order, so no
 // rowid is made and searched for again. served is false, and nothing is
 // positioned, where the seek is any other, or matches so much of the table
 // that SeekIndexRowidsByKeys would leave it to the scan.
 func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (src *segRowSource, served bool) {
-	if !p.segListable(cur) || len(cur.idxSeekMore) > 0 || cur.idxSeekSet != nil || cur.idxSeekRange != nil || cur.idxSeekCol < 0 || cur.idxSeekCol >= len(cur.tbl.cols) {
+	if !p.segListable(cur) || len(cur.idxSeekMore) > 0 || cur.idxSeekSet != nil || cur.idxSeekCol < 0 || cur.idxSeekCol >= len(cur.tbl.cols) {
+		return nil, false
+	}
+	rng := cur.idxSeekRange
+	if rng != nil && !rng.numeric() {
 		return nil, false
 	}
 	probe, root := cur.idxSeekProbe, cur.tbl.root
 	fold, ok := seekFoldColl(cur.idxSeekColl)
-	if probe.Typ == Text && (!ok || fold != "" && isUTF16(p.encoding())) {
+	if rng == nil && probe.Typ == Text && (!ok || fold != "" && isUTF16(p.encoding())) {
 		return nil, false
 	}
 	table := p.segs.byRoot[root]
@@ -376,13 +381,38 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 		return nil, false
 	}
 	segs, rows, hits := into.listSegs[:0], into.listRows[:0], into.listHits
+	key := cur.idxSeekOrder
+	indexOrder := rng != nil && key != nil && len(key.cols) > 0 && key.cols[0] == cur.idxSeekCol && (len(key.desc) == 0 || !key.desc[0])
+	var runs []int
 	total := 0
-	for _, sg := range table {
+	for k, sg := range table {
 		if sg == nil || len(sg.cols) != len(cur.tbl.cols) {
 			return nil, false
 		}
 		var have bool
-		if hits, have = sg.seekRows(cur.idxSeekCol, probe, fold, cur.idxSeekStrict, hits[:0]); !have {
+		if rng != nil {
+			// A range's hits come in the index's order, kept where the order
+			// asked for leads on its column, else put in rowid order. Ties
+			// keep the list's order, which is rowid order only while each
+			// segment's rowids follow the last one's.
+			if k > 0 && sg.nRows > 0 && table[k-1].nRows > 0 && sg.Rowid(0) <= table[k-1].Rowid(table[k-1].nRows-1) {
+				return nil, false
+			}
+			var idx int
+			if hits, idx, have = sg.segRangeRows(cur.idxSeekCol, *rng, hits[:0]); !have {
+				return nil, false
+			}
+			if !indexOrder {
+				slices.Sort(hits)
+			} else {
+				slices.SortStableFunc(hits[idx:], func(a, b int32) int {
+					return compareValues(sg.Value(cur.idxSeekCol, int(a)), sg.Value(cur.idxSeekCol, int(b)))
+				})
+				if len(hits) > 0 {
+					runs = append(runs, len(rows))
+				}
+			}
+		} else if hits, have = sg.seekRows(cur.idxSeekCol, probe, fold, cur.idxSeekStrict, hits[:0]); !have {
 			return nil, false
 		}
 		for _, i := range hits {
@@ -395,7 +425,41 @@ func (p *ReadOnlyPager) segListSeekIndex(cur *vdbeCursor, into *segRowSource) (s
 	}
 	*into = segRowSource{list: true, listSegs: segs, listRows: rows, listOne: oneSegment(segs), listKeys: into.listKeys, listPerm: into.listPerm,
 		listHits: hits, cols: segColPlansFor(cur.tbl)}
+	if len(runs) > 1 {
+		into.mergeListRuns(runs, cur.idxSeekCol)
+	}
 	return into, true
+}
+
+// mergeListRuns puts the list's runs, each starting at its offset in runs and
+// in col's order, in one order, ties in the runs' order.
+func (src *segRowSource) mergeListRuns(runs []int, col int) {
+	n := len(src.listRows)
+	at := slices.Clone(runs)
+	end := append(slices.Clone(runs[1:]), n)
+	heads := make([]Value, len(runs))
+	head := func(r int) {
+		if at[r] < end[r] {
+			heads[r] = src.listSegs[at[r]].Value(col, src.listRows[at[r]])
+		}
+	}
+	for r := range runs {
+		head(r)
+	}
+	perm := src.listPerm[:0]
+	for range n {
+		best := -1
+		for r := range runs {
+			if at[r] < end[r] && (best < 0 || compareValues(heads[r], heads[best]) < 0) {
+				best = r
+			}
+		}
+		perm = append(perm, at[best])
+		at[best]++
+		head(best)
+	}
+	src.listPerm = perm
+	src.permuteList(perm)
 }
 
 // sortListBy puts a list seek's rows in key's order, reporting false, having

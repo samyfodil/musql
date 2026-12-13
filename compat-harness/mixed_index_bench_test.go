@@ -9,7 +9,8 @@ import (
 )
 
 // BenchmarkMixedIndex times reads over an indexed INTEGER column that also
-// holds a few TEXT values, on musql and on C SQLite over the same 200,000 rows:
+// holds a few TEXT values, and over one that holds only INTEGERs, on musql and
+// on C SQLite over the same 200,000 rows:
 //
 //	go test -tags sqlite_math_functions -run '^$' -bench BenchmarkMixedIndex ./
 func BenchmarkMixedIndex(b *testing.B) {
@@ -26,6 +27,18 @@ func BenchmarkMixedIndex(b *testing.B) {
 		{"not_null_rows", "SELECT a FROM t WHERE c IS NOT NULL"},
 		{"u_distinct_order", "SELECT DISTINCT k, b FROM u ORDER BY b"},
 		{"u_order", "SELECT k, b FROM u ORDER BY b"},
+		{"sum_a_range", "SELECT sum(a) FROM t WHERE b > 4990"},
+		{"a_range", "SELECT a FROM t WHERE b > 4990"},
+		{"order_range", "SELECT a, b FROM t WHERE b > 4990 ORDER BY b"},
+		{"between_rows", "SELECT a FROM t WHERE b BETWEEN 100 AND 110"},
+		{"wide_count", "SELECT count(*) FROM t WHERE b > 1000"},
+		{"wide_sum", "SELECT sum(b) FROM t WHERE b > 1000"},
+		{"wide_sum_a", "SELECT sum(a) FROM t WHERE b > 1000"},
+		{"v_sum_range", "SELECT sum(b) FROM v WHERE b > 2490"},
+		{"v_count_range", "SELECT count(*) FROM v WHERE b > 2490"},
+		{"v_rows_range", "SELECT a FROM v WHERE b > 2490"},
+		{"v_neg_rows", "SELECT a FROM v WHERE b < -2490"},
+		{"v_not_null", "SELECT count(*) FROM v WHERE b IS NOT NULL"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {
 		db, err := sql.Open(eng.driver, filepath.Join(b.TempDir(), "mixed.db"))
@@ -38,6 +51,8 @@ func BenchmarkMixedIndex(b *testing.B) {
 			"CREATE INDEX tb ON t(b)",
 			"CREATE INDEX tc ON t(c)",
 			"CREATE TABLE u(k INTEGER, b INTEGER)",
+			"CREATE TABLE v(a INTEGER, b INTEGER)",
+			"CREATE INDEX vb ON v(b)",
 		} {
 			if _, err := db.Exec(q); err != nil {
 				b.Fatal(err)
@@ -58,6 +73,9 @@ func BenchmarkMixedIndex(b *testing.B) {
 		if err := bulkInsert(db, "INSERT INTO u(k,b) VALUES(?,?)", n, func(i int) []any {
 			return []any{i % 100, (i * 7919) % 5000}
 		}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO v(a,b) SELECT k*1000+rowid, b-2500 FROM u"); err != nil {
 			b.Fatal(err)
 		}
 		for _, q := range queries {

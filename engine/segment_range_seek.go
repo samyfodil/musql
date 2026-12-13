@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -59,6 +60,15 @@ func (r idxSeekRange) above(v Value) bool {
 // rangeSpan is the index's values in r, as the posting positions from..to;
 // false for an index over neither INTEGERs nor REALs.
 func (x *segDiskIndex) rangeSpan(r idxSeekRange) (from, to uint32, ok bool) {
+	lo, hi, ok := x.rangeVals(r)
+	if !ok {
+		return 0, 0, false
+	}
+	return x.start(lo), x.start(hi), true
+}
+
+// rangeVals is rangeSpan as the value positions lo..hi.
+func (x *segDiskIndex) rangeVals(r idxSeekRange) (lo, hi int, ok bool) {
 	var at func(i int) Value
 	switch x.codec {
 	case segIdxCodecPostings:
@@ -68,9 +78,9 @@ func (x *segDiskIndex) rangeSpan(r idxSeekRange) (from, to uint32, ok bool) {
 	default:
 		return 0, 0, false
 	}
-	lo := sort.Search(x.nVals, func(i int) bool { return !r.below(at(i)) })
-	hi := lo + sort.Search(x.nVals-lo, func(i int) bool { return r.above(at(lo + i)) })
-	return x.start(lo), x.start(hi), true
+	lo = sort.Search(x.nVals, func(i int) bool { return !r.below(at(i)) })
+	hi = lo + sort.Search(x.nVals-lo, func(i int) bool { return r.above(at(lo + i)) })
+	return lo, hi, true
 }
 
 // postAt is the row position at posting p, for an index whose postings are
@@ -80,28 +90,30 @@ func (x *segDiskIndex) postAt(p uint32) uint32 { return binary.LittleEndian.Uint
 // segRangeRows is the row positions of this segment holding a value of col in
 // r: the index's, in value order, then those of another storage class r does
 // not exclude, which the seek tests again. false when col has no index over
-// INTEGERs or REALs. A NULL is in neither.
-func (s *segment) segRangeRows(col int, r idxSeekRange) ([]int32, bool) {
+// INTEGERs or REALs. A NULL is in neither. They are appended to dst, the
+// other class's from dst[idx:].
+func (s *segment) segRangeRows(col int, r idxSeekRange, dst []int32) (out []int32, idx int, ok bool) {
 	s.eqMu.Lock()
 	x, exc, ok := s.seekIndexFor(col)
 	s.eqMu.Unlock()
 	if !ok {
-		return nil, false
+		return dst, 0, false
 	}
 	from, to, ok := x.rangeSpan(r)
 	if !ok {
-		return nil, false
+		return dst, 0, false
 	}
-	out := make([]int32, 0, int(to-from)+len(exc))
+	out = slices.Grow(dst, int(to-from)+len(exc))
 	for p := from; p < to; p++ {
 		out = append(out, int32(x.postAt(p)))
 	}
+	idx = len(out)
 	for _, i := range exc {
 		if !r.excludes(s.Value(col, int(i))) {
 			out = append(out, i)
 		}
 	}
-	return out, true
+	return out, idx, true
 }
 
 // segRangeCount is how many rows segRangeRows would answer, at most.
@@ -115,6 +127,166 @@ func (s *segment) segRangeCount(col int, r idxSeekRange) (int, bool) {
 	from, to, ok := x.rangeSpan(r)
 	return int(to-from) + len(exc), ok
 }
+
+// A count or sum under bounds on one indexed column is answered from s's
+// index as C SQLite answers it from its own: the values between the bounds'
+// places, each with its rows, and the rows of another storage class, which
+// are tested. No other row is read.
+
+// segIndexAggsServed counts the segments those answered, for tests.
+var segIndexAggsServed atomic.Int64
+
+// seekRange is p as an index range; false for an operator or bound an index
+// over numbers cannot answer.
+func (p segPred) seekRange() (idxSeekRange, bool) {
+	if p.Val.Typ != Int && (p.Val.Typ != Float || math.IsNaN(p.Val.F)) {
+		return idxSeekRange{}, false
+	}
+	none := Value{Typ: Null}
+	switch p.Op {
+	case segGT:
+		return idxSeekRange{lo: p.Val, hi: none}, true
+	case segGE:
+		return idxSeekRange{lo: p.Val, hi: none, loIncl: true}, true
+	case segLT:
+		return idxSeekRange{lo: none, hi: p.Val}, true
+	case segLE:
+		return idxSeekRange{lo: none, hi: p.Val, hiIncl: true}, true
+	case segEQ:
+		return idxSeekRange{lo: p.Val, hi: p.Val, loIncl: true, hiIncl: true}, true
+	}
+	return idxSeekRange{}, false
+}
+
+// segPredsSpan is s's index over the one column every pred bounds, the value
+// positions lo..hi they all admit, and the rows of another storage class it
+// leaves out. false where a pred is not a numeric bound on that column, the
+// column is the rowid's or generated, or s has no index over its numbers.
+func (s *segment) segPredsSpan(preds []segPred, cols []columnInfo, ipk int) (x *segDiskIndex, lo, hi int, exc []int32, ok bool) {
+	if len(preds) == 0 {
+		return nil, 0, 0, nil, false
+	}
+	col := preds[0].Col
+	if col == ipk || col < 0 || col >= len(cols) || cols[col].IsGenerated() {
+		return nil, 0, 0, nil, false
+	}
+	s.eqMu.Lock()
+	x, exc, ok = s.seekIndexFor(col)
+	s.eqMu.Unlock()
+	if !ok {
+		return nil, 0, 0, nil, false
+	}
+	lo, hi = 0, x.nVals
+	for _, p := range preds {
+		r, ok := p.seekRange()
+		if p.Col != col || !ok {
+			return nil, 0, 0, nil, false
+		}
+		l, h, ok := x.rangeVals(r)
+		if !ok {
+			return nil, 0, 0, nil, false
+		}
+		lo, hi = max(lo, l), min(hi, h)
+	}
+	return x, lo, max(lo, hi), exc, true
+}
+
+// segPredsKeep reports whether row i's value of the column preds bound passes
+// them all, as segApplyPred decides.
+func segPredsKeep(s *segment, preds []segPred, i int) bool {
+	v := s.Value(preds[0].Col, i)
+	if v.Typ == Null {
+		return false
+	}
+	for _, p := range preds {
+		if !p.Op.satisfied(compareValues(v, p.Val)) {
+			return false
+		}
+	}
+	return true
+}
+
+// segIndexCount is segFilterCount answered from s's index (segPredsSpan).
+func (s *segment) segIndexCount(preds []segPred, cols []columnInfo, ipk int) (int, bool) {
+	x, lo, hi, exc, ok := s.segPredsSpan(preds, cols, ipk)
+	if !ok {
+		return 0, false
+	}
+	n := int(x.start(hi) - x.start(lo))
+	for _, i := range exc {
+		if segPredsKeep(s, preds, int(i)) {
+			n++
+		}
+	}
+	segIndexAggsServed.Add(1)
+	return n, true
+}
+
+// segIndexSumOwn is s's sum of the column preds bound over the rows they
+// keep, kept as segSumAdd keeps it, from an index whose values are that
+// column's INTEGERs: each value times its rows.
+func (s *segment) segIndexSumOwn(preds []segPred, cols []columnInfo, ipk int) (sum int64, abs uint64, matched, approx int, ok bool) {
+	x, lo, hi, exc, ok := s.segPredsSpan(preds, cols, ipk)
+	if !ok || x.codec != segIdxCodecPostings || s.cols[preds[0].Col].phys != PhysInt64 {
+		return 0, 0, 0, 0, false
+	}
+	for i := lo; i < hi; i++ {
+		v, n := x.valueAt(i), x.start(i+1)-x.start(i)
+		u := uint64(v)
+		if v < 0 {
+			u = -u
+		}
+		top, add := bits.Mul64(u, uint64(n))
+		if top != 0 || abs+add < abs || abs+add > math.MaxInt64 {
+			return 0, 0, 0, 0, false
+		}
+		abs += add
+		sum += v * int64(n)
+		matched += int(n)
+	}
+	for _, i := range exc {
+		if !segPredsKeep(s, preds, int(i)) {
+			continue
+		}
+		if !segSumAdd(s.Value(preds[0].Col, int(i)), &sum, &abs, &approx) {
+			return 0, 0, 0, 0, false
+		}
+		matched++
+	}
+	segIndexAggsServed.Add(1)
+	return sum, abs, matched, approx, true
+}
+
+// segIndexEach calls take for each row of s preds keep, from its index
+// (segPredsSpan), where they are at most a ratio-th of s: false, having called
+// nothing, where they are more. It reports what the takes did.
+func (s *segment) segIndexEach(preds []segPred, cols []columnInfo, ipk, ratio int, take func(i int) bool) (served, ok bool) {
+	x, lo, hi, exc, found := s.segPredsSpan(preds, cols, ipk)
+	if !found {
+		return false, false
+	}
+	from, to := x.start(lo), x.start(hi)
+	if int(to-from)+len(exc) > s.nRows/ratio {
+		return false, false
+	}
+	segIndexAggsServed.Add(1)
+	for p := from; p < to; p++ {
+		if !take(int(x.postAt(p))) {
+			return true, false
+		}
+	}
+	for _, i := range exc {
+		if segPredsKeep(s, preds, int(i)) && !take(int(i)) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// segIndexEachRatio is the largest share of a segment, as 1/n, whose rows
+// segIndexEach reads one by one rather than a pass over them all, where the
+// pass can answer.
+const segIndexEachRatio = 16
 
 // seekIndexRangeRowids is seekIndexRowids for a range: the rows of every
 // segment whose value of col lies in r, and every row of the log, or of the
@@ -175,7 +347,7 @@ func segRangeRowids(segs []*segment, col int, r idxSeekRange) ([]int64, bool) {
 		if col < 0 || col >= len(sg.cols) {
 			return nil, false
 		}
-		pos, ok := sg.segRangeRows(col, r)
+		pos, _, ok := sg.segRangeRows(col, r, nil)
 		if !ok {
 			return nil, false
 		}
