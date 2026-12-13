@@ -259,6 +259,11 @@ type vdbeRun struct {
 	// the size the last chunk was cut to -- see recAlloc.
 	recChunk     []Value
 	recChunkSize int
+	// recBytes and recBytesSize are the same for the bytes of the records'
+	// TEXT and BLOB values (recCopy).
+	recBytes     []byte
+	recBytesSize int
+	recBytesAll  []byte // the whole of the chunk recBytes is the tail of
 	// keptChunk is keepRow's arena, for the rows that are stored as their own
 	// copy.
 	keptChunk []Value
@@ -2471,7 +2476,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.regs[op.P3] = v
 
 		case OpConcat:
-			m.regs[op.P3] = concatValuesEnc(m.regs[op.P2], m.regs[op.P1], m.encoding())
+			m.regs[op.P3] = m.concat(m.regs[op.P2], m.regs[op.P1])
 
 		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 			if jump, target := m.compareOp(op); jump {
@@ -3401,6 +3406,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			keep := op.P5&p5KeepReal != 0
 			for i := 0; i < op.P2; i++ {
 				v := m.regs[op.P1+i]
+				if v.S == nil && !v.intReal {
+					rec[i] = v
+					continue
+				}
 				if keep && v.intReal {
 					rec[i] = copyValue(v)
 					continue
@@ -4641,8 +4650,74 @@ func (m *vdbe) recordOf(v Value, borrowed, owned bool) Value {
 	case owned && m.isOwnedParam(v):
 		return v
 	}
-	return recordValue(copyValue(v))
+	return recordValue(m.recCopy(v))
 }
+
+// recCopy is copyValue for a record's value: bytes up to recBytesMax are
+// carved from a chunk the records share, as recAlloc carves their Values,
+// capped so that an append cannot spill into the next value's.
+func (m *vdbe) recCopy(v Value) Value {
+	n := len(v.S)
+	if n == 0 || n > recBytesMax {
+		return copyValue(v)
+	}
+	if m.inRecBytes(v.S) {
+		// Carved here already (concat), and nothing writes there again.
+		return v
+	}
+	m.recBytesRoom(n)
+	s := m.recBytes[:n:n]
+	m.recBytes = m.recBytes[n:]
+	copy(s, v.S)
+	v.S = s
+	return v
+}
+
+// recBytesRoom makes room for n bytes in recCopy's chunk.
+func (m *vdbe) recBytesRoom(n int) {
+	if len(m.recBytes) < n {
+		m.recBytesSize = min(max(2*m.recBytesSize, 64, n), recBytesChunk)
+		m.recBytes = make([]byte, m.recBytesSize)
+		m.recBytesAll = m.recBytes
+	}
+}
+
+// inRecBytes reports whether b lies in the chunk recCopy carves from now.
+func (m *vdbe) inRecBytes(b []byte) bool {
+	if len(m.recBytesAll) == 0 {
+		return false
+	}
+	at := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	start := uintptr(unsafe.Pointer(unsafe.SliceData(m.recBytesAll)))
+	return at >= start && at+uintptr(len(b)) <= start+uintptr(len(m.recBytesAll))
+}
+
+// concat is OpConcat's concatValuesEnc, a short result's bytes carved from
+// recCopy's chunk.
+func (m *vdbe) concat(l, r Value) Value {
+	enc := m.encoding()
+	if l.Typ == Null || r.Typ == Null || isUTF16(enc) {
+		return concatValuesEnc(l, r, enc)
+	}
+	n := concatTextLen(l) + concatTextLen(r)
+	if n == 0 || n > recBytesMax {
+		return concatValues(l, r)
+	}
+	m.recBytesRoom(n)
+	out := appendValueText(appendValueText(m.recBytes[:0:n], l), r)
+	if len(out) <= n {
+		m.recBytes = m.recBytes[len(out):]
+		out = out[:len(out):len(out)]
+	}
+	return Value{Typ: Text, S: out}
+}
+
+// recBytesChunk is the largest chunk recCopy carves, and recBytesMax the
+// longest value it carves from one.
+const (
+	recBytesChunk = 16 << 10
+	recBytesMax   = 1 << 10
+)
 
 // recordRow fills rec with row as an OpMakeRecord stores it, every value a
 // copy of its own. rec's buffers are reused where they fit: it is nil-valued

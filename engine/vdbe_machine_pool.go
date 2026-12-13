@@ -280,6 +280,7 @@ func (prog *Program) leanRun() bool {
 func (m *vdbe) clearLeanRun() {
 	m.intr, m.coldUsed, m.jx, m.pager, m.wctx, m.done = nil, false, nil, nil, nil, false
 	m.params, m.recChunk, m.recChunkSize = nil, nil, 0
+	m.recBytes, m.recBytesSize, m.recBytesAll = nil, 0, nil
 	m.sorters, m.distinctSets = nil, nil
 	if leanRunCheck != nil {
 		leanRunCheck(m)
