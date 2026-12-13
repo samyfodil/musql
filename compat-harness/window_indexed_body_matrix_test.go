@@ -8,7 +8,7 @@ import (
 
 // windowIndexedBodyDeclines is how many queries of
 // TestWindowIndexedBodyMatrix the engine declines where C answers.
-const windowIndexedBodyDeclines = 2
+const windowIndexedBodyDeclines = 0
 
 // TestWindowIndexedBodyMatrix holds windows over a DISTINCT, ORDER BY or
 // LIMIT subquery of a table to C's rows in C's order, with and without
@@ -152,6 +152,9 @@ func windowIndexedBodyCases() (base []string, configs []windowIndexedBodyConfig,
 		`SELECT lag(v) OVER (ORDER BY v), v FROM (SELECT a v FROM t UNION ALL SELECT a FROM u)`,
 		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT b v FROM t WHERE t.a=u.a))) FROM u`,
 		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT DISTINCT b v FROM t WHERE t.a=u.a))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT row_number() OVER () n, v FROM (SELECT b v FROM t WHERE t.a=u.a AND c>'X'))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||v) FROM (SELECT lag(v) OVER () n, v FROM (SELECT b v FROM t WHERE t.a>u.a))) FROM u`,
+		`SELECT u.id, (SELECT group_concat(n||':'||s) FROM (SELECT row_number() OVER () n, s FROM (SELECT c s FROM t WHERE t.b>u.a))) FROM u`,
 		`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t) x ON x.a=u.a`,
 		`SELECT row_number() OVER (), u.id, x.v FROM u LEFT JOIN (SELECT DISTINCT a, b v FROM t) x ON x.a=u.a`,
 		`SELECT row_number() OVER (ORDER BY u.id), u.id, x.v FROM u LEFT JOIN (SELECT a, b v FROM t ORDER BY c LIMIT 6) x ON x.a=u.a`,
@@ -170,6 +173,10 @@ func windowIndexedBodyCases() (base []string, configs []windowIndexedBodyConfig,
 		`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t WHERE b*2>3)`,
 		`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3)`,
 		`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t) WHERE z>3`,
+		`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t AS q) AS w WHERE w.z>3 AND s<>'w'`,
+		`SELECT row_number() OVER (ORDER BY z), z, s FROM (SELECT b*2 z, c s FROM t) WHERE z>3`,
+		`SELECT lag(v) OVER (), s FROM (SELECT b v, c s FROM t) WHERE s>'X' AND v<9`,
+		`SELECT lag(z) OVER (PARTITION BY s), z FROM (SELECT b*2 z, c s FROM t WHERE a<4) WHERE z BETWEEN 4 AND 14`,
 		`SELECT lag(s) OVER (), z FROM (SELECT b*2 z, c s FROM t WHERE b*2>3 LIMIT 9 OFFSET 1)`,
 		`SELECT row_number() OVER (), u.id, x.z FROM u JOIN (SELECT a, b*2 z FROM t) x ON x.z=u.a*2`,
 		`SELECT row_number() OVER (ORDER BY a), a, c FROM t WHERE a>1`,
@@ -234,7 +241,7 @@ func windowIndexedBodyRun(t *testing.T, base []string, configs []windowIndexedBo
 
 // windowIndexedBodyReverseDeclines is how many queries of
 // TestWindowIndexedBodyMatrixReverse the engine declines where C answers.
-const windowIndexedBodyReverseDeclines = 4
+const windowIndexedBodyReverseDeclines = 0
 
 // TestWindowIndexedBodyMatrixReverse is TestWindowIndexedBodyMatrix under
 // PRAGMA reverse_unordered_selects, which walks every loop of a statement
