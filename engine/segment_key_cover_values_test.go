@@ -85,6 +85,23 @@ func TestKeyCoverValues(t *testing.T) {
 		`CREATE TABLE w(c TEXT COLLATE NOCASE)`,
 		`INSERT INTO w SELECT c FROM t`,
 		`CREATE INDEX wc ON w(c)`,
+		`CREATE TABLE u(c TEXT, d)`,
+		`INSERT INTO u SELECT c, d FROM t`,
+		`CREATE INDEX udc ON u(d, c)`,
+	}
+	pairs := func() string {
+		rs := slices.Clone(rows)
+		slices.SortStableFunc(rs, func(x, y valueCoverRow) int {
+			if c := compareValuesCollatedEnc(x.d, y.d, "BINARY", UTF8); c != 0 {
+				return c
+			}
+			return compareValuesCollatedEnc(x.c, y.c, "BINARY", UTF8)
+		})
+		out := make([][]Value, 0, len(rs))
+		for _, r := range rs {
+			out = append(out, []Value{r.d, r.c})
+		}
+		return renderPlain(out)
 	}
 	type query struct {
 		q, want string
@@ -99,6 +116,7 @@ func TestKeyCoverValues(t *testing.T) {
 			{`SELECT rowid, d FROM t ORDER BY d DESC`, walk(d, true, 0, n), true},
 			{`SELECT count(DISTINCT d) FROM t`, distinct(d), true},
 			{`SELECT count(*) FROM (SELECT c FROM w ORDER BY c)`, fmt.Sprint(n), false},
+			{`SELECT d, c FROM u ORDER BY d, c`, pairs(), true},
 		}
 	}
 	for _, mem := range []int64{segWriterMemBytes, 1 << 16} {
@@ -124,7 +142,7 @@ func TestKeyCoverValues(t *testing.T) {
 			}
 		}
 		check("compacted", false)
-		p.delta(`UPDATE t SET c = 'a', d = 'a' WHERE rowid = 5`)
+		p.delta(`UPDATE t SET c = 'a', d = 'a' WHERE rowid = 5`, `UPDATE u SET c = 'a', d = 'a' WHERE rowid = 5`)
 		rows[4].c = Value{Typ: Text, S: []byte("a")}
 		rows[4].d = rows[4].c
 		check("in the log", true)

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"slices"
 	"sort"
@@ -346,19 +345,7 @@ func segBuildValueOrder(src []*segment, cols []int) [][]byte {
 			return nil
 		}
 	}
-	perm := make([]int32, n)
-	for i := range perm {
-		perm[i] = int32(i)
-	}
-	slices.SortFunc(perm, func(a, b int32) int {
-		ka, kb := keys[int(a)*k:int(a)*k+k], keys[int(b)*k:int(b)*k+k]
-		for j := range ka {
-			if c := segOrderValueCompare(ka[j], kb[j]); c != 0 {
-				return c
-			}
-		}
-		return cmp.Compare(a, b)
-	})
+	perm := segSortValues(keys, k, n)
 	return segValueSegments(n, ncols, cols, func(x int) uint64 { return rowids[perm[x]] },
 		func(x, j int) Value { return keys[int(perm[x])*k+j] })
 }
@@ -391,6 +378,66 @@ func segValueSegments(n, ncols int, cols []int, rowid func(x int) uint64, value 
 		raws = append(raws, raw)
 	}
 	return raws
+}
+
+// segSortValues is the n rows of keys, k values a row, in the order
+// segOrderValueCompare gives them column after column, ties in row order. It
+// sorts on the first column by class, then the INTEGERs by radix and TEXT and
+// BLOBs by radix on their first 8 bytes, and compares values only within a
+// run those leave tied.
+func segSortValues(keys []Value, k, n int) []int32 {
+	first := func(r int32) Value { return keys[int(r)*k] }
+	var classes [4][]int32
+	allInt := true
+	for r := range int32(n) {
+		v := first(r)
+		c := classOrder(v)
+		classes[c] = append(classes[c], r)
+		allInt = allInt && (c != 1 || v.Typ == Int)
+	}
+	if allInt {
+		classes[1], _ = radixSortByKeyWith(classes[1], nil, func(r int32) int64 { return first(r).I })
+	} else {
+		slices.SortStableFunc(classes[1], func(a, b int32) int { return compareNumeric(first(a), first(b)) })
+	}
+	prefix := func(r int32) int64 {
+		var b [8]byte
+		copy(b[:], first(r).S)
+		return int64(binary.BigEndian.Uint64(b[:]) ^ 1<<63)
+	}
+	for c := 2; c < 4; c++ {
+		classes[c], _ = radixSortByKeyWith(classes[c], nil, prefix)
+		segSortRuns(classes[c], func(a, b int32) bool { return prefix(a) == prefix(b) },
+			func(a, b int32) int { return bytes.Compare(first(a).S, first(b).S) })
+	}
+	perm := slices.Concat(classes[:]...)
+	if k > 1 {
+		segSortRuns(perm, func(a, b int32) bool { return segOrderValueCompare(first(a), first(b)) == 0 },
+			func(a, b int32) int {
+				for j := 1; j < k; j++ {
+					if c := segOrderValueCompare(keys[int(a)*k+j], keys[int(b)*k+j]); c != 0 {
+						return c
+					}
+				}
+				return 0
+			})
+	}
+	return perm
+}
+
+// segSortRuns sorts each run of rows tied, one after the other, by cmp,
+// stably; a run already in order is left as it is.
+func segSortRuns(rows []int32, tied func(a, b int32) bool, cmp func(a, b int32) int) {
+	for i := 0; i < len(rows); {
+		j, sorted := i+1, true
+		for ; j < len(rows) && tied(rows[j-1], rows[j]); j++ {
+			sorted = sorted && cmp(rows[j-1], rows[j]) <= 0
+		}
+		if !sorted {
+			slices.SortStableFunc(rows[i:j], cmp)
+		}
+		i = j
+	}
 }
 
 // segOrderValueCompare compares two key values as an index column that
