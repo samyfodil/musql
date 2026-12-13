@@ -24,22 +24,24 @@ import (
 // format version is added, into a directory of its own, leaving the old one.
 
 // formatFixtureDir is the fixture the current format writes: segment file
-// version 8, which holds a table's rows in an index's order (ord_k), with a
-// version-7 delta.
-const formatFixtureDir = "testdata/format/v8"
+// version 9, which holds a table's rows in the order of an index on INTEGERs
+// (ord_k), on TEXT (tord_t) and on every class (tord_m), with a version-7
+// delta.
+const formatFixtureDir = "testdata/format/v9"
 
 // formatVersionWritten is the segment file version a rewrite writes: a
 // fixture of any older version is written back as this one by its VACUUM.
-const formatVersionWritten = 8
+const formatVersionWritten = 9
 
 // formatFixtureSetup builds the fixture: every storage class and NULL, a
 // NUMERIC column of INTEGERs and a REAL (PhysNumeric, from version 7), a
 // rowid alias and a WITHOUT ROWID table, indexes plain, expression and
 // partial, a view, a trigger, AUTOINCREMENT, vectors and a vector index,
-// fts4, fts5 and rtree tables, and an index on an INTEGER column, whose order
-// the file holds from version 8. The statements after the VACUUM are what the
-// delta log holds: rows, and the catalog records of a view, a trigger and a
-// header word.
+// fts4, fts5 and rtree tables, an index on an INTEGER column, whose order
+// the file holds from version 8, and indexes on a TEXT column and on one of
+// every class, whose orders it holds from version 9. The statements after the
+// VACUUM are what the delta log holds: rows, and the catalog records of a
+// view, a trigger and a header word.
 var formatFixtureSetup = []string{
 	"CREATE TABLE kinds(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, b BLOB, n NUMERIC, any)",
 	"INSERT INTO kinds VALUES (1, 42, 1.5, 'text', x'00ff10', 12.5, NULL)",
@@ -71,6 +73,10 @@ var formatFixtureSetup = []string{
 	"CREATE TABLE ord(k INT, v TEXT)",
 	"INSERT INTO ord VALUES (3, 'c'), (1, 'a'), (2, 'b'), (1, 'z'), (-4, 'm')",
 	"CREATE INDEX ord_k ON ord(k)",
+	"CREATE TABLE tord(t TEXT, m)",
+	"INSERT INTO tord VALUES ('pear', 3), ('apple', 'x'), (NULL, 2.5), ('Zebra', x'01'), ('apple', NULL), ('éclair', -1), ('b', 3)",
+	"CREATE INDEX tord_t ON tord(t)",
+	"CREATE INDEX tord_m ON tord(m)",
 	"VACUUM",
 	// The delta log.
 	"INSERT INTO kinds VALUES (5, 5, 5.5, 'after', x'05', 5, 5)",
@@ -111,6 +117,16 @@ var formatFixtureQueriesV8 = []string{
 	"SELECT k, v FROM ord ORDER BY k",
 }
 
+// formatFixtureQueriesV9 are answered too on a fixture written from version
+// 9 on, which holds the table they read.
+var formatFixtureQueriesV9 = []string{
+	"SELECT rowid, t FROM tord ORDER BY t",
+	"SELECT t FROM tord ORDER BY t DESC",
+	"SELECT rowid, quote(m) FROM tord ORDER BY m",
+	"SELECT quote(m) FROM tord ORDER BY m DESC",
+	"SELECT count(DISTINCT t), count(DISTINCT m) FROM tord",
+}
+
 // formatAnswer renders one query's rows, each value with its type, or its
 // error.
 func formatAnswer(db *sql.DB, q string) string {
@@ -147,8 +163,12 @@ func formatAnswer(db *sql.DB, q string) string {
 // formatAnswers answers the queries of the fixture in dir.
 func formatAnswers(db *sql.DB, dir string) string {
 	qs := formatFixtureQueries
-	if v, _ := strconv.Atoi(strings.TrimPrefix(filepath.Base(dir), "v")); v >= 8 {
+	v, _ := strconv.Atoi(strings.TrimPrefix(filepath.Base(dir), "v"))
+	if v >= 8 {
 		qs = append(qs[:len(qs):len(qs)], formatFixtureQueriesV8...)
+	}
+	if v >= 9 {
+		qs = append(qs[:len(qs):len(qs)], formatFixtureQueriesV9...)
 	}
 	var b strings.Builder
 	for _, q := range qs {

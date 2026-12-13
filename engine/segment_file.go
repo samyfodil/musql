@@ -59,6 +59,11 @@ import (
 // scans them; with none -- an older file, another kind of key, a table past
 // segOrderMaxRows -- it merges the table's segments, as every walk did.
 //
+// Version 9 also orders an index whose columns hold anything else -- TEXT,
+// REAL, BLOB, NULL or a mix -- and compare BINARY: the order's segments hold
+// those columns as a table's segment would, the rows in the index's order over
+// UTF-8 (segBuildValueOrder). A version 8 file's orders are int64 blocks alone.
+//
 // segFileVersion is the format this build writes, and segFileMinVersion the
 // oldest it reads: a file is readable from every build after the one that
 // wrote it. A change to what a reader sees takes a new version, and the reader
@@ -70,7 +75,7 @@ import (
 // segFileMinVersion drops files people may have; it needs a converter first.
 const (
 	segFileMagic      = "MQSF"
-	segFileVersion    = 8
+	segFileVersion    = 9
 	segFileMinVersion = 4
 	segFileHdrSize    = 24 // version 4's header, and the fields every version starts with
 	segFileHdrSizeV5  = 32 // version 5's: those, and the directory's offset
@@ -130,10 +135,12 @@ type SegmentFileTable struct {
 
 // segFileOrder is a table's rows in the ascending order of cols, rows equal
 // on them in rowid order: segments whose only blocks are the rowids and
-// those columns', each an int64 in every row.
+// those columns', each an int64 in every row -- or, in a file from version 9
+// on (anyKind), whatever the columns hold, in BINARY order.
 type segFileOrder struct {
-	cols []int
-	segs [][]byte
+	cols    []int
+	segs    [][]byte
+	anyKind bool
 }
 
 // RootOf is the synthetic root table ti is keyed by: the one the session that
@@ -199,7 +206,6 @@ func (f *SegmentFile) Close() error {
 	}
 	return f.m.Close()
 }
-
 
 // WriteSegmentFileWithCatalog writes converted tables and the rest of the
 // database's schema out as one segment file. It is segFileWriter over segments
@@ -375,7 +381,7 @@ func (w *segFileWriter) addOrders(tables []ConvertedTable, cat ConvertedCatalog)
 		if ti >= len(w.segs) || len(w.segs[ti]) == 0 {
 			continue
 		}
-		keys := segOrderKeys(t.Name, t.Cols, cat)
+		keys := segOrderKeys(t, cat)
 		if len(keys) == 0 {
 			continue
 		}
@@ -388,12 +394,16 @@ func (w *segFileWriter) addOrders(tables []ConvertedTable, cat ConvertedCatalog)
 				break
 			}
 			var o segWriterOrder
-			for _, raw := range segBuildKeyOrder(src, key) {
+			raws := segBuildKeyOrder(src, key.cols)
+			if raws == nil && key.anyKind {
+				raws = segBuildValueOrder(src, key.cols)
+			}
+			for _, raw := range raws {
 				sg, err := w.place(raw, true)
 				if err != nil {
 					return err
 				}
-				o.cols, o.segs = key, append(o.segs, sg)
+				o.cols, o.segs = key.cols, append(o.segs, sg)
 			}
 			if o.cols != nil {
 				w.orders[ti] = append(w.orders[ti], o)
@@ -404,12 +414,12 @@ func (w *segFileWriter) addOrders(tables []ConvertedTable, cat ConvertedCatalog)
 }
 
 // orderSource is a table's segments with rows, for segBuildKeyOrder to order
-// by keys; nil where one does not open or they pass segOrderMaxRows. A
-// segment in the scratch file is read one at a time and only its rowids and
-// the keys' int64 blocks are held.
-func (w *segFileWriter) orderSource(segs [][2]int64, keys [][]int) ([]*segment, error) {
+// by keys; nil where one does not open or they pass segOrderMaxRows or
+// segOrderMaxBytes. A segment in the scratch file is read one at a time and
+// only its rowids and the keys' columns are held.
+func (w *segFileWriter) orderSource(segs [][2]int64, keys []segOrderKey) ([]*segment, error) {
 	var src []*segment
-	rows := 0
+	rows, held := 0, 0
 	var buf []byte
 	for _, sg := range segs {
 		var raw []byte
@@ -436,12 +446,20 @@ func (w *segFileWriter) orderSource(segs [][2]int64, keys [][]int) ([]*segment, 
 		if rows += s.nRows; rows > segOrderMaxRows {
 			return nil, nil
 		}
-		if w.scratch != nil {
-			if s = segKeyColumns(s, keys); s == nil {
+		if w.scratch == nil {
+			src = append(src, s)
+			continue
+		}
+		cols := segKeyColumns(s, keys)
+		if cols == nil {
+			return nil, nil
+		}
+		for _, c := range cols {
+			if held += len(c.buf); held > segOrderMaxBytes {
 				return nil, nil
 			}
 		}
-		src = append(src, s)
+		src = append(src, cols...)
 	}
 	return src, nil
 }
@@ -835,7 +853,7 @@ func parseSegmentFile(m *mmapfile.File) (*SegmentFile, error) {
 			for i := range f.tables {
 				t := &f.tables[i]
 				for range int(d.u32()) {
-					var o segFileOrder
+					o := segFileOrder{anyKind: f.version >= 9}
 					for range int(d.u32()) {
 						c := int(d.u32())
 						if d.err == nil && c >= len(t.Cols) {

@@ -140,7 +140,27 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		}
 	}
 	cols := key.cols[:n]
-	cover := len(cols) > 0 && cur.keyCovers(cols)
+	// A walk that reads the key's columns alone reads them from the table's
+	// rows as the file holds them in the key's order, as C reads a covering
+	// index: scanned as a table's segments are, or from the last row back.
+	if len(cols) > 0 && cur.keyCovers(cols) {
+		if c := p.keyCoverFor(segCoverSource(segs, len(cur.tbl.cols)), key, cols); c != nil {
+			segKeyCovers.Add(1)
+			segs := c.segs
+			if desc {
+				segs = c.rev
+			}
+			var spans [][2]int
+			if rng != nil {
+				if spans = segCoverSpans(segs, cols[0], *rng); spans == nil {
+					return nil
+				}
+			}
+			*into = segRowSource{segs: segs, cover: true, rev: desc, spans: spans, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
+				listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
+			return into
+		}
+	}
 	var runs []segKeyRun
 	overlap := false
 	var prevRid uint64
@@ -148,7 +168,6 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		if s == nil || len(s.cols) != len(cur.tbl.cols) {
 			return nil
 		}
-		cover = cover && s.fullWidth
 		blocks, perm, ok := s.sortedOn(cols)
 		if !ok {
 			if len(cols) == 1 && rng == nil && cols[0] != cur.tbl.ipkIndex {
@@ -172,31 +191,6 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 	}
 	if len(runs) == 0 {
 		return nil
-	}
-	// A walk that reads the key's columns alone reads them from the table's
-	// rows as the file holds them in the key's order, as C reads a covering
-	// index: scanned as a table's segments are, or from the last row back.
-	if cover {
-		src := make([]*segment, len(runs))
-		for i := range runs {
-			src[i] = runs[i].s
-		}
-		if c := src[0].keyCover(cols, src); c != nil {
-			segKeyCovers.Add(1)
-			segs := c.segs
-			if desc {
-				segs = c.rev
-			}
-			var spans [][2]int
-			if rng != nil {
-				if spans = segCoverSpans(segs, cols[0], *rng); spans == nil {
-					return nil
-				}
-			}
-			*into = segRowSource{segs: segs, cover: true, rev: desc, spans: spans, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
-				listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
-			return into
-		}
 	}
 	if rng != nil {
 		return nil

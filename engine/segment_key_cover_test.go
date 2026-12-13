@@ -249,9 +249,10 @@ func TestKeyCoverRows(t *testing.T) {
 		{"in the log", "-5", false, false, 0, []string{`INSERT INTO u VALUES (-5, 0)`}},
 		{"in a segment", "-5", false, true, 0, []string{`INSERT INTO u VALUES (-5, 0)`, `VACUUM`}},
 		{"a long table", "-5", false, false, n, []string{`INSERT INTO u VALUES (-5, 0)`, `VACUUM`}},
-		{"a NULL", "NULL", false, false, 0, []string{`INSERT INTO u VALUES (NULL, 0)`, `VACUUM`}},
-		{"a REAL", "-0.5", false, false, 0, []string{`INSERT INTO u VALUES (-0.5, 0)`, `VACUUM`}},
-		{"a TEXT", "-5", false, false, 0, []string{`INSERT INTO u VALUES (-5, 0)`, `UPDATE u SET a = 'x' WHERE rowid = 7`, `VACUUM`}},
+		{"a NULL", "NULL", false, true, 0, []string{`INSERT INTO u VALUES (NULL, 0)`, `VACUUM`}},
+		{"a REAL", "-0.5", false, true, 0, []string{`INSERT INTO u VALUES (-0.5, 0)`, `VACUUM`}},
+		{"a TEXT", "-5", false, true, 0, []string{`INSERT INTO u VALUES (-5, 0)`, `UPDATE u SET a = 'x' WHERE rowid = 7`, `VACUUM`}},
+		{"a TEXT in the log", "-5", false, false, 0, []string{`INSERT INTO u VALUES (-5, 0)`, `UPDATE u SET a = 'x' WHERE rowid = 7`, `UPDATE u SET a = 'w' WHERE rowid = 9`}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := newSegPair(t,
@@ -268,7 +269,7 @@ func TestKeyCoverRows(t *testing.T) {
 				t.Fatal("the walk did not read the file's order")
 			}
 			max := "1008"
-			if c.name == "a TEXT" {
+			if strings.HasPrefix(c.name, "a TEXT") {
 				max = "x"
 			}
 			if c.maxRows > 0 {

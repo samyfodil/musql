@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"slices"
 	"sort"
@@ -10,7 +12,7 @@ import (
 	"unsafe"
 )
 
-// segKeyCover is a table's rows in the ascending order of some of its int64
+// segKeyCover is a table's rows in the ascending order of some of its
 // columns, as an index on them holds them: each row's rowid and those columns
 // and no other, in segments a walk reads one row after the other. The file
 // holds them beside the table's own (segFileOrder). src is the table's
@@ -21,6 +23,9 @@ type segKeyCover struct {
 	segs []*segment
 	// rev is segs last to first, for a descending walk.
 	rev []*segment
+	// binary is set where a key column holds more than int64s: the rows are
+	// in the order of an index whose columns compare BINARY over UTF-8.
+	binary bool
 }
 
 // segKeyCovers counts the walks a segKeyCover served, for tests.
@@ -53,6 +58,44 @@ func (s *segment) keyCover(cols []int, src []*segment) *segKeyCover {
 	return nil
 }
 
+// keyCoverFor is the cover of cols, key's leading columns, over src, a
+// table's segments with rows; nil where there is none or it is not in key's
+// order: one built in BINARY order serves only BINARY columns of a UTF-8
+// database.
+func (p *ReadOnlyPager) keyCoverFor(src []*segment, key *autoIndexKey, cols []int) *segKeyCover {
+	if len(src) == 0 {
+		return nil
+	}
+	c := src[0].keyCover(cols, src)
+	if c == nil || !c.binary {
+		return c
+	}
+	if p.encoding() != UTF8 || len(key.colls) < len(cols) {
+		return nil
+	}
+	for _, coll := range key.colls[:len(cols)] {
+		if coll != "" && !strings.EqualFold(coll, "BINARY") {
+			return nil
+		}
+	}
+	return c
+}
+
+// segCoverSource is segs' segments with rows, which a cover orders; nil
+// where one is not of the table's width or a row is short.
+func segCoverSource(segs []*segment, ncols int) []*segment {
+	var src []*segment
+	for _, s := range segs {
+		if s == nil || len(s.cols) != ncols || !s.fullWidth {
+			return nil
+		}
+		if s.nRows > 0 {
+			src = append(src, s)
+		}
+	}
+	return src
+}
+
 // segKeyCoverReady reports whether a walk of tbl in key's order that reads
 // the key's columns alone would scan an order the file stores (the cover
 // segKeyOrderList takes) rather than sort the table's rows.
@@ -77,21 +120,12 @@ func (p *ReadOnlyPager) segKeyCoverReady(tbl *resolvedTable, key *autoIndexKey) 
 			return false
 		}
 	}
-	var src []*segment
-	for _, s := range segs {
-		if s == nil || len(s.cols) != len(tbl.cols) || !s.fullWidth {
-			return false
-		}
-		if s.nRows > 0 {
-			src = append(src, s)
-		}
-	}
-	return len(src) > 0 && src[0].keyCover(key.cols[:n], src) != nil
+	return p.keyCoverFor(segCoverSource(segs, len(tbl.cols)), key, key.cols[:n]) != nil
 }
 
 // attachKeyOrders makes each of orders the cover of segs, a table's segments
-// as its file holds them. An order that does not open, or holds another
-// count of rows, is left out: its walk merges.
+// as its file holds them. An order that does not open, holds another count of
+// rows, or holds no block of a key column is left out: its walk merges.
 func attachKeyOrders(segs []*segment, orders []segFileOrder) {
 	var src []*segment
 	rows := 0
@@ -107,16 +141,23 @@ func attachKeyOrders(segs []*segment, orders []segFileOrder) {
 	for _, o := range orders {
 		c := &segKeyCover{src: src}
 		n := 0
+		held := make([]bool, len(o.cols))
 		for _, raw := range o.segs {
 			s, err := openSegment(raw)
-			if err != nil || !s.fullWidth || s.dense || len(s.cols) != len(src[0].cols) {
+			if err != nil || !s.fullWidth || s.dense && !o.anyKind || len(s.cols) != len(src[0].cols) {
 				n = -1
 				break
 			}
-			for _, k := range o.cols {
-				if kind, _ := s.scanKind(k); kind != segScanSlice {
+			for j, k := range o.cols {
+				if kind, _ := s.scanKind(k); kind == segScanSlice {
+					held[j] = true
+					continue
+				}
+				if !o.anyKind {
 					n = -1
 				}
+				c.binary = true
+				held[j] = held[j] || s.cols[k].phys.Width() > 0 || s.hasException(k)
 			}
 			if n < 0 {
 				break
@@ -125,7 +166,7 @@ func attachKeyOrders(segs []*segment, orders []segFileOrder) {
 			c.segs = append(c.segs, s)
 			n += s.nRows
 		}
-		if n != rows {
+		if n != rows || slices.Contains(held, false) {
 			continue
 		}
 		c.rev = slices.Clone(c.segs)
@@ -270,20 +311,133 @@ func segBuildKeyOrder(src []*segment, cols []int) [][]byte {
 	return m.cover.raws
 }
 
-// segKeyColumns is s with no block but its rowids and the clean int64 blocks
-// among the columns of keys, copied out of s's memory; nil where its rows
-// are not all of full width.
-func segKeyColumns(s *segment, keys [][]int) *segment {
+// segBuildValueOrder is segBuildKeyOrder for a key whose columns hold more
+// than clean int64 blocks: the rows sorted as an index whose columns compare
+// BINARY sorts them over UTF-8 -- NULLs, numbers, TEXT, BLOBs -- ties in rowid
+// order, written as segments of the rowid and the key's columns as a table's
+// segment holds them. nil where src's rowids do not follow each other, its
+// rows are short, or its key values pass segOrderMaxBytes.
+func segBuildValueOrder(src []*segment, cols []int) [][]byte {
+	if len(cols) == 0 || len(src) == 0 {
+		return nil
+	}
+	ncols, k := len(src[0].cols), len(cols)
+	n := 0
+	for i, s := range src {
+		if !s.fullWidth || len(s.cols) != ncols || slices.ContainsFunc(cols, func(c int) bool { return c >= ncols }) ||
+			i > 0 && s.Rowid(0) <= src[i-1].Rowid(src[i-1].nRows-1) {
+			return nil
+		}
+		n += s.nRows
+	}
+	rowids := make([]uint64, 0, n)
+	keys := make([]Value, 0, n*k)
+	size := n * (8 + 4 + k*int(unsafe.Sizeof(Value{})))
+	for _, s := range src {
+		for r := range s.nRows {
+			rowids = append(rowids, s.Rowid(r))
+			for _, c := range cols {
+				v := s.Value(c, r)
+				size += len(v.S)
+				keys = append(keys, v)
+			}
+		}
+		if size > segOrderMaxBytes {
+			return nil
+		}
+	}
+	perm := make([]int32, n)
+	for i := range perm {
+		perm[i] = int32(i)
+	}
+	slices.SortFunc(perm, func(a, b int32) int {
+		ka, kb := keys[int(a)*k:int(a)*k+k], keys[int(b)*k:int(b)*k+k]
+		for j := range ka {
+			if c := segOrderValueCompare(ka[j], kb[j]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(a, b)
+	})
+	return segValueSegments(n, ncols, cols, func(x int) uint64 { return rowids[perm[x]] },
+		func(x, j int) Value { return keys[int(perm[x])*k+j] })
+}
+
+// segValueSegments writes n rows as segments of ncols columns holding cols
+// alone: row x's rowid and its value of cols[j] are rowid(x) and value(x, j).
+// A segment is built from about 16 MB of Values at a time.
+func segValueSegments(n, ncols int, cols []int, rowid func(x int) uint64, value func(x, j int) Value) [][]byte {
+	step := max(1024, min(segmentRows, (16<<20)/(ncols*int(unsafe.Sizeof(Value{})))))
+	infos := make([]columnInfo, ncols)
+	rids := make([]uint64, min(step, n))
+	rows := make([][]Value, len(rids))
+	cells := make([]Value, len(rids)*ncols)
+	for x := range rows {
+		rows[x] = cells[x*ncols : (x+1)*ncols]
+	}
+	var raws [][]byte
+	for from := 0; from < n; from += step {
+		m := min(step, n-from)
+		for x := range m {
+			rids[x] = rowid(from + x)
+			for j, c := range cols {
+				rows[x][c] = value(from+x, j)
+			}
+		}
+		raw, err := buildSegmentWith(nil, infos, rids[:m], rows[:m], false)
+		if err != nil {
+			return nil
+		}
+		raws = append(raws, raw)
+	}
+	return raws
+}
+
+// segOrderValueCompare compares two key values as an index column that
+// compares BINARY does, in a UTF-8 database.
+func segOrderValueCompare(a, b Value) int {
+	if a.Typ == Text && b.Typ == Text {
+		return bytes.Compare(a.S, b.S)
+	}
+	return compareValuesCollatedEnc(a, b, "BINARY", UTF8)
+}
+
+// segOrderMaxBytes is the most bytes of key values an order is built from.
+var segOrderMaxBytes = 256 << 20
+
+// segKeyColumns is s with no block but its rowids and the columns of keys,
+// copied out of s's memory: the clean int64 blocks among them, and every
+// column of a key that may be ordered whatever it holds, then in segments of
+// their own; nil where its rows are not all of full width.
+func segKeyColumns(s *segment, keys []segOrderKey) []*segment {
 	if !s.fullWidth {
 		return nil
 	}
 	var cols []int
+	values := false
 	for _, key := range keys {
-		for _, c := range key {
-			if _, ok := segCleanInt64Column(s, c); ok && !slices.Contains(cols, c) {
+		for _, c := range key.cols {
+			_, clean := segCleanInt64Column(s, c)
+			if (clean || key.anyKind) && !slices.Contains(cols, c) {
 				cols = append(cols, c)
 			}
+			values = values || !clean && key.anyKind
 		}
+	}
+	if values {
+		raws := segValueSegments(s.nRows, len(s.cols), cols, func(x int) uint64 { return s.Rowid(x) },
+			func(x, j int) Value { return s.Value(cols[j], x) })
+		if raws == nil {
+			return nil
+		}
+		out := make([]*segment, len(raws))
+		for i, raw := range raws {
+			var err error
+			if out[i], err = openSegment(raw); err != nil {
+				return nil
+			}
+		}
+		return out
 	}
 	b := segCoverBuild{cols: cols, ncols: len(s.cols)}
 	b.next(s.nRows)
@@ -298,34 +452,64 @@ func segKeyColumns(s *segment, keys [][]int) *segment {
 	if err != nil {
 		return nil
 	}
-	return out
+	return []*segment{out}
 }
 
-// segOrderKeys is the column lists of table's indexes that an order may be
-// kept for: plain columns of the table, no expression and no WHERE. cols is
-// the table's column names.
-func segOrderKeys(table string, cols []string, cat ConvertedCatalog) [][]int {
-	var keys [][]int
+// segOrderKeys is the column lists of t's indexes that an order may be kept
+// for: plain columns of the table, no expression and no WHERE.
+func segOrderKeys(t ConvertedTable, cat ConvertedCatalog) []segOrderKey {
+	var keys []segOrderKey
+	var info []columnInfo
+	parsed := false
 	for _, o := range cat.Objects {
-		if o.Type != "index" || o.SQL == "" || !strings.EqualFold(o.TblName, table) {
+		if o.Type != "index" || o.SQL == "" || !strings.EqualFold(o.TblName, t.Name) {
 			continue
 		}
 		ix, err := parseCreateIndexStmt(o.SQL)
 		if err != nil || ix.exprOrPartial || len(ix.cols) == 0 {
 			continue
 		}
-		key := make([]int, 0, len(ix.cols))
-		for _, name := range ix.cols {
-			c := slices.IndexFunc(cols, func(n string) bool { return strings.EqualFold(n, name) })
+		if !parsed {
+			parsed = true
+			if cols, _, _, err := parseCreateTableColumnsAndAutoIndexes(t.SQL, false); err == nil && len(cols) == len(t.Cols) &&
+				!hasGeneratedCols(cols) && !sqlTextTableIsWithoutRowid(t.SQL) {
+				info = cols
+			}
+		}
+		key := segOrderKey{cols: make([]int, 0, len(ix.cols)), anyKind: info != nil}
+		for j, name := range ix.cols {
+			c := slices.IndexFunc(t.Cols, func(n string) bool { return strings.EqualFold(n, name) })
 			if c < 0 {
-				key = nil
+				key.cols = nil
 				break
 			}
-			key = append(key, c)
+			key.cols = append(key.cols, c)
+			if !key.anyKind {
+				continue
+			}
+			coll := info[c].Collation
+			if j < len(ix.collate) && ix.collate[j] != "" {
+				coll = ix.collate[j]
+			}
+			key.anyKind = c != t.IPK && (coll == "" || strings.EqualFold(coll, "BINARY"))
 		}
-		if key != nil && !slices.ContainsFunc(keys, func(k []int) bool { return slices.Equal(k, key) }) {
+		if key.cols == nil {
+			continue
+		}
+		if k := slices.IndexFunc(keys, func(k segOrderKey) bool { return slices.Equal(k.cols, key.cols) }); k >= 0 {
+			keys[k].anyKind = keys[k].anyKind || key.anyKind
+		} else {
 			keys = append(keys, key)
 		}
 	}
 	return keys
+}
+
+// segOrderKey is the columns of an index an order may be kept for. anyKind
+// is set where it may be whatever they hold (segBuildValueOrder): each
+// compares BINARY, none is the rowid's alias or generated, and the table has
+// rowids.
+type segOrderKey struct {
+	cols    []int
+	anyKind bool
 }
