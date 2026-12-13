@@ -52,8 +52,9 @@ func TestSorterRadixMatchesStableSort(t *testing.T) {
 			}
 			return 0
 		})
+		got := sortedFirsts(s)
 		for i := range recs {
-			if got, want := s.entries[i].row[0].I, recs[i][nKey].I; got != want {
+			if got, want := got[i], recs[i][nKey].I; got != want {
 				t.Fatalf("seed %d: row %d is %d, the stable sort's %d", seed, i, got, want)
 			}
 		}
@@ -111,10 +112,22 @@ func TestSorterRunsMatchFullSort(t *testing.T) {
 		}
 		full.sort(nil)
 		runs.sort(nil)
-		for i := range full.entries {
-			if got, want := runs.entries[i].row[0].I, full.entries[i].row[0].I; got != want {
+		want := sortedFirsts(full)
+		for i, got := range sortedFirsts(runs) {
+			if want := want[i]; got != want {
 				t.Fatalf("seed %d nOBSat %d: row %d is %d, the full sort's %d", seed, nOBSat, i, got, want)
 			}
 		}
 	}
+}
+
+// sortedFirsts drains a sorted sorter, returning each row's first payload
+// value.
+func sortedFirsts(s *vdbeSorter) []int64 {
+	var out []int64
+	for i := range s.order {
+		s.pos = i
+		out = append(out, s.data()[0].I)
+	}
+	return out
 }

@@ -6,7 +6,6 @@ package engine
 import (
 	"cmp"
 	"slices"
-	"sort"
 )
 
 // sorterKeyInfo describes an ORDER BY key: number of key columns, DESC flags,
@@ -44,15 +43,30 @@ type sorterEntry struct {
 }
 
 // vdbeSorter is the sorter cursor OpSorterOpen creates: an insertion-ordered
-// list of entries (insert, called by OpSorterInsert) that sort reorders in
-// place, after which data/next walk it like any other cursor (OpSorterData/
-// OpSorterNext).
+// list of entries (insert, called by OpSorterInsert) that sort orders, after
+// which data/next walk it like any other cursor (OpSorterData/OpSorterNext).
 type vdbeSorter struct {
 	keyInfo sorterKeyInfo
 	enc     TextEncoding // the database's text encoding; BINARY order depends on it (utf16.go)
+	// entries is a bounded sorter's heap. An unbounded one appends to blocks
+	// instead, so that growing it never copies the entries it holds.
 	entries []sorterEntry
+	blocks  [][]sorterEntry
+	n       int
+	order   []int32 // the entries' positions in sorted order, once sorted
 	pos     int
 	nextSeq int // monotonic insertion counter (stable tie-break)
+}
+
+// sorterBlockShift sets how many entries an unbounded sorter's block holds.
+const sorterBlockShift = 12
+
+// entry is the entry at position i: the heap's, or the blocks'.
+func (s *vdbeSorter) entry(i int32) *sorterEntry {
+	if s.keyInfo.bound > 0 {
+		return &s.entries[i]
+	}
+	return &s.blocks[i>>sorterBlockShift][i&(1<<sorterBlockShift-1)]
 }
 
 // keyLess compares two ORDER BY key tuples under this sorter's comparator
@@ -132,7 +146,18 @@ func (s *vdbeSorter) insertKeyRow(key, row []Value) {
 
 	b := s.keyInfo.bound
 	if b <= 0 {
-		s.entries = append(s.entries, e) // unbounded: keep everything
+		nb := len(s.blocks)
+		if nb == 0 || len(s.blocks[nb-1]) == 1<<sorterBlockShift {
+			// The first block grows as a slice does, so a small sort stays small.
+			c := 0
+			if nb > 0 {
+				c = 1 << sorterBlockShift
+			}
+			s.blocks = append(s.blocks, make([]sorterEntry, 0, c))
+			nb++
+		}
+		s.blocks[nb-1] = append(s.blocks[nb-1], e)
+		s.n++
 		return
 	}
 	// Bounded top-N: keep only the b entries smallest under entryBefore, in a
@@ -182,7 +207,7 @@ func (s *vdbeSorter) siftDown(i int) {
 	}
 }
 
-// sort stably reorders s.entries by key: comparing each ORDER BY column in
+// sort stably orders the entries by key: comparing each ORDER BY column in
 // turn with orderTermLess (value_compare.go -- per-column collation (coll),
 // DESC-flag direction, and per-column NULLS FIRST/LAST placement, defaulting
 // to NULLs-lowest storage-class ordering when no explicit NULLS clause was
@@ -209,101 +234,120 @@ func (s *vdbeSorter) siftDown(i int) {
 // OpRewind's "jump if empty" convention: false with zero entries (nothing to
 // drain), true otherwise, with the first sorted entry now current (pos==0).
 func (s *vdbeSorter) sort(stop *sortStop) bool {
-	if n := s.keyInfo.nOBSat; n > 0 && s.keyInfo.bound <= 0 {
-		s.sortRuns(n, stop)
+	n := s.n
+	if s.keyInfo.bound > 0 {
+		n = len(s.entries)
+	}
+	s.order = make([]int32, n)
+	for i := range s.order {
+		s.order[i] = int32(i)
+	}
+	if k := s.keyInfo.nOBSat; k > 0 && s.keyInfo.bound <= 0 {
+		s.sortRuns(k, stop)
 	} else {
-		s.sortEntries(s.entries, stop)
+		s.sortOrder(s.order, stop)
 	}
 	s.pos = 0
-	return len(s.entries) > 0
+	return n > 0
 }
 
 // sortRuns sorts each run of entries equal on the first n key columns, which
 // the loop delivered in order. Rows out of that order are sorted whole, as the
 // order entryBefore sets does not depend on how they arrived.
 func (s *vdbeSorter) sortRuns(n int, stop *sortStop) {
+	ord := s.order
 	start := 0
-	for i := 1; i < len(s.entries); i++ {
-		less, tie := s.keyLessN(s.entries[start].key, s.entries[i].key, n)
+	for i := 1; i < len(ord); i++ {
+		less, tie := s.keyLessN(s.entry(ord[start]).key, s.entry(ord[i]).key, n)
 		switch {
 		case tie:
 			continue
 		case !less:
-			s.sortEntries(s.entries, stop)
+			for j := range ord {
+				ord[j] = int32(j)
+			}
+			s.sortOrder(ord, stop)
 			return
 		}
-		s.sortEntries(s.entries[start:i], stop)
+		s.sortOrder(ord[start:i], stop)
 		start = i
 	}
-	s.sortEntries(s.entries[start:], stop)
+	s.sortOrder(ord[start:], stop)
 }
 
-// sortEntries puts es in entryBefore's order.
-func (s *vdbeSorter) sortEntries(es []sorterEntry, stop *sortStop) {
-	if len(es) < 2 {
+// sortOrder puts the entries ord names in entryBefore's order. entryBefore
+// is a strict TOTAL order (key comparator, then insertion seq), so any sort
+// reproduces the stable order exactly -- and, on the bounded path where
+// insert's max-heap has scrambled insertion order, the explicit seq tie-break
+// is what keeps ties byte-identical to a full stable sort of the whole input.
+func (s *vdbeSorter) sortOrder(ord []int32, stop *sortStop) {
+	if len(ord) < 2 {
 		return
 	}
-	// entryBefore is a strict TOTAL order (key comparator, then insertion seq),
-	// so an ordinary sort.Slice reproduces the stable order exactly -- and, on the
-	// bounded path where insert's max-heap has scrambled insertion order, the
-	// explicit seq tie-break is what keeps ties byte-identical to a full stable
-	// sort of the whole input. seq is in insertion order for the unbounded path,
-	// so this matches the previous sort.SliceStable there too.
-	if s.intKeys(es) {
-		// Every key an INTEGER, which orders the same under any collation and
-		// NULLS placement: compared directly rather than through
-		// orderTermLess, which was most of a GROUP BY's sort.
-		desc := s.keyInfo.desc
-		if len(es) >= sortKeyRadixMin && slices.IsSortedFunc(es, func(a, b sorterEntry) int { return cmp.Compare(a.seq, b.seq) }) {
-			// In insertion order: sorted a key column at a time from the
-			// last, by radix, each pass keeping the order of the rows it
-			// leaves tied.
-			perm := make([]int32, len(es))
-			for i := range perm {
-				perm[i] = int32(i)
-			}
-			var scratch []int32
-			for k := len(es[0].key) - 1; k >= 0 && !stop.now(); k-- {
-				d := k < len(desc) && desc[k]
-				perm, scratch = radixSortByKeyWith(perm, scratch, func(i int32) int64 {
-					if d {
-						return ^es[i].key[k].I
-					}
-					return es[i].key[k].I
-				})
-			}
-			sorted := make([]sorterEntry, len(es))
-			for j, i := range perm {
-				sorted[j] = es[i]
-			}
-			copy(es, sorted)
-			return
-		}
-		slices.SortFunc(es, func(a, b sorterEntry) int {
+	if !s.intKeys(ord) {
+		slices.SortFunc(ord, func(a, b int32) int {
 			if stop.now() {
 				return 0
 			}
-			for k := range a.key {
-				if c := cmp.Compare(a.key[k].I, b.key[k].I); c != 0 {
-					if desc[k] {
-						return -c
-					}
-					return c
-				}
+			ea, eb := s.entry(a), s.entry(b)
+			switch less, tie := s.keyLess(ea.key, eb.key); {
+			case tie:
+				return cmp.Compare(ea.seq, eb.seq)
+			case less:
+				return -1
 			}
-			return cmp.Compare(a.seq, b.seq)
+			return 1
 		})
-	} else {
-		sort.Slice(es, func(i, j int) bool {
-			return !stop.now() && s.entryBefore(es[i], es[j])
-		})
+		return
 	}
+	// Every key an INTEGER, which orders the same under any collation and
+	// NULLS placement: compared directly rather than through orderTermLess.
+	desc := s.keyInfo.desc
+	if s.keyInfo.bound <= 0 && len(ord) >= sortKeyRadixMin {
+		// An unbounded sorter's positions are its insertion order: sorted a
+		// key column at a time from the last, by radix, each pass keeping
+		// the order of the rows it leaves tied.
+		n := len(ord)
+		kp, tp := getScratchU64(n), getScratchU64(n)
+		defer scratchU64.Put(kp)
+		defer scratchU64.Put(tp)
+		keys, tk := *kp, *tp
+		out := ord
+		for k := s.keyInfo.nKey - 1; k >= 0 && !stop.now(); k-- {
+			flip := uint64(1) << 63
+			if desc[k] {
+				flip = 1<<63 - 1
+			}
+			for j, i := range out {
+				keys[j] = uint64(s.entry(i).key[k].I) ^ flip
+			}
+			out, _ = radixOrderKeys(keys, tk, out)
+		}
+		copy(ord, out)
+		return
+	}
+	slices.SortFunc(ord, func(a, b int32) int {
+		if stop.now() {
+			return 0
+		}
+		ea, eb := s.entry(a), s.entry(b)
+		for k := range ea.key {
+			if c := cmp.Compare(ea.key[k].I, eb.key[k].I); c != 0 {
+				if desc[k] {
+					return -c
+				}
+				return c
+			}
+		}
+		return cmp.Compare(ea.seq, eb.seq)
+	})
 }
 
-// intKeys reports whether every key column of every entry is an INTEGER.
-func (s *vdbeSorter) intKeys(es []sorterEntry) bool {
-	for _, e := range es {
-		for _, v := range e.key {
+// intKeys reports whether every key column of every entry ord names is an
+// INTEGER.
+func (s *vdbeSorter) intKeys(ord []int32) bool {
+	for _, i := range ord {
+		for _, v := range s.entry(i).key {
 			if v.Typ != Int {
 				return false
 			}
@@ -314,12 +358,12 @@ func (s *vdbeSorter) intKeys(es []sorterEntry) bool {
 
 // data returns the current (post-sort) entry's payload columns.
 func (s *vdbeSorter) data() []Value {
-	return s.entries[s.pos].row
+	return s.entry(s.order[s.pos]).row
 }
 
 // next advances to the next sorted entry, reporting whether one exists --
 // mirroring vdbeCursor.advance's/OpNext's "is there another row" convention.
 func (s *vdbeSorter) next() bool {
 	s.pos++
-	return s.pos < len(s.entries)
+	return s.pos < len(s.order)
 }
