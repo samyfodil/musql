@@ -430,11 +430,22 @@ func (p *ReadOnlyPager) windowFlattenItems(stmt *SelectStmt) *SelectStmt {
 		!p.r41HoldsSubquery(stmt) {
 		return stmt
 	}
-	if u := p.r41UsingAsOn(stmt); u != stmt {
-		if out := p.windowFlattenItems(u); out != u {
-			return out
+	if u, named := p.r41UsingAsOnAnon(stmt); u != stmt {
+		out := p.windowFlattenItems(u)
+		if out == u || slices.ContainsFunc(out.From, func(it FromItem) bool { return it.Subquery != nil && named[r33sFoldIdent(it.Alias)] }) {
+			return stmt
 		}
-		return stmt
+		if len(named) != 0 {
+			cp := *out
+			cp.From = slices.Clone(out.From)
+			for i, it := range cp.From {
+				if named[r33sFoldIdent(it.Alias)] && it.Alias == it.Table {
+					cp.From[i].Alias = ""
+				}
+			}
+			out = &cp
+		}
+		return out
 	}
 	// Reducing the joins resolves every item's columns; it is asked only
 	// where some body could be taken once every LEFT JOIN is reduced.
@@ -1237,6 +1248,45 @@ func (p *ReadOnlyPager) r41UsingQualified(stmt *SelectStmt, names []string, cols
 // the leftmost item's (r41UsingQualified). Under a RIGHT or FULL JOIN, which
 // reads such a column through coalesce(), only a column one earlier item has.
 func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
+	return p.r41UsingAsOnNamed(stmt, nil)
+}
+
+// r41UsingAsOnAnon is r41UsingAsOn that also takes a subquery written without
+// a name, which C names "(subquery-N)", for a caller that flattens it away.
+// Such a subquery of one table is given that table's name, where the
+// statement names it nowhere else; named holds the names given.
+func (p *ReadOnlyPager) r41UsingAsOnAnon(stmt *SelectStmt) (*SelectStmt, map[string]bool) {
+	named := map[string]bool{}
+	return p.r41UsingAsOnNamed(stmt, named), named
+}
+
+// r41AnonName is the name r41UsingAsOnAnon gives item i of stmt, a subquery
+// written without one, or "".
+func r41AnonName(stmt *SelectStmt, i int) string {
+	body := stmt.From[i].Subquery
+	if body == nil || len(body.From) != 1 || len(body.Compound) != 0 {
+		return ""
+	}
+	in := body.From[0]
+	if in.Subquery != nil || in.TableFunc || len(in.TableFuncArgs) != 0 || in.Table == "" {
+		return ""
+	}
+	name := in.Alias
+	if name == "" {
+		name = in.Table
+	}
+	rest := *stmt
+	rest.From = slices.Clone(stmt.From)
+	rest.From[i].Subquery = nil
+	other := func(q string) bool { return !equalFoldName(q, name) }
+	if !r41WalkStmt(&rest, func(ce ColumnExpr) bool { return other(ce.Qualifier) }, other) {
+		return ""
+	}
+	return name
+}
+
+// r41UsingAsOnNamed is r41UsingAsOn, and r41UsingAsOnAnon where named is set.
+func (p *ReadOnlyPager) r41UsingAsOnNamed(stmt *SelectStmt, named map[string]bool) *SelectStmt {
 	if len(stmt.Compound) != 0 || !slices.ContainsFunc(stmt.From, func(it FromItem) bool { return len(it.Using) != 0 || it.Natural }) {
 		return stmt
 	}
@@ -1257,6 +1307,11 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 		bare := it
 		bare.Using, bare.Natural = nil, false
 		name, cs, ok := p.r41ItemNames(bare)
+		if named != nil && ok && name == "" && it.Subquery != nil {
+			if name = r41AnonName(stmt, i); name != "" {
+				named[r33sFoldIdent(name)] = true
+			}
+		}
 		if !ok || name == "" || seen[r33sFoldIdent(name)] || it.Schema != "" {
 			return stmt
 		}
@@ -1303,6 +1358,9 @@ func (p *ReadOnlyPager) r41UsingAsOn(stmt *SelectStmt) *SelectStmt {
 	}
 	out.From = append([]FromItem(nil), stmt.From...)
 	for i, it := range stmt.From {
+		if it.Alias == "" && it.Subquery != nil {
+			out.From[i].Alias = names[i]
+		}
 		if len(it.Using) == 0 && !it.Natural {
 			continue
 		}
@@ -1664,7 +1722,8 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// rejects every NULL row, and the compiler reduces the flattened join
 		// itself (wherePlanReduceOuterJoins). An expression column's copy
 		// reads its value on every row that is not a NULL row either way.
-		if len(body.Compound) != 0 || stmt.Distinct ||
+		// A window query's DISTINCT is not its sub-select's (window.c:1068).
+		if len(body.Compound) != 0 || stmt.Distinct && !stmt.winSubSelect ||
 			len(it.Using) != 0 || it.Natural {
 			return nil, false
 		}
