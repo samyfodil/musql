@@ -454,6 +454,7 @@ func (db *DB) segmentFileContentsOf(temp bool, w *segFileWriter) ([]ConvertedTab
 			if aerr != nil {
 				return nil, ConvertedCatalog{}, fmt.Errorf("engine: DDL: %w", aerr)
 			}
+			w.carryOrders(ti, segs)
 			tables = append(tables, ct)
 			continue
 		}

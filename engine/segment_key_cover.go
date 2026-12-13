@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"slices"
 	"sort"
@@ -19,6 +20,7 @@ import (
 // (coverValue).
 type segKeyCover struct {
 	src  []*segment
+	cols []int
 	segs []*segment
 	// rev is segs last to first, for a descending walk.
 	rev []*segment
@@ -29,6 +31,10 @@ type segKeyCover struct {
 
 // segKeyCovers counts the walks a segKeyCover served, for tests.
 var segKeyCovers atomic.Int64
+
+// segOrdersCarried counts the orders a rewrite wrote as the bytes its file
+// held (carryOrders), for tests.
+var segOrdersCarried atomic.Int64
 
 // segOrderMaxRows is the most rows a table is ordered at: building an order
 // holds every row's rowid and key at once, 28 bytes a row of one key column.
@@ -138,7 +144,7 @@ func attachKeyOrders(segs []*segment, orders []segFileOrder) {
 		return
 	}
 	for _, o := range orders {
-		c := &segKeyCover{src: src}
+		c := &segKeyCover{src: src, cols: o.cols}
 		n := 0
 		held := make([]bool, len(o.cols))
 		for _, raw := range o.segs {
@@ -314,9 +320,10 @@ func segBuildKeyOrder(src []*segment, cols []int) [][]byte {
 // than clean int64 blocks: the rows sorted as an index whose columns compare
 // BINARY sorts them over UTF-8 -- NULLs, numbers, TEXT, BLOBs -- ties in rowid
 // order, written as segments of the rowid and the key's columns as a table's
-// segment holds them. nil where src's rowids do not follow each other, its
-// rows are short, or its key values pass segOrderMaxBytes.
-func segBuildValueOrder(src []*segment, cols []int) [][]byte {
+// segment holds them. A column vals holds for a segment (orderSource) is read
+// from there. nil where src's rowids do not follow each other, its rows are
+// short, or its key values pass segOrderMaxBytes.
+func segBuildValueOrder(src []*segment, vals []map[int]*segOrderCol, cols []int) [][]byte {
 	if len(cols) == 0 || len(src) == 0 {
 		return nil
 	}
@@ -330,48 +337,136 @@ func segBuildValueOrder(src []*segment, cols []int) [][]byte {
 		n += s.nRows
 	}
 	rowids := make([]uint64, 0, n)
-	keys := make([]Value, 0, n*k)
-	size := n * (8 + 4 + k*int(unsafe.Sizeof(Value{})))
-	for _, s := range src {
+	keys := make([]segOrderCol, k)
+	for j := range keys {
+		keys[j] = segOrderCol{typ: make([]byte, 0, n), cell: make([]uint64, 0, n)}
+	}
+	for i, s := range src {
 		for r := range s.nRows {
 			rowids = append(rowids, s.Rowid(r))
-			for _, c := range cols {
-				v := s.Value(c, r)
-				size += len(v.S)
-				keys = append(keys, v)
+		}
+		size := 8 * len(rowids)
+		for j, c := range cols {
+			if v := vals; v != nil && v[i][c] != nil {
+				keys[j].addFrom(v[i][c])
+			} else {
+				keys[j].addColumn(s, c)
 			}
+			size += 9*len(keys[j].typ) + len(keys[j].heap)
 		}
 		if size > segOrderMaxBytes {
 			return nil
 		}
 	}
-	perm := segSortValues(keys, k, n)
-	return segValueSegments(n, ncols, cols, func(x int) uint64 { return rowids[perm[x]] },
-		func(x, j int) Value { return keys[int(perm[x])*k+j] })
+	return segOrderSegments(ncols, cols, keys, segSortOrder(keys, rowids))
 }
 
-// segValueSegments writes n rows as segments of ncols columns holding cols
-// alone: row x's rowid and its value of cols[j] are rowid(x) and value(x, j).
-// A segment is built from about 16 MB of Values at a time.
-func segValueSegments(n, ncols int, cols []int, rowid func(x int) uint64, value func(x, j int) Value) [][]byte {
-	step := max(1024, min(segmentRows, (16<<20)/(ncols*int(unsafe.Sizeof(Value{})))))
-	infos := make([]columnInfo, ncols)
-	rids := make([]uint64, min(step, n))
-	rows := make([][]Value, len(rids))
-	cells := make([]Value, len(rids)*ncols)
-	for x := range rows {
-		rows[x] = cells[x*ncols : (x+1)*ncols]
-	}
-	var raws [][]byte
-	for from := 0; from < n; from += step {
-		m := min(step, n-from)
-		for x := range m {
-			rids[x] = rowid(from + x)
-			for j, c := range cols {
-				rows[x][c] = value(from+x, j)
-			}
+// segOrderCol is a key column of the rows an order is built from, held as a
+// segStream holds one, with no pointer in it: a type byte and an 8-byte cell
+// a row, the TEXT and BLOB payloads in heap.
+type segOrderCol struct {
+	typ  []byte
+	cell []uint64
+	heap []byte
+}
+
+// addColumn appends column c of every row of s.
+func (k *segOrderCol) addColumn(s *segment, c int) {
+	if bl, ok := segCleanInt64Column(s, c); ok {
+		for _, x := range bl {
+			k.typ = append(k.typ, byte(Int))
+			k.cell = append(k.cell, uint64(x))
 		}
-		raw, err := buildSegmentWith(nil, infos, rids[:m], rows[:m], false)
+		return
+	}
+	for r := range s.nRows {
+		v := s.Value(c, r)
+		t := byte(v.Typ)
+		var cell uint64
+		switch v.Typ {
+		case Int:
+			cell = uint64(v.I)
+		case Float:
+			cell = floatBits(v.F)
+			if v.intReal {
+				t |= streamIntReal
+			}
+		case Text, Blob:
+			cell = uint64(len(k.heap)) | uint64(len(v.S))<<32
+			k.heap = append(k.heap, v.S...)
+		}
+		k.typ = append(k.typ, t)
+		k.cell = append(k.cell, cell)
+	}
+}
+
+// addFrom appends o's rows.
+func (k *segOrderCol) addFrom(o *segOrderCol) {
+	base := uint64(len(k.heap))
+	for r, t := range o.typ {
+		cell := o.cell[r]
+		if vt := ValueType(t); vt == Text || vt == Blob {
+			cell += base
+		}
+		k.typ = append(k.typ, t)
+		k.cell = append(k.cell, cell)
+	}
+	k.heap = append(k.heap, o.heap...)
+}
+
+func (k *segOrderCol) bytes(r int32) []byte {
+	o, n := uint32(k.cell[r]), uint32(k.cell[r]>>32)
+	return k.heap[o : o+n : o+n]
+}
+
+func (k *segOrderCol) value(r int32) Value {
+	t := k.typ[r]
+	v := Value{Typ: ValueType(t &^ streamIntReal)}
+	switch v.Typ {
+	case Int:
+		v.I = int64(k.cell[r])
+	case Float:
+		v.F = bitsFloat(k.cell[r])
+		v.intReal = t&streamIntReal != 0
+	case Text, Blob:
+		v.S = k.bytes(r)
+	}
+	return v
+}
+
+// segOrderSegments writes items, rows of keys in order, as segments of ncols
+// columns holding cols alone: an item's rowid and its value of cols[j], which
+// for cols[0] it carries and for another column is keys[j]'s. A column they do
+// not hold has no block, which a walk reads from the table's own segments.
+func segOrderSegments(ncols int, cols []int, keys []segOrderCol, items []segOrderItem) [][]byte {
+	var raws [][]byte
+	for from := 0; from < len(items); from += segmentRows {
+		part := items[from:min(len(items), from+segmentRows)]
+		st := newSegStream(ncols)
+		rowids := make([]uint64, len(part))
+		for x, it := range part {
+			rowids[x] = it.rowid
+		}
+		st.rowids = chunkedOf(rowids)
+		for j, c := range cols {
+			k, col := &keys[j], &st.cols[c]
+			typ, cell := make([]byte, len(part)), make([]uint64, len(part))
+			for x, it := range part {
+				t, v := it.typ, it.cell
+				if j > 0 {
+					t, v = k.typ[it.row], k.cell[it.row]
+				}
+				if vt := ValueType(t); vt == Text || vt == Blob {
+					o, n := uint32(v), uint32(v>>32)
+					v = uint64(len(col.heap)) | uint64(n)<<32
+					col.heap = append(col.heap, k.heap[o:o+n]...)
+				}
+				col.census.countCell(t, v)
+				typ[x], cell[x] = t, v
+			}
+			col.typ, col.cell = chunkedOf(typ), chunkedOf(cell)
+		}
+		raw, err := st.finish()
 		if err != nil {
 			return nil
 		}
@@ -380,54 +475,124 @@ func segValueSegments(n, ncols int, cols []int, rowid func(x int) uint64, value 
 	return raws
 }
 
-// segSortValues is the n rows of keys, k values a row, in the order
-// segOrderValueCompare gives them column after column, ties in row order. It
-// sorts on the first column by class, then the INTEGERs by radix and TEXT and
-// BLOBs by radix on their first 8 bytes, and compares values only within a
-// run those leave tied.
-func segSortValues(keys []Value, k, n int) []int32 {
-	first := func(r int32) Value { return keys[int(r)*k] }
-	var classes [4][]int32
+// segSortOrder is the rows of keys in the order segOrderValueCompare gives
+// them column after column, ties in row order, each with its rowid and its
+// first column's value. It sorts the first column's classes apart, then each
+// by radix on an 8-byte key -- an INTEGER's value, a TEXT or BLOB's first 7
+// bytes and its length up to 8 -- and compares values only within a run of
+// equal keys that do not decide them.
+func segSortOrder(keys []segOrderCol, rowids []uint64) []segOrderItem {
+	k0 := &keys[0]
+	n := len(k0.typ)
+	class := func(t byte) int { return classOrder(Value{Typ: ValueType(t &^ streamIntReal)}) }
+	var at [5]int
 	allInt := true
-	for r := range int32(n) {
-		v := first(r)
-		c := classOrder(v)
-		classes[c] = append(classes[c], r)
-		allInt = allInt && (c != 1 || v.Typ == Int)
+	for _, t := range k0.typ {
+		at[class(t)+1]++
+		allInt = allInt && ValueType(t&^streamIntReal) != Float
 	}
-	if allInt {
-		classes[1], _ = radixSortByKeyWith(classes[1], nil, func(r int32) int64 { return first(r).I })
-	} else {
-		slices.SortStableFunc(classes[1], func(a, b int32) int { return compareNumeric(first(a), first(b)) })
+	for c := 1; c < 5; c++ {
+		at[c] += at[c-1]
 	}
-	prefix := func(r int32) int64 {
-		var b [8]byte
-		copy(b[:], first(r).S)
-		return int64(binary.BigEndian.Uint64(b[:]) ^ 1<<63)
+	items := make([]segOrderItem, n)
+	next := at
+	for r, t := range k0.typ {
+		c := class(t)
+		it := segOrderItem{rowid: rowids[r], cell: k0.cell[r], row: int32(r), typ: t}
+		switch {
+		case c == 1 && allInt:
+			it.key = it.cell ^ 1<<63
+		case c >= 2:
+			it.key = segOrderBytesKey(k0.bytes(int32(r)))
+		}
+		items[next[c]] = it
+		next[c]++
 	}
-	for c := 2; c < 4; c++ {
-		classes[c], _ = radixSortByKeyWith(classes[c], nil, prefix)
-		segSortRuns(classes[c], func(a, b int32) bool { return prefix(a) == prefix(b) },
-			func(a, b int32) int { return bytes.Compare(first(a).S, first(b).S) })
+	tmp := make([]segOrderItem, n)
+	for c := 1; c < 4; c++ {
+		part := items[at[c]:at[c+1]]
+		if c == 1 && !allInt {
+			slices.SortStableFunc(part, func(a, b segOrderItem) int { return compareNumeric(k0.value(a.row), k0.value(b.row)) })
+			continue
+		}
+		if sorted := segRadixItems(part, tmp[:len(part)]); len(part) > 0 && &sorted[0] != &part[0] {
+			copy(part, sorted)
+		}
+		if c >= 2 {
+			segSortRuns(part, func(a, b segOrderItem) bool { return a.key == b.key && a.key&0xff == 8 },
+				func(a, b segOrderItem) int { return bytes.Compare(k0.bytes(a.row), k0.bytes(b.row)) })
+		}
 	}
-	perm := slices.Concat(classes[:]...)
-	if k > 1 {
-		segSortRuns(perm, func(a, b int32) bool { return segOrderValueCompare(first(a), first(b)) == 0 },
-			func(a, b int32) int {
-				for j := 1; j < k; j++ {
-					if c := segOrderValueCompare(keys[int(a)*k+j], keys[int(b)*k+j]); c != 0 {
-						return c
-					}
+	if len(keys) > 1 {
+		segSortRuns(items, func(a, b segOrderItem) bool {
+			return a.key == b.key && segOrderValueCompare(k0.value(a.row), k0.value(b.row)) == 0
+		}, func(a, b segOrderItem) int {
+			for j := 1; j < len(keys); j++ {
+				if c := segOrderValueCompare(keys[j].value(a.row), keys[j].value(b.row)); c != 0 {
+					return c
 				}
-				return 0
-			})
+			}
+			return 0
+		})
 	}
-	return perm
+	return items
+}
+
+// segOrderItem is a row being ordered: its sort key, rowid and row, and its
+// first key column's type byte and cell, carried so writing the rows in order
+// reads them in order.
+type segOrderItem struct {
+	key, rowid, cell uint64
+	row              int32
+	typ              byte
+}
+
+// segOrderBytesKey is the key of a TEXT or BLOB: its first 7 bytes, then its
+// length up to 8, which orders two values as bytes.Compare does unless both
+// are 8 bytes or longer and begin alike.
+func segOrderBytesKey(b []byte) uint64 {
+	var p [8]byte
+	copy(p[:7], b)
+	p[7] = byte(min(len(b), 8))
+	return binary.BigEndian.Uint64(p[:])
+}
+
+// segRadixItems sorts items by key, stably, skipping a byte every key shares;
+// the result is in items or tmp, which is as long.
+func segRadixItems(items, tmp []segOrderItem) []segOrderItem {
+	if len(items) < 64 {
+		slices.SortStableFunc(items, func(a, b segOrderItem) int { return cmp.Compare(a.key, b.key) })
+		return items
+	}
+	var counts [8][256]int
+	for _, it := range items {
+		for b := range 8 {
+			counts[b][byte(it.key>>(8*b))]++
+		}
+	}
+	for b := range 8 {
+		c := &counts[b]
+		if c[byte(items[0].key>>(8*b))] == len(items) {
+			continue
+		}
+		at := 0
+		for i, n := range c {
+			c[i] = at
+			at += n
+		}
+		for _, it := range items {
+			d := byte(it.key >> (8 * b))
+			tmp[c[d]] = it
+			c[d]++
+		}
+		items, tmp = tmp, items
+	}
+	return items
 }
 
 // segSortRuns sorts each run of rows tied, one after the other, by cmp,
 // stably; a run already in order is left as it is.
-func segSortRuns(rows []int32, tied func(a, b int32) bool, cmp func(a, b int32) int) {
+func segSortRuns[T any](rows []T, tied func(a, b T) bool, cmp func(a, b T) int) {
 	for i := 0; i < len(rows); {
 		j, sorted := i+1, true
 		for ; j < len(rows) && tied(rows[j-1], rows[j]); j++ {
@@ -452,39 +617,31 @@ func segOrderValueCompare(a, b Value) int {
 // segOrderMaxBytes is the most bytes of key values an order is built from.
 var segOrderMaxBytes = 256 << 20
 
-// segKeyColumns is s with no block but its rowids and the columns of keys,
-// copied out of s's memory: the clean int64 blocks among them, and every
-// column of a key that may be ordered whatever it holds, then in segments of
-// their own; nil where its rows are not all of full width.
-func segKeyColumns(s *segment, keys []segOrderKey) []*segment {
+// segKeyColumns is s with no block but its rowids and the clean int64 blocks
+// of keys' columns, copied out of s's memory, and the other columns of a key
+// that may be ordered whatever it holds, gathered; nil where its rows are not
+// all of full width.
+func segKeyColumns(s *segment, keys []segOrderKey) (*segment, map[int]*segOrderCol) {
 	if !s.fullWidth {
-		return nil
+		return nil, nil
 	}
 	var cols []int
-	values := false
+	var vals map[int]*segOrderCol
 	for _, key := range keys {
 		for _, c := range key.cols {
-			_, clean := segCleanInt64Column(s, c)
-			if (clean || key.anyKind) && !slices.Contains(cols, c) {
-				cols = append(cols, c)
-			}
-			values = values || !clean && key.anyKind
-		}
-	}
-	if values {
-		raws := segValueSegments(s.nRows, len(s.cols), cols, func(x int) uint64 { return s.Rowid(x) },
-			func(x, j int) Value { return s.Value(cols[j], x) })
-		if raws == nil {
-			return nil
-		}
-		out := make([]*segment, len(raws))
-		for i, raw := range raws {
-			var err error
-			if out[i], err = openSegment(raw); err != nil {
-				return nil
+			if _, clean := segCleanInt64Column(s, c); clean {
+				if !slices.Contains(cols, c) {
+					cols = append(cols, c)
+				}
+			} else if key.anyKind && vals[c] == nil {
+				if vals == nil {
+					vals = map[int]*segOrderCol{}
+				}
+				k := &segOrderCol{}
+				k.addColumn(s, c)
+				vals[c] = k
 			}
 		}
-		return out
 	}
 	b := segCoverBuild{cols: cols, ncols: len(s.cols)}
 	b.next(s.nRows)
@@ -497,9 +654,9 @@ func segKeyColumns(s *segment, keys []segOrderKey) []*segment {
 	}
 	out, err := openSegment(b.raws[0])
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return []*segment{out}
+	return out, vals
 }
 
 // segOrderKeys is the column lists of t's indexes that an order may be kept

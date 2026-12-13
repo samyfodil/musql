@@ -148,6 +148,12 @@ func TestKeyCoverValues(t *testing.T) {
 		check("in the log", true)
 		p.delta(`VACUUM`)
 		check("compacted again", false)
+		carried := segOrdersCarried.Load()
+		p.delta(`VACUUM`)
+		check("carried", false)
+		if segOrdersCarried.Load() == carried {
+			t.Errorf("mem=%d: a VACUUM of unchanged tables built their orders again", mem)
+		}
 		rows = valueCoverRows(n)
 	}
 	_, ask := coverSession(t, newSegPair(t, setup...).path)

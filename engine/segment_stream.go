@@ -109,6 +109,34 @@ func (s *segStream) add(rowid uint64, vals []Value) bool {
 	return true
 }
 
+// countCell counts a value held as a stream holds it.
+func (c *ColumnTypeCensus) countCell(t byte, cell uint64) {
+	switch ValueType(t &^ streamIntReal) {
+	case Null:
+		c.Null++
+	case Int:
+		c.Int++
+		c.countNumeric(Value{Typ: Int, I: int64(cell)}, 1)
+	case Float:
+		c.Real++
+		c.countNumeric(Value{Typ: Float, F: bitsFloat(cell)}, 1)
+	case Text:
+		c.Text++
+	case Blob:
+		c.Blob++
+	}
+}
+
+// chunkedOf is flat's elements as a chunked, over flat's memory: one that is
+// read, never pushed to.
+func chunkedOf[T any](flat []T) chunked[T] {
+	k := chunked[T]{n: len(flat)}
+	for i := 0; i < len(flat); i += streamChunk {
+		k.c = append(k.c, flat[i:min(len(flat), i+streamChunk)])
+	}
+	return k
+}
+
 func (s *segStream) rows() int { return s.rowids.n }
 
 // truncate keeps the first n rows.
@@ -163,7 +191,9 @@ func (col *streamCol) value(i int) Value {
 	return v
 }
 
-// finish lays the rows out as a segment.
+// finish lays the rows out as a segment. A column that holds no row is left
+// with no block and no NULL bitmap, as an order's segment leaves the columns
+// it does not hold (coverValue).
 func (s *segStream) finish() ([]byte, error) {
 	nRows, nCols := s.rowids.n, s.nCols
 	if nRows == 0 || nCols == 0 {
@@ -249,6 +279,9 @@ func (s *segStream) finish() ([]byte, error) {
 	nExc := 0
 	for c := 0; c < nCols; c++ {
 		col := &s.cols[c]
+		if col.typ.n == 0 {
+			continue
+		}
 		if col.census.Null != 0 {
 			nulls[c] = make([]byte, nullBytes)
 		}
