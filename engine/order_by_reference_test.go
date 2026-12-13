@@ -83,12 +83,23 @@ func TestOrderByMatchesReference(t *testing.T) {
 		}
 		return bytes.Compare(x.S, y.S)
 	}
+	// dOf is d, a key mixing NULLs, INTEGERs and TEXT with no REAL.
+	dOf := func(a int64, b string) engine.Value {
+		switch a % 3 {
+		case 0:
+			return engine.Value{Typ: engine.Null}
+		case 1, -1:
+			return engine.Value{Typ: engine.Int, I: a}
+		}
+		return engine.Value{Typ: engine.Text, S: []byte(b)}
+	}
 	keys := map[string]func(x, y row) int{
 		"a":   func(x, y row) int { return cmp.Compare(x.a, y.a) },
 		"b":   func(x, y row) int { return strings.Compare(x.b, y.b) },
 		"c":   func(x, y row) int { return cmpC(x.c, y.c) },
 		"id":  func(x, y row) int { return cmp.Compare(x.id, y.id) },
 		"a+1": func(x, y row) int { return cmp.Compare(x.a, y.a) },
+		"d":   func(x, y row) int { return cmpC(dOf(x.a, x.b), dOf(y.a, y.b)) },
 	}
 	for _, tc := range []struct {
 		order         string
@@ -105,6 +116,8 @@ func TestOrderByMatchesReference(t *testing.T) {
 		{"a", 37, 11},
 		{"b, c DESC", 50, 0},
 		{"c", 25, 2990},
+		{"d", -1, 0},
+		{"d DESC, a", -1, 0},
 	} {
 		want := slices.Clone(rows)
 		slices.SortStableFunc(want, func(x, y row) int {
@@ -119,7 +132,7 @@ func TestOrderByMatchesReference(t *testing.T) {
 			}
 			return 0
 		})
-		q := "SELECT id, a, b FROM t ORDER BY " + tc.order
+		q := "SELECT id, a, b FROM t ORDER BY " + strings.ReplaceAll(tc.order, "d", "CASE a % 3 WHEN 0 THEN NULL WHEN 1 THEN a WHEN -1 THEN a ELSE b END")
 		if tc.limit >= 0 {
 			q += fmt.Sprintf(" LIMIT %d OFFSET %d", tc.limit, tc.offset)
 			want = want[min(tc.offset, n):min(tc.offset+tc.limit, n)]

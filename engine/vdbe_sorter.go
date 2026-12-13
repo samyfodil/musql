@@ -285,6 +285,23 @@ func (s *vdbeSorter) sortOrder(ord []int32, stop *sortStop) {
 		return
 	}
 	if !s.intKeys(ord) {
+		if s.keyInfo.bound <= 0 && len(ord) >= sortKeyRadixMin && s.byteOrdered() {
+			// An unbounded sorter's positions are its insertion order, which
+			// sortBySortKeys keeps for ties.
+			perm := make([]int, len(ord))
+			for i := range perm {
+				perm[i] = i
+			}
+			at := func(i, k int) Value { return s.entry(ord[i]).key[k] }
+			if sortBySortKeys(perm, s.keyInfo.nKey, at, func(k int) bool { return s.keyInfo.desc[k] }, stop) {
+				sorted := make([]int32, len(ord))
+				for j, i := range perm {
+					sorted[j] = ord[i]
+				}
+				copy(ord, sorted)
+				return
+			}
+		}
 		slices.SortFunc(ord, func(a, b int32) int {
 			if stop.now() {
 				return 0
@@ -341,6 +358,21 @@ func (s *vdbeSorter) sortOrder(ord []int32, stop *sortStop) {
 		}
 		return cmp.Compare(ea.seq, eb.seq)
 	})
+}
+
+// byteOrdered reports whether the keys appendSortKey builds order this
+// sorter's rows as orderTermLess does: BINARY collations, default NULLS
+// placement, in a UTF-8 database.
+func (s *vdbeSorter) byteOrdered() bool {
+	if isUTF16(s.enc) || s.keyInfo.nKey == 0 {
+		return false
+	}
+	for k := range s.keyInfo.nKey {
+		if k < len(s.keyInfo.nulls) && s.keyInfo.nulls[k] != NullsDefault || !binaryCollation(atOrEmpty(s.keyInfo.coll, k)) {
+			return false
+		}
+	}
+	return true
 }
 
 // intKeys reports whether every key column of every entry ord names is an
