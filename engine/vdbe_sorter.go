@@ -6,6 +6,7 @@ package engine
 import (
 	"cmp"
 	"slices"
+	"unsafe"
 )
 
 // sorterKeyInfo describes an ORDER BY key: number of key columns, DESC flags,
@@ -30,6 +31,10 @@ type sorterKeyInfo struct {
 	// order (select.c's nOBSat): each run of rows equal on them is sorted on
 	// its own.
 	nOBSat int
+
+	// results: the drain hands each sorted row out as a result row, so the
+	// machine makes room for all of them at once.
+	results bool
 }
 
 // sorterEntry is one row a sorter holds: its ORDER BY key columns (compared
@@ -49,11 +54,20 @@ type vdbeSorter struct {
 	keyInfo sorterKeyInfo
 	enc     TextEncoding // the database's text encoding; BINARY order depends on it (utf16.go)
 	// entries is a bounded sorter's heap. An unbounded one appends to blocks
-	// instead, so that growing it never copies the entries it holds.
+	// instead, so that growing it never copies the entries it holds; or, while
+	// every row is a whole record of recW values (insert), copies the records
+	// into recs, recW values a row, and keeps no entry at all.
 	entries []sorterEntry
 	blocks  [][]sorterEntry
+	recs    [][]Value
+	recW    int
 	n       int
 	order   []int32 // the entries' positions in sorted order, once sorted
+	// sorted is an unbounded sorter's rows, each width values, copied into
+	// sorted order once sorted (gather), so that the drain reads them in
+	// the order they are laid out.
+	sorted  []Value
+	width   int
 	pos     int
 	nextSeq int // monotonic insertion counter (stable tie-break)
 }
@@ -61,12 +75,18 @@ type vdbeSorter struct {
 // sorterBlockShift sets how many entries an unbounded sorter's block holds.
 const sorterBlockShift = 12
 
-// entry is the entry at position i: the heap's, or the blocks'.
-func (s *vdbeSorter) entry(i int32) *sorterEntry {
+// entry is the entry at position i: the heap's, the blocks', or the one
+// recs holds.
+func (s *vdbeSorter) entry(i int32) sorterEntry {
 	if s.keyInfo.bound > 0 {
-		return &s.entries[i]
+		return s.entries[i]
 	}
-	return &s.blocks[i>>sorterBlockShift][i&(1<<sorterBlockShift-1)]
+	if w := s.recW; w > 0 {
+		r := s.recs[i>>sorterBlockShift][int(i&(1<<sorterBlockShift-1))*w:][:w:w]
+		nk := s.keyInfo.nKey
+		return sorterEntry{key: r[:nk:nk], row: r[nk:], seq: int(i)}
+	}
+	return s.blocks[i>>sorterBlockShift][i&(1<<sorterBlockShift-1)]
 }
 
 // keyLess compares two ORDER BY key tuples under this sorter's comparator
@@ -133,30 +153,47 @@ func newSorter(ki *sorterKeyInfo, enc TextEncoding) *vdbeSorter {
 	return &vdbeSorter{keyInfo: *ki, enc: enc}
 }
 
-// insert appends a record (key columns first, then payload) as a new entry.
-func (s *vdbeSorter) insert(rec []Value) {
+// insert appends a record (key columns first, then payload) as a new entry,
+// reporting whether it keeps a copy of rec, so that rec's memory is the
+// caller's again.
+func (s *vdbeSorter) insert(rec []Value) bool {
+	if w := len(rec); s.keyInfo.bound <= 0 && len(s.blocks) == 0 && w > 0 && (s.n == 0 || w == s.recW) {
+		s.recW = w
+		nb := len(s.recs)
+		if nb == 0 || len(s.recs[nb-1]) == w<<sorterBlockShift {
+			// The first block grows as a slice does, so a small sort stays small.
+			c := 0
+			if nb > 0 {
+				c = w << sorterBlockShift
+			}
+			s.recs = append(s.recs, make([]Value, 0, c))
+			nb++
+		}
+		s.recs[nb-1] = append(s.recs[nb-1], rec...)
+		s.n++
+		s.nextSeq++
+		return true
+	}
 	s.insertKeyRow(rec[:s.keyInfo.nKey], rec[s.keyInfo.nKey:])
+	return false
 }
 
 // insertKeyRow is insert for a payload kept apart from its key: the entry
 // reads row as it is when the sorter is drained.
 func (s *vdbeSorter) insertKeyRow(key, row []Value) {
+	if s.recW > 0 {
+		// The rows so far become entries, which hold any shape of row.
+		for i := range int32(s.n) {
+			s.appendEntry(s.entry(i))
+		}
+		s.recs, s.recW = nil, 0
+	}
 	e := sorterEntry{key: key, row: row, seq: s.nextSeq}
 	s.nextSeq++
 
 	b := s.keyInfo.bound
 	if b <= 0 {
-		nb := len(s.blocks)
-		if nb == 0 || len(s.blocks[nb-1]) == 1<<sorterBlockShift {
-			// The first block grows as a slice does, so a small sort stays small.
-			c := 0
-			if nb > 0 {
-				c = 1 << sorterBlockShift
-			}
-			s.blocks = append(s.blocks, make([]sorterEntry, 0, c))
-			nb++
-		}
-		s.blocks[nb-1] = append(s.blocks[nb-1], e)
+		s.appendEntry(e)
 		s.n++
 		return
 	}
@@ -174,6 +211,21 @@ func (s *vdbeSorter) insertKeyRow(key, row []Value) {
 		s.entries[0] = e
 		s.siftDown(0)
 	}
+}
+
+// appendEntry appends e to an unbounded sorter's blocks.
+func (s *vdbeSorter) appendEntry(e sorterEntry) {
+	nb := len(s.blocks)
+	if nb == 0 || len(s.blocks[nb-1]) == 1<<sorterBlockShift {
+		// The first block grows as a slice does, so a small sort stays small.
+		c := 0
+		if nb > 0 {
+			c = 1 << sorterBlockShift
+		}
+		s.blocks = append(s.blocks, make([]sorterEntry, 0, c))
+		nb++
+	}
+	s.blocks[nb-1] = append(s.blocks[nb-1], e)
 }
 
 // siftUp/siftDown maintain s.entries as a MAX-heap under entryBefore (the root
@@ -247,8 +299,45 @@ func (s *vdbeSorter) sort(stop *sortStop) bool {
 	} else {
 		s.sortOrder(s.order, stop)
 	}
+	if s.keyInfo.bound <= 0 && n >= sortKeyRadixMin {
+		s.gather()
+	}
 	s.pos = 0
 	return n > 0
+}
+
+// gather copies the rows into sorted, in sorted order, where they are all
+// the same width, and lets the entries go.
+func (s *vdbeSorter) gather() {
+	w := s.recW - s.keyInfo.nKey
+	if s.recW == 0 {
+		w = len(s.blocks[0][0].row)
+		for _, b := range s.blocks {
+			for i := range b {
+				if len(b[i].row) != w {
+					return
+				}
+			}
+		}
+	}
+	if w <= 0 {
+		return
+	}
+	// Each row is read from wherever it was inserted: first where each one
+	// starts, then its values. Two short loops keep many of those reads in
+	// flight at once, where one loop doing both waited on each in turn.
+	at := make([]*Value, len(s.order))
+	for j, i := range s.order {
+		at[j] = unsafe.SliceData(s.entry(i).row)
+	}
+	sorted := make([]Value, len(at)*w)
+	for j, p := range at {
+		dst := sorted[j*w : (j+1)*w : (j+1)*w]
+		for k, v := range unsafe.Slice(p, w) {
+			dst[k] = v
+		}
+	}
+	s.sorted, s.width, s.blocks, s.recs = sorted, w, nil, nil
 }
 
 // sortRuns sorts each run of entries equal on the first n key columns, which
@@ -390,6 +479,9 @@ func (s *vdbeSorter) intKeys(ord []int32) bool {
 
 // data returns the current (post-sort) entry's payload columns.
 func (s *vdbeSorter) data() []Value {
+	if w := s.width; w > 0 {
+		return s.sorted[s.pos*w : (s.pos+1)*w : (s.pos+1)*w]
+	}
 	return s.entry(s.order[s.pos]).row
 }
 

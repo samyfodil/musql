@@ -3437,10 +3437,19 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.sorters[op.P1].insertKeyRow(m.recRegs[op.P2], d.seen[len(d.seen)-1][:op.P5])
 				break
 			}
-			m.sorters[op.P1].insert(m.recRegs[op.P2])
+			if rec := m.recRegs[op.P2]; m.sorters[op.P1].insert(rec) {
+				m.recGiveBack(rec)
+			}
 
 		case OpSorterSort:
-			nonEmpty := m.sorters[op.P1].sort(&sortStop{f: m.intr})
+			s := m.sorters[op.P1]
+			nonEmpty := s.sort(&sortStop{f: m.intr})
+			if n := len(s.order); s.keyInfo.results && !m.yield {
+				if m.maxRows > 0 {
+					n = min(n, m.maxRows-len(rows))
+				}
+				rows = slices.Grow(rows, max(n, 0))
+			}
 			if m.intr != nil && m.intr.Load() {
 				return nil, ErrInterrupted
 			}
@@ -4882,6 +4891,8 @@ func (m *vdbe) recGiveBack(rec []Value) {
 	if end != unsafe.Pointer(unsafe.SliceData(m.recChunk)) {
 		return
 	}
+	// recAlloc hands out zeroed Values, which recordRow relies on.
+	clear(rec)
 	m.recChunk = unsafe.Slice(unsafe.SliceData(rec), n+len(m.recChunk))
 }
 

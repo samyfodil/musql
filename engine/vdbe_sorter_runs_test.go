@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -130,4 +131,56 @@ func sortedFirsts(s *vdbeSorter) []int64 {
 		out = append(out, s.data()[0].I)
 	}
 	return out
+}
+
+// TestSorterRowShapesMatchStableSort: an unbounded sorter answers as a stable
+// sort of its rows whether it keeps copies of whole records of one width,
+// rows of another width, or a payload apart from its key, and whatever mix of
+// them it is given, with TEXT, INTEGER and NULL keys.
+func TestSorterRowShapesMatchStableSort(t *testing.T) {
+	for seed := int64(0); seed < 60; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		ki := sorterKeyInfo{nKey: 1, desc: []bool{rng.Intn(2) == 0}, nulls: []NullsOrder{NullsDefault}, coll: []string{"BINARY"}}
+		mix := rng.Intn(3) // 0: one width only, 1: a second width, 2: kept-apart payloads too
+		var keys []Value
+		s := newSorter(&ki, UTF8)
+		for row := range 100 + rng.Intn(1500) {
+			var key Value
+			switch rng.Intn(3) {
+			case 0:
+				key = Value{Typ: Text, S: []byte(strings.Repeat("ab", rng.Intn(12)) + string(rune('a'+rng.Intn(3))))}
+			case 1:
+				key = Value{Typ: Int, I: int64(rng.Intn(20))}
+			}
+			keys = append(keys, key)
+			first := Value{Typ: Int, I: int64(row)}
+			switch {
+			case mix == 2 && rng.Intn(4) == 0:
+				s.insertKeyRow([]Value{key}, []Value{first})
+			case mix == 1 && row > 50 && rng.Intn(3) == 0:
+				s.insert([]Value{key, first, {}})
+			default:
+				s.insert([]Value{key, first})
+			}
+		}
+		s.sort(nil)
+		want := make([]int64, len(keys))
+		for i := range want {
+			want[i] = int64(i)
+		}
+		slices.SortStableFunc(want, func(a, b int64) int {
+			c := compareValuesCollatedEnc(keys[a], keys[b], "", UTF8)
+			if ki.desc[0] {
+				return -c
+			}
+			return c
+		})
+		got := make([]int64, 0, len(keys))
+		for ok := len(keys) > 0; ok; ok = s.next() {
+			got = append(got, s.data()[0].I)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("seed %d (mix %d): sorted rows differ from the stable sort", seed, mix)
+		}
+	}
 }
