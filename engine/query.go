@@ -2659,13 +2659,17 @@ func cachedGeneratedExpr(text string) (Expr, error) {
 // chunks of at most detachChunk bytes, so a kept value pins at most its chunk;
 // a longer value is copied alone, and an empty one comes back nil.
 func detachResultRows(rows [][]Value) [][]Value {
-	left := 0
+	left, held := 0, false
 	for _, r := range rows {
 		for i := range r {
 			if n := len(r[i].S); n <= detachChunk {
 				left += n
 			}
+			held = held || r[i].S != nil
 		}
+	}
+	if !held {
+		return rows
 	}
 	var buf []byte
 	for _, r := range rows {

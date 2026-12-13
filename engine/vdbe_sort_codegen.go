@@ -550,13 +550,15 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
 	groupRead := distinct && srcs[0].distinctGroupSorter
+	var fromRec any = &recResult{rec: drainRecReg}
 	for i := range outCols {
 		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
 		if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
 			c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
+			fromRec = nil
 		}
 	}
-	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols)})
+	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols), P4: fromRec})
 	if haveLimit {
 		c.emit(Instruction{Op: OpSubtract, P1: oneReg, P2: limitReg, P3: limitReg})
 	}
