@@ -10,7 +10,7 @@ import (
 
 // windowJoinScanOrderDeclines is how many queries of
 // TestWindowJoinScanOrderMatrix the engine declines where C answers.
-const windowJoinScanOrderDeclines = 49
+const windowJoinScanOrderDeclines = 43
 
 // TestWindowJoinScanOrderMatrix holds windows over a join to C's rows in C's
 // order: the window's sort keeps the join's order among tied rows, so each

@@ -1330,7 +1330,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
 		bodies[i] = body
-		if body != nil && i == moved && len(body.OrderBy) != 0 {
+		if body != nil && i == moved && len(body.OrderBy) != 0 && !srcs[i].orderMoved {
 			func() {
 				if cte[i] != nil {
 					defer p.enterCTEBodyScope(items[i].Table, cte[i])()
