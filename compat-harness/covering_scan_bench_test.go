@@ -24,6 +24,8 @@ func BenchmarkCoveringScan(b *testing.B) {
 		{"int", "SELECT count(DISTINCT b) FROM t"},
 		{"text", "SELECT count(DISTINCT c) FROM t"},
 		{"mixed", "SELECT count(DISTINCT b) FROM m"},
+		{"sum_text", "SELECT sum(DISTINCT c) FROM t"},
+		{"avg_mixed", "SELECT avg(DISTINCT b) FROM m"},
 		{"text_order", "SELECT c FROM t ORDER BY c LIMIT 10 OFFSET 100000"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {

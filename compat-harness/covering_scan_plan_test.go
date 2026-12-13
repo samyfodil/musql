@@ -93,3 +93,43 @@ func TestCoveringScanOpenGaps(t *testing.T) {
 		}
 	}
 }
+
+// TestCoveringScanDistinctAggregatesMatchC: a DISTINCT count, sum, total or
+// avg over a stored order steps only on a changed value (segDistinctWalk);
+// over TEXT, a column of every class (1 and 1.0 among them), a REAL column
+// holding integers and a NOCASE comparison its answers are C SQLite's, with
+// the rows compacted and with some still in the delta log.
+func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
+	logged := []string{
+		"CREATE TABLE v(a INTEGER, c TEXT, d, e REAL)",
+		"WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<30000) " +
+			"INSERT INTO v SELECT x, CASE WHEN x%101=0 THEN NULL WHEN x%7=0 THEN 'K'||(x*7919%409) ELSE 'k'||(x*7919%409) END, " +
+			"CASE x%6 WHEN 0 THEN x*31%97 WHEN 1 THEN (x%13)+0.5 WHEN 2 THEN 'x'||(x%7) WHEN 3 THEN CAST('b'||(x%3) AS BLOB) WHEN 4 THEN 1.0 ELSE NULL END, " +
+			"x*7%53 FROM r",
+		"CREATE INDEX vc ON v(c)",
+		"CREATE INDEX vd ON v(d)",
+		"CREATE INDEX ve ON v(e)",
+	}
+	queries := []string{
+		"SELECT count(DISTINCT c) FROM v",
+		"SELECT sum(DISTINCT c), total(DISTINCT c), avg(DISTINCT c) FROM v",
+		"SELECT count(DISTINCT d) FROM v",
+		"SELECT sum(DISTINCT d) FROM v",
+		"SELECT avg(DISTINCT d) FROM v",
+		"SELECT total(DISTINCT d) FROM v",
+		"SELECT count(DISTINCT e), sum(DISTINCT e), avg(DISTINCT e) FROM v",
+		"SELECT count(DISTINCT c COLLATE NOCASE) FROM v",
+		"SELECT count(DISTINCT b) FROM t",
+		"SELECT count(DISTINCT c) FROM t",
+		"SELECT count(DISTINCT b) FROM m",
+		"SELECT sum(DISTINCT b), avg(DISTINCT b) FROM m",
+	}
+	for _, setup := range [][]string{
+		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM")...),
+		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM", "UPDATE v SET c = 'zz', d = 'zz' WHERE a = 5")...),
+	} {
+		if _, declined, _ := compareWithC(t, "covering-scan-distinct", setup, queries); declined != 0 {
+			t.Errorf("%d statements declined where C answers", declined)
+		}
+	}
+}
