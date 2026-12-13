@@ -25,6 +25,9 @@ import (
 // rows to keep.
 type segOrderPlan struct {
 	keyCols []int
+	// keyExpr is, per key, the arithmetic it computes, nil for a key that
+	// reads its column; keyCols holds -1 for such a key.
+	keyExpr []*segKeyExpr
 	keyDesc []bool
 	keyColl []string // per key: the declared collation, "" for the default
 	outCols []int
@@ -76,7 +79,7 @@ func (t *segOrderTie) value(a segOrderAt, c int) Value {
 
 // before reports whether the scan meets a before b: in PRIMARY KEY order, or
 // with no such order in the order they were offered.
-func (t *segOrderTie) before(a, b segOrderAt, aseq, bseq int) bool {
+func (t *segOrderTie) before(a, b segOrderAt, aseq, bseq int64) bool {
 	if t == nil {
 		return aseq < bseq
 	}
@@ -95,11 +98,13 @@ func (t *segOrderTie) before(a, b segOrderAt, aseq, bseq int) bool {
 // full key tie by INSERTION order, so two rows with equal keys must come out in
 // scan order -- which for a table scan is rowid order. Dropping it would emit a
 // different (also valid, but different) pair of tied rows than the loop does,
-// and the corpus compares against C SQLite exactly.
+// and the corpus compares against C SQLite exactly. It is the row's rowid, not
+// its place in the walk, because the walk offers the log's rows last while the
+// scan meets a row the log updated where its rowid puts it.
 type segOrderEntry struct {
 	key []int64
 	out []int64
-	seq int
+	seq int64
 	at  segOrderAt
 }
 
@@ -173,10 +178,11 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 	}
 	heap := make([]segOrderEntry, 0, plan.limit)
 	scratchKey := make([]int64, len(plan.keyCols))
-	seq := 0
+	ex := segOrderKeyRuns(plan)
+	kv := make([][]int64, len(plan.keyCols))
 	for si, s := range segs {
 		skip, sk := skips[si], 0
-		keyCols, keyIsRowid, okKeys := segOrderColumns(s, plan.keyCols, ipkCol)
+		keyCols, keyIsRowid, okKeys := segOrderKeyColumns(s, plan, ipkCol, ex)
 		if !okKeys {
 			return nil, false
 		}
@@ -187,11 +193,10 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 		// Once the heap is full its root is the cutoff: a row whose FIRST key
 		// sorts strictly after the root's cannot enter, whatever the later
 		// keys say. That is tested on the bare value before anything is built,
-		// and the zone maps test it for a whole run of rows at once.
-		var first []int64
+		// and the zone maps of a column key test it for a whole run of rows at
+		// once.
 		var zones *segZones
-		if !keyIsRowid[0] {
-			first = keyCols[0]
+		if !keyIsRowid[0] && keyCols[0] != nil {
 			zones, _ = s.intZones(plan.keyCols[0])
 		}
 		desc := plan.keyDesc[0]
@@ -201,83 +206,93 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 			}
 			return v > cut
 		}
-		for r := 0; r < s.nRows; r++ {
-			if first != nil && len(heap) == plan.limit {
-				cut := heap[0].key[0]
-				if zones != nil && r%segFilterBatch == 0 {
-					b := r / segFilterBatch
-					best := zones.zmax[b]
-					if !desc {
-						best = zones.zmin[b]
-					}
-					if after(best, cut) {
-						end := min(r+segFilterBatch, s.nRows)
-						seq += end - r - segSkipsIn(skip, &sk, r, end)
-						r = end - 1
-						continue
-					}
+		for lo := 0; lo < s.nRows; lo += segFilterBatch {
+			hi := min(lo+segFilterBatch, s.nRows)
+			if zones != nil && len(heap) == plan.limit {
+				b := lo / segFilterBatch
+				best := zones.zmax[b]
+				if !desc {
+					best = zones.zmin[b]
 				}
-				if r < len(first) && after(first[r], cut) {
+				if after(best, heap[0].key[0]) {
+					segSkipsIn(skip, &sk, lo, hi)
+					continue
+				}
+			}
+			// Each key's values for the run: a slice of its block, the
+			// arithmetic's result, or nil for the rowid.
+			for i := range kv {
+				switch {
+				case ex != nil && ex[i].expr != nil:
+					v, ok := ex[i].expr.evalBatch(s, lo, hi, ex[i].blocks, ex[i].isRowid, ex[i].st)
+					if !ok {
+						return nil, false
+					}
+					kv[i] = v
+				case keyIsRowid[i]:
+					kv[i] = nil
+				case hi <= len(keyCols[i]):
+					kv[i] = keyCols[i][lo:hi]
+				default:
+					return nil, false
+				}
+			}
+			first := kv[0]
+			for r := lo; r < hi; r++ {
+				if first != nil && len(heap) == plan.limit && after(first[r-lo], heap[0].key[0]) {
 					for sk < len(skip) && skip[sk] < r {
 						sk++
 					}
-					if !(sk < len(skip) && skip[sk] == r) {
-						seq++
+					continue
+				}
+				// A row the log superseded or removed is not this block's to offer.
+				for sk < len(skip) && skip[sk] < r {
+					sk++
+				}
+				if sk < len(skip) && skip[sk] == r {
+					sk++
+					continue
+				}
+				cand := segOrderEntry{seq: int64(s.Rowid(r)), key: scratchKey, at: segOrderAt{seg: s, row: r}}
+				// Build the key first, in a reused buffer, and test it before
+				// touching the output columns, which is loses()'s saving: a row
+				// that cannot make the cut costs one comparison and no allocation.
+				for i, v := range kv {
+					if v == nil {
+						cand.key[i] = int64(s.Rowid(r))
+						continue
 					}
+					cand.key[i] = v[r-lo]
+				}
+				if len(heap) == plan.limit && !segOrderBefore(plan, cand, heap[0]) {
 					continue
 				}
-			}
-			// A row the log superseded or removed is not this block's to offer.
-			for sk < len(skip) && skip[sk] < r {
-				sk++
-			}
-			if sk < len(skip) && skip[sk] == r {
-				sk++
-				continue
-			}
-			cand := segOrderEntry{seq: seq, key: scratchKey, at: segOrderAt{seg: s, row: r}}
-			seq++
-			// Build the key first, in a reused buffer, and test it before
-			// touching the output columns, which is loses()'s saving: a row
-			// that cannot make the cut costs one comparison and no allocation.
-			for i := range keyCols {
-				if keyIsRowid[i] {
-					cand.key[i] = int64(s.Rowid(r))
+				// A full heap evicts its root: its slices become this entry's.
+				if len(heap) == plan.limit {
+					cand.key, cand.out = heap[0].key, heap[0].out
+					copy(cand.key, scratchKey)
+				} else {
+					cand.key = append([]int64(nil), scratchKey...)
+					cand.out = make([]int64, len(outCols))
+				}
+				for i := range outCols {
+					if outIsRowid[i] {
+						cand.out[i] = int64(s.Rowid(r))
+						continue
+					}
+					if r >= len(outCols[i]) {
+						return nil, false
+					}
+					cand.out[i] = outCols[i][r]
+				}
+				if len(heap) < plan.limit {
+					heap = append(heap, cand)
+					segOrderSiftUp(plan, heap, len(heap)-1)
 					continue
 				}
-				if r >= len(keyCols[i]) {
-					return nil, false
-				}
-				cand.key[i] = keyCols[i][r]
+				heap[0] = cand
+				segOrderSiftDown(plan, heap, 0)
 			}
-			if len(heap) == plan.limit && !segOrderBefore(plan, cand, heap[0]) {
-				continue
-			}
-			// A full heap evicts its root: its slices become this entry's.
-			if len(heap) == plan.limit {
-				cand.key, cand.out = heap[0].key, heap[0].out
-				copy(cand.key, scratchKey)
-			} else {
-				cand.key = append([]int64(nil), scratchKey...)
-				cand.out = make([]int64, len(outCols))
-			}
-			for i := range outCols {
-				if outIsRowid[i] {
-					cand.out[i] = int64(s.Rowid(r))
-					continue
-				}
-				if r >= len(outCols[i]) {
-					return nil, false
-				}
-				cand.out[i] = outCols[i][r]
-			}
-			if len(heap) < plan.limit {
-				heap = append(heap, cand)
-				segOrderSiftUp(plan, heap, len(heap)-1)
-				continue
-			}
-			heap[0] = cand
-			segOrderSiftDown(plan, heap, 0)
 		}
 	}
 	// ...AND THE LOG'S OWN LIVE ROWS, offered to the same heap. They are
@@ -293,10 +308,9 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 		slices.Sort(rids)
 		for _, rid := range rids {
 			vals := deltaLive[rid]
-			cand := segOrderEntry{seq: seq, at: segOrderAt{vals: vals}}
-			seq++
+			cand := segOrderEntry{seq: rid, at: segOrderAt{vals: vals}}
 			var bad bool
-			cand.key, bad = segOrderRowCells(vals, plan.keyCols, ipkCol, rid)
+			cand.key, bad = segOrderRowKey(plan, vals, ipkCol, rid)
 			if bad {
 				return nil, false
 			}
@@ -471,7 +485,7 @@ func segOrderBeforeVal(p *segOrderPlan, enc TextEncoding, plainBinary []bool, a,
 		}
 		return c < 0
 	}
-	return p.tie.before(a.at, b.at, a.seq, b.seq)
+	return p.tie.before(a.at, b.at, int64(a.seq), int64(b.seq))
 }
 
 // segOrderPlainBinaryKeys reports, per key column, whether compareValues answers
@@ -564,7 +578,7 @@ func (p *ReadOnlyPager) segOrderLimitValues(rootPage uint32, plan *segOrderPlan,
 	if !p.segCleanFor(rootPage) {
 		return nil, false
 	}
-	if p == nil || p.segs == nil || plan == nil || plan.limit <= 0 {
+	if p == nil || p.segs == nil || plan == nil || plan.limit <= 0 || plan.hasKeyExpr() {
 		return nil, false
 	}
 	segs, ok := p.segs.byRoot[rootPage]
@@ -703,7 +717,7 @@ func (t *segOrderTie) beforeRows(aseg *segment, arow, aseq int, bseg *segment, b
 	if t == nil {
 		return aseq < bseq
 	}
-	return t.before(segOrderAt{seg: aseg, row: arow}, segOrderAt{seg: bseg, row: brow}, aseq, bseq)
+	return t.before(segOrderAt{seg: aseg, row: arow}, segOrderAt{seg: bseg, row: brow}, int64(aseq), int64(bseq))
 }
 
 // segOrderLimitBytes is ORDER BY ... LIMIT for one key column with no NULL
@@ -720,7 +734,7 @@ func (t *segOrderTie) beforeRows(aseg *segment, arow, aseq int, bseg *segment, b
 //
 // For numeric kinds the uint64 IS the value, so an equal key is a genuine tie.
 func segOrderLimitBytes(plan *segOrderPlan, pbin []bool, segs []*segment, ipkCol int) ([][]Value, bool) {
-	if len(plan.keyCols) != 1 || plan.limit <= 0 || len(segs) == 0 {
+	if len(plan.keyCols) != 1 || plan.limit <= 0 || len(segs) == 0 || plan.hasKeyExpr() {
 		return nil, false
 	}
 	col := plan.keyCols[0]
