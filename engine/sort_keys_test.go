@@ -75,26 +75,31 @@ func TestSortBySortKeys(t *testing.T) {
 		}
 	}
 	desc := func(k int) bool { return k == 1 }
-	perm := make([]int, n)
-	for i := range perm {
-		perm[i] = i
-	}
-	if !sortBySortKeys(perm, nk, func(i, k int) Value { return rows[i][k] }, desc, nil) {
-		t.Fatal("no sort keys")
-	}
-	for j := 1; j < n; j++ {
-		a, b := perm[j-1], perm[j]
-		c := 0
-		for k := range nk {
-			if c = compareValuesCollatedEnc(rows[a][k], rows[b][k], "", UTF8); c != 0 {
-				if desc(k) {
-					c = -c
-				}
-				break
-			}
+	for _, shuffled := range []bool{false, true} {
+		perm := make([]int, n)
+		for i := range perm {
+			perm[i] = i
 		}
-		if c > 0 || c == 0 && a > b {
-			t.Fatalf("rows %d and %d out of order: %v, %v", a, b, rows[a], rows[b])
+		if shuffled {
+			r.Shuffle(n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+		}
+		if !sortBySortKeys(perm, nk, func(i, k int) Value { return rows[i][k] }, desc, nil) {
+			t.Fatal("no sort keys")
+		}
+		for j := 1; j < n; j++ {
+			a, b := perm[j-1], perm[j]
+			c := 0
+			for k := range nk {
+				if c = compareValuesCollatedEnc(rows[a][k], rows[b][k], "", UTF8); c != 0 {
+					if desc(k) {
+						c = -c
+					}
+					break
+				}
+			}
+			if c > 0 || c == 0 && a > b {
+				t.Fatalf("shuffled %v: rows %d and %d out of order: %v, %v", shuffled, a, b, rows[a], rows[b])
+			}
 		}
 	}
 }
