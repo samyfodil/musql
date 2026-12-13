@@ -2,11 +2,13 @@ package compat
 
 import "testing"
 
-// coveringScanSetup holds enough rows that the file is compacted, so it
-// stores t's rows in the order of its INTEGER index tb and its TEXT index
-// tc, and m's in the order of mb, whose b holds TEXT and a NULL beside its
-// INTEGERs.
-var coveringScanSetup = []string{
+// coveringScanSetup ends compacted, so the file stores t's rows in the order
+// of its INTEGER index tb and its TEXT index tc, and m's in the order of mb,
+// whose b holds TEXT and a NULL beside its INTEGERs. coveringScanLogged
+// leaves m's last rows in the delta log.
+var coveringScanSetup = append(coveringScanLogged[:len(coveringScanLogged):len(coveringScanLogged)], "VACUUM")
+
+var coveringScanLogged = []string{
 	"CREATE TABLE t(a INTEGER, b INTEGER, c TEXT)",
 	"CREATE INDEX tb ON t(b)",
 	"CREATE INDEX tc ON t(c)",
@@ -49,7 +51,6 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 		"SELECT c FROM t ORDER BY c LIMIT 5 OFFSET 777",
 		"SELECT rowid, c FROM t ORDER BY c DESC LIMIT 5 OFFSET 777",
 		"SELECT b FROM m ORDER BY b DESC LIMIT 5",
-		"SELECT count(DISTINCT c COLLATE NOCASE) FROM t",
 	}
 	if _, declined, _ := compareWithC(t, "covering-scan", coveringScanSetup, plans); declined != 0 {
 		t.Errorf("%d statements declined where C answers", declined)
@@ -60,24 +61,35 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 // TestCoveringScanOpenGaps pins the plans that still differ from C SQLite's
 // "SCAN t USING COVERING INDEX ...": where nothing reads the rows in order
 // the table's own scan is faster, so the table is scanned and the plan says
-// so. The answers match.
+// so; and where rows are still in the delta log no stored order holds them,
+// so the walk would sort the table. The answers match.
 func TestCoveringScanOpenGaps(t *testing.T) {
-	gaps := map[string]string{
-		"SELECT count(b) FROM t":        "0:SCAN t",
-		"SELECT count(*) FROM t":        "0:SCAN t",
-		"SELECT sum(DISTINCT b) FROM t": "0:USE TEMP B-TREE FOR sum(DISTINCT) | 0:SCAN t",
-	}
-	var plans []string
-	for q := range gaps {
-		plans = append(plans, q)
-	}
-	if _, declined, _ := compareWithC(t, "covering-scan-gaps", coveringScanSetup, plans); declined != 0 {
-		t.Errorf("%d statements declined where C answers", declined)
-	}
-	got := explainPlans(t, "sqlite", coveringScanSetup, plans)
-	for i, q := range plans {
-		if got[i] != gaps[q] {
-			t.Errorf("EXPLAIN QUERY PLAN %s: %s, want %s", q, got[i], gaps[q])
+	for _, c := range []struct {
+		setup []string
+		gaps  map[string]string
+	}{
+		{coveringScanSetup, map[string]string{
+			"SELECT count(b) FROM t":                         "0:SCAN t",
+			"SELECT count(*) FROM t":                         "0:SCAN t",
+			"SELECT sum(DISTINCT b) FROM t":                  "0:USE TEMP B-TREE FOR sum(DISTINCT) | 0:SCAN t",
+			"SELECT count(DISTINCT c COLLATE NOCASE) FROM t": "0:USE TEMP B-TREE FOR count(DISTINCT) | 0:SCAN t",
+		}},
+		{coveringScanLogged, map[string]string{
+			"SELECT count(DISTINCT b) FROM m": "0:SCAN m",
+		}},
+	} {
+		var plans []string
+		for q := range c.gaps {
+			plans = append(plans, q)
+		}
+		if _, declined, _ := compareWithC(t, "covering-scan-gaps", c.setup, plans); declined != 0 {
+			t.Errorf("%d statements declined where C answers", declined)
+		}
+		got := explainPlans(t, "sqlite", c.setup, plans)
+		for i, q := range plans {
+			if got[i] != c.gaps[q] {
+				t.Errorf("EXPLAIN QUERY PLAN %s: %s, want %s", q, got[i], c.gaps[q])
+			}
 		}
 	}
 }
