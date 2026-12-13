@@ -252,7 +252,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			bound = int(sum)
 		}
 	}
-	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound}
+	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound, results: true}
 	if !revSat && !(distinct && srcs[0].distinctGroupSorter) {
 		ki.explain = "ORDER BY"
 		n := 0

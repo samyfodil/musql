@@ -74,18 +74,26 @@ func binaryCollation(coll string) bool {
 // untouched, where a value has no such key.
 func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int) bool, stop *sortStop) bool {
 	n := len(perm)
-	var arena []byte
+	// Each row's first sixteen key bytes, compared as two integers, decide
+	// most comparisons without reading the key. Only a longer key is kept
+	// whole: one of sixteen bytes or fewer is a prefix of no other row's, so
+	// another row with the same sixteen bytes has the same key.
+	var arena, kb []byte
 	ends := make([]int, n)
+	recs := make([]sortKeyRec, n)
 	for i := range n {
-		if i == 1 {
-			// The first row's size for every row, and a quarter more.
-			arena = slices.Grow(arena, len(arena)*n*5/4)
-		}
+		kb = kb[:0]
 		for k := range nk {
 			var ok bool
-			if arena, ok = appendSortKey(arena, at(i, k), desc(k)); !ok {
+			if kb, ok = appendSortKey(kb, at(i, k), desc(k)); !ok {
 				return false
 			}
+		}
+		var pre [16]byte
+		copy(pre[:], kb)
+		recs[i] = sortKeyRec{binary.BigEndian.Uint64(pre[:8]), binary.BigEndian.Uint64(pre[8:]), i}
+		if len(kb) > 16 {
+			arena = append(arena, kb...)
 		}
 		ends[i] = len(arena)
 	}
@@ -94,14 +102,6 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 			return arena[:ends[0]]
 		}
 		return arena[ends[i-1]:ends[i]]
-	}
-	// Each row's first sixteen key bytes, compared as two integers, decide
-	// most comparisons without reading the key.
-	recs := make([]sortKeyRec, n)
-	for j, i := range perm {
-		var pre [16]byte
-		copy(pre[:], key(i))
-		recs[j] = sortKeyRec{binary.BigEndian.Uint64(pre[:8]), binary.BigEndian.Uint64(pre[8:]), i}
 	}
 	full := func(a, b sortKeyRec) int {
 		if stop.now() {
@@ -113,8 +113,10 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 		if a.lo != b.lo {
 			return cmp.Compare(a.lo, b.lo)
 		}
-		if c := bytes.Compare(key(a.i), key(b.i)); c != 0 {
-			return c
+		if ka, kb := key(a.i), key(b.i); len(ka) > 0 && len(kb) > 0 {
+			if c := bytes.Compare(ka, kb); c != 0 {
+				return c
+			}
 		}
 		return a.i - b.i
 	}
@@ -122,7 +124,7 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 		slices.SortFunc(recs, full)
 	} else {
 		// Sorted on the sixteen bytes first, then each run they leave tied
-		// on the whole key.
+		// on the whole key: by index alone where those are all of it.
 		recs = radixSortKeyRecs(recs, stop)
 		for lo := 0; lo < n; {
 			hi := lo + 1
@@ -130,7 +132,11 @@ func sortBySortKeys(perm []int, nk int, at func(i, k int) Value, desc func(k int
 				hi++
 			}
 			if hi-lo > 1 {
-				slices.SortFunc(recs[lo:hi], full)
+				if len(key(recs[lo].i)) == 0 {
+					slices.SortFunc(recs[lo:hi], func(a, b sortKeyRec) int { return a.i - b.i })
+				} else {
+					slices.SortFunc(recs[lo:hi], full)
+				}
 			}
 			lo = hi
 		}
@@ -154,41 +160,52 @@ const sortKeyRadixMin = 512
 // passing over every byte all of them share; rows equal on both keep their
 // order.
 func radixSortKeyRecs(recs []sortKeyRec, stop *sortStop) []sortKeyRec {
-	var counts [16][256]int
+	andLo, orLo, andHi, orHi := ^uint64(0), uint64(0), ^uint64(0), uint64(0)
 	for _, r := range recs {
-		for b := range 8 {
-			counts[b][byte(r.lo>>(8*b))]++
-			counts[8+b][byte(r.hi>>(8*b))]++
-		}
+		andLo &= r.lo
+		orLo |= r.lo
+		andHi &= r.hi
+		orHi |= r.hi
 	}
-	tmp := make([]sortKeyRec, len(recs))
+	var tmp []sortKeyRec
 	for b := range 16 {
-		c := &counts[b]
-		var pos [256]int
-		at, one := 0, false
-		for d, k := range c {
-			if k == len(recs) {
-				one = true
-				break
-			}
-			pos[d] = at
-			at += k
-		}
-		if one {
+		shift := uint(8 * (b % 8))
+		if b < 8 && (andLo^orLo)>>shift&0xff == 0 || b >= 8 && (andHi^orHi)>>shift&0xff == 0 {
 			continue
 		}
 		if stop.now() {
 			return recs
 		}
-		shift := uint(8 * (b % 8))
-		for _, r := range recs {
-			w := r.lo
-			if b >= 8 {
-				w = r.hi
+		var pos [256]int
+		if b < 8 {
+			for _, r := range recs {
+				pos[byte(r.lo>>shift)]++
 			}
-			d := byte(w >> shift)
-			tmp[pos[d]] = r
-			pos[d]++
+		} else {
+			for _, r := range recs {
+				pos[byte(r.hi>>shift)]++
+			}
+		}
+		at := 0
+		for d, k := range pos {
+			pos[d] = at
+			at += k
+		}
+		if tmp == nil {
+			tmp = make([]sortKeyRec, len(recs))
+		}
+		if b < 8 {
+			for _, r := range recs {
+				d := byte(r.lo >> shift)
+				tmp[pos[d]] = r
+				pos[d]++
+			}
+		} else {
+			for _, r := range recs {
+				d := byte(r.hi >> shift)
+				tmp[pos[d]] = r
+				pos[d]++
+			}
 		}
 		recs, tmp = tmp, recs
 	}
