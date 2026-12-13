@@ -21,9 +21,9 @@ import "testing"
 // as the body's own does (windowSubSelectPlanProved). Measured against C
 // SQLite 3.53.3 (#593).
 //
-// Declined: an unflattened body with a column the statement does not name,
-// which C plans as written; one under a WHERE or beside a correlated
-// subquery. With an index on an expression, a body computing an
+// An unflattened body with a column the statement does not name is planned
+// with that column as written, as C plans it. Declined: such a body under a
+// WHERE or beside a correlated subquery. With an index on an expression, a body computing an
 // expression is left a subquery, which answers where C walks that index as
 // the body does on its own, or where the window is keyed on the expression
 // and the index walk is the keys then the rowid, as the window's sort of the
@@ -74,8 +74,8 @@ func TestWindowBodyPlans(t *testing.T) {
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|2|y 6|2|y 7|3|w 8|5|w 9|6|X 10|7|x 11|9| 12|9|w 13|9|x 14|9|y`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t LIMIT 6) SELECT row_number() OVER (ORDER BY v), v, s FROM x`, `1|1|X 2|2|X 3|2|X 4|2|w 5|6|X 6|9|`},
 			{`WITH x AS MATERIALIZED (SELECT b v, c s FROM t) SELECT row_number() OVER (), v, s FROM x WHERE s>'X'`, `1|2|w 2|3|w 3|5|w 4|9|w 5|7|x 6|9|x 7|2|y 8|2|y 9|9|y`},
+			{`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`, `|X|2 X|X|6 X|y|9 y|w|2 w|y|2 y|w|9 w|y|2 y|x|7 x|X|1`},
 		}, []string{
-			`SELECT lag(s) OVER (), s, v FROM (SELECT a+0 y, b v, c s FROM t LIMIT 9 OFFSET 1)`,
 			`SELECT row_number() OVER (), v, (SELECT max(a) FROM u WHERE u.a=v) FROM (SELECT b v FROM t LIMIT 5)`,
 		})
 	})

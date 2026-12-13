@@ -1378,7 +1378,9 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	flat := *sub
 	flat.From = items
 	cur := p.r41UsingAsOn(&flat)
-	if !planStarsByItem(cur) {
+	// A USING it could not spell as an ON (a subquery with no name) would be
+	// planned as a join of the table with itself, not C's.
+	if !planStarsByItem(cur) || slices.ContainsFunc(cur.From, func(it FromItem) bool { return len(it.Using) != 0 || it.Natural }) {
 		return fail()
 	}
 	for i := range items {

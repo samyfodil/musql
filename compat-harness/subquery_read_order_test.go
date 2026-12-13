@@ -181,12 +181,48 @@ var subqueryReadOrderShapes = []string{
 	`SELECT x, b FROM (SELECT a+0 y, c x, b FROM t NOT INDEXED LIMIT 5 OFFSET 1)`,
 	`SELECT x, b FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1) UNION SELECT x, b FROM (SELECT c x, b FROM t LIMIT 2)`,
 	`INSERT INTO u(a, d) SELECT b, x FROM (SELECT a+0 y, c x, b FROM t LIMIT 3 OFFSET 1) RETURNING id, a, d`,
+	`SELECT u.id, lag(v) OVER (), s FROM u JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(v) OVER (), s, a FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT *, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, row_number() OVER (ORDER BY s), v FROM u LEFT JOIN (SELECT b v, c s, a FROM t WHERE b>2) USING (a)`,
+	`SELECT u.id, lag(v) OVER (), s FROM u NATURAL LEFT JOIN (SELECT b v, c s, a FROM t)`,
+	`SELECT u.id, lag(v) OVER (), d FROM (SELECT b v, a FROM t) LEFT JOIN u USING (a)`,
+	`SELECT u.id, lag(v) OVER (), s, w.d FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a) LEFT JOIN u w ON w.id=v`,
+	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a, id FROM t) USING (a, id)`,
+	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT DISTINCT u.id, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT DISTINCT x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.id, row_number() OVER (ORDER BY x.s) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.d, lag(x.v) OVER (PARTITION BY u.d) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.id, x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t WHERE c<>'w') x ON x.a=u.a`,
+	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a ORDER BY 1`,
+	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a LIMIT 4`,
+	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b+1 v, c s, a FROM t) x ON x.a=u.a`,
+}
+
+// subqueryReadOrderReverseShapes are run under reverse_unordered_selects too,
+// with and without the indexes.
+var subqueryReadOrderReverseShapes = []string{
+	`SELECT x, b, lag(b) OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`,
+	`SELECT x, lag(b) OVER (ORDER BY x) FROM (SELECT a+0 y, c x, b FROM t LIMIT 7 OFFSET 1)`,
+	`SELECT x, b, row_number() OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`,
+	`SELECT x, b, lag(b) OVER () FROM vq`,
+	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(v) OVER (), s FROM u JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.id, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT DISTINCT x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.d, lag(x.v) OVER (PARTITION BY u.d) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a LIMIT 4`,
+	`SELECT u.id, lag(x.v) OVER w, lead(x.s) OVER w FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a WINDOW w AS (PARTITION BY u.a)`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite
 // answers each.
 var subqueryReadOrderDeclinedPlain = map[string]bool{
-	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
+	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
+	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`:                                         true,
 }
 
 // subqueryReadOrderOpenPlain are shapes left out without the indexes: a window's tied rows
@@ -196,12 +232,9 @@ var subqueryReadOrderOpenPlain = map[string]bool{}
 // subqueryReadOrderDeclinedIndexed are the shapes still declined with the indexes; C SQLite
 // answers each.
 var subqueryReadOrderDeclinedIndexed = map[string]bool{
-	`SELECT x, b, lag(b) OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                         true,
-	`SELECT x, lag(b) OVER (ORDER BY x) FROM (SELECT a+0 y, c x, b FROM t LIMIT 7 OFFSET 1)`:                  true,
-	`SELECT x, b, row_number() OVER () FROM (SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1)`:                   true,
-	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`: true,
-	`SELECT x, b, lag(b) OVER () FROM vq`:                                                                     true,
-	`SELECT u.id, lag(v) OVER (), s FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`:                   true,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`:                  true,
+	`SELECT u.id, lag(v) OVER (), (SELECT count(*) FROM t WHERE t.b=v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`: true,
+	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`:                                         true,
 }
 
 // subqueryReadOrderOpenIndexed are shapes left out with the indexes: a window's tied rows
@@ -238,6 +271,22 @@ func TestSubqueryReadOrderStaysDeclined(t *testing.T) {
 			if declined[q] {
 				assertStaysDeclined(t, ddl, q)
 			}
+		}
+	}
+}
+
+// TestSubqueryReadOrderReverseParity runs subqueryReadOrderReverseShapes
+// under reverse_unordered_selects, which walks every loop of a statement that
+// asks for no order backwards (whereReverseScanOrder).
+func TestSubqueryReadOrderReverseParity(t *testing.T) {
+	for _, indexed := range []bool{false, true} {
+		name := "plain"
+		if indexed {
+			name = "indexed"
+		}
+		ddl := append(subqueryReadOrderDDL(indexed), `PRAGMA reverse_unordered_selects=1`)
+		for _, q := range subqueryReadOrderReverseShapes {
+			differ(t, name+" reverse: "+q, append(append([]string(nil), ddl...), q))
 		}
 	}
 }
