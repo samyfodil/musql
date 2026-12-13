@@ -326,11 +326,14 @@ type aggItemPlan struct {
 // aggDistinct is a DISTINCT accumulator's values: seen in first-seen order,
 // chained by aggDistinctHash (head, a hash's latest index plus one, and next,
 // each entry's previous one), so a probe compares only values that hash
-// alike; scanning all of seen made sum(DISTINCT x) quadratic.
+// alike; scanning all of seen made sum(DISTINCT x) quadratic. last is the
+// entry the latest value matched or added, which values arriving in order
+// (a walk of an index) match again without a probe.
 type aggDistinct struct {
 	seen []Value
 	head hashIndex
 	next []int
+	last int
 }
 
 // aggConcat is group_concat's and the JSON groups' text so far: have is
@@ -993,16 +996,24 @@ func planAggregateCallKind(fc FuncExpr) (*aggItem, error) {
 // Two NULLs are equal, as compareValuesCollatedEnc has them.
 func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, bool) {
 	d := it.distState()
+	if d.last < len(d.seen) {
+		if s := d.seen[d.last]; v.Typ == Int && s.Typ == Int && v.I == s.I ||
+			v.Typ == s.Typ && v.Typ != Int && compareValuesCollatedEnc(v, s, coll, enc) == 0 {
+			return s, true
+		}
+	}
 	if len(d.seen) < aggDistinctLinear {
 		// A few values are compared in turn; most groups never hold more.
-		for _, s := range d.seen {
+		for i, s := range d.seen {
 			if compareValuesCollatedEnc(v, s, coll, enc) == 0 {
+				d.last = i
 				return s, true
 			}
 		}
 		if d.seen == nil {
 			d.seen = make([]Value, 0, aggDistinctLinear)
 		}
+		d.last = len(d.seen)
 		d.seen = append(d.seen, v)
 		return Value{}, false
 	}
@@ -1015,9 +1026,11 @@ func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, 
 	h := aggDistinctHash(v, coll, enc)
 	for i := d.head.get(h); i > 0; i = d.next[i-1] {
 		if s := d.seen[i-1]; compareValuesCollatedEnc(v, s, coll, enc) == 0 {
+			d.last = i - 1
 			return s, true
 		}
 	}
+	d.last = len(d.seen)
 	d.seen = append(d.seen, v)
 	d.next = append(d.next, d.head.swap(h, len(d.seen)))
 	return Value{}, false
