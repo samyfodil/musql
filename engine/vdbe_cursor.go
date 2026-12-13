@@ -645,6 +645,55 @@ func (cur *vdbeCursor) seekIsNarrow() bool {
 	return ok && n <= total/seekNarrowRatio
 }
 
+// prologueSeekNarrow runs the prologue from pc, the literal loads and index
+// seek hints the loop runs on cursor c before its Rewind, and reports whether
+// the seek they configure is narrow (seekIsNarrow): the loop over its rows then
+// answers sooner than a kernel over every row of the table, which may first
+// have to order them all.
+func (m *vdbe) prologueSeekNarrow(insns []Instruction, pc int, cur *vdbeCursor, c int) bool {
+	end, hints := pc, false
+	for ; end < len(insns) && insns[end].Op != OpRewind; end++ {
+		switch in := &insns[end]; in.Op {
+		case OpInteger, OpInt64, OpReal, OpString8, OpNull, OpVariable, OpSCopy, OpAutoIndexOrder:
+		case OpSeekIndexHint:
+			if in.P1 != c {
+				return false
+			}
+			hints = true
+		default:
+			return false
+		}
+	}
+	if !hints || end == len(insns) || insns[end].P1 != c {
+		return false
+	}
+	for i := pc; i < end; i++ {
+		switch in := &insns[i]; in.Op {
+		case OpSeekIndexHint:
+			if m.execSeekIndexHint(in) != nil {
+				return false
+			}
+		case OpInteger:
+			m.regs[in.P2] = Value{Typ: Int, I: int64(in.P1)}
+		case OpInt64:
+			m.regs[in.P2] = Value{Typ: Int, I: in.P4.(int64)}
+		case OpReal:
+			m.regs[in.P2] = Value{Typ: Float, F: in.P4.(float64)}
+		case OpString8:
+			m.regs[in.P2] = string8Value(in.P4.(string))
+		case OpNull:
+			m.regs[in.P2] = Value{Typ: Null}
+		case OpVariable:
+			m.regs[in.P2] = paramAt(m.params, in.P1)
+		case OpSCopy:
+			m.regs[in.P2] = m.regs[in.P1]
+		}
+	}
+	narrow := cur.seekIsNarrow()
+	cur.idxSeekConfigured = false
+	return narrow
+}
+
 // idxSeekKeyServed reports whether the segments can answer key k: not a VIRTUAL
 // generated column (idxSeekRowids), and no TEXT value under a sequence
 // SeekIndexRowidsSegments refuses.

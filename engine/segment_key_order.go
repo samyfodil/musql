@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"math"
 	"math/bits"
 	"slices"
@@ -150,6 +151,9 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		cover = cover && s.fullWidth
 		blocks, perm, ok := s.sortedOn(cols)
 		if !ok {
+			if len(cols) == 1 && rng == nil && cols[0] != cur.tbl.ipkIndex {
+				return p.segMixedKeyOrderList(cur, key, segs, into)
+			}
 			return nil
 		}
 		if s.nRows == 0 {
@@ -207,6 +211,122 @@ func (p *ReadOnlyPager) segKeyOrderList(cur *vdbeCursor, key *autoIndexKey, into
 		listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
 	if len(runs) == 1 {
 		into.listOne = runs[0].s
+	}
+	return into
+}
+
+// segMixedKey is a segment's rows on one key column that holds more than
+// INTEGERs: its INTEGERs as a block and in their order (perm), and the rows
+// of each class that sorts apart from every number, in row order: NULLs
+// before, TEXT and BLOB after.
+type segMixedKey struct {
+	block []int64
+	perm  []int32
+	nulls []int32
+	after []int32
+}
+
+// mixedOn is the segment's segMixedKey on col, kept; false where a REAL,
+// which sorts among the INTEGERs, is in it.
+func (s *segment) mixedOn(col int) (*segMixedKey, bool) {
+	if blocks, perm, ok := s.sortedOn([]int{col}); ok {
+		return &segMixedKey{block: blocks[0], perm: perm}, true
+	}
+	s.keyOrderMu.Lock()
+	defer s.keyOrderMu.Unlock()
+	if mk, known := s.keyMixed[col]; known {
+		return mk, mk != nil
+	}
+	if s.keyMixed == nil {
+		s.keyMixed = map[int]*segMixedKey{}
+	}
+	mk := &segMixedKey{block: make([]int64, s.nRows)}
+	for i := range s.nRows {
+		switch v := s.Value(col, i); v.Typ {
+		case Int:
+			mk.block[i] = v.I
+			mk.perm = append(mk.perm, int32(i))
+		case Null:
+			mk.nulls = append(mk.nulls, int32(i))
+		case Text, Blob:
+			mk.after = append(mk.after, int32(i))
+		default:
+			s.keyMixed[col] = nil
+			return nil, false
+		}
+	}
+	mk.perm, _ = radixSortByKeyWith(mk.perm, nil, func(r int32) int64 { return mk.block[r] })
+	s.keyMixed[col] = mk
+	return mk, true
+}
+
+// segMixedKeyOrderList is segKeyOrderList for a key of one column that holds
+// NULLs, TEXT or BLOBs among its INTEGERs: the NULLs in rowid order, then
+// the INTEGERs' runs merged, then the TEXT and BLOB values compared as the
+// index compares them, ties in rowid order; a descending key reads it all
+// backwards. The list is built whole. nil where a REAL is among them.
+func (p *ReadOnlyPager) segMixedKeyOrderList(cur *vdbeCursor, key *autoIndexKey, segs []*segment, into *segRowSource) *segRowSource {
+	col := key.cols[0]
+	var runs []segKeyRun
+	var nulls, after []segAheadRow
+	overlap := false
+	for _, s := range segs {
+		if !s.fullWidth {
+			return nil
+		}
+		mk, ok := s.mixedOn(col)
+		if !ok {
+			return nil
+		}
+		for _, r := range mk.nulls {
+			nulls = append(nulls, segAheadRow{s: s, row: int(r)})
+		}
+		for _, r := range mk.after {
+			after = append(after, segAheadRow{s: s, row: int(r), rowid: s.Rowid(int(r))})
+		}
+		if len(mk.perm) == 0 {
+			continue
+		}
+		r := segKeyRun{s: s, blocks: [][]int64{mk.block}, perm: mk.perm}
+		if len(runs) > 0 {
+			last := &runs[len(runs)-1]
+			overlap = overlap || last.cmp(len(last.perm)-1, &r, 0, 0) > 0
+		}
+		runs = append(runs, r)
+	}
+	enc, coll := p.encoding(), ""
+	if len(key.colls) > 0 {
+		coll = key.colls[0]
+	}
+	slices.SortStableFunc(after, func(a, b segAheadRow) int {
+		if c := compareValuesCollatedEnc(a.s.Value(col, a.row), b.s.Value(col, b.row), coll, enc); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.rowid, b.rowid)
+	})
+	desc := key.desc[1]
+	first, last := nulls, after
+	if desc {
+		first, last = after, nulls
+		slices.Reverse(first)
+		slices.Reverse(last)
+	}
+	*into = segRowSource{list: true, listSegs: into.listSegs[:0], listRows: into.listRows[:0], listKeys: into.listKeys,
+		listPerm: into.listPerm, listHits: into.listHits, cols: segColPlansFor(cur.tbl)}
+	for _, r := range first {
+		into.listSegs, into.listRows = append(into.listSegs, r.s), append(into.listRows, r.row)
+	}
+	if len(runs) > 0 {
+		into.listMore = newSegKeyMerge(runs, overlap, desc)
+		for into.listMore != nil {
+			into.listMore.fill(into)
+		}
+	}
+	for _, r := range last {
+		into.listSegs, into.listRows = append(into.listSegs, r.s), append(into.listRows, r.row)
+	}
+	if len(into.listRows) == 0 {
+		return nil
 	}
 	return into
 }

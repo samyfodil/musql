@@ -254,6 +254,31 @@ func (s *vdbeSorter) sortEntries(es []sorterEntry, stop *sortStop) {
 		// NULLS placement: compared directly rather than through
 		// orderTermLess, which was most of a GROUP BY's sort.
 		desc := s.keyInfo.desc
+		if len(es) >= sortKeyRadixMin && slices.IsSortedFunc(es, func(a, b sorterEntry) int { return cmp.Compare(a.seq, b.seq) }) {
+			// In insertion order: sorted a key column at a time from the
+			// last, by radix, each pass keeping the order of the rows it
+			// leaves tied.
+			perm := make([]int32, len(es))
+			for i := range perm {
+				perm[i] = int32(i)
+			}
+			var scratch []int32
+			for k := len(es[0].key) - 1; k >= 0 && !stop.now(); k-- {
+				d := k < len(desc) && desc[k]
+				perm, scratch = radixSortByKeyWith(perm, scratch, func(i int32) int64 {
+					if d {
+						return ^es[i].key[k].I
+					}
+					return es[i].key[k].I
+				})
+			}
+			sorted := make([]sorterEntry, len(es))
+			for j, i := range perm {
+				sorted[j] = es[i]
+			}
+			copy(es, sorted)
+			return
+		}
 		slices.SortFunc(es, func(a, b sorterEntry) int {
 			if stop.now() {
 				return 0

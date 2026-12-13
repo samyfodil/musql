@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"iter"
+	"math"
 	"os"
 	"slices"
 )
@@ -458,6 +459,7 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 		sum     int64
 		abs     uint64
 		matched int
+		approx  int
 	}
 	parts := make([]part, len(segs))
 	ok = segEach(len(segs), func(si int) bool {
@@ -472,10 +474,27 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 			return true
 		}
 		vals, okCol := segCleanInt64Column(s, col)
-		if !okCol {
+		// Off the block, a row is read as it is stored: never the rowid an
+		// INTEGER PRIMARY KEY stands for, a generated value, a default a
+		// short row leaves out, or a REAL block the program reads faster.
+		if !okCol && (col == ipk || col >= len(tblCols) || tblCols[col].IsGenerated() || !s.fullWidth ||
+			col >= len(s.cols) || s.cols[col].phys != PhysInt64) {
 			return false
 		}
 		take := func(i int) bool {
+			if !okCol {
+				// A NULL, or a value off the column's block: summed as
+				// segSumAdd allows.
+				v := s.Value(col, i)
+				if v.Typ == Null {
+					return true
+				}
+				if !segSumAdd(v, &pt.sum, &pt.abs, &pt.approx) {
+					return false
+				}
+				pt.matched++
+				return true
+			}
 			if i >= len(vals) {
 				return false
 			}
@@ -543,6 +562,7 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 	var total int64
 	abs := dc.abs
 	matched := dc.addN - dc.subN
+	approx := dc.addApprox - dc.subApprox
 	total = dc.addSum - dc.subSum
 	if abs > 1<<63-1 {
 		return Value{}, false
@@ -554,11 +574,47 @@ func (p *ReadOnlyPager) segFilterSumTable(rootPage uint32, preds []segPred, tblC
 		abs += pt.abs
 		total += pt.sum
 		matched += pt.matched
+		approx += pt.approx
 	}
 	if matched == 0 {
 		return Value{Typ: Null}, true
 	}
+	if approx > 0 {
+		// C's sum is a REAL. Every value is a whole number and the absolute
+		// values add to no more than 2^53, so every running sum, in any order,
+		// is a double C's compensated sum holds exactly.
+		if abs > 1<<53 {
+			return Value{}, false
+		}
+		return Value{Typ: Float, F: float64(total)}, true
+	}
 	return Value{Typ: Int, I: total}, true
+}
+
+// segSumAdd adds v, not NULL, to a sum kept as segFilterSumTable keeps it:
+// what C's sumStep takes as an INTEGER into sum, anything else, which makes
+// its sum a REAL, counted in approx and, as a whole number, into sum too.
+// false for a value that is not a whole number or past 2^53, which the order
+// of the additions could round, or an absolute sum past int64.
+func segSumAdd(v Value, sum *int64, abs *uint64, approx *int) bool {
+	asInt, i, f := aggNumericContribution(v)
+	if !asInt {
+		if f != math.Trunc(f) || math.Abs(f) > 1<<53 {
+			return false
+		}
+		i = int64(f)
+		*approx++
+	}
+	u := uint64(i)
+	if i < 0 {
+		u = -u
+	}
+	if *abs+u < *abs || *abs+u > 1<<63-1 {
+		return false
+	}
+	*abs += u
+	*sum += i
+	return true
 }
 
 // segPredColumns resolves each predicate's column to a clean int64 block, or

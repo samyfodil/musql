@@ -275,13 +275,14 @@ func TestNotNullRangeAndRedundantDistinctMatchC(t *testing.T) {
 // narrowest index (select.c's OP_Count path) and says "SCAN t USING COVERING
 // INDEX i". musql counts the table itself and opens no index, so its line
 // names no index; the count is the same. It is faster too: at 100,000 rows the
-// whole count takes 14 us against C's 74 us, and a range count over most of
-// the rows 0.2 ms through the columnar filter against 6 ms through the index.
+// whole count takes 14 us against C's 74 us. A range count prints C's SEARCH,
+// since its loop seeks the index, but over most of the rows the columnar
+// filter answers it: 0.2 ms against 6 ms through the index.
 func TestCountStarPlanSaysWhatItScans(t *testing.T) {
 	for _, tc := range []struct{ q, c, musql string }{
 		{"SELECT count(*) FROM t", "0:SCAN t USING COVERING INDEX idx_t_sec", "0:SCAN t"},
 		{"SELECT count(*) FROM m", "0:SCAN m USING COVERING INDEX m_b", "0:SCAN m"},
-		{"SELECT count(*) FROM t WHERE sec > 3", "0:SEARCH t USING COVERING INDEX idx_t_sec (sec>?)", "0:SCAN t"},
+		{"SELECT count(*) FROM t WHERE sec > 3", "0:SEARCH t USING COVERING INDEX idx_t_sec (sec>?)", "0:SEARCH t USING COVERING INDEX idx_t_sec (sec>?)"},
 	} {
 		if _, declined, _ := compareWithC(t, "count-star", tempBTreePlanSetup, []string{tc.q}); declined != 0 {
 			t.Errorf("%s declined", tc.q)
@@ -341,16 +342,16 @@ func TestDistinctUniqueAndSparseNotNullMatchC(t *testing.T) {
 		"SELECT DISTINCT w FROM s WHERE w IS NOT NULL ORDER BY w",
 		"SELECT w, count(*) FROM s WHERE w IS NOT NULL GROUP BY w",
 		"SELECT y FROM s WHERE w IS NOT NULL AND y = 3",
+		"SELECT count(*), sum(x) FROM s WHERE x IS NOT NULL",
 	}
 	// Plans musql does not yet print as C does, none of them this test's
 	// shapes: the DISTINCT C rewrites into a GROUP BY, a rowid range beside
-	// a DISTINCT, a covering scan for a collated DISTINCT, and an aggregate
-	// over "x IS NOT NULL". Only their answers are held to C's.
+	// a DISTINCT, and a covering scan for a collated DISTINCT. Only their
+	// answers are held to C's.
 	answers := []string{
 		"SELECT DISTINCT b, k FROM r WHERE a = 7 ORDER BY b, k",
 		"SELECT DISTINCT k, a FROM r WHERE k BETWEEN 100 AND 120",
 		"SELECT DISTINCT q COLLATE NOCASE FROM un ORDER BY 1",
-		"SELECT count(*), sum(x) FROM s WHERE x IS NOT NULL",
 	}
 	for _, vacuum := range []bool{false, true} {
 		s := setup

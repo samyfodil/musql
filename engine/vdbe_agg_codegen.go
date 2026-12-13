@@ -275,8 +275,11 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	// index's leading column visits rows in ascending rowid, their full-scan order.
 	// Order matters here for group_concat and the min()/max() anchor. A join's
 	// levels take rowid bounds too, which keep it as well: without them an inner
-	// level read its whole table once per outer row.
-	planConstantKeySeeks(c, srcs, stmt.Where, len(srcs) > 1, false)
+	// level read its whole table once per outer row. A range on one table's
+	// index seeks too, as C's does, for the loop the kernels hand back: over
+	// a column holding TEXT among its INTEGERs that loop sorted the whole
+	// table.
+	planConstantKeySeeks(c, srcs, stmt.Where, len(srcs) > 1, true)
 	planBillMinMax(c, srcs, stmt)
 
 	// Predicate pushdown: see compileScanPlain (vdbe_scan.go). buckets prune at

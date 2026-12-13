@@ -3568,7 +3568,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					}
 				}
 			}
-			progFirst := plan.prog != nil && cur.pager.segReadsReal(cur.tbl.root, plan.preds)
+			// The program reads every row, and in an index's order sorts them
+			// all first: a narrow seek's loop answers sooner.
+			seekFirst := plan.prog != nil && m.prologueSeekNarrow(insns, pc+1, cur, op.P2)
+			progFirst := plan.prog != nil && !seekFirst && cur.pager.segReadsReal(cur.tbl.root, plan.preds)
 			if progFirst {
 				m.segPick = narrow.unlisted()
 				vs, served, err := m.segRunProgramAll(cur.pager, cur.tbl, plan.prog)
@@ -3622,7 +3625,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					continue
 				}
 			}
-			if plan.prog != nil && !progFirst {
+			if plan.prog != nil && !progFirst && !seekFirst {
 				m.segPick = narrow.unlisted()
 				vs, served, err := m.segRunProgramAll(cur.pager, cur.tbl, plan.prog)
 				m.segPick = nil

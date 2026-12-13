@@ -545,7 +545,14 @@ func (src *segRowSource) sortListByValues(key *autoIndexKey, skip uint64, enc Te
 		perm = append(perm, i)
 	}
 	src.listPerm = perm
-	slices.SortFunc(perm, order)
+	binary := !isUTF16(enc)
+	for _, k := range ks {
+		binary = binary && binaryCollation(key.colls[k])
+	}
+	if !binary || !sortBySortKeys(perm, nk, func(i, j int) Value { return vals[i*nk+j] },
+		func(j int) bool { return ks[j] < len(key.desc) && key.desc[ks[j]] }, nil) {
+		slices.SortFunc(perm, order)
+	}
 	src.permuteList(perm)
 	return true
 }

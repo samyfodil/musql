@@ -466,10 +466,7 @@ func segProgPeephole(prog *Program) bool {
 	if in[2].Op != OpOpenRead && !isSeries {
 		return false
 	}
-	rewindAt := 3
-	for rewindAt < len(in) && segIsScanPrologue(in[rewindAt].Op) {
-		rewindAt++
-	}
+	rewindAt := segAggRewindAt(in, 3)
 	if rewindAt >= len(in) || in[rewindAt].Op != OpRewind {
 		return false
 	}
