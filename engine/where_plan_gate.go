@@ -692,10 +692,10 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 
 // distinctSumWalk reports a whole-table sum, total or avg of DISTINCT values
 // whose loop walks an index, which WHERE_DISTINCTBY makes it do to meet the
-// values in order. Following the walk sorts the rows, so the loop is left
-// unplanned, the rowid scan it was before the planner followed a DISTINCT
-// aggregate, where the order can rarely choose which of two equal values
-// survives: the argument is an INTEGER or NUMERIC column, which stores a value
+// values in order. Following the walk sorts the rows, so where the file does
+// not store that order (segKeyCoverReady) the loop is left unplanned, the
+// rowid scan it was before the planner followed a DISTINCT aggregate, where
+// the order can rarely choose which of two equal values survives: the argument is an INTEGER or NUMERIC column, which stores a value
 // equal to an INTEGER as that INTEGER, compared under BINARY. Elsewhere C's
 // walk decides between 1 and 1.0, or 'a' and 'A' under NOCASE, and is
 // followed. The unplanned order is not C's (wherePlanIndexOrderDecided), so
@@ -892,7 +892,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
-	if ok && distinctSumWalk(srcs, stmt, key) {
+	if ok && distinctSumWalk(srcs, stmt, key) && !p.segKeyCoverReady(srcs[0].tbl, key) {
 		ok, srcs[0].sumWalkLeft = false, true
 	}
 	var g *SelectStmt

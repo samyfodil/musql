@@ -42,6 +42,9 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 		"SELECT c FROM t",
 		"SELECT b FROM t WHERE b > 4990",
 		"SELECT sum(DISTINCT a) FROM t",
+		"SELECT sum(DISTINCT b) FROM t",
+		"SELECT sum(DISTINCT b) FROM m",
+		"SELECT avg(DISTINCT b), total(DISTINCT b) FROM m",
 		"SELECT count(DISTINCT a) FROM t",
 		"SELECT b FROM m",
 		"SELECT count(DISTINCT c) FROM t",
@@ -71,7 +74,6 @@ func TestCoveringScanOpenGaps(t *testing.T) {
 		{coveringScanSetup, map[string]string{
 			"SELECT count(b) FROM t":                         "0:SCAN t",
 			"SELECT count(*) FROM t":                         "0:SCAN t",
-			"SELECT sum(DISTINCT b) FROM t":                  "0:USE TEMP B-TREE FOR sum(DISTINCT) | 0:SCAN t",
 			"SELECT count(DISTINCT c COLLATE NOCASE) FROM t": "0:USE TEMP B-TREE FOR count(DISTINCT) | 0:SCAN t",
 		}},
 		{coveringScanLogged, map[string]string{
