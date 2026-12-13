@@ -2300,10 +2300,12 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				break
 			}
 			row := []Value{}
-			if op.P2 > 0 {
+			if r, ok := op.P4.(*recResult); ok && op.P2 > 0 && m.ownsRecord(m.recRegs[r.rec]) && regsHoldRecord(m.regs[op.P1:op.P1+op.P2], m.recRegs[r.rec]) {
+				row = m.recRegs[r.rec][:op.P2:op.P2]
+			} else if op.P2 > 0 {
 				row = m.rowAlloc(op.P2)
+				copy(row, m.regs[op.P1:op.P1+op.P2])
 			}
-			copy(row, m.regs[op.P1:op.P1+op.P2])
 			rows = appendRow(rows, row)
 			if m.countHeld {
 				m.heldBytes += recursiveRowFootprint(row)
@@ -4677,6 +4679,35 @@ type recBorrow []bool
 // those registers, and which nothing keeps past that. Anything that could
 // keep the record -- a sorter, a bare column's anchor row -- takes a copy.
 type recView struct{}
+
+// recResult is an OpResultRow's P4 where its registers were read from the
+// record in rec, a sorter's row that nothing reads once drained: the row is
+// that record itself rather than a copy of it.
+type recResult struct{ rec int }
+
+// ownsRecord reports whether rec is a sorter's own record rather than the
+// buffer OpSorterData expands one into (recUnpack), which the next row reuses.
+func (m *vdbe) ownsRecord(rec []Value) bool {
+	return len(rec) > 0 && unsafe.SliceData(rec) != unsafe.SliceData(m.unpackBuf)
+}
+
+// regsHoldRecord reports whether regs are the leading values of rec as they
+// are, so that handing rec out answers what a copy of regs would. A register
+// changed since it was read from rec fails it.
+func regsHoldRecord(regs, rec []Value) bool {
+	if len(rec) < len(regs) {
+		return false
+	}
+	for i, v := range regs {
+		r := rec[i]
+		if v.Typ != r.Typ || v.Subtype != r.Subtype || v.intReal != r.intReal || v.I != r.I ||
+			math.Float64bits(v.F) != math.Float64bits(r.F) || len(v.S) != len(r.S) || cap(v.S) != cap(r.S) ||
+			unsafe.SliceData(v.S) != unsafe.SliceData(r.S) {
+			return false
+		}
+	}
+	return true
+}
 
 // recUnpack is an OpSorterData's P4 when the sorted record carries only some
 // of a GROUP BY's [cols..] block, packed: at[i] is the column the record's
