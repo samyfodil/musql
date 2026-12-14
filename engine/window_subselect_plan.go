@@ -1,6 +1,9 @@
 package engine
 
-import "slices"
+import (
+	"slices"
+	"strconv"
+)
 
 // windowSubSelectPlanProved reports whether the rows of a window query's one
 // subquery reach the window in the order C's rows do, by C's own plan.
@@ -646,21 +649,19 @@ func (p *ReadOnlyPager) windowOrderedBelow(items []FromItem, depth int) bool {
 // window ordered by those terms, written over the item's columns, for the
 // batch to be sorted by ahead of every window (windowPlan.subSort). open is
 // set where an ORDER BY may move and is not followed; item is the FROM item
-// the ORDER BY came from.
-//
-// The left operand of a two-item LEFT JOIN is the outer loop: its rows in
-// their order, each with its matches, are the join sorted by it.
-func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, item int, open bool) {
+// the ORDER BY came from, and hidden the columns of its table the terms read
+// past the item's own (windowMovedTerms).
+func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, item int, hidden []int, open bool) {
 	p := c.pager
 	if p == nil || len(stmt.From) < 2 || stmt.winOverGroups || !slices.ContainsFunc(stmt.From, p.windowItemOrdered) {
-		return nil, -1, false
+		return nil, -1, nil, false
 	}
 	if len(stmt.From) != len(srcs) || !plan.levelsKnown || len(plan.levelHeads) == 0 {
-		return nil, -1, true
+		return nil, -1, nil, true
 	}
 	if spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec; spec != nil && len(spec.PartitionBy)+len(spec.OrderBy) != 0 {
 		// Restriction (11): the sub-select has an ORDER BY of its own.
-		return nil, -1, false
+		return nil, -1, nil, false
 	}
 	asked := *stmt
 	asked.Columns, asked.OrderBy, asked.Windows = nil, nil, nil
@@ -676,7 +677,7 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 			// and a later item's ORDER BY moves onto each arm, not onto the
 			// join. Not followed.
 			if flat, certain := p.cFlattens(&asked, asked.From, i); flat || !certain {
-				return nil, -1, true
+				return nil, -1, nil, true
 			}
 		}
 		if !p.windowItemOrdered(it) {
@@ -684,31 +685,30 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 		}
 		flat, certain := p.cFlattens(&asked, asked.From, i)
 		if !certain {
-			return nil, -1, true
+			return nil, -1, nil, true
 		}
 		if !flat {
 			continue
 		}
-		if i == 0 && leftJoinPinsOrder(srcs, tableScopesOf(srcs), stmt.Where) {
-			return nil, -1, false
-		}
 		// Past two items the loops C nests under the moved ORDER BY are not
 		// followed.
-		terms, ok := p.windowMovedTerms(stmt, srcs, i, slices.ContainsFunc(asked.From, func(o FromItem) bool { return o.Join != JoinInner && o.Join != JoinCross }))
+		terms, hidden, ok := p.windowMovedTerms(stmt, srcs, i, slices.ContainsFunc(asked.From, func(o FromItem) bool { return o.Join != JoinInner && o.Join != JoinCross }))
 		if !ok || len(srcs) != 2 {
-			return nil, -1, true
+			return nil, -1, nil, true
 		}
-		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, i, false
+		return &windowCall{name: "row_number", spec: &WindowSpec{OrderBy: terms}}, i, hidden, false
 	}
-	return nil, -1, false
+	return nil, -1, nil, false
 }
 
 // windowMoveBodyOrder runs item i, the subquery whose ORDER BY
 // windowMovedOrder moved onto the sub-select, without that ORDER BY: C sorts
 // the joined rows by it once, ties in the order its loops hand them over, and
 // the body's own sort, an index walked for it among them, would reorder the
-// rows of a probe first.
-func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, i int) {
+// rows of a probe first. The body hands out the columns hidden of its table
+// past its own, under the names windowHiddenColumn binds to; where it cannot,
+// a term reading one declines.
+func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, i int, hidden []int) {
 	if i < 0 || i >= len(stmt.From) || len(srcs) != len(stmt.From) {
 		return
 	}
@@ -719,21 +719,72 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 	}
 	bare := *it.Subquery
 	bare.OrderBy = nil
+	if len(hidden) != 0 {
+		body, tbl := p.windowItemPlainBody(it)
+		if body != it.Subquery || tbl == nil || s.scope.colIndex == nil {
+			return
+		}
+		name := body.From[0].Alias
+		if name == "" {
+			name = body.From[0].Table
+		}
+		bare.Columns = slices.Clone(bare.Columns)
+		for _, tc := range hidden {
+			bare.Columns = append(bare.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: tbl.cols[tc].Name}})
+		}
+	}
+	// The sub-select has an ORDER BY, so C reverses none of its loops; a
+	// subquery within the body plans its own.
+	forward := windowBodyAlone(&bare)
+	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
+	p.reverseHeld = p.reverseHeld || forward
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
 	prog, err := compileSubProgram(p, &bare, derivedOuterBarrier(c))
 	leave()
-	if err != nil || !slices.Equal(prog.ColNames, s.derived.ColNames) {
+	n := len(s.derived.ColNames)
+	if err != nil || len(prog.ColNames) != n+len(hidden) || !slices.Equal(prog.ColNames[:n], s.derived.ColNames) {
 		return
 	}
 	popSubCTEs := func() {}
 	if len(bare.CTEs) > 0 {
 		popSubCTEs = p.pushCTEScope(bare.CTEs)
 	}
+	s.orderMoved = &orderedBody{s.derived, s.derivedBody, s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone, forward}
 	s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &bare)
 	s.derivedOrderAlone = p.derivedOrderAlone(c, &bare)
 	popSubCTEs()
-	s.derived, s.orderMoved = prog, true
+	s.derived, s.derivedBody, s.hiddenCols = prog, &bare, hidden
+	for h := range hidden {
+		s.scope.colIndex[windowHiddenName(h)] = n + h
+	}
+}
+
+// windowBodyAlone is whether body holds no subquery of its own, so compiling
+// it with reverseHeld changes no loop but those C codes in the sub-select.
+func windowBodyAlone(body *SelectStmt) bool {
+	selects := 0
+	return r41WalkStmtE(body, func(ColumnExpr) bool { return true }, func(string) bool { return true },
+		func(*SelectStmt, bool) func() { selects++; return func() {} }, false) && selects == 1
+}
+
+// orderedBody is a body as compiled with its ORDER BY (joinSource.orderMoved).
+type orderedBody struct {
+	prog                              *Program
+	body                              *SelectStmt
+	orderProvable, outerSafety, alone bool
+	// forward marks the body run without it compiled as reverse_unordered_selects
+	// off (reverseHeld).
+	forward bool
+}
+
+// restoreOrder runs s with the ORDER BY windowMoveBodyOrder took from it.
+func (s *joinSource) restoreOrder() {
+	if o := s.orderMoved; o != nil {
+		s.derived, s.derivedBody = o.prog, o.body
+		s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone = o.orderProvable, o.outerSafety, o.alone
+		s.orderMoved = nil
+	}
 }
 
 // windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts
@@ -741,22 +792,25 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 // column a term reads is one the body hands out as it is, so the term
 // computes the same on a row the join extends with NULLs. Where no join
 // does that to the item (nullRow is false), any column it hands out serves.
-func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int, nullRow bool) ([]OrderTerm, bool) {
+// A term that is a column of the body's table the body does not hand out
+// reads it past the body's own columns (windowHiddenColumn): hidden lists
+// those columns of the table, in that order.
+func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int, nullRow bool) (terms []OrderTerm, hidden []int, ok bool) {
 	it := stmt.From[i]
 	body, tbl := p.windowItemPlainBody(it)
 	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
-		return nil, false
+		return nil, nil, false
 	}
 	name := it.Alias
 	if name == "" {
 		name = it.Table
 	}
 	if name == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	for j, o := range stmt.From {
 		if j != i && (equalFoldName(o.Alias, name) || o.Alias == "" && equalFoldName(o.Table, name)) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	// plain[j] is the table column result column j hands out, or -1.
@@ -795,17 +849,38 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 		}
 		return ColumnExpr{Qualifier: name, Name: cols[j].Name}, true
 	}
-	terms := make([]OrderTerm, len(body.OrderBy))
+	terms = make([]OrderTerm, len(body.OrderBy))
 	for k, ot := range body.OrderBy {
 		var core Expr
 		ok := false
 		bare := stripOrderCollate(ot.Expr)
+		// unseen is the column of the table a bare column term reads where
+		// the body does not hand it out, or -1.
+		unseen := -1
+		if ce, isCol := bare.(ColumnExpr); isCol {
+			if tc := tableCol(ce); tc >= 0 && !slices.Contains(plain, tc) && !tbl.cols[tc].Hidden {
+				unseen = tc
+			}
+		}
 		if n, isOrd := orderByOrdinal(bare); isOrd {
 			core, ok = out(int(n) - 1)
 		} else if ce, isCol := bare.(ColumnExpr); isCol && ce.Qualifier == "" && ce.Schema == "" &&
 			slices.ContainsFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }) {
 			// resolveOrderGroupBy takes a result column's alias first.
 			core, ok = out(slices.IndexFunc(body.Columns, func(sc SelectColumn) bool { return sc.HasAlias && equalFoldName(sc.Alias, ce.Name) }))
+		} else if unseen >= 0 {
+			// Read past the body's own columns, under the column's collating
+			// sequence, as the flattened term reads it.
+			h := slices.Index(hidden, unseen)
+			if h < 0 {
+				h = len(hidden)
+				hidden = append(hidden, unseen)
+			}
+			coll := tbl.cols[unseen].Collation
+			if coll == "" {
+				coll = "BINARY"
+			}
+			core, ok = CollateExpr{X: windowHiddenColumn(i, h), Name: coll}, true
 		} else {
 			core, ok = r41RewriteS(bare, func(ce ColumnExpr) (Expr, bool) {
 				tc := tableCol(ce)
@@ -816,7 +891,7 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 			}, nil)
 		}
 		if !ok || core == nil {
-			return nil, false
+			return nil, nil, false
 		}
 		var wrap func(e Expr) Expr
 		wrap = func(e Expr) Expr {
@@ -828,7 +903,32 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 		}
 		terms[k] = OrderTerm{Expr: wrap(ot.Expr), Desc: ot.Desc, Nulls: ot.Nulls}
 	}
-	return terms, true
+	return terms, hidden, true
+}
+
+// windowHiddenColumn is the h-th column item i's rows carry past its own
+// (joinSource.hiddenCols). No statement can spell its name, and it binds by
+// the item's position (ColumnExpr.UsingPinned) to the name
+// windowMoveBodyOrder files in the item's scope.
+func windowHiddenColumn(i, h int) ColumnExpr {
+	return ColumnExpr{Name: windowHiddenName(h), UsingPinned: true, UsingPinnedItem: i}
+}
+
+func windowHiddenName(h int) string {
+	return "\x00hidden" + strconv.Itoa(h)
+}
+
+// rowsTable is the table s's cursor holds: tbl, with the columns its rows
+// carry past tbl's (hiddenCols), so a NULL row has them too.
+func (s *joinSource) rowsTable() *resolvedTable {
+	if len(s.hiddenCols) == 0 || s.tbl == nil {
+		return s.tbl
+	}
+	cols := slices.Clone(s.tbl.cols)
+	for h := range s.hiddenCols {
+		cols = append(cols, columnInfo{Name: windowHiddenName(h), Hidden: true})
+	}
+	return &resolvedTable{name: s.tbl.name, cols: cols, ipkIndex: s.tbl.ipkIndex}
 }
 
 // windowJoinBelow is whether a subquery, view or CTE in the FROM clause of a

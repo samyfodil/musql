@@ -242,6 +242,12 @@ type joinSource struct {
 	// cursor (vdbe_cursor.go). tbl is synthetic, with the output columns only.
 	derived     *Program
 	derivedSlot int
+	// derivedBody is the statement derived was compiled from. Its rows may
+	// carry columns past tbl's, hiddenCols of its one table in that order
+	// (windowMoveBodyOrder, windowHandOutHidden), which no name spelled in a
+	// statement reaches.
+	derivedBody *SelectStmt
+	hiddenCols  []int
 	// rjSweepKey, set when the ported planner decided a RIGHT/FULL join
 	// (markWherePlanEligibility), is the order the unmatched-row sweep visits
 	// this item's rows in (rightJoinSweepKey).
@@ -274,8 +280,9 @@ type joinSource struct {
 	// a subquery C does not flatten.
 	derivedOrderAlone bool
 	// orderMoved marks a body run without the ORDER BY a window query's
-	// sub-select sorts by in its place (windowMoveBodyOrder).
-	orderMoved bool
+	// sub-select sorts by in its place (windowMoveBodyOrder), and holds the
+	// body as it was compiled with it.
+	orderMoved *orderedBody
 
 	// derivedOneRow marks a subquery or view whose body returns at most one row
 	// (selectAtMostOneRow). However the loops nest, it cannot change the order the
@@ -1618,6 +1625,7 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		cross:                        it.CrossKeyword,
 		derived:                      prog,
 		derivedSlot:                  slot,
+		derivedBody:                  body,
 		derivedNoFrom:                selectHasFromlessArm(it.Subquery),
 		steady:                       !p.cVolatile(it.Subquery),
 		derivedOrderProvable:         orderProvable,
@@ -3526,7 +3534,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	for i, s := range srcs {
 		if s.derived != nil {
-			ds := &derivedSource{prog: s.derived, tbl: s.tbl, dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun}
+			ds := &derivedSource{prog: s.derived, tbl: s.rowsTable(), dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun}
 			if groupBodyMaterializesOnce(c, srcs, s) {
 				// A RIGHT/FULL group member is never a co-routine
 				// (fromClauseTermCanBeCoroutine), so C materializes it once.

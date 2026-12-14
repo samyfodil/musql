@@ -2195,10 +2195,10 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	// rows ARRIVE in the batch provably the order C SQLite feeds its own
 	// window sorter? Arming here costs nothing on its own -- windowPeerAmbiguous
 	// decides at run time whether the rows actually tied.
-	moved, movedItem, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
+	moved, movedItem, movedHidden, movedOpen := windowMovedOrder(c, stmt, srcs, plan)
 	plan.subSort = moved
 	if moved != nil {
-		c.pager.windowMoveBodyOrder(c, stmt, srcs, movedItem)
+		c.pager.windowMoveBodyOrder(c, stmt, srcs, movedItem, movedHidden)
 	}
 	c.winSubReordered = false
 	// The sub-select is a FROM item of this query, coded ahead of its loop,
