@@ -43,7 +43,7 @@ func TestSegDistinctWalk(t *testing.T) {
 		{`SELECT total(DISTINCT d) FROM t`, true},
 		{`SELECT count(DISTINCT e), sum(DISTINCT e) FROM t`, true},
 		{`SELECT sum(DISTINCT f), avg(DISTINCT f), total(DISTINCT f) FROM t`, true},
-		{`SELECT count(DISTINCT c COLLATE NOCASE) FROM t`, false},
+		{`SELECT count(DISTINCT c COLLATE NOCASE) FROM t`, true},
 		{`SELECT count(DISTINCT c) FROM w`, false},
 		{`SELECT count(DISTINCT c), count(c) FROM t`, false},
 		{`SELECT count(DISTINCT c) FROM (SELECT c FROM t ORDER BY c DESC)`, false},
