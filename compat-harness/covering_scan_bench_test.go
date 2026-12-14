@@ -13,10 +13,10 @@ import (
 
 // BenchmarkCoveringScan times a lone DISTINCT aggregate C SQLite answers by
 // walking a covering index, on an index of INTEGERs (t.b), of TEXT (t.c) and
-// of INTEGERs with TEXT among them (m.b), and count() over them, the
-// unindexed u.d of every class and NULL among them, on musql and on C SQLite
-// over the same 200,000 rows each, and logs the size of musql's file and how
-// long its VACUUM took:
+// of INTEGERs with TEXT among them (m.b), and count() over them, over a range
+// of t.c and over the unindexed u.d of every class and NULL among them, on
+// musql and on C SQLite over the same 200,000 rows each, and logs the size of
+// musql's file and how long its VACUUM took:
 //
 //	go test -tags sqlite_math_functions -run '^$' -bench BenchmarkCoveringScan ./
 func BenchmarkCoveringScan(b *testing.B) {
@@ -32,6 +32,7 @@ func BenchmarkCoveringScan(b *testing.B) {
 		{"count_star", "SELECT count(*) FROM t"},
 		{"count_int", "SELECT count(b) FROM t"},
 		{"count_text", "SELECT count(c) FROM t"},
+		{"count_text_gt", "SELECT count(c) FROM t WHERE c > 'c5'"},
 		{"count_mixed", "SELECT count(d) FROM u"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {

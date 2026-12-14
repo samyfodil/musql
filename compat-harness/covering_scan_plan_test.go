@@ -179,7 +179,8 @@ var schemaPlans = []string{
 // holding integers and a NOCASE comparison its answers are C SQLite's, with
 // the rows compacted and with some still in the delta log. So are a count()
 // of a column holding NULLs or several classes, which counts its NULL
-// indicator.
+// indicator, and a count() over a range of a TEXT column, which compares
+// keys.
 func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
 	logged := []string{
 		"CREATE TABLE v(a INTEGER, c TEXT, d, e REAL)",
@@ -212,6 +213,13 @@ func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
 		"SELECT count(d), count(*) FROM v",
 		"SELECT count(d), count(e), sum(a) FROM v WHERE a > 100",
 		"SELECT count(b) FROM m",
+		"SELECT count(c) FROM t WHERE c > 'c5'",
+		"SELECT count(c) FROM t WHERE c >= 'c5' AND c < 'c6'",
+		"SELECT count(a) FROM t WHERE 'c5' < c",
+		"SELECT count(c) FROM t WHERE c <> 'c500'",
+		"SELECT count(c) FROM t WHERE c <= 'c'",
+		"SELECT count(c) FROM t WHERE c > 'c5000000'",
+		"SELECT count(*) FROM v WHERE c > 'k2'",
 	}
 	for _, setup := range [][]string{
 		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM")...),

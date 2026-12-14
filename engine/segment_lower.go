@@ -75,6 +75,11 @@ type segLowered struct {
 	// nullFlag is, for a stored REAL comparison whose result an IsNull or
 	// NotNull tests, the register holding whether it was NULL.
 	nullFlag map[int]int
+	// keyCol marks, parallel to cols, a slot holding a clean TEXT column's
+	// keys (segTextKey), and textBounds the registers holding a bound TEXT
+	// parameter's.
+	keyCol     []bool
+	textBounds []segTextBound
 }
 
 // segSortedKeys is one IN list over bound parameters: regs take the sorted
@@ -235,6 +240,8 @@ func (l *segLowered) clone() *segLowered {
 	out.textCol = append([]bool(nil), l.textCol...)
 	out.sorted = slices.Clip(l.sorted)
 	out.realCol = append([]bool(nil), l.realCol...)
+	out.keyCol = slices.Clip(l.keyCol)
+	out.textBounds = slices.Clip(l.textBounds)
 	out.exactParams = slices.Clip(l.exactParams)
 	if l.textVar != nil {
 		out.textVar = l.textVar.clone()
@@ -330,9 +337,13 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 	}
 	out.real = real
 	lits, params := segIntSources(body)
+	keyCmps, keyLoads, keyBounds := segTextKeyCmps(body, cursor, kinds.textKey)
 	// Instructions with no native form run in service blocks. A register a
 	// block reads holds a VALUE, never a NULL indicator.
 	svc := segClassifyServices(body, cursor, func(in Instruction) bool {
+		if keyCmps[[4]int{int(in.Op), in.P1, in.P2, in.P3}] {
+			return true
+		}
 		if segRealOp(in, real) {
 			return segRealNative(in, cursor, real, lits, params)
 		}
@@ -455,11 +466,16 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 				return nil, false
 			}
 			asNull := nullOnly[in.P3] || kinds.null(in.P2)
+			asKey := keyLoads[in.P3]
 			// The value slot and the indicator slot for one column are
 			// DIFFERENT slots, so the key carries which is wanted. "WHERE v > 0
-			// AND v IS NULL" would otherwise reuse one for both.
+			// AND v IS NULL" would otherwise reuse one for both. A TEXT key is
+			// a third.
 			key := in.P2
-			if asNull {
+			switch {
+			case asKey:
+				key = -1<<30 - in.P2
+			case asNull:
 				key = ^in.P2
 			}
 			slot, ok := colSlot[key]
@@ -474,7 +490,13 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 				for len(out.realCol) < slot {
 					out.realCol = append(out.realCol, false)
 				}
-				out.realCol = append(out.realCol, !asNull && kinds.col(in.P2))
+				out.realCol = append(out.realCol, !asNull && !asKey && kinds.col(in.P2))
+				if asKey {
+					for len(out.keyCol) < slot {
+						out.keyCol = append(out.keyCol, false)
+					}
+					out.keyCol = append(out.keyCol, true)
+				}
 			}
 			note(in.P3)
 			out.add(jit.ProgInsn{Op: jit.POpLoadCol, A: in.P3, B: slot})
@@ -486,6 +508,10 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 			// writes it into this register and the program just reads it. That
 			// is also what makes one compiled program reusable across bindings.
 			note(in.P2)
+			if keyBounds[in.P2] {
+				out.textBounds = append(out.textBounds, segTextBound{reg: in.P2, param: in.P1})
+				break
+			}
 			out.consts = append(out.consts, in.P2)
 			out.cvKind = append(out.cvKind, true)
 			out.cvIndex = append(out.cvIndex, in.P1)
@@ -495,6 +521,10 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 				return nil, false
 			}
 			store, okP5 := segCompareLowerable(in.P5)
+			if keyCmps[[4]int{int(in.Op), in.P1, in.P2, in.P3}] {
+				// Keys order as the TEXT values do (segment_text_key.go).
+				store, okP5 = in.P5&p5StoreP2 != 0, true
+			}
 			if !okP5 {
 				return nil, false
 			}

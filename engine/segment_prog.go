@@ -157,7 +157,7 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 	var kinds *segKinds
 	newKinds := func() {
 		if kinds == nil {
-			kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}, textCol: map[int]bool{}, nullCol: map[int]bool{}}
+			kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}, textCol: map[int]bool{}, nullCol: map[int]bool{}, keyCol: map[int]bool{}}
 		}
 	}
 	// A min() or max() reads TEXT cells natively only by memcmp, which is the
@@ -202,6 +202,19 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 			if texts && isText && !isReal && !isInt && !missing {
 				newKinds()
 				kinds.textCol[c] = true
+			}
+		}
+	}
+	if m.encoding() == UTF8 && p != nil && p.segs != nil {
+		segs := p.segs.byRoot[tbl.root]
+		for _, c := range src.keyCols {
+			clean := len(segs) > 0
+			for _, s := range segs {
+				clean = clean && c < len(s.cols) && s.cols[c].phys == PhysText && s.cols[c].nullOff == 0 && !s.hasException(c)
+			}
+			if clean {
+				newKinds()
+				kinds.keyCol[c] = true
 			}
 		}
 	}
@@ -293,6 +306,17 @@ func (m *vdbe) segProgRegs(low *segLowered) ([]int64, bool) {
 		if v := m.params[idx-1]; v.Typ != Int || v.I > 1<<53 || v.I < -(1<<53) {
 			return nil, false
 		}
+	}
+	// A TEXT bound a key compares exactly (segTextKeyMax).
+	for _, b := range low.textBounds {
+		if b.param < 1 || b.param > len(m.params) || b.reg >= len(regs) {
+			return nil, false
+		}
+		v := m.params[b.param-1]
+		if v.Typ != Text || len(v.S) > segTextKeyMax {
+			return nil, false
+		}
+		regs[b.reg] = segTextKey(v.S)
 	}
 	return regs, low.seedSorted(regs, m.params)
 }
@@ -499,6 +523,14 @@ func (m *vdbe) segRun(p *ReadOnlyPager, tbl *resolvedTable, rootPage uint32, low
 					return false
 				}
 				blocks[i] = unsafe.Slice((*int64)(unsafe.Pointer(unsafe.SliceData(f))), len(f))
+				continue
+			}
+			if i < len(low.keyCol) && low.keyCol[i] {
+				k, okK := s.textKeys(c)
+				if !okK {
+					return false
+				}
+				blocks[i] = k
 				continue
 			}
 			if i < len(low.textCol) && low.textCol[i] {
@@ -1789,10 +1821,8 @@ func (src *segSource) deltaSplitFor(rootPage uint32, segs []*segment, low *segLo
 	if !known || low.textVar != nil || len(low.blocks) > 0 {
 		return nil, false
 	}
-	for _, t := range low.textCol {
-		if t {
-			return nil, false
-		}
+	if slices.Contains(low.textCol, true) || slices.Contains(low.keyCol, true) {
+		return nil, false
 	}
 	live, dead := src.delta.live[ti], src.delta.dead[ti]
 	if len(live)+len(dead) > segDeltaSplitMax {

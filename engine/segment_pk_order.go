@@ -791,7 +791,7 @@ func (m *vdbe) segPKPickAhead(insns []Instruction, pc int, cur *vdbeCursor, c in
 // order's order; false for a program that reads other than clean INTEGER
 // columns.
 func (pk *segPicked) blocksFor(low *segLowered, ipkCol int) (*segDeltaSplit, bool) {
-	if low.textVar != nil || len(low.blocks) > 0 || low.fAcc || low.distinctReal() || slices.Contains(low.textCol, true) || slices.Contains(low.realCol, true) {
+	if low.textVar != nil || len(low.blocks) > 0 || low.fAcc || low.distinctReal() || slices.Contains(low.textCol, true) || slices.Contains(low.realCol, true) || slices.Contains(low.keyCol, true) {
 		return nil, false
 	}
 	n := pk.hi - pk.lo

@@ -69,6 +69,7 @@ type segProgSource struct {
 	cols                []int        // the table columns the body loads
 	params              []int        // the parameters it reads
 	countOnly           map[int]bool // the columns it loads only for a count()
+	keyCols             []int        // the columns it compares with a bound parameter (segTextKeyCols)
 	// series is the generate_series cursors the loop reads, outer first, when
 	// it reads them and not a table (segment_series.go): their INTEGER columns
 	// come in blocks, so a body reading nothing still has rows to count.
@@ -146,6 +147,7 @@ func segProgPlanFor(body []Instruction, base, cursor, aggAt int, plan *aggPlan, 
 		}
 	}
 	src.countOnly = segCountOnly(body, cursor, aggs)
+	src.keyCols = segTextKeyCols(body, cursor)
 	lows, one, ok := src.lower(nil)
 	if !ok && series != nil {
 		return nil
