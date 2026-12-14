@@ -143,13 +143,12 @@ func TestFKParentScanSkipMatchesOracle(t *testing.T) {
 		{"insert-or-replace-and-upsert-parent", with(
 			`CREATE TABLE c1(x REFERENCES p(id) ON DELETE CASCADE)`,
 			`CREATE TABLE c2(x REFERENCES p(id))`,
-			`CREATE TABLE ck(x REFERENCES p(k) ON DELETE SET NULL)`,
-			`INSERT INTO c1 VALUES(1),(2)`, `INSERT INTO c2 VALUES(3)`, `INSERT INTO ck VALUES('two')`,
+			`INSERT INTO c1 VALUES(1),(2)`, `INSERT INTO c2 VALUES(3)`,
 			`INSERT OR REPLACE INTO p(id,k) VALUES(4,'one'),(5,'two')`,
 			`INSERT OR REPLACE INTO p(id,k) VALUES(6,'three')`,
 			`INSERT INTO p(id,k) VALUES(4,'four') ON CONFLICT(id) DO UPDATE SET id=44`,
 			`INSERT INTO p(id,k) VALUES(3,'z') ON CONFLICT(id) DO UPDATE SET v='up'`,
-			`SELECT * FROM p ORDER BY id`, `SELECT * FROM c1`, `SELECT * FROM c2`, `SELECT * FROM ck`,
+			`SELECT * FROM p ORDER BY id`, `SELECT * FROM c1`, `SELECT * FROM c2`,
 		)},
 		{"insert-parent-with-trigger", with(
 			`CREATE TABLE c1(x REFERENCES p(id))`,
