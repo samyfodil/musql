@@ -550,15 +550,18 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 	}
 	// The VDBE enters only where the code would then do at least
 	// vmJITMinWork before handing control back. Every block stays reachable
-	// from native code either way.
+	// from native code either way. The work is weighed through the stops an
+	// entry runs itself (servicedStop), on whose far side native code goes
+	// on: a DISTINCT scan's loop runs natively round its test.
 	//
 	// A program left with no entry at all gets no code: its run loop then pays
 	// nothing for the JIT, not even the check.
 	entries := 0
-	loops, vdbeLoops := jit.VLoopReach(vp), programLoops(prog)
+	sv := throughServiced(prog.Insns, vp)
+	loops, vdbeLoops := jit.VLoopReach(sv), programLoops(prog)
 	batched := batchedCursors(prog)
 	for pc := range entry {
-		if entry[pc] && !worthEntering(vp, pc, vdbeLoops && !loops[pc], ats) && !walksBatch(vp, pc, batched, ats) {
+		if entry[pc] && !worthEntering(sv, pc, vdbeLoops && !loops[pc], ats) && !walksBatch(vp, pc, batched, ats) {
 			entry[pc] = false
 		}
 		if entry[pc] {
@@ -2971,8 +2974,10 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 // cursors, and points args there: what the VDBE would run between the two
 // entries, without leaving this one. An entry it may go on at must need no
 // cursor this one has not handed over and gather what this one gathers, as
-// args were set for this one. The run's gathered rows go on gathering. It
-// reports false, with args as native code left them, for any other stop.
+// args were set for this one. The run's gathered rows go on gathering. One
+// way out it may not go on at is the stop's next instruction: there it reports
+// false with args pointing at it, which the VDBE runs on from. It reports
+// false, with args as native code left them, for any other stop.
 func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
 	exit := int(args.PC)
 	if exit < 0 || exit+1 >= jx.n || args.Yield > 0 && args.RowsBuf == nil {
@@ -2987,7 +2992,7 @@ func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
 	} else {
 		next, jump, ok = servicedStop(insns, exit)
 	}
-	if !ok || !m.jResumable(jx, pc, next) || jump >= 0 && !m.jResumable(jx, pc, jump) {
+	if !ok || !m.jResumable(jx, pc, next) && (jump < 0 || !m.jResumable(jx, pc, jump)) {
 		return false
 	}
 	if m.intr != nil && m.intr.Load() {
@@ -3024,7 +3029,7 @@ func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
 		vmJITCallsServiced.Add(1)
 	}
 	args.PC, args.TextPtr = int64(next), 0
-	return true
+	return m.jResumable(jx, pc, next)
 }
 
 // collatedCompare reports whether in compares under a collating sequence
