@@ -1189,14 +1189,9 @@ func wherePlanSingleTableIndexOrder(p *ReadOnlyPager, c *compiler, srcs []joinSo
 	// A WITHOUT ROWID table's loop is followed as any other: the PRIMARY KEY
 	// walked forward is the scan's own order, and another index, or the
 	// PRIMARY KEY backwards, is its rows in that order (walkOf).
-	//
-	// An UPDATE's or DELETE's loop over one is not followed: its index is
-	// covering by its columns only in a SELECT (where.c, "HasRowid(pTab) ||
-	// pWInfo->pSelect!=0").
 	if s.derived != nil || s.vtabItem != nil || s.cteItem != nil ||
 		s.catalogScope != scopeAny ||
 		s.left || s.rightOuter || s.tbl == nil ||
-		s.tbl.withoutRowid && c.onePassPlan ||
 		(s.dbIdx != 0 && !p.dbIdxIsTemp(s.dbIdx)) {
 		return nil, 0, false
 	}
@@ -4133,7 +4128,7 @@ func distinctSurvivorOf(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, k
 	}
 	scan := []distinctOrderCol{{col: xnRowid, coll: "BINARY"}}
 	if s.tbl.withoutRowid {
-		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
+		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0, nil, false)
 		if !ok || len(idxs) == 0 {
 			return nil, distinctSurvivorByLoop
 		}
@@ -4282,7 +4277,7 @@ func distinctJoinRank(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, ord
 		if !s.tbl.withoutRowid {
 			return []int{xnRowid}, []string{"BINARY"}, []bool{false}, true
 		}
-		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0)
+		idxs, _, ok := wherePlanWithoutRowidIndexList(p, s.tbl, s.scope.tableName, "", 0, nil, false)
 		if !ok || len(idxs) == 0 {
 			return nil, nil, nil, false
 		}

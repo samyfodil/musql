@@ -33,9 +33,10 @@ import (
 //
 // A CREATE INDEX index carries the PRIMARY KEY columns behind its own key
 // instead of a rowid (wherePlanWithoutRowidSecondary). One this does not build
-// -- over an expression or a VIRTUAL column, or partial -- declines the table,
-// and so does a UNIQUE constraint: its automatic index is named from a counter
-// that the PRIMARY KEY index ITSELF advances while writing no sqlite_schema row
+// -- over a VIRTUAL column, or partial where wherePlanIndexChain would decline
+// one -- declines the table, and so does a UNIQUE constraint: its automatic
+// index is named from a counter that the PRIMARY KEY index ITSELF advances
+// while writing no sqlite_schema row
 // (build.c:4097-4101's "for(pLoop=pTab->pIndex, n=1; ...)" against
 // convertToWithoutRowidTable's schema-entry bypass, build.c:2439-2446), so the
 // ordinal wherePlanIndexList verifies is off by one in a way that depends on
@@ -65,7 +66,7 @@ import (
 // tables, where over v(a,b) with "CREATE INDEX iv ON v(a DESC)", "SELECT
 // count(*), v.a FROM t, v GROUP BY v.a" emits 3,2,1 on the oracle. That arm now
 // covers a join too (wherePlanOrder stamps groupsSorted on every level).
-func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexedBy string, szTabRow logEst) ([]whereIndexInfo, logEst, bool) {
+func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexedBy string, szTabRow logEst, stmt *SelectStmt, partialOK bool) ([]whereIndexInfo, logEst, bool) {
 	if len(tbl.pkColIdx) == 0 {
 		return nil, 0, false
 	}
@@ -74,13 +75,14 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 		return nil, 0, false
 	}
 	tblSQL := ""
-	var created []*SchemaRow
+	var created, auto []*SchemaRow
 	for i := range rows {
 		if rows[i].Type == "index" && equalFoldName(rows[i].TblName, tableName) {
 			if rows[i].SQL == "" {
-				return nil, 0, false
+				auto = append(auto, &rows[i])
+			} else {
+				created = append(created, &rows[i])
 			}
-			created = append(created, &rows[i])
 		}
 		if rows[i].Type == "table" && equalFoldName(rows[i].Name, tableName) {
 			tblSQL = rows[i].SQL
@@ -90,14 +92,14 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 		return nil, 0, false
 	}
 	_, _, specs, perr := parseCreateTableColumnsAndAutoIndexes(tblSQL, true)
-	if perr != nil || len(specs) != 1 || specs[0].kind != "pk" {
-		// One constraint, and it is the PRIMARY KEY: anything else either
-		// creates a second index (a UNIQUE constraint does, with a
-		// sqlite_schema row the loop above would already have caught) or means
-		// this parse and resolveTableIn's disagree about the table's shape.
+	pkAt := slices.IndexFunc(specs, func(s autoIndexSpec) bool { return s.kind == "pk" })
+	if perr != nil || pkAt < 0 || len(specs)-1 != len(auto) {
+		// The PRIMARY KEY and one automatic index per UNIQUE constraint:
+		// anything else means this parse and the catalog disagree about the
+		// table's shape.
 		return nil, 0, false
 	}
-	spec := specs[0]
+	spec := specs[pkAt]
 	if len(spec.cols) != len(tbl.pkColIdx) {
 		return nil, 0, false
 	}
@@ -155,17 +157,24 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 	whereDefaultRowEst(&idx)
 	idx.szIdxRow = whereIndexSzRow(&idx, tbl.cols)
 	whereRecomputeColumnsNotIndexed(&idx)
-	// pTab->pIndex is newest first, and the PRIMARY KEY is the oldest.
-	out := make([]whereIndexInfo, 0, len(created)+1)
+	constraints, ok := wherePlanWithoutRowidConstraints(tbl, tableName, specs, pkAt, auto, &idx)
+	if !ok {
+		return nil, 0, false
+	}
+	// pTab->pIndex is newest first: the CREATE INDEX indexes, then the
+	// constraints' own.
+	out := make([]whereIndexInfo, 0, len(created)+len(constraints))
 	for i := len(created) - 1; i >= 0; i-- {
-		sec, ok := wherePlanWithoutRowidSecondary(p, tbl, created[i], &idx)
+		sec, skip, ok := wherePlanWithoutRowidSecondary(p, tbl, tableName, created[i], &idx, stmt, partialOK)
 		if !ok {
 			return nil, 0, false
 		}
-		out = append(out, sec)
+		if !skip {
+			out = append(out, sec)
+		}
 	}
 	if indexedBy == "" {
-		return append(out, idx), szTabRow, true
+		return append(out, constraints...), szTabRow, true
 	}
 	for i := range out {
 		if equalFoldName(out[i].name, indexedBy) {
@@ -175,20 +184,120 @@ func wherePlanWithoutRowidIndexList(p *ReadOnlyPager, tbl *resolvedTable, tableN
 	return nil, 0, false
 }
 
+// wherePlanWithoutRowidConstraints is the table's constraint indexes, newest
+// first: the PRIMARY KEY's (pk) and one per UNIQUE constraint, each made by
+// sqlite3CreateIndex as the CREATE TABLE is parsed and prepended to
+// pTab->pIndex. A single-column INTEGER PRIMARY KEY is the exception: it is
+// made last, by convertToWithoutRowidTable (build.c:2388), so it heads the
+// list. An automatic index is named sqlite_autoindex_<table>_<n>, n counting
+// the indexes the table had when it was made; matching that name is what pairs
+// each UNIQUE constraint with its sqlite_schema row. Declined: an ON CONFLICT
+// REPLACE constraint (sqlite3CreateIndex moves those to the end), and two
+// constraints over the same key (the second is merged into the first).
+func wherePlanWithoutRowidConstraints(tbl *resolvedTable, tableName string, specs []autoIndexSpec, pkAt int, auto []*SchemaRow, pk *whereIndexInfo) ([]whereIndexInfo, bool) {
+	if len(specs) == 1 {
+		return []whereIndexInfo{*pk}, true
+	}
+	pkSpec := specs[pkAt]
+	pkLast := len(pkSpec.cols) == 1 && !(len(pkSpec.desc) > 0 && pkSpec.desc[0]) &&
+		strings.EqualFold(tbl.cols[pk.aiColumn[0]].DeclType, "INTEGER")
+	built := make([]whereIndexInfo, 0, len(specs))
+	keys := make([][]string, 0, len(specs))
+	keyOf := func(idx *whereIndexInfo) []string {
+		var k []string
+		for i := 0; i < idx.nKeyCol; i++ {
+			k = append(k, itoaSmall(idx.aiColumn[i])+" "+idx.azColl[i])
+		}
+		return k
+	}
+	if !pkLast {
+		keys = append(keys, keyOf(pk))
+	}
+	for i, s := range specs {
+		if s.onConflict == conflictReplace {
+			return nil, false
+		}
+		if i == pkAt {
+			if !pkLast {
+				built = append(built, *pk)
+			}
+			continue
+		}
+		name := "sqlite_autoindex_" + tableName + "_" + itoaSmall(len(built)+1)
+		at := slices.IndexFunc(auto, func(r *SchemaRow) bool { return equalFoldName(r.Name, name) })
+		if at < 0 {
+			return nil, false
+		}
+		idx, ok := wherePlanWithoutRowidKeyed(tbl, auto[at].Name, auto[at].RootPage, s.cols, s.colls, s.desc, nil, true, pk)
+		if !ok || slices.ContainsFunc(idx.aiColumn[:idx.nKeyCol], func(ci int) bool { return slices.Contains(pk.aiColumn[:pk.nKeyCol], ci) }) {
+			// A PRIMARY KEY column is NOT NULL only once the table is
+			// converted (build.c:2363), after its UNIQUE indexes set
+			// uniqNotNull, and the parse here cannot tell that from a
+			// declared NOT NULL.
+			return nil, false
+		}
+		k := keyOf(&idx)
+		for _, prev := range keys {
+			if slices.Equal(prev, k) {
+				return nil, false
+			}
+		}
+		keys = append(keys, k)
+		built = append(built, idx)
+	}
+	if pkLast {
+		for _, prev := range keys {
+			if slices.Equal(prev, keyOf(pk)) {
+				return nil, false
+			}
+		}
+		built = append(built, *pk)
+	}
+	slices.Reverse(built)
+	return built, true
+}
+
 // wherePlanWithoutRowidSecondary is the Index sqlite3CreateIndex builds for a
 // CREATE INDEX over a WITHOUT ROWID table: its own key, then each PRIMARY KEY
 // column the key does not already hold under the same collation (isDupColumn,
-// build.c), in the PRIMARY KEY's order and direction. Only a plain index over
-// stored columns is built.
-func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, r *SchemaRow, pk *whereIndexInfo) (whereIndexInfo, bool) {
+// build.c), in the PRIMARY KEY's order and direction. Only an index over
+// stored columns is built. A partial index is treated as wherePlanIndexChain
+// treats one on a rowid table: chained with its condition when partialOK and
+// the condition is mirrored, skipped (skip) when provably irrelevant to stmt,
+// and otherwise declined.
+func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, tableName string, r *SchemaRow, pk *whereIndexInfo, stmt *SelectStmt, partialOK bool) (idx whereIndexInfo, skip, ok bool) {
 	ix, err := p.indexStmtOf(r.SQL)
-	if err != nil || len(ix.cols) == 0 || ix.where != nil {
-		return whereIndexInfo{}, false
+	if err != nil || len(ix.cols) == 0 {
+		return whereIndexInfo{}, false, false
 	}
-	idx := whereIndexInfo{name: r.Name, root: r.RootPage, nKeyCol: len(ix.cols), onError: ix.unique, uniqNotNull: ix.unique}
-	for k, cn := range ix.cols {
-		if cn == "" && k < len(ix.exprs) && ix.exprs[k] != nil {
-			if !idx.addExprColumn(tbl, tbl.name, ix.exprs[k], k < len(ix.desc) && ix.desc[k]) {
+	var partial *pcx
+	if ix.where != nil {
+		if stmt == nil {
+			return whereIndexInfo{}, false, false
+		}
+		if partialOK {
+			partial = wherePlanPartialWhere(tbl, tableName, ix.where)
+		}
+		if partial == nil {
+			if len(stmt.From) > 1 || !indexProvablyIrrelevant(ix, stmt) {
+				return whereIndexInfo{}, false, false
+			}
+			return whereIndexInfo{}, true, true
+		}
+	}
+	idx, ok = wherePlanWithoutRowidKeyed(tbl, r.Name, r.RootPage, ix.cols, ix.collate, ix.desc, ix.exprs, ix.unique, pk)
+	idx.partial = partial
+	return idx, false, ok
+}
+
+// wherePlanWithoutRowidKeyed builds the Index of a WITHOUT ROWID table whose key
+// is cols (an expression where cols[k] is "" and exprs[k] is set), followed by
+// the PRIMARY KEY columns it does not already hold.
+func wherePlanWithoutRowidKeyed(tbl *resolvedTable, name string, root uint32, cols, colls []string, desc []bool, exprs []Expr, unique bool, pk *whereIndexInfo) (whereIndexInfo, bool) {
+	idx := whereIndexInfo{name: name, root: root, nKeyCol: len(cols), onError: unique, uniqNotNull: unique}
+	for k, cn := range cols {
+		if cn == "" && k < len(exprs) && exprs[k] != nil {
+			if !idx.addExprColumn(tbl, tbl.name, exprs[k], k < len(desc) && desc[k]) {
 				return whereIndexInfo{}, false
 			}
 			continue
@@ -201,12 +310,12 @@ func wherePlanWithoutRowidSecondary(p *ReadOnlyPager, tbl *resolvedTable, r *Sch
 			idx.uniqNotNull = false
 		}
 		coll := effectiveCollation(tbl.cols[ci].Collation)
-		if k < len(ix.collate) && ix.collate[k] != "" {
-			coll = strings.ToUpper(ix.collate[k])
+		if k < len(colls) && colls[k] != "" {
+			coll = strings.ToUpper(colls[k])
 		}
 		idx.aiColumn = append(idx.aiColumn, ci)
 		idx.azColl = append(idx.azColl, coll)
-		idx.aSortOrder = append(idx.aSortOrder, k < len(ix.desc) && ix.desc[k])
+		idx.aSortOrder = append(idx.aSortOrder, k < len(desc) && desc[k])
 		idx.exprs = append(idx.exprs, nil)
 	}
 	for j := 0; j < pk.nKeyCol; j++ {
