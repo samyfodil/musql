@@ -4,6 +4,8 @@
 // special handling for rowid and compound queries.
 package engine
 
+import "strconv"
+
 // ResultDeclTypes returns one declared type per result column ("" if untyped).
 // It parses and resolves but never executes the statement.
 func (p *ReadOnlyPager) ResultDeclTypes(sqlText string) (types []string, ok bool) {
@@ -103,15 +105,19 @@ func (p *ReadOnlyPager) declTypeNestedSelects(from []FromItem) map[string]*Selec
 		}
 		out[r33sFoldIdent(name)] = sel
 	}
+	unaliased := 0
 	for _, it := range from {
 		switch {
 		case it.Subquery != nil:
 			add(it.Alias, it.Subquery)
 			// An UNALIASED derived table's columns resolve bare, so it is keyed
 			// under "" too -- looked up by declTypeThroughNested when the
-			// reference carried no qualifier.
+			// reference carried no qualifier -- and under its position among
+			// the unaliased ones, which is how a scope with no name finds it.
 			if it.Alias == "" {
 				add(declTypeBareKey, it.Subquery)
+				add(declTypeBareKey+strconv.Itoa(unaliased), it.Subquery)
+				unaliased++
 			}
 		case it.Table != "":
 			// A CTE is a subquery in the FROM too (its Table has pSelect set),
@@ -168,23 +174,36 @@ func (p *ReadOnlyPager) declTypeThroughNested(scopes []tableScope, nested map[st
 	// the scope's own colIndex is that position -- the two lists are built from
 	// the same expansion. A bare reference takes the name of the scope that owns
 	// it, so "SELECT n FROM (SELECT n FROM t) AS s" reaches s.
-	idx := -1
+	idx, unnamed, nth := -1, 0, -1
 	key := ""
 	lname := r33sFoldIdent(ce.Name)
 	for _, ts := range scopes {
-		if ce.Qualifier != "" && !equalFoldName(ts.name, ce.Qualifier) {
+		if ts.name == "" {
+			unnamed++
+		}
+		if idx >= 0 || ce.Qualifier != "" && !equalFoldName(ts.name, ce.Qualifier) {
 			continue
 		}
 		if i, found := ts.colIndex[lname]; found {
 			idx, key = i, r33sFoldIdent(ts.name)
-			break
+			if ts.name == "" {
+				nth = unnamed - 1
+			}
 		}
 	}
 	if idx < 0 {
 		return ""
 	}
-	if key == "" {
-		key = declTypeBareKey
+	if nth >= 0 {
+		// Unnamed scopes pair with unaliased subqueries by position, trusted
+		// only when the two counts agree.
+		if _, extra := nested[declTypeBareKey+strconv.Itoa(unnamed)]; extra {
+			return ""
+		}
+		if _, last := nested[declTypeBareKey+strconv.Itoa(unnamed-1)]; !last {
+			return ""
+		}
+		key = declTypeBareKey + strconv.Itoa(nth)
 	}
 	sel, ok := nested[key]
 	if !ok {

@@ -63,6 +63,7 @@ func TestDSNDeclTypesMatchMattn(t *testing.T) {
 		`SELECT n FROM (SELECT n FROM t) AS s`,
 		`SELECT n, w, s.ts FROM (SELECT n, ts FROM t) AS s, (SELECT w FROM o) AS q`,
 		`SELECT n, w FROM (SELECT n FROM t), (SELECT w FROM o)`,
+		`SELECT w, n, ts FROM (SELECT n FROM t), (SELECT w FROM o), t`,
 		`SELECT name, e FROM vw AS v`,
 		`WITH c(k) AS (SELECT v FROM t) SELECT k FROM c`,
 		`SELECT CAST(id AS TEXT), (SELECT ts FROM t), rowid, g FROM t`,
