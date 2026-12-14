@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +128,45 @@ func TestColumnarGroupBulkSegmentKeyRanges(t *testing.T) {
 		if JITEnabled() && segGroupBulkHits.Load() == before {
 			t.Errorf("%s: bulk did not run", q)
 		}
+	}
+}
+
+// TestColumnarGroupBulkFlatAcrossSegments groups a table of four segments on a
+// dense key every segment spans, as an index's key does in #634's table, some
+// keys first met past the first segment, and checks the segments summed
+// together agree with the loop: aggregates, a bare column's first row, a
+// HAVING, rows added in the log, and a sum whose zone maps cannot rule out an
+// overflow, which the per-segment walk takes instead.
+func TestColumnarGroupBulkFlatAcrossSegments(t *testing.T) {
+	n := 3*segmentRows + 500
+	p := newSegPair(t,
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, big INTEGER)`,
+		fmt.Sprintf(`INSERT INTO t SELECT value, (value*7919)%%60000 + 5000*(value > %d), value%%50 - 20, CASE WHEN value %% 2 = 0 THEN 1152921504606846976 ELSE -1152921504606846976 END FROM generate_series(1, %d)`, segmentRows, n))
+	check := func(label string, q string, flat bool) {
+		t.Helper()
+		want := typedRows(p.mustPlain(q))
+		before := segGroupFlatHits.Load()
+		got := typedRows(p.mustFast(q))
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s %s: fast and plain differ (%d and %d rows)", label, q, len(got), len(want))
+		}
+		if JITEnabled() && (segGroupFlatHits.Load() > before) != flat {
+			t.Errorf("%s %s: flat ran=%v", label, q, !flat)
+		}
+	}
+	queries := []string{
+		`SELECT k, count(*) FROM t GROUP BY k`,
+		`SELECT k, count(*), sum(v), min(v), max(v) FROM t GROUP BY k ORDER BY k DESC`,
+		`SELECT k, id, count(*) FROM t GROUP BY k`,
+		`SELECT k FROM t GROUP BY k HAVING sum(v) > 30`,
+		`SELECT k, max(big), count(v) FROM t GROUP BY k`,
+	}
+	for _, q := range queries {
+		check("segments", q, true)
+	}
+	check("segments", `SELECT k, sum(big) FROM t GROUP BY k`, false)
+	p.delta(fmt.Sprintf(`INSERT INTO t VALUES(%d, 7, 99, 1), (%d, 62999, -99, 2)`, n+1, n+2))
+	for _, q := range queries {
+		check("delta", q, !strings.Contains(q, " id,"))
 	}
 }

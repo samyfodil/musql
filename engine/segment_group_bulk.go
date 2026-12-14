@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"sync/atomic"
 
@@ -18,6 +19,10 @@ var segGroupRunsHits atomic.Int64
 // segGroupDirectHits counts those whose groups were written straight into a
 // dense aggregate (segGroupDenseForms), for tests.
 var segGroupDirectHits atomic.Int64
+
+// segGroupFlatHits counts walks whose segments were summed together into one
+// set of flat arrays (segGroupDenseFlat over every segment), for tests.
+var segGroupFlatHits atomic.Int64
 
 // Block-at-a-time GROUP BY, for the shape most grouped queries have: one
 // INTEGER key and count(*), count(col), sum(col), min(col) and max(col) over
@@ -470,7 +475,25 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		slab segGroupSlab
 	}
 	parts := make([]partial, len(segs))
-	ok := segEach(len(segs), func(si int) bool {
+	// On one goroutine every segment sums into the same flat arrays, and the
+	// groups are made once rather than per segment and then merged. A table
+	// nothing adds a group to later takes them as runs rather than groups.
+	flat := false
+	if dense && w.empty() && ext < 0 && !segAnySkips(skips) && segWorkers <= 1 {
+		t := &segGroupTable{sorted: true}
+		if len(deltaLive) > 0 || carry != nil || len(cats) > 0 {
+			t = newSegGroupTable(true, lo, hi)
+		}
+		keys, args := make([][]int64, len(segs)), make([][][]int64, len(segs))
+		for si := range bs {
+			keys[si], args[si] = bs[si].key, bs[si].args
+		}
+		if segGroupDenseFlat(segs, plan.argCols, keys, args, needSum, needMM, lo, hi, 0, t, plan.bare, rank, sign) {
+			parts, flat = []partial{{t: t}}, true
+			segGroupFlatHits.Add(1)
+		}
+	}
+	ok := flat || segEach(len(segs), func(si int) bool {
 		s, b, pt := segs[si], bs[si], &parts[si]
 		// The first segment's groups take every later one's, so span every
 		// key; a later one's span its own.
@@ -488,8 +511,14 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		if rank != nil {
 			rk = rank[si]
 		}
-		if w.empty() && dense && len(skip) == 0 && ext < 0 && segGroupDenseFlat(s, plan.argCols, b.key, b.args, needSum, needMM, tlo, si, pt.t, plan.bare, rk, sign) {
-			return true
+		if w.empty() && dense && len(skip) == 0 && ext < 0 {
+			var rks [][]int32
+			if rk != nil {
+				rks = [][]int32{rk}
+			}
+			if segGroupDenseFlat(segs[si:si+1], plan.argCols, [][]int64{b.key}, [][][]int64{b.args}, needSum, needMM, tlo, thi, si, pt.t, plan.bare, rks, sign) {
+				return true
+			}
 		}
 		if !w.empty() && !w.filterable(s) {
 			return false
@@ -1093,68 +1122,88 @@ func segExtBefore(v int64, at int32, ext int64, first int32, isMax, ranked bool)
 	return ranked && at < first
 }
 
-// segGroupDenseFlat is one segment's per-group work for dense keys, written as
-// one tight loop per statistic over flat per-key arrays rather than one loop
-// over rows that updates a struct per row. It is used only when every summed
-// column's zone map proves no sum in this segment can overflow, so the loops
-// carry no check; it reports false otherwise, and the checked loop runs.
-// Results land in t, empty, exactly as the row loop leaves them.
-func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
-	needSum, needMM []bool, lo int64, si int, t *segGroupTable, bare bool, rank []int32, sign int32) bool {
+// segGroupDenseFlat is the per-group work of segments segs, the first of them
+// segment si, for dense keys, written as one tight loop per statistic over
+// flat per-key arrays rather than one loop over rows that updates a struct per
+// row. It is used only when every summed column's zone maps prove no sum over
+// these segments can overflow, so the loops carry no check; it reports false
+// otherwise, and the checked loop runs. keys, args and rank are by segment,
+// as segs. Results land in t, empty, exactly as the row loop and the merge
+// leave them: a sorted table (segGroupTable.sorted) takes them as runs and
+// flat statistics, in key order, with no group of its own.
+func segGroupDenseFlat(segs []*segment, argCols []int, keys [][]int64, args [][][]int64,
+	needSum, needMM []bool, lo, hi int64, si int, t *segGroupTable, bare bool, rank [][]int32, sign int32) bool {
+	rows := 0
+	for _, s := range segs {
+		rows += s.nRows
+	}
+	// The widest |v| any segment's zone map allows bounds every group's sum
+	// of |v| by its count times it.
+	bound := make([]uint64, len(needSum))
 	for a, need := range needSum {
 		if !need {
 			continue
 		}
-		z, ok := s.intZones(argCols[a])
-		if !ok || !segSumCannotOverflow(s.nRows, z.min, z.max) {
+		for _, s := range segs {
+			z, ok := s.intZones(argCols[a])
+			if !ok {
+				return false
+			}
+			bound[a] = max(bound[a], segAbs(z.min), segAbs(z.max))
+		}
+		if h, l := bits.Mul64(uint64(rows), bound[a]); h != 0 || l > math.MaxInt64 {
 			return false
 		}
 	}
-	nr := s.nRows
-	keys = keys[:nr]
-	width := len(t.idx)
+	width := int(hi - lo + 1)
 	n := make([]int64, width)
-	last := make([]int32, width)
-	for r, k := range keys {
-		i := k - lo
-		n[i]++
-		last[i] = int32(r)
+	lastSeg, last := make([]int32, width), make([]int32, width)
+	for j, s := range segs {
+		for r, k := range keys[j][:s.nRows] {
+			i := k - lo
+			n[i]++
+			lastSeg[i], last[i] = int32(si+j), int32(r)
+		}
 	}
-	var first, firstRank []int32
+	var firstSeg, first, firstRank []int32
 	if bare {
-		first = make([]int32, width)
+		firstSeg, first = make([]int32, width), make([]int32, width)
 		for i := range first {
 			first[i] = -1
 		}
-		switch {
-		case rank == nil:
-			for r, k := range keys {
-				if i := k - lo; first[i] < 0 {
-					first[i] = int32(r)
-				}
-			}
-		default:
+		if rank != nil {
 			firstRank = make([]int32, width)
-			for r, k := range keys {
-				if i, x := k-lo, sign*rank[r]; first[i] < 0 || x < firstRank[i] {
-					first[i], firstRank[i] = int32(r), x
+		}
+		for j, s := range segs {
+			ks := keys[j][:s.nRows]
+			if rank == nil {
+				for r, k := range ks {
+					if i := k - lo; first[i] < 0 {
+						firstSeg[i], first[i] = int32(si+j), int32(r)
+					}
+				}
+				continue
+			}
+			rk := rank[j]
+			for r, k := range ks {
+				if i, x := k-lo, sign*rk[r]; first[i] < 0 || x < firstRank[i] {
+					firstSeg[i], first[i], firstRank[i] = int32(si+j), int32(r), x
 				}
 			}
 		}
 	}
-	na := len(args)
+	na := len(needSum)
 	sums := make([][]int64, na)
 	mins := make([][]int64, na)
 	maxs := make([][]int64, na)
-	for a, col := range args {
-		if !needSum[a] && !needMM[a] {
-			continue
-		}
-		col = col[:nr]
+	for a := range na {
 		if needSum[a] {
 			sm := make([]int64, width)
-			for r, k := range keys {
-				sm[k-lo] += col[r]
+			for j, s := range segs {
+				col := args[j][a][:s.nRows]
+				for r, k := range keys[j][:s.nRows] {
+					sm[k-lo] += col[r]
+				}
 			}
 			sums[a] = sm
 		}
@@ -1165,21 +1214,58 @@ func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
 			}
 			// The builtins compile to conditional moves: no branch per row for
 			// the predictor to miss on unordered data.
-			for r, k := range keys {
-				v, i := col[r], k-lo
-				mn[i], mx[i] = min(mn[i], v), max(mx[i], v)
+			for j, s := range segs {
+				col := args[j][a][:s.nRows]
+				for r, k := range keys[j][:s.nRows] {
+					v, i := col[r], k-lo
+					mn[i], mx[i] = min(mn[i], v), max(mx[i], v)
+				}
 			}
 			mins[a], maxs[a] = mn, mx
 		}
 	}
-	// Every group's per-column slices are carved from two shared arrays rather
-	// than four allocations per group.
 	groups := 0
 	for i := range width {
 		if n[i] != 0 {
 			groups++
 		}
 	}
+	// fill writes the statistics of the group at key place i.
+	fill := func(i int, st []int64, abs []uint64) {
+		for a := range na {
+			st[na+a], st[2*na+a] = math.MaxInt64, math.MinInt64
+			if sums[a] != nil {
+				st[a] = sums[a][i]
+				// The bound the zone maps proved, standing in for the exact
+				// sum of |v| a later merge checks against.
+				abs[a] = uint64(n[i]) * bound[a]
+			}
+			if mins[a] != nil {
+				st[na+a], st[2*na+a] = mins[a][i], maxs[a][i]
+			}
+		}
+	}
+	if t.sorted {
+		t.na = na
+		t.keys = make([]int64, 0, groups)
+		t.runs = make([]segGroupRun, 0, groups)
+		t.stats, t.abs = make([]int64, 3*na*groups), make([]uint64, na*groups)
+		for i := range width {
+			if n[i] == 0 {
+				continue
+			}
+			g := len(t.keys)
+			run := segGroupRun{n: n[i], lastSeg: lastSeg[i], lastRow: last[i]}
+			if first != nil {
+				run.firstSeg, run.firstRow = firstSeg[i], first[i]
+			}
+			t.keys, t.runs = append(t.keys, lo+int64(i)), append(t.runs, run)
+			fill(i, t.stats[3*na*g:3*na*(g+1)], t.abs[na*g:na*(g+1)])
+		}
+		return true
+	}
+	// Every group's per-column slices are carved from two shared arrays rather
+	// than four allocations per group.
 	ints := make([]int64, 3*na*groups)
 	uints := make([]uint64, na*groups)
 	t.accs = make([]segGroupAcc, 0, groups)
@@ -1189,28 +1275,17 @@ func segGroupDenseFlat(s *segment, argCols []int, keys []int64, args [][]int64,
 			continue
 		}
 		g := t.at(lo + int64(i))
-		g.n, g.lastSeg, g.lastRow = n[i], si, int(last[i])
+		g.n, g.lastSeg, g.lastRow = n[i], int(lastSeg[i]), int(last[i])
 		if first != nil {
-			g.firstSeg, g.firstRow = si, int(first[i])
+			g.firstSeg, g.firstRow = int(firstSeg[i]), int(first[i])
 		}
 		if firstRank != nil {
 			g.firstRank = firstRank[i]
 		}
-		g.sums, g.mins, g.maxs, ints = ints[:na:na], ints[na:2*na:2*na], ints[2*na:3*na:3*na], ints[3*na:]
+		st := ints[: 3*na : 3*na]
+		g.sums, g.mins, g.maxs, ints = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na], ints[3*na:]
 		g.abs, uints = uints[:na:na], uints[na:]
-		for a := range na {
-			g.mins[a], g.maxs[a] = math.MaxInt64, math.MinInt64
-			if sums[a] != nil {
-				g.sums[a] = sums[a][i]
-				// The bound the zone map proved, standing in for the exact
-				// sum of |v| the merge checks against.
-				z, _ := s.intZones(argCols[a])
-				g.abs[a] = uint64(n[i]) * max(segAbs(z.min), segAbs(z.max))
-			}
-			if mins[a] != nil {
-				g.mins[a], g.maxs[a] = mins[a][i], maxs[a][i]
-			}
-		}
+		fill(i, st, g.abs)
 	}
 	return true
 }
