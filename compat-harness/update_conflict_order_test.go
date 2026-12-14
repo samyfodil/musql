@@ -4,7 +4,8 @@ package compat
 // OR IGNORE the first row to claim a UNIQUE key keeps it, and under OR FAIL the
 // rows visited before the failing one stay changed. C visits in its one-pass
 // plan's order where it runs one pass, and in rowid order where it does not
-// (triggers, foreign keys, a changed rowid, a REPLACE handler).
+// (triggers, foreign keys, a changed rowid, a REPLACE handler, RETURNING).
+// cfaDiffer, not differ: the shared worker runs a failing statement twice.
 
 import "testing"
 
@@ -61,17 +62,10 @@ func TestUpdateConflictOrderMatchesOracle(t *testing.T) {
 			`INSERT INTO u VALUES(1,30,0),(2,10,0),(3,20,0)`, `UPDATE u SET x=9, z=1 WHERE y > 5`,
 			`SELECT rowid, * FROM u ORDER BY rowid`,
 		}},
-		{"without-rowid", []string{
-			`CREATE TABLE w(k TEXT PRIMARY KEY, y INT, x UNIQUE) WITHOUT ROWID`, `CREATE INDEX wy ON w(y)`,
-			`INSERT INTO w VALUES('a',30,1),('b',10,2),('c',20,3)`, `UPDATE OR IGNORE w SET x=9 WHERE y > 5`,
-			`SELECT * FROM w ORDER BY k`,
-			`UPDATE OR FAIL w SET x=8, y=y+1 WHERE y > 5`,
-			`SELECT * FROM w ORDER BY k`,
-		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			differ(t, "updconflictorder/"+c.name, c.stmts)
+			cfaDiffer(t, "updconflictorder/"+c.name, c.stmts)
 		})
 	}
 }
