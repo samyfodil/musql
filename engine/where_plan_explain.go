@@ -53,9 +53,12 @@ func (b *wherePlanIdxBuild) accessOf(w *whereIdxLoop) wherePlanAccess {
 		}
 		return xnExpr
 	}
-	a := wherePlanAccess{known: true, index: !idx.ipk}
+	a := wherePlanAccess{known: true, index: !idx.ipk, eqVaries: w.nSkip > 0}
 	for j := w.nSkip; j < w.nEq; j++ {
 		a.eq = append(a.eq, col(j))
+		if ti := w.lTerm[j]; ti < 0 || ti >= len(b.terms) || b.terms[ti].op&woIn != 0 {
+			a.eqVaries = true
+		}
 	}
 	if len(w.lTerm) > w.nEq {
 		a.rangeCol, a.hasRange = col(w.nEq), true

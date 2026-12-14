@@ -3091,9 +3091,9 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 		neverOnePass := twoPass || db.updateNeverOnePass(tbl, stmt, colIdx)
 		var key *autoIndexKey
 		var nRow logEst
-		oneRow, ok := false, false
+		oneRow, inRowid, ok := false, false, false
 		if !neverOnePass {
-			key, nRow, oneRow, ok = db.updateOnePassOrder(tbl, stmt, trig)
+			key, nRow, oneRow, inRowid, ok = db.updateOnePassOrder(tbl, stmt, trig)
 		}
 		forced := key != nil && updateKeyForcesTwoPass(key, colIdx, tbl.cols)
 		if (setSub || conflictOrder) && !orderLive {
@@ -3101,7 +3101,7 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 				orderLive = true // two passes, or no plan that is not rowid order
 			} else if ok {
 				orderLive = true
-				if key != nil && !forced {
+				if key != nil && !forced && !inRowid {
 					c.emit(Instruction{Op: OpAutoIndexOrder, P1: scanCur, P4: key})
 				}
 			}

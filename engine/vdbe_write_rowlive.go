@@ -144,12 +144,19 @@ func (c *compiler) rowLiveSpan() func() {
 //
 // oneRow reports a WHERE_ONEROW plan, which C runs ONEPASS_SINGLE.
 //
+// inRowid reports a plan whose rows arrive in ascending rowid order although
+// key is an index's: at most one row, or an equality on every key column of a
+// rowid table's index, whose entries then tie on all of it but the trailing
+// rowid. An IN list, a skip-scan or a range would vary the key, so they do not
+// count. The write loop already visits rows in rowid order, so such a key needs
+// no sorting.
+//
 // trig is the trigger a BODY statement belongs to, whose NEW and OLD the
 // WHERE may name: they plan as constants (wherePlanBoundOuter).
-func (db *DB) updateOnePassOrder(tbl *tableMeta, stmt *updateStmt, trig *trigCompileCtx) (key *autoIndexKey, nRow logEst, oneRow, ok bool) {
+func (db *DB) updateOnePassOrder(tbl *tableMeta, stmt *updateStmt, trig *trigCompileCtx) (key *autoIndexKey, nRow logEst, oneRow, inRowid, ok bool) {
 	p, err := db.segmentReadPager()
 	if err != nil || p == nil {
-		return nil, 0, false, false
+		return nil, 0, false, false, false
 	}
 	sel := &SelectStmt{
 		Columns: []SelectColumn{{Expr: LiteralExpr{Val: Value{Typ: Int, I: 1}}}},
@@ -160,10 +167,29 @@ func (db *DB) updateOnePassOrder(tbl *tableMeta, stmt *updateStmt, trig *trigCom
 	c := &compiler{pager: p, onePassPlan: true, planWinner: &won, trig: trig}
 	srcs, err := resolveJoinSources(p, c, sel.From)
 	if err != nil || len(srcs) != 1 || srcs[0].tbl == nil || !equalFoldName(srcs[0].tbl.name, tbl.name) {
-		return nil, 0, false, false
+		return nil, 0, false, false, false
 	}
 	key, nRow, ok = wherePlanSingleTableIndexOrder(p, c, srcs, sel)
-	return key, nRow, won.oneRow, ok
+	return key, nRow, won.oneRow, ok && !tbl.withoutRowid && (won.oneRow || keyTiesToRowid(key, won.access)), ok
+}
+
+// keyTiesToRowid reports whether access path a holds every column of index key
+// but the trailing ascending rowid to one value.
+func keyTiesToRowid(key *autoIndexKey, a wherePlanAccess) bool {
+	if key == nil || key.multiOr != nil {
+		return false
+	}
+	n := len(key.cols) - 1
+	if n < 1 || key.cols[n] != xnRowid || len(key.desc) != n+1 || key.desc[n] ||
+		!a.known || !a.index || a.auto || a.eqVaries || a.hasRange || len(a.eq) < n {
+		return false
+	}
+	for i, c := range key.cols[:n] {
+		if a.eq[i] != c {
+			return false
+		}
+	}
+	return true
 }
 
 // writeLoopAccess is the access path C's one-pass planner gives an UPDATE or

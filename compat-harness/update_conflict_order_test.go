@@ -63,6 +63,38 @@ func TestUpdateConflictOrderMatchesOracle(t *testing.T) {
 			`SELECT rowid, * FROM u ORDER BY rowid`,
 		}},
 	}
+	// An equality on every key column visits its rows in rowid order, which
+	// needs no sorting; an equality on a prefix, an IN list or a range does.
+	// The row at rowid -9 is first in rowid order and last in index order.
+	u := func(index, upd string, extra ...string) []string {
+		return append(append([]string{
+			`CREATE TABLE u(x UNIQUE, p INT, q INT, r)`, index,
+			`INSERT INTO u(rowid,x,p,q,r) VALUES(5,1,1,1,'a'),(-3,2,1,1,'b'),(2,3,1,0,'c'),(9,4,1,1,'d'),(1,5,2,1,'e'),(-9,6,1,2,'f')`,
+		}, extra...), upd, `SELECT rowid, * FROM u ORDER BY rowid`)
+	}
+	pq := `CREATE INDEX upq ON u(p, q)`
+	cases = append(cases, []struct {
+		name  string
+		stmts []string
+	}{
+		{"eq-every-key-column", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1 AND q=1`)},
+		{"eq-key-prefix", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1`)},
+		{"eq-then-in", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1 AND q IN (2,1)`)},
+		{"eq-then-range", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1 AND q>0`)},
+		{"in-leading", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p IN (2,1) AND q>=1`)},
+		{"eq-then-in-desc", u(`CREATE INDEX upq ON u(p, q DESC)`, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1 AND q IN (1,2)`)},
+		{"eq-every-key-column-or-fail", u(pq, `UPDATE OR FAIL u SET x=90, r='z' WHERE p=1 AND q=1`)},
+		{"eq-every-key-column-reversed", u(pq, `UPDATE OR IGNORE u SET x=90, r='z' WHERE p=1 AND q=1`, `PRAGMA reverse_unordered_selects=ON`)},
+		{"eq-every-key-column-nocase", with(`DROP INDEX td`, `CREATE INDEX td ON t(d)`,
+			`UPDATE OR IGNORE t SET c='k', b='x' WHERE d=''`, `UPDATE OR IGNORE t SET c='m', b='y' WHERE d='B'`)},
+		{"eq-key-prefix-nocase", with(`UPDATE OR IGNORE t SET c='k', b='x' WHERE d=''`)},
+		{"in-real-and-ipk-key", []string{
+			`CREATE TABLE w(id INTEGER PRIMARY KEY, x UNIQUE, e REAL, f)`, `CREATE INDEX we ON w(e, id)`,
+			`INSERT INTO w VALUES(4,1,2,'a'),(10,2,1.5,'b'),(8,3,2.0,'c'),(1,4,3,'d')`,
+			`UPDATE OR IGNORE w SET x=9, f='z' WHERE e IN (2, 1.5)`,
+			`SELECT * FROM w ORDER BY id`,
+		}},
+	}...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			cfaDiffer(t, "updconflictorder/"+c.name, c.stmts)
