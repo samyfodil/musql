@@ -707,15 +707,9 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetSchemaCorrupt(c.schemaCorruptObj, c.schemaCorruptDetail) // see Conn.schemaCorruptObj
 	}
 	db.SetTempDatabaseOpened(c.tempOpened) // see Conn.tempOpened
-	// A commit publishes the temp database after noteConnState has read the
-	// session, so main's first publication reaches c.temp only with main's next
-	// statement. An attachment's session opened before then published an empty
-	// temp database of its own, which replaced every temp object the
-	// connection held.
-	if c.temp == nil && path != c.path && c.ndb != nil {
-		c.temp = c.ndb.DB.TempDatabase()
+	if path == c.path {
+		db.SetTempDatabase(c.temp) // an attachment's session borrows main's (sessionFor)
 	}
-	db.SetTempDatabase(c.temp)
 	if c.fts3AutomergeCache == nil {
 		c.fts3AutomergeCache = map[string]map[string]int64{}
 	}

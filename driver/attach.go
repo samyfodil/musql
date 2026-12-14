@@ -421,6 +421,9 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
 	for _, db := range c.txAux {
 		if nw := c.sessionOwning(db); nw != nil && c.ndbs[path] == nw {
+			if err := c.borrowTemp(db); err != nil {
+				return nil, err
+			}
 			return db, nil
 		}
 	}

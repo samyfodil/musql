@@ -634,7 +634,7 @@ func (n *Session) Commit() (bool, error) {
 func (n *Session) nothingToCommit() bool {
 	db := n.DB
 	if db == nil || n.segmentVacuumPending || db.changeLog.len() != 0 || len(db.txBulks) != 0 ||
-		db.tempPair != nil || db.holdsAnyTempObject() {
+		(!db.tempBorrowed && (db.tempPair != nil || db.holdsAnyTempObject())) {
 		return false
 	}
 	for _, t := range db.tables {
@@ -682,6 +682,9 @@ func (n *Session) commitLocked() (bool, error) {
 	// order they landed (CommitOrderHookForTest).
 	if wrote && CommitOrderHookForTest != nil {
 		CommitOrderHookForTest(n.lastExecSQL, n.lastExecArgs)
+	}
+	if n.tempBorrowed {
+		return wrote, nil // the TEMP database is committed by the session it is borrowed from
 	}
 	if terr := n.commitTempFile(tempChanges); terr != nil {
 		return wrote, terr
