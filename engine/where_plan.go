@@ -1302,7 +1302,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		if top && whereTermNeedsUnportedRewrite(r.e) {
 			return nil, false
 		}
-		if !whereTermAnalyzable(r.e) {
+		if !whereTermAnalyzable(r.e) && !whereLikeParamInert(jts, scopes, r.e) {
 			// whereTermAnalyzable refuses every OR outright; the two shapes
 			// exprAnalyzeOrTerm turns into something this port CAN price are
 			// admitted here instead -- case 1's virtual IN (built below) and

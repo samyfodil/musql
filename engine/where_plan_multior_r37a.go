@@ -184,6 +184,12 @@ func wherePlanOrTermInfo(jts []joinedTable, scopes []tableScope, e Expr, outerON
 	if len(subs) < 2 {
 		return nil, false, false
 	}
+	// A bound LIKE pattern's range terms are left out (whereLikeParamInert),
+	// but two LIKEs of a two-way OR may share a bound, which
+	// whereCombineDisjuncts would turn into a term of the outer clause.
+	if len(subs) == 2 && whereLikePairMayCombine(jts, scopes, subs[0], subs[1]) {
+		return nil, false, false
+	}
 	own := make([]joinedTable, len(jts))
 	copy(own, jts)
 	for i := range own {

@@ -72,11 +72,15 @@ var h3CompileCases = []h3CompileCase{
 	// A LIKE beside it is priced too (where_plan_like.go).
 	{"update set correlated over target, indexed one-pass WHERE with LIKE", []string{`CREATE TABLE t(a,b,c)`, `CREATE INDEX tc ON t(c)`},
 		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND a LIKE 'x%'`, "bytecode"},
-	// Still refused: a LIKE whose pattern is a bound parameter, which C plans
-	// with the value bound at the time and re-prepares on a change -- so the
-	// visit order is not known at this compile.
+	// A LIKE whose pattern is a bound parameter, over a column no index
+	// holds: whatever the value, its range terms reach no loop.
+	{"update set correlated over target, indexed one-pass WHERE with LIKE ? on an unindexed column", []string{`CREATE TABLE t(a,b,c)`, `CREATE INDEX tc ON t(c)`},
+		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND a LIKE ?1`, "bytecode"},
+	// Still refused: the same over an indexed column, which C plans with the
+	// value bound at the time and re-prepares on a change -- so the visit
+	// order is not known at this compile.
 	{"update set correlated over target, indexed one-pass WHERE with LIKE ?", []string{`CREATE TABLE t(a,b,c)`, `CREATE INDEX tc ON t(c)`},
-		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND a LIKE ?1`, "error"},
+		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND c LIKE ?1`, "error"},
 
 	// --- promoted: a subquery inside an INSERT ... VALUES tuple -------------
 	{"insert values scalar subquery", []string{`CREATE TABLE t(a,b)`, `CREATE TABLE s(x)`},
@@ -236,8 +240,8 @@ func TestH3UpdateSetCorrelationPredicateStaysBlind(t *testing.T) {
 	// uncorrelated too, and an indexed one-pass WHERE whose index the SET
 	// updates (rowid order whatever the plan, updateEveryIndexForcesTwoPass) --
 	// and one the compiled program says cannot be served per row is refused:
-	// an index-driven one-pass WHERE holding a LIKE on a bound parameter, whose
-	// visit order the ported planner cannot say.
+	// an index-driven one-pass WHERE holding a LIKE on a bound parameter over
+	// an indexed column, whose visit order the ported planner cannot say.
 	for _, tc := range []struct {
 		sql     string
 		refused bool
@@ -247,7 +251,8 @@ func TestH3UpdateSetCorrelationPredicateStaysBlind(t *testing.T) {
 		{`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE b>0`, false},
 		{`UPDATE w SET b=(SELECT count(*) FROM w w2 WHERE w2.a<=w.a) WHERE c>0`, false},
 		{`UPDATE w SET b=(SELECT count(*) FROM w w2 WHERE w2.a<=w.a) WHERE c>0 AND a LIKE 'x%'`, false},
-		{`UPDATE w SET b=(SELECT count(*) FROM w w2 WHERE w2.a<=w.a) WHERE c>0 AND a LIKE ?1`, true},
+		{`UPDATE w SET b=(SELECT count(*) FROM w w2 WHERE w2.a<=w.a) WHERE c>0 AND a LIKE ?1`, false},
+		{`UPDATE w SET b=(SELECT count(*) FROM w w2 WHERE w2.a<=w.a) WHERE c>0 AND c LIKE ?1`, true},
 	} {
 		// tc.refused means "the compiler SEES the correlation and declines".
 		// The uncorrelated case must still COMPILE -- that half is what proves
@@ -380,7 +385,7 @@ func TestH3DeclinesAreUnsupportedNotFatal(t *testing.T) {
 		}
 	}
 	for _, sql := range []string{
-		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND a LIKE ?1`,
+		`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND c LIKE ?1`,
 	} {
 		_, cerr := db.compileUpdateWrite(sql)
 		if cerr == nil || !errors.Is(cerr, errVDBEUnsupported) {
@@ -391,7 +396,7 @@ func TestH3DeclinesAreUnsupportedNotFatal(t *testing.T) {
 	// guard. Without this, that guard could be deleted and every other test
 	// here would still pass -- code no test can distinguish is where the next
 	// regression hides.
-	_, cerr := db.compileUpdateWrite(`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND a LIKE ?1`)
+	_, cerr := db.compileUpdateWrite(`UPDATE t SET b=(SELECT count(*) FROM t t2 WHERE t2.a<=t.a) WHERE c>0 AND c LIKE ?1`)
 	if cerr == nil || !strings.Contains(cerr.Error(), "UPDATE SET subquery over the target table") {
 		t.Errorf("deferred-argument SET subquery declined by the wrong guard: %v", cerr)
 	}

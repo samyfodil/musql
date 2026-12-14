@@ -2,7 +2,8 @@ package engine
 
 // Package engine optimizes LIKE and GLOB in WHERE clauses: a LIKE/GLOB with
 // a literal prefix prefix gains virtual range terms for index seeks; non-wildcard
-// length reduces output estimate. Parameterized patterns are refused.
+// length reduces output estimate. A parameterized pattern is refused unless
+// its optimization is inert (whereLikeParamInert).
 
 // whereLikeShape describes a LIKE/GLOB term: like(pattern, x [, escape]).
 type whereLikeShape struct {
@@ -250,4 +251,144 @@ var sqliteUtf8Trans1 = [64]byte{
 	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
 	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
 	0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00,
+}
+
+// whereLikeParamInert reports a LIKE or GLOB whose pattern is a bound
+// parameter and whose optimization cannot change the plan, whatever value is
+// bound. C plans it with the value bound at the time (isLikeOrGlob), and the
+// two range terms that value may add constrain only the LHS: inert when no
+// loop can use them (whereLoopAddBtreeIndex) and no partial index can be made
+// usable by them (whereUsablePartialIndex). A column LHS is, when it is no
+// rowid and no index of its table holds it; any other LHS has an operator
+// only through an expression index (exprMightBeIndexed), so it is when no
+// table it names has an expression or partial index. Without the range terms
+// the port plans the LIKE as it does a pattern with no prefix.
+func whereLikeParamInert(jts []joinedTable, scopes []tableScope, e Expr) bool {
+	s, ok := whereLikeOf(e)
+	if !ok || len(scopes) == 0 {
+		return false
+	}
+	if _, isParam := whereSkipCollate(s.pattern).(ParamExpr); !isParam {
+		return false
+	}
+	if !whereTermAnalyzable(s.x) || !whereTermAnalyzable(s.escape) {
+		return false
+	}
+	p := scopes[0].planPager
+	x := whereSkipCollate(s.x)
+	if tab, col, isCol := wherePlanColumnRef(jts, scopes, x); isCol {
+		return col >= 0 && tab < len(scopes) && scopes[tab].dbIdx == 0 && p.columnUnindexed(jts[tab].tbl, col)
+	}
+	if _, isCol := x.(ColumnExpr); isCol || containsSubquery(x) {
+		return false
+	}
+	refs := map[int]bool{}
+	collectTableRefs(x, scopes, refs)
+	for tab := range refs {
+		if tab >= len(scopes) || tab >= len(jts) || scopes[tab].dbIdx != 0 || !p.columnUnindexed(jts[tab].tbl, -1) {
+			return false
+		}
+	}
+	return len(refs) > 0
+}
+
+// whereLikePairMayCombine reports two disjuncts of an OR whose LIKE or GLOB
+// conjuncts, one of them with a bound pattern, may test the same column: the
+// range terms of the two could share a bound, which whereCombineDisjuncts
+// (whereexpr.c:557) folds into a term of the outer clause.
+func whereLikePairMayCombine(jts []joinedTable, scopes []tableScope, a, b Expr) bool {
+	type like struct {
+		x     Expr
+		param bool
+	}
+	likes := func(e Expr) []like {
+		var out []like
+		for _, cj := range whereSplitAnd(e) {
+			inner, _, _ := whereSkipCollateAndLikely(cj)
+			if s, ok := whereLikeOf(inner); ok {
+				_, isParam := whereSkipCollate(s.pattern).(ParamExpr)
+				out = append(out, like{whereSkipCollate(s.x), isParam})
+			}
+		}
+		return out
+	}
+	lb := likes(b)
+	for _, x := range likes(a) {
+		for _, y := range lb {
+			if !x.param && !y.param {
+				continue
+			}
+			xt, xc, xok := wherePlanColumnRef(jts, scopes, x.x)
+			yt, yc, yok := wherePlanColumnRef(jts, scopes, y.x)
+			if !xok || !yok || xt == yt && xc == yc {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// columnUnindexed reports a column of catalog table tbl that no index of the
+// table holds as a key or in a key expression, on a table with no partial
+// index. col -1 asks for a table with no expression or partial index at all.
+func (p *ReadOnlyPager) columnUnindexed(tbl *resolvedTable, col int) bool {
+	if p == nil || tbl == nil || tbl.name == "" || col < -1 || col >= len(tbl.cols) {
+		return false
+	}
+	rows, err := p.Schema()
+	if err != nil {
+		return false
+	}
+	name := ""
+	if col >= 0 {
+		name = tbl.cols[col].Name
+	}
+	mentions := func(e Expr) bool {
+		if col < 0 {
+			return true
+		}
+		hit := false
+		wherePlanWalkColumns(e, func(c ColumnExpr) bool {
+			hit = c.Name == "" || equalFoldName(c.Name, name)
+			return !hit
+		})
+		return hit
+	}
+	found := false
+	for i := range rows {
+		r := &rows[i]
+		switch {
+		case r.Type == "table" && equalFoldName(r.Name, tbl.name):
+			if found || r.RootPage != tbl.root || len(r.SQL) >= 14 && equalFoldName(r.SQL[:14], "CREATE VIRTUAL") {
+				return false
+			}
+			specs, err := p.autoIndexSpecsOf(r.SQL)
+			if err != nil {
+				return false
+			}
+			for _, sp := range specs {
+				for _, c := range sp.cols {
+					if equalFoldName(c, name) {
+						return false
+					}
+				}
+			}
+			found = true
+		case r.Type == "index" && equalFoldName(r.TblName, tbl.name) && r.SQL != "":
+			ix, err := p.indexStmtOf(r.SQL)
+			if err != nil || ix.where != nil {
+				return false
+			}
+			for k, c := range ix.cols {
+				if k < len(ix.exprs) && ix.exprs[k] != nil {
+					if mentions(ix.exprs[k]) {
+						return false
+					}
+				} else if equalFoldName(c, name) {
+					return false
+				}
+			}
+		}
+	}
+	return found
 }
