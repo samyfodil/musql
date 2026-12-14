@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"errors"
 	"strings"
 	"testing"
 )
@@ -59,7 +58,7 @@ var planOrderCases = []struct{ sql, want, plan string }{
 	{"SELECT group_concat(c0) FROM n WHERE c0 IS NOT NULL", "1,1,1,0,0,1,0,2", "SCAN n USING COVERING INDEX nk"},
 	{"SELECT group_concat(b) FROM nn WHERE a IS NOT NULL", "p,q,r,s,t", "SCAN nn"},
 	{"SELECT b FROM nn WHERE a IS NOT NULL LIMIT 2", "p q", "SCAN nn"},
-	{"SELECT c1, count(*) FROM g GROUP BY c1 LIMIT 3", planOrderDeclines, "SCAN g USING COVERING INDEX g0"},
+	{"SELECT c1, count(*) FROM g GROUP BY c1 LIMIT 3", "f|1 e|1 d|1", "SCAN g USING COVERING INDEX g0"},
 	{"SELECT c1, count(*) FROM h GROUP BY c1 LIMIT 3", "|1 a|2 b|1", "SCAN h USING COVERING INDEX h0"},
 	{"SELECT DISTINCT c2, c1 FROM s WHERE c0 IN (9)", "v3|t271 v1|t461 v11|t651", "SCAN s; USE TEMP B-TREE FOR DISTINCT"},
 	{"SELECT DISTINCT c2, c1 FROM s WHERE c0 = 9", "v3|t271 v1|t461 v11|t651", "SCAN s; USE TEMP B-TREE FOR DISTINCT"},
@@ -72,12 +71,6 @@ func TestScanOrderFollowsThePlan(t *testing.T) {
 	p := openWindowFixture(t, planOrderFixture)
 	for _, tc := range planOrderCases {
 		_, rows, err := p.Query(tc.sql)
-		if tc.want == planOrderDeclines {
-			if !errors.Is(err, errVDBEUnsupported) {
-				t.Errorf("%s: got %v, %v; want a decline", tc.sql, rows, err)
-			}
-			continue
-		}
 		if err != nil {
 			t.Errorf("%s: %v", tc.sql, err)
 			continue
@@ -95,8 +88,3 @@ func TestScanOrderFollowsThePlan(t *testing.T) {
 		}
 	}
 }
-
-// planOrderDeclines marks a statement whose answer needs a loop the port does
-// not plan: g's chain holds a partial index, and C keeps the last groups by
-// walking g0 where a sorter would keep the first.
-const planOrderDeclines = "\x00"

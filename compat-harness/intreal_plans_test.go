@@ -109,5 +109,7 @@ func TestIntRealPlannedSourcesParity(t *testing.T) {
 		`SELECT b, count(*) FROM g RIGHT JOIN h USING (b) WHERE b > (SELECT 1) GROUP BY b`,
 		`SELECT b, count(*) FROM g RIGHT JOIN h USING (b) WHERE g.k IN (SELECT k FROM w3) GROUP BY b`,
 		`SELECT b, count(*) FROM g FULL JOIN h USING (b) WHERE b > 1 GROUP BY b`,
+		`SELECT p, k, b FROM w7 GROUP BY p`,
+		`SELECT p, k, quote(b) FROM w7 GROUP BY p`,
 	))
 }
