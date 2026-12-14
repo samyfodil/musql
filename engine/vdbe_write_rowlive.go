@@ -276,8 +276,23 @@ func (db *DB) updateNeverOnePass(tbl *tableMeta, stmt *updateStmt, colIdx []int)
 // conflict action is IGNORE or FAIL, so of several rows moving onto one key the
 // first visited wins (OR IGNORE skips the rest, OR FAIL stops there). C visits
 // in its one-pass plan's order (index t(d,a) for "WHERE d < 'A'"), not rowid's.
+// FAIL on a NOT NULL or CHECK constraint matters the same way: the rows visited
+// before the failing one keep their new values. RETURNING is coded as a trigger,
+// which keeps C off ONEPASS_MULTI (update.c:735), so it walks rowid order.
 func (db *DB) updateConflictOrderMatters(tbl *tableMeta, stmt *updateStmt, colIdx []int) bool {
+	if len(stmt.returning) > 0 {
+		return false
+	}
 	mask, _ := updateSetMask(colIdx, len(tbl.cols), tbl.ipkIndex)
+	fail := stmt.explicitOr && stmt.orAction == conflictFail
+	if fail && len(tbl.checks) > 0 {
+		return true
+	}
+	for i, c := range tbl.cols {
+		if (mask[i] || c.IsGenerated()) && c.NotNull && (fail || !stmt.explicitOr && c.NotNullConflict == conflictFail) {
+			return true
+		}
+	}
 	for _, idx := range db.indexes {
 		if !idx.unique || !indexBelongsTo(idx, tbl) || !maskHasAny(mask, idx.colIdx) {
 			continue
