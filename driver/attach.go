@@ -510,10 +510,39 @@ func (c *Conn) checkAuxDeferredFKs() error {
 
 // commitAux commits every joined attachment and forgets them. When one fails
 // the rest are rolled back, and so is main (the caller's db, not yet
-// committed): the transaction ends whole rather than half-applied.
+// committed): the transaction ends whole rather than half-applied. Every
+// database the transaction writes first takes its commit lock and is checked
+// for another connection's commit (engine.Session.PrepareCommit), so a busy or
+// stale database refuses the COMMIT before any database has committed.
 func (c *Conn) commitAux(mainDB *engine.DB) error {
 	aux := c.txAux
 	c.txAux = nil
+	if len(aux) == 0 {
+		return nil
+	}
+	var held []*engine.Session
+	for _, db := range append([]*engine.DB{mainDB}, aux...) {
+		nw := c.sessionOwning(db)
+		if nw == nil {
+			continue
+		}
+		took, err := nw.PrepareCommit()
+		if err != nil {
+			for _, h := range held {
+				h.EndWriteTxn()
+			}
+			for _, db := range aux {
+				c.discardSession(db)
+			}
+			if mainDB != nil {
+				c.discardSession(mainDB)
+			}
+			return err
+		}
+		if took {
+			held = append(held, nw)
+		}
+	}
 	for i, db := range aux {
 		if err := c.commitSession(db); err != nil {
 			for _, rest := range aux[i+1:] {

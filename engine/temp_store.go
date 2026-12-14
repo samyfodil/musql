@@ -317,13 +317,18 @@ func (db *DB) adoptTempCommittedFrom(old *DB) {
 	if c := old.tempAtCommit.cloneTemp(); c != nil {
 		db.installTemp(c)
 	}
-	db.tempHandle, db.tempSeen = old.tempHandle, 0 // a failed commit's state was published; this replaces it
+	db.tempHandle = old.tempHandle
 	db.tempBorrowed = old.tempBorrowed
 	db.tempAtCommit = old.tempAtCommit
 	db.tempDatabaseOpened = db.tempDatabaseOpened || old.tempDatabaseOpened
 	db.tempStore, db.tempJournalMode = old.tempStore, old.tempJournalMode
 	old.dropTempFromLists()
 	old.temp = nil
+	// The handle still lists the objects the failed transaction wrote into, over
+	// their live row stores: installing it again would bring those rows back.
+	if !db.tempBorrowed {
+		db.publishTemp()
+	}
 }
 
 // OwnsTempDatabase reports whether this session has a TEMP database of its own.

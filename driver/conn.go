@@ -2825,15 +2825,17 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		c.deferFKs = false
 		// A COMMIT ends whatever started the transaction, savepoint or BEGIN;
 		// the savepoint stack goes with it. When a forwarded SAVEPOINT started
-		// an ENGINE-level transaction, end that first: Close DISCARDS a session
-		// whose engine transaction is still active (the abandoned-BEGIN rule),
-		// so committing without this dropped every row written under the
-		// savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored nothing.
-		if err := c.commitEngineTxn(db); err != nil {
-			c.discardAux()
+		// an ENGINE-level transaction, end that before main commits: Close
+		// DISCARDS a session whose engine transaction is still active (the
+		// abandoned-BEGIN rule), so committing without this dropped every row
+		// written under the savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored
+		// nothing. Not before the attachments commit, though: one that fails
+		// rolls main back, which needs main's transaction still open.
+		if err := c.commitAux(db); err != nil {
 			return nil, err
 		}
-		if err := c.commitAux(db); err != nil {
+		if err := c.commitEngineTxn(db); err != nil {
+			c.discardSession(db)
 			return nil, err
 		}
 		if err := c.commitSession(db); err != nil {
