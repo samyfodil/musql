@@ -27,7 +27,7 @@ func TestDSNDeclTypesMatchMattn(t *testing.T) {
 	defer m.Close()
 	m.SetMaxOpenConns(1)
 	for _, s := range []string{
-		`CREATE TABLE t(id INTEGER PRIMARY KEY, n text, ts DateTime, v varchar(9), d DECIMAL(10, 2), u, b blob, g AS (id*2))`,
+		`CREATE TABLE t(id INTEGER PRIMARY KEY, n text, ts DateTime, v varchar(9), d DECIMAL(10,2), u, b blob, g AS (id*2))`,
 		`CREATE TABLE o(tid int REFERENCES t(id), w "weird type")`,
 		`CREATE VIEW vw AS SELECT id, n AS name, ts, id+1 AS e FROM t`,
 		`INSERT INTO t(id,n,ts,v,d,u,b) VALUES(1,'a','2024-01-01','v',1.5,NULL,x'00')`,
@@ -61,6 +61,9 @@ func TestDSNDeclTypesMatchMattn(t *testing.T) {
 		`SELECT t.id AS x, o.w, o.tid FROM t JOIN o ON o.tid=t.id`,
 		`SELECT * FROM vw`,
 		`SELECT n FROM (SELECT n FROM t) AS s`,
+		`SELECT n, w, s.ts FROM (SELECT n, ts FROM t) AS s, (SELECT w FROM o) AS q`,
+		`SELECT n, w FROM (SELECT n FROM t), (SELECT w FROM o)`,
+		`SELECT name, e FROM vw AS v`,
 		`WITH c(k) AS (SELECT v FROM t) SELECT k FROM c`,
 		`SELECT CAST(id AS TEXT), (SELECT ts FROM t), rowid, g FROM t`,
 		`SELECT max(ts), n FROM t GROUP BY n`,
@@ -78,4 +81,3 @@ func TestDSNDeclTypesMatchMattn(t *testing.T) {
 		}
 	}
 }
-

@@ -164,29 +164,30 @@ func (p *ReadOnlyPager) declTypeThroughNested(scopes []tableScope, nested map[st
 	if !isCol {
 		return ""
 	}
-	key := declTypeBareKey
-	if ce.Qualifier != "" {
-		key = r33sFoldIdent(ce.Qualifier)
-	}
-	sel, ok := nested[key]
-	if !ok {
-		return ""
-	}
 	// The POSITION within the nested select is what C uses (pExpr->iColumn), and
 	// the scope's own colIndex is that position -- the two lists are built from
-	// the same expansion.
+	// the same expansion. A bare reference takes the name of the scope that owns
+	// it, so "SELECT n FROM (SELECT n FROM t) AS s" reaches s.
 	idx := -1
+	key := ""
 	lname := r33sFoldIdent(ce.Name)
 	for _, ts := range scopes {
 		if ce.Qualifier != "" && !equalFoldName(ts.name, ce.Qualifier) {
 			continue
 		}
 		if i, found := ts.colIndex[lname]; found {
-			idx = i
+			idx, key = i, r33sFoldIdent(ts.name)
 			break
 		}
 	}
 	if idx < 0 {
+		return ""
+	}
+	if key == "" {
+		key = declTypeBareKey
+	}
+	sel, ok := nested[key]
+	if !ok {
 		return ""
 	}
 	inner, ok := p.selectDeclTypes(sel, depth+1)
