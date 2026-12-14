@@ -1,7 +1,10 @@
 package engine
 
+import "slices"
+
 // Recognizer for "ORDER BY <int columns> LIMIT n [OFFSET m]" over columnar
-// tables (a literal OFFSET; the sorter's bound is then m+n).
+// tables (a literal OFFSET; the sorter's bound is then m+n), a key also being
+// integer arithmetic over the columns (segKeyExpr).
 // Introduces a guard and leaves the original program as a fallback for
 // runtime declines (non-int64 columns, NULLs, exceptions).
 
@@ -10,6 +13,7 @@ package engine
 //
 //	Init; SorterOpen s (bounded); OpenRead c; <prologue>; Rewind c -> close
 //	top:   Column c.x -> r; [SCopy r -> r'] ...  keys, then outputs
+//	       [Integer; Add|Subtract|Multiply|Divide|Remainder] ...  in a key
 //	       [SorterCheck s]; MakeRecord base n -> rec; SorterInsert s rec
 //	       Next c -> top
 //	close: Close c; <drain: limit, [offset], SorterSort s ... ResultRow ...>; Halt
@@ -54,22 +58,43 @@ func segOrderPeephole(prog *Program) bool {
 		return false
 	}
 
-	// Scan body: only Column and SCopy allowed, building register->column map.
-	regCol := map[int]int{}
+	// Scan body: Column and SCopy, and integer arithmetic over them for a
+	// key, building each register's value as a key expression.
+	tbl, _ := in[2].P4.(*resolvedTable)
+	regKey := map[int]*segKeyExpr{}
 	pc := rewindAt + 1
 	for pc < len(in) {
-		switch in[pc].Op {
+		switch ins := in[pc]; ins.Op {
 		case OpColumn:
-			if in[pc].P1 != cursor {
+			if ins.P1 != cursor {
 				return false
 			}
-			regCol[in[pc].P3] = in[pc].P2
+			regKey[ins.P3] = segKeyColumn(ins.P2)
 		case OpSCopy:
-			src, okSrc := regCol[in[pc].P1]
+			src, okSrc := regKey[ins.P1]
 			if !okSrc {
 				return false
 			}
-			regCol[in[pc].P2] = src
+			regKey[ins.P2] = src
+		case OpInteger:
+			regKey[ins.P2] = segKeyLiteral(int64(ins.P1))
+		case OpInt64:
+			v, okV := ins.P4.(int64)
+			if !okV {
+				return false
+			}
+			regKey[ins.P2] = segKeyLiteral(v)
+		case OpAdd, OpSubtract, OpMultiply, OpDivide, OpRemainder:
+			l, okL := regKey[ins.P2]
+			r, okR := regKey[ins.P1]
+			if !okL || !okR || !segKeyOperandsInt(l, r, tbl) {
+				return false
+			}
+			e := segKeyArithOf(ins.Op, l, r)
+			if e == nil {
+				return false
+			}
+			regKey[ins.P3] = e
 		default:
 			goto bodyDone
 		}
@@ -95,12 +120,23 @@ bodyDone:
 		return false
 	}
 	cols := make([]int, nRec)
+	keyExpr := make([]*segKeyExpr, ki.nKey)
+	hasExpr := false
 	for i := 0; i < nRec; i++ {
-		c, okc := regCol[recBase+i]
+		e, okc := regKey[recBase+i]
 		if !okc {
 			return false
 		}
-		cols[i] = c
+		if c, isCol := e.column(); isCol {
+			cols[i] = c
+			continue
+		}
+		if i >= ki.nKey || tbl == nil || tbl.withoutRowid {
+			return false
+		}
+		cp := &segKeyExpr{terms: slices.Clone(e.terms)}
+		cp.finish()
+		cols[i], keyExpr[i], hasExpr = -1, cp, true
 	}
 
 	offset, outBase, nOut, ok := segSorterDrain(in, pc+3, sorterNum, ki.bound)
@@ -127,6 +163,9 @@ bodyDone:
 	}
 	for i := 0; i < nOut; i++ {
 		plan.outCols = append(plan.outCols, cols[ki.nKey+i])
+	}
+	if hasExpr {
+		plan.keyExpr = keyExpr
 	}
 	// Rows the key ties come out in scan order, which for a WITHOUT ROWID
 	// table is its PRIMARY KEY's and not the segments'.

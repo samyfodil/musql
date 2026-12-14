@@ -37,7 +37,7 @@ func TestColumnarOrderLimitMatchesTheSorter(t *testing.T) {
 		// Shapes it must not serve.
 		{`SELECT id, hi FROM t ORDER BY hi DESC`, false},                       // no LIMIT
 		{`SELECT id, hi FROM t WHERE hi > 0 ORDER BY hi DESC LIMIT 20`, false}, // a WHERE
-		{`SELECT id, hi FROM t ORDER BY hi + 1 DESC LIMIT 20`, false},          // an expression key
+		{`SELECT id, hi FROM t ORDER BY hi + 1 DESC LIMIT 20`, true},           // an expression key
 		{`SELECT DISTINCT lo FROM t ORDER BY lo LIMIT 5`, false},               // DISTINCT
 		// Served, but by the AGGREGATE recogniser next door, not this one --
 		// count(*) with no predicate is answered from the segments' row counts
