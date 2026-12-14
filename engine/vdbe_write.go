@@ -3850,8 +3850,10 @@ func (wc *writeCtx) pinForVictimDelete(tbl *tableMeta) func() {
 //   - an AFTER RAISE(IGNORE) arrives after the row is gone.
 //
 // The removal is journaled. before/after are parameters so INSERT and UPDATE
-// share this code.
-func (m *vdbe) fireReplaceVictimDeleteRow(tbl *tableMeta, before, after *triggerFirePlan, rid uint64) error {
+// share this code. drainFK applies the victim's foreign key work ahead of the
+// AFTER triggers, as sqlite3GenerateRowDelete runs sqlite3FkActions; see
+// storeResolvingConflicts.
+func (m *vdbe) fireReplaceVictimDeleteRow(tbl *tableMeta, before, after *triggerFirePlan, rid uint64, drainFK bool) error {
 	db := m.wctx.db
 	oldVals, ok := tbl.rows.get(rid)
 	if !ok {
@@ -3878,6 +3880,11 @@ func (m *vdbe) fireReplaceVictimDeleteRow(tbl *tableMeta, before, after *trigger
 	db.fkRowMutated(tbl, rid, rid, victim, nil, nil)
 	tbl.dropRow(rid)
 	m.wctx.undoPut(tbl, rid, victim)
+	if drainFK {
+		if err := m.fkDrain(); err != nil {
+			return err
+		}
+	}
 	if after != nil {
 		if err := m.firePlanForRow(after, nil, 0, oldRow, int64(rid)); err != nil && !isRaiseIgnore(err) {
 			return err
@@ -3931,7 +3938,7 @@ func (m *vdbe) storeResolvingConflicts(plan *insertPlan, rowid uint64, full []Va
 			restore := m.wctx.fireState().enterOrconfReplace()
 			var fireErr error
 			for _, rid := range replaceRowids {
-				if err := m.fireReplaceVictimDeleteRow(tbl, plan.replaceDelBefore, plan.replaceDelAfter, rid); err != nil {
+				if err := m.fireReplaceVictimDeleteRow(tbl, plan.replaceDelBefore, plan.replaceDelAfter, rid, true); err != nil {
 					fireErr = err
 					break
 				}
@@ -3966,12 +3973,21 @@ func (m *vdbe) storeResolvingConflicts(plan *insertPlan, rowid uint64, full []Va
 			if len(replaceRowids) > 0 && db.hasReplaceVictimDeleteTriggers(tbl) {
 				return false, fmt.Errorf("engine: INSERT into %s: internal: REPLACE victim with no compiled DELETE trigger plan", plan.displayName)
 			}
+			// Each victim's foreign key actions run before the next victim and
+			// the new row (sqlite3GenerateRowDelete runs sqlite3FkActions), so
+			// a SET NULL child no longer holds the key the new row brings back.
 			for _, rid := range replaceRowids {
 				victim := tbl.rows.row(rid)
+				if victim == nil {
+					continue // an earlier victim's cascade removed it
+				}
 				db.noteRowChange(tbl, RowDelete, rid, victim, nil)
 				db.fkRowMutated(tbl, rid, rid, victim, nil, nil)
 				tbl.dropRow(rid)
 				m.wctx.undoPut(tbl, rid, victim)
+				if err := m.fkDrain(); err != nil {
+					return false, err
+				}
 			}
 		}
 	}
@@ -4185,7 +4201,7 @@ func (m *vdbe) updateRow(op *Instruction, full []Value, newRowid uint64, inPlace
 				unpin := m.wctx.pinForVictimDelete(tbl)
 				var fireErr error
 				for _, rid := range replaceRowids {
-					if err := m.fireReplaceVictimDeleteRow(tbl, plan.replaceDelBefore, plan.replaceDelAfter, rid); err != nil {
+					if err := m.fireReplaceVictimDeleteRow(tbl, plan.replaceDelBefore, plan.replaceDelAfter, rid, false); err != nil {
 						fireErr = err
 						break
 					}

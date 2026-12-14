@@ -1507,18 +1507,13 @@ func (db *DB) fkParentSide(st *fkStmtState, ev fkEvent) error {
 				st.restrict = true
 				return nil
 			case fkCascade, fkSetNull, fkSetDefault:
-				// C fires an action the moment the parent row is touched, so an
-				// "INSERT OR REPLACE" whose victim delete cascades does so before the
-				// replacement row is stored; here actions run after the write opcode
-				// (fkDrain). The two differ only when the action acts on a table the
-				// statement also inserted into:
-				//
-				//	CREATE TABLE t11(x INTEGER PRIMARY KEY,
-				//	                 parent REFERENCES t11 ON DELETE CASCADE);
-				//	INSERT INTO t11 VALUES(1,NULL),(2,1),(3,2);
-				//	INSERT OR REPLACE INTO t11 VALUES(2,3);
-				//
-				// C fails FOREIGN KEY constraint failed (fkey1-5.2); declined here.
+				// C fires an action the moment the parent row is touched. An
+				// "INSERT OR REPLACE" victim's actions run here before the
+				// replacement row is stored too (storeResolvingConflicts), but other
+				// actions run after the write opcode (fkDrain), an UPDATE OR
+				// REPLACE victim's included. The two differ only when the action
+				// acts on a table the statement also inserted into, which is
+				// declined.
 				if st.insertedInto[fk.child] {
 					return fmt.Errorf("%w: foreign key action %s on %s, which this statement also inserts into (C SQLite fires the action before the new row is stored; this engine runs actions after the write that stores the new row)",
 						errVDBEUnsupported, action, fk.child.name)
