@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,7 +326,9 @@ func TestOpenSyncsMainOnly(t *testing.T) {
 
 // TestOpenFailedCommitLeavesNoSeqHole: a commit that fails after capture wrote
 // its ops (here: another connection committed while the transaction was open)
-// leaves no gap in the site's seqs, which peers could never get past.
+// leaves no gap in the site's seqs, which peers could never get past. The
+// transaction reads first, so its snapshot is pinned and its write does not
+// take the write lock before COMMIT.
 func TestOpenFailedCommitLeavesNoSeqHole(t *testing.T) {
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "h.db")
@@ -342,6 +345,10 @@ func TestOpenFailedCommitLeavesNoSeqHole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM notes`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec(`INSERT INTO notes VALUES('n2', 'x')`); err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +363,55 @@ func TestOpenFailedCommitLeavesNoSeqHole(t *testing.T) {
 	// and n3 is 5.
 	if got := dump(t, db, `SELECT group_concat(seq) FROM (SELECT seq FROM _repl_oplog ORDER BY seq)`); got != "1,2,3,4,5\n" {
 		t.Fatalf("seqs %q, want 1,2,3,4,5", got)
+	}
+}
+
+// TestOpenConcurrentTransactionsWait: explicit transactions writing at once
+// wait for each other's write lock rather than fail SQLITE_BUSY at COMMIT, and
+// their ops take contiguous seqs.
+func TestOpenConcurrentTransactionsWait(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "w.db")
+	createSchema(t, p, `CREATE TABLE notes(id TEXT PRIMARY KEY, body TEXT)`)
+	db, err := Open(context.Background(), p, CRDT())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const writers, txs = 4, 5
+	errs := make(chan error, writers*txs)
+	var wg sync.WaitGroup
+	for g := range writers {
+		wg.Go(func() {
+			for i := range txs {
+				tx, err := db.Begin()
+				if err != nil {
+					errs <- err
+					return
+				}
+				for _, part := range []string{"a", "b"} {
+					if _, err := tx.Exec(`INSERT INTO notes VALUES(?, 'x')`, fmt.Sprintf("%d-%d-%s", g, i, part)); err != nil {
+						tx.Rollback()
+						errs <- err
+						return
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := dump(t, db, `SELECT count(*) FROM notes`); got != fmt.Sprintf("%d\n", 2*writers*txs) {
+		t.Fatalf("rows %q, want %d", got, 2*writers*txs)
+	}
+	if got := dump(t, db, `SELECT count(*) = max(seq) FROM _repl_oplog`); got != "1\n" {
+		t.Fatal("the site's seqs are not contiguous")
 	}
 }
 

@@ -370,6 +370,12 @@ func TestQuorumCommitsThroughTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A read first pins the snapshot; a first write would take the write lock
+	// and keep the other commit out instead.
+	var w string
+	if err := slow.QueryRow(`SELECT w FROM t WHERE id = 1000`).Scan(&w); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := slow.Exec(`UPDATE t SET w = w + 1 WHERE id = 1000`); err != nil {
 		t.Fatal(err)
 	}
