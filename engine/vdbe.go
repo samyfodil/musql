@@ -4733,7 +4733,12 @@ const (
 // or a row this function filled, which nothing else reads until the scan
 // ends.
 func recordRow(rec, row []Value, keepReal bool) {
-	for i, v := range row {
+	for i := range row {
+		if v := &row[i]; v.S == nil && (keepReal || !v.intReal) {
+			rec[i] = *v
+			continue
+		}
+		v := row[i]
 		if !keepReal || !v.intReal {
 			v = recordValue(v)
 		}

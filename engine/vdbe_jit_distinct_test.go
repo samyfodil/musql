@@ -107,6 +107,61 @@ func TestDistinctKeepsFirstMet(t *testing.T) {
 	}
 }
 
+// A scan whose DISTINCT test native code runs itself is entered once and goes
+// round its loop natively through the test, to the VDBE only for each new row
+// (here the sorter's insert), with the VDBE's rows: the first spelling of a
+// NOCASE group, an INTEGER and its equal REAL as one, NULLs as one.
+func TestVMJITDistinctLoopGoesOnThroughItsTest(t *testing.T) {
+	if !vmJITEnabled {
+		t.Skip("JIT not enabled on this platform")
+	}
+	countSyncs(t)
+	p := newSegPair(t,
+		`CREATE TABLE u(k INTEGER, b INTEGER, n TEXT COLLATE NOCASE, r)`,
+		`INSERT INTO u SELECT value % 100, (value * 7919) % 500,
+			CASE WHEN value % 3 THEN 'n' ELSE 'N' END || (value % 7),
+			CASE value % 5 WHEN 0 THEN NULL WHEN 1 THEN value % 4 WHEN 2 THEN (value % 4) * 1.0 WHEN 3 THEN 'x' || (value % 2) ELSE 0.5 END
+			FROM generate_series(1, 20000)`)
+	p.delta(`INSERT INTO u VALUES (NULL, 7, NULL, NULL), (NULL, 7, 'é', 1.0), (3, NULL, 'É', 1)`)
+	queries := []string{
+		`SELECT DISTINCT k, b FROM u ORDER BY b`,
+		`SELECT DISTINCT k, b FROM u ORDER BY b DESC, k`,
+		`SELECT DISTINCT b FROM u ORDER BY b LIMIT 5 OFFSET 3`,
+		`SELECT DISTINCT n, k % 3 FROM u ORDER BY 2, 1`,
+		`SELECT DISTINCT r, k % 2 FROM u ORDER BY 1, 2`,
+		`SELECT DISTINCT k + b FROM u WHERE k < 50 ORDER BY 1`,
+		`SELECT DISTINCT k, b FROM u`,
+	}
+	run := func(on bool) []string {
+		old := vmJITEnabled
+		vmJITEnabled = on
+		defer func() { vmJITEnabled = old }()
+		var out []string
+		for _, q := range queries {
+			_, rows, err := p.fast(fmt.Sprintf("%s -- %v", q, on))
+			out = append(out, fmt.Sprint(typedRows(rows), err))
+		}
+		return out
+	}
+	off := run(false)
+	vmJITCallsServiced.Store(0)
+	CountVMJITCursorEntersForTest(true)
+	defer CountVMJITCursorEntersForTest(false)
+	VMJITCursorEntersForTest()
+	on := run(true)
+	for i := range queries {
+		if off[i] != on[i] {
+			t.Errorf("%s:\n JIT off %.300s\n JIT on  %.300s", queries[i], off[i], on[i])
+		}
+	}
+	if n := vmJITCallsServiced.Load(); n < 20000 {
+		t.Errorf("%d DISTINCT tests run by an entry, want one a row", n)
+	}
+	if n := VMJITCursorEntersForTest(); n == 0 || n > 20000 {
+		t.Errorf("%d entries, want fewer than one a row", n)
+	}
+}
+
 // showRows is rows as text: a REAL with its point, a TEXT quoted.
 func showRows(rows [][]Value) string {
 	s := ""
