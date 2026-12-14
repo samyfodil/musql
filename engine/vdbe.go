@@ -3742,7 +3742,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			var err error
 			if series {
 				vs, served, err = m.segRunSeries(pplan)
-			} else {
+			} else if vs, served, err = m.segDistinctWalk(cur, pplan, insns, pc); !served && err == nil {
 				// The rows a seek of the PRIMARY KEY lists, where they are
 				// few; the table's otherwise, or where the program cannot
 				// read a list.
@@ -4733,7 +4733,12 @@ const (
 // or a row this function filled, which nothing else reads until the scan
 // ends.
 func recordRow(rec, row []Value, keepReal bool) {
-	for i, v := range row {
+	for i := range row {
+		if v := &row[i]; v.S == nil && (keepReal || !v.intReal) {
+			rec[i] = *v
+			continue
+		}
+		v := row[i]
 		if !keepReal || !v.intReal {
 			v = recordValue(v)
 		}

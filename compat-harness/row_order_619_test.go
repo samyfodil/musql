@@ -7,9 +7,8 @@ import (
 )
 
 // rowOrder619Declines is how many queries of TestRowOrder619 the engine
-// declines where C answers: under reverse_unordered_selects a join on a
-// recursive CTE, whose plan is not followed.
-const rowOrder619Declines = 3
+// declines where C answers.
+const rowOrder619Declines = 0
 
 // TestRowOrder619 holds a join on a subquery's rowid, and a MATERIALIZED CTE
 // read under reverse_unordered_selects, to C's rows in C's order with no
@@ -95,6 +94,19 @@ func TestRowOrder619(t *testing.T) {
 		`SELECT count(*), group_concat(x.r) FROM (SELECT rowid r, b FROM t) x, u WHERE u.a=x.b`,
 		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT x FROM c`,
 		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM u, c WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u WHERE u.id=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4 LIMIT 2) SELECT c.x, u.id FROM u, c WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM u, c WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4 ORDER BY 1 DESC) SELECT c.x, u.id FROM c, u WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS MATERIALIZED (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u WHERE u.a=c.x`,
+		`WITH RECURSIVE c(x) AS MATERIALIZED (SELECT 1 UNION SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c, u`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, w.q, u.id FROM c, w, u WHERE w.p=c.x AND u.a=w.p`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, c2.x FROM c, c c2 WHERE c2.x=c.x+1`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, x2.d FROM c, (SELECT a, d FROM u LIMIT 3) x2 WHERE x2.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT c.x, u.id FROM c LEFT JOIN u ON u.a=c.x`,
+		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) SELECT group_concat(c.x||'.'||u.id) FROM c, u WHERE u.a=c.x`,
 		`WITH s AS (SELECT c x, b FROM t LIMIT 5 OFFSET 1) SELECT s1.x, s2.x FROM s s1, s s2 WHERE s1.b=s2.b`,
 		`WITH s AS (SELECT c x, b FROM t LIMIT 5 OFFSET 1) SELECT x, (SELECT count(*) FROM s) FROM s`,
 		`WITH s AS (SELECT c x, b FROM t) SELECT x FROM s WHERE b=2 UNION ALL SELECT x FROM s WHERE b=9`,

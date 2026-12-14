@@ -341,6 +341,14 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	if err != nil {
 		return nil, err
 	}
+	if len(srcs) == 1 && isSimpleCountShape(stmt) {
+		// C counts this table's rows with OP_Count, never planning a loop.
+		if pl, ok := simpleCountPlan(c.pager, &srcs[0], stmt); ok {
+			c.scanPlan(srcs[0].scope.cursor, pl)
+		} else {
+			delete(c.scanPlans, srcs[0].scope.cursor)
+		}
+	}
 
 	// Finalize + evaluate every output item into the result registers. This
 	// always runs (even when LIMIT 0 / OFFSET>=1 will suppress the row), so any
@@ -396,6 +404,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 		NResultCol: len(outCols),
 		ColNames:   outColNames(outCols),
 		Correlated: c.correlated,
+		scanPlans:  c.scanPlans,
 	}, nil
 }
 
@@ -2792,6 +2801,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		groupsDelivered: scanOrderGroups && srcs[0].groupsKnown && srcs[0].groupsSorted,
 		groupsSortedAsC: sortedAsC,
 		groupsUnsorted:  !hasOrder && cGroupsDelivered(srcs),
+		scanPlans:       c.scanPlans,
 	}, nil
 }
 
@@ -3043,6 +3053,7 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 		Correlated: c.correlated,
 
 		groupsDelivered: scanOrder && srcs[0].groupsKnown && srcs[0].groupsSorted,
+		scanPlans:       c.scanPlans,
 	}, nil
 }
 

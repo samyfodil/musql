@@ -237,8 +237,12 @@ func (p *ReadOnlyPager) resolveSchemaCatalogSource(c *compiler, state *joinDesug
 		return joinSource{}, declineOrSemantic(derr)
 	}
 	ts := tableScope{name: name, tableName: it.Table, cols: cols, colIndex: buildColIndex(cols), offset: offset, coalesced: hidden}
+	catalogName := "sqlite_master"
+	if scope == scopeTemp {
+		catalogName = "sqlite_temp_master"
+	}
 	return joinSource{
-		tbl:          &resolvedTable{cols: cols, ipkIndex: -1},
+		tbl:          &resolvedTable{cols: cols, ipkIndex: -1, catalogName: catalogName, explainName: explainItemName(it)},
 		scope:        compileScope{tableScope: ts, cursor: c.allocCursor()},
 		left:         it.Join == JoinLeft || it.Join == JoinFull,
 		rightOuter:   it.Join == JoinRight || it.Join == JoinFull,

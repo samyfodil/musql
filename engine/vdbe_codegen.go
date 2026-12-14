@@ -42,6 +42,10 @@ type compiler struct {
 	// order: they read and sort every row of a table for an answer no order
 	// can change.
 	rowOrderFree bool
+	// scanPlans holds, by cursor, the plan line of a loop C walks an index for
+	// whose walk rowOrderFree left out: the rows are read as the table holds
+	// them, and EXPLAIN QUERY PLAN prints C's loop (Program.scanPlans).
+	scanPlans map[int]wherePlanExplain
 
 	// inConstOnce is set while compileFunc codes a call it computes once, so
 	// the call itself compiles plainly.
@@ -596,6 +600,13 @@ func (c *compiler) allocDistinct() int {
 func (c *compiler) emit(in Instruction) int {
 	c.insns = append(c.insns, in)
 	return len(c.insns) - 1
+}
+
+func (c *compiler) scanPlan(cursor int, plan wherePlanExplain) {
+	if c.scanPlans == nil {
+		c.scanPlans = map[int]wherePlanExplain{}
+	}
+	c.scanPlans[cursor] = plan
 }
 
 // here is the address the next emitted instruction will occupy -- a jump

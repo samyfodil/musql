@@ -42,6 +42,9 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 		"SELECT c FROM t",
 		"SELECT b FROM t WHERE b > 4990",
 		"SELECT sum(DISTINCT a) FROM t",
+		"SELECT sum(DISTINCT b) FROM t",
+		"SELECT sum(DISTINCT b) FROM m",
+		"SELECT avg(DISTINCT b), total(DISTINCT b) FROM m",
 		"SELECT count(DISTINCT a) FROM t",
 		"SELECT b FROM m",
 		"SELECT count(DISTINCT c) FROM t",
@@ -58,38 +61,172 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 	plansMatchC(t, coveringScanSetup, plans)
 }
 
-// TestCoveringScanOpenGaps pins the plans that still differ from C SQLite's
-// "SCAN t USING COVERING INDEX ...": where nothing reads the rows in order
-// the table's own scan is faster, so the table is scanned and the plan says
-// so; and where rows are still in the delta log no stored order holds them,
-// so the walk would sort the table. The answers match.
-func TestCoveringScanOpenGaps(t *testing.T) {
+// TestCoveringScanOrderFreeMatchesC: where no row order can change the answer
+// the table is read as it holds its rows, and EXPLAIN QUERY PLAN still prints
+// the covering index C SQLite walks: for count(x), for a count(DISTINCT) whose
+// rows are partly in the delta log, and under a COLLATE the index does not
+// carry, which walks the BINARY order where the file stores it. A bare
+// count(*) prints the index select.c's OP_Count opens: the narrowest, whatever
+// INDEXED BY says, none under NOT INDEXED, never a partial or unordered one,
+// and the table under its own name, the schema table too (schemaPlans).
+func TestCoveringScanOrderFreeMatchesC(t *testing.T) {
 	for _, c := range []struct {
 		setup []string
-		gaps  map[string]string
+		plans []string
 	}{
-		{coveringScanSetup, map[string]string{
-			"SELECT count(b) FROM t":                         "0:SCAN t",
-			"SELECT count(*) FROM t":                         "0:SCAN t",
-			"SELECT sum(DISTINCT b) FROM t":                  "0:USE TEMP B-TREE FOR sum(DISTINCT) | 0:SCAN t",
-			"SELECT count(DISTINCT c COLLATE NOCASE) FROM t": "0:USE TEMP B-TREE FOR count(DISTINCT) | 0:SCAN t",
+		{coveringScanSetup, []string{
+			"SELECT count(b) FROM t",
+			"SELECT count(*) FROM t",
+			"SELECT count(c) FROM t",
+			"SELECT count(*) + 1 FROM t",
+			"SELECT count(b), count(*) FROM t",
+			"SELECT count(*) FROM t AS x",
+			"SELECT count(b) FROM t AS x",
+			"SELECT count(*) FROM main.t",
+			"SELECT count(*) FROM t NOT INDEXED",
+			"SELECT count(*) FROM t INDEXED BY tc",
+			"SELECT count(c) FROM t INDEXED BY tc",
+			"SELECT (SELECT count(*) FROM m) FROM t LIMIT 1",
+			"SELECT count(DISTINCT c COLLATE NOCASE) FROM t",
+			"SELECT count(DISTINCT c COLLATE RTRIM) FROM t",
+			"SELECT count(DISTINCT t.c COLLATE NOCASE) FROM t",
+			"SELECT count(DISTINCT b COLLATE NOCASE) FROM m",
+			"SELECT count(DISTINCT c COLLATE NOCASE) + count(DISTINCT c COLLATE NOCASE) FROM t",
 		}},
-		{coveringScanLogged, map[string]string{
-			"SELECT count(DISTINCT b) FROM m": "0:SCAN m",
+		{coveringScanLogged, []string{
+			"SELECT count(DISTINCT b) FROM m",
+			"SELECT count(DISTINCT b COLLATE NOCASE) FROM m",
+			"SELECT count(*) FROM m",
 		}},
+		{[]string{
+			"CREATE TABLE w(a TEXT PRIMARY KEY, b INTEGER, c TEXT) WITHOUT ROWID",
+			"CREATE INDEX wb ON w(b)",
+			"CREATE TABLE w2(a INTEGER PRIMARY KEY, b) WITHOUT ROWID",
+			"CREATE INDEX w2b ON w2(b)",
+			"CREATE TABLE n(a, b)",
+			"CREATE TABLE p(a INTEGER, b TEXT, c TEXT)",
+			"CREATE INDEX pp ON p(a) WHERE a > 0",
+			"CREATE INDEX pe ON p(a+1)",
+			"CREATE INDEX pb ON p(b)",
+			"CREATE TABLE q(a INTEGER, b INTEGER)",
+			"CREATE INDEX q1 ON q(a)",
+			"CREATE INDEX q2 ON q(b)",
+			"CREATE INDEX q3 ON q(a, b)",
+			"CREATE TABLE r(a INTEGER)",
+			"CREATE INDEX r1 ON r(a)",
+			"CREATE TABLE s(a INTEGER, b TEXT)",
+			"CREATE INDEX s1 ON s(a)",
+			"ANALYZE",
+			"INSERT INTO sqlite_stat1 VALUES('s', 's1', '100 1 unordered')",
+			"ANALYZE sqlite_schema",
+			"INSERT INTO w VALUES('x', 1, 'y'), ('z', 2, 'y')",
+			"INSERT INTO q VALUES(1, 2), (3, 2)",
+			"INSERT INTO p VALUES(1, 'a', 'b'), (-1, 'A', 'c')",
+		}, []string{
+			"SELECT count(*) FROM w",
+			"SELECT count(b) FROM w",
+			"SELECT count(*) FROM w2",
+			"SELECT count(*) FROM n",
+			"SELECT count(*) FROM p",
+			"SELECT count(a) FROM p",
+			"SELECT count(b) FROM p",
+			"SELECT count(DISTINCT b COLLATE NOCASE) FROM p",
+			"SELECT count(*) FROM q",
+			"SELECT count(a) FROM q",
+			"SELECT count(b) FROM q",
+			"SELECT count(*) FROM q, r",
+			"SELECT count(*) FROM (SELECT * FROM q)",
+			"SELECT count(*) FROM r",
+			"SELECT count(*) FROM s",
+			"SELECT count(a) FROM s",
+		}},
+		{[]string{"CREATE TABLE t(a)", "CREATE INDEX ta ON t(a)", "CREATE TEMP TABLE tt(x)"}, schemaPlans},
+		{[]string{"CREATE TABLE t(a)"}, schemaPlans},
 	} {
-		var plans []string
-		for q := range c.gaps {
-			plans = append(plans, q)
-		}
-		if _, declined, _ := compareWithC(t, "covering-scan-gaps", c.setup, plans); declined != 0 {
+		if _, declined, _ := compareWithC(t, "covering-scan-order-free", c.setup, c.plans); declined != 0 {
 			t.Errorf("%d statements declined where C answers", declined)
 		}
-		got := explainPlans(t, "sqlite", c.setup, plans)
-		for i, q := range plans {
-			if got[i] != c.gaps[q] {
-				t.Errorf("EXPLAIN QUERY PLAN %s: %s, want %s", q, got[i], c.gaps[q])
-			}
+		plansMatchC(t, c.setup, c.plans)
+	}
+}
+
+// schemaPlans read the schema table under each of its names: a count(*)
+// prints the table's own name, sqlite_master or sqlite_temp_master
+// (explainSimpleCount), and any other scan the item as written.
+var schemaPlans = []string{
+	"SELECT count(*) FROM sqlite_schema",
+	"SELECT count(*) FROM sqlite_master",
+	"SELECT count(*) FROM main.sqlite_schema",
+	"SELECT count(*) FROM sqlite_temp_schema",
+	"SELECT count(*) FROM sqlite_temp_master",
+	"SELECT count(*) FROM temp.sqlite_schema",
+	"SELECT count(*) FROM temp.sqlite_master",
+	"SELECT count(*) FROM sqlite_schema AS s",
+	"SELECT count(*) FROM SQLITE_MASTER",
+	"SELECT count(name) FROM sqlite_schema",
+	"SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+	"SELECT name FROM sqlite_schema",
+	"SELECT name FROM main.sqlite_master",
+	"SELECT name FROM temp.sqlite_master",
+	"SELECT name FROM sqlite_temp_schema",
+	"SELECT name FROM sqlite_schema AS s",
+	"SELECT name FROM SQLITE_MASTER",
+}
+
+// TestCoveringScanDistinctAggregatesMatchC: a DISTINCT count, sum, total or
+// avg over a stored order steps only on a changed value (segDistinctWalk);
+// over TEXT, a column of every class (1 and 1.0 among them), a REAL column
+// holding integers and a NOCASE comparison its answers are C SQLite's, with
+// the rows compacted and with some still in the delta log. So are a count()
+// of a column holding NULLs or several classes, which counts its NULL
+// indicator, and a count() over a range of a TEXT column, which compares
+// keys.
+func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
+	logged := []string{
+		"CREATE TABLE v(a INTEGER, c TEXT, d, e REAL)",
+		"WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<30000) " +
+			"INSERT INTO v SELECT x, CASE WHEN x%101=0 THEN NULL WHEN x%7=0 THEN 'K'||(x*7919%409) ELSE 'k'||(x*7919%409) END, " +
+			"CASE x%6 WHEN 0 THEN x*31%97 WHEN 1 THEN (x%13)+0.5 WHEN 2 THEN 'x'||(x%7) WHEN 3 THEN CAST('b'||(x%3) AS BLOB) WHEN 4 THEN 1.0 ELSE NULL END, " +
+			"x*7%53 FROM r",
+		"CREATE INDEX vc ON v(c)",
+		"CREATE INDEX vd ON v(d)",
+		"CREATE INDEX ve ON v(e)",
+	}
+	queries := []string{
+		"SELECT count(DISTINCT c) FROM v",
+		"SELECT sum(DISTINCT c), total(DISTINCT c), avg(DISTINCT c) FROM v",
+		"SELECT count(DISTINCT d) FROM v",
+		"SELECT sum(DISTINCT d) FROM v",
+		"SELECT avg(DISTINCT d) FROM v",
+		"SELECT total(DISTINCT d) FROM v",
+		"SELECT count(DISTINCT e), sum(DISTINCT e), avg(DISTINCT e) FROM v",
+		"SELECT count(DISTINCT c COLLATE NOCASE) FROM v",
+		"SELECT count(c), count(d), count(e) FROM v",
+		"SELECT count(c), max(c), sum(a) FROM v",
+		"SELECT count(c) FROM t",
+		"SELECT count(c), count(b), count(*) FROM t",
+		"SELECT count(DISTINCT b) FROM t",
+		"SELECT count(DISTINCT c) FROM t",
+		"SELECT count(DISTINCT b) FROM m",
+		"SELECT sum(DISTINCT b), avg(DISTINCT b) FROM m",
+		"SELECT count(d) FROM v",
+		"SELECT count(d), count(*) FROM v",
+		"SELECT count(d), count(e), sum(a) FROM v WHERE a > 100",
+		"SELECT count(b) FROM m",
+		"SELECT count(c) FROM t WHERE c > 'c5'",
+		"SELECT count(c) FROM t WHERE c >= 'c5' AND c < 'c6'",
+		"SELECT count(a) FROM t WHERE 'c5' < c",
+		"SELECT count(c) FROM t WHERE c <> 'c500'",
+		"SELECT count(c) FROM t WHERE c <= 'c'",
+		"SELECT count(c) FROM t WHERE c > 'c5000000'",
+		"SELECT count(*) FROM v WHERE c > 'k2'",
+	}
+	for _, setup := range [][]string{
+		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM")...),
+		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM", "UPDATE v SET c = 'zz', d = 'zz' WHERE a = 5")...),
+	} {
+		if _, declined, _ := compareWithC(t, "covering-scan-distinct", setup, queries); declined != 0 {
+			t.Errorf("%d statements declined where C answers", declined)
 		}
 	}
 }

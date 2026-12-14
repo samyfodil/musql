@@ -328,12 +328,15 @@ type aggItemPlan struct {
 // each entry's previous one), so a probe compares only values that hash
 // alike; scanning all of seen made sum(DISTINCT x) quadratic. last is the
 // entry the latest value matched or added, which values arriving in order
-// (a walk of an index) match again without a probe.
+// (a walk of an index) match again without a probe. sorted says the values
+// arrive in the BINARY order of a UTF-8 index (segDistinctWalk), where one
+// equal to any seen under BINARY equals the latest: seen then holds only it.
 type aggDistinct struct {
-	seen []Value
-	head hashIndex
-	next []int
-	last int
+	seen   []Value
+	head   hashIndex
+	next   []int
+	last   int
+	sorted bool
 }
 
 // aggConcat is group_concat's and the JSON groups' text so far: have is
@@ -996,6 +999,13 @@ func planAggregateCallKind(fc FuncExpr) (*aggItem, error) {
 // Two NULLs are equal, as compareValuesCollatedEnc has them.
 func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, bool) {
 	d := it.distState()
+	if d.sorted && enc == UTF8 && (coll == "" || strings.EqualFold(coll, "BINARY")) {
+		if len(d.seen) == 1 && compareValuesCollatedEnc(v, d.seen[0], coll, enc) == 0 {
+			return d.seen[0], true
+		}
+		d.seen = append(d.seen[:0], v)
+		return Value{}, false
+	}
 	if d.last < len(d.seen) {
 		if s := d.seen[d.last]; v.Typ == Int && s.Typ == Int && v.I == s.I ||
 			v.Typ == s.Typ && v.Typ != Int && compareValuesCollatedEnc(v, s, coll, enc) == 0 {

@@ -692,10 +692,10 @@ func wherePlanDerivedReverse(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 
 // distinctSumWalk reports a whole-table sum, total or avg of DISTINCT values
 // whose loop walks an index, which WHERE_DISTINCTBY makes it do to meet the
-// values in order. Following the walk sorts the rows, so the loop is left
-// unplanned, the rowid scan it was before the planner followed a DISTINCT
-// aggregate, where the order can rarely choose which of two equal values
-// survives: the argument is an INTEGER or NUMERIC column, which stores a value
+// values in order. Following the walk sorts the rows, so where the file does
+// not store that order (segKeyCoverReady) the loop is left unplanned, the
+// rowid scan it was before the planner followed a DISTINCT aggregate, where
+// the order can rarely choose which of two equal values survives: the argument is an INTEGER or NUMERIC column, which stores a value
 // equal to an INTEGER as that INTEGER, compared under BINARY. Elsewhere C's
 // walk decides between 1 and 1.0, or 'a' and 'A' under NOCASE, and is
 // followed. The unplanned order is not C's (wherePlanIndexOrderDecided), so
@@ -707,22 +707,7 @@ func distinctSumWalk(srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) boo
 	if key == nil || key.multiOr != nil || len(stmt.GroupBy) != 0 || !wherePlanSingleDistinctAgg(stmt) {
 		return false
 	}
-	var call *FuncExpr
-	var walk func(Expr)
-	walk = func(e Expr) {
-		if f, ok := e.(FuncExpr); ok && f.Distinct && call == nil {
-			call = &f
-		}
-		if e != nil && call == nil {
-			wherePlanWalkChildren(e, walk)
-		}
-	}
-	for _, sc := range stmt.Columns {
-		if !sc.Star {
-			walk(sc.Expr)
-		}
-	}
-	walk(stmt.Having)
+	call := loneDistinctCall(stmt)
 	if call == nil || len(call.Args) != 1 {
 		return false
 	}
@@ -743,6 +728,54 @@ func distinctSumWalk(srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) boo
 	col := srcs[0].tbl.cols[ci]
 	return (col.Aff == affInteger || col.Aff == affNumeric) && !col.IsGenerated() &&
 		(col.Collation == "" || strings.EqualFold(col.Collation, "BINARY"))
+}
+
+// loneDistinctCall is the first DISTINCT call in stmt's select list or
+// HAVING, nil for none.
+func loneDistinctCall(stmt *SelectStmt) *FuncExpr {
+	var call *FuncExpr
+	var walk func(Expr)
+	walk = func(e Expr) {
+		if f, ok := e.(FuncExpr); ok && f.Distinct && call == nil {
+			call = &f
+		}
+		if e != nil && call == nil {
+			wherePlanWalkChildren(e, walk)
+		}
+	}
+	for _, sc := range stmt.Columns {
+		if !sc.Star {
+			walk(sc.Expr)
+		}
+	}
+	walk(stmt.Having)
+	return call
+}
+
+// distinctArgLeads reports a lone DISTINCT aggregate whose argument, under
+// whatever COLLATE, is the column key's walk leads with: the walk meets each
+// BINARY value's rows together, so a value identical to the one before is a
+// duplicate under any collation, and the accumulator settles the rest
+// (segDistinctWalk).
+func distinctArgLeads(srcs []joinSource, stmt *SelectStmt, key *autoIndexKey) bool {
+	if len(srcs) != 1 || srcs[0].tbl == nil || len(key.cols) == 0 || key.cols[0] < 0 || len(stmt.GroupBy) != 0 || !wherePlanSingleDistinctAgg(stmt) {
+		return false
+	}
+	call := loneDistinctCall(stmt)
+	if call == nil || len(call.Args) != 1 {
+		return false
+	}
+	arg, _ := skipCollateOnly(call.Args[0])
+	ce, ok := arg.(ColumnExpr)
+	if !ok || ce.Schema != "" {
+		return false
+	}
+	sc := tableScopesOf(srcs)[0]
+	if ce.Qualifier != "" && !equalFoldName(ce.Qualifier, sc.name) {
+		return false
+	}
+	ci, hit := sc.colIndex[r33sFoldIdent(ce.Name)]
+	return hit && ci == key.cols[0]
 }
 
 // windowInnermostSpec is the window of the innermost sub-select
@@ -829,6 +862,10 @@ func whereReverseKeepsM10d(s *joinSource) bool {
 		return false
 	}
 	body := ci.binding.core
+	if ci.binding.recursive != nil {
+		// generateWithRecursiveQuery gives it no ORDER BY but its own.
+		return len(body.OrderBy) != 0
+	}
 	return len(body.OrderBy) != 0 || len(body.Compound) != 0 && body.Compound[len(body.Compound)-1].Op != "UNION ALL"
 }
 
@@ -892,7 +929,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		defer func() { c.planWinner = nil }()
 	}
 	key, nRow, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
-	if ok && distinctSumWalk(srcs, stmt, key) {
+	if ok && distinctSumWalk(srcs, stmt, key) && !p.segKeyCoverReady(srcs[0].tbl, key) {
 		ok, srcs[0].sumWalkLeft = false, true
 	}
 	var g *SelectStmt
@@ -996,7 +1033,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	}
 	if a := c.planWinner.access; key.index != "" && len(a.eq) == 0 && !a.hasRange {
 		key.plan = srcs[0].planExplain
-		key.distinctWalk = c.planWinner.distinctSat && len(stmt.GroupBy) == 0 && wherePlanSingleDistinctAgg(stmt)
+		key.distinctWalk = c.planWinner.distinctSat && len(stmt.GroupBy) == 0 && wherePlanSingleDistinctAgg(stmt) ||
+			distinctArgLeads(srcs, stmt, key)
 	}
 	srcs[0].idxOrderKey = key
 }

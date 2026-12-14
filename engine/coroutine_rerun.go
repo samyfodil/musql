@@ -333,6 +333,20 @@ func cSelectRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *P
 	return total, true
 }
 
+// cRecursiveRowEst is generateWithRecursiveQuery's estimate for a recursive
+// CTE's body: four billion rows, unless an integer LIMIT is fewer
+// (select.c:2702, computeLimitRegisters).
+func cRecursiveRowEst(body *SelectStmt) (logEst, bool) {
+	if body == nil || body.LimitParam != nil {
+		return 0, false
+	}
+	est := logEst(320)
+	if body.Limit != nil && *body.Limit > 0 {
+		est = min(est, logEstFromInt(uint64(*body.Limit)))
+	}
+	return est, true
+}
+
 // cMergeRowEst is multiSelectByMerge's estimate for a two-arm compound with no
 // LIMIT of its own: a UNION, EXCEPT or INTERSECT, or a UNION ALL under an
 // ORDER BY. Each arm is coded under the compound's ORDER BY, then, for an
@@ -817,7 +831,10 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 	}
 	volatile, sub := false, false
 	for i := range srcs {
-		if srcs[i].derived == nil && (srcs[i].cteItem == nil || srcs[i].cteItem.queue != nil || srcs[i].cteItem.recSelf != nil) {
+		if srcs[i].derived == nil && (srcs[i].cteItem == nil || srcs[i].cteItem.recSelf != nil) {
+			continue
+		}
+		if q := srcs[i].cteItem; q != nil && q.queue != nil && (q.binding == nil || p.cVolatile(q.binding.core)) {
 			continue
 		}
 		sub = true
@@ -1010,9 +1027,12 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			})
 			return prog
 		}
+		recursive := srcs[i].cteItem != nil && srcs[i].cteItem.queue != nil
 		switch {
 		case passed[i]:
 			prog = compile(sq.body)
+		case recursive:
+			prog = srcs[i].cteItem.queue
 		case srcs[i].derived != nil:
 			prog = srcs[i].derived
 		case sq.cte != nil:
@@ -1025,7 +1045,13 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			cp.OrderBy = nil
 			estBody = &cp
 		}
-		est, eok := cSelectRowEst(p.cStarExpanded(estBody), prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
+		var est logEst
+		var eok bool
+		if recursive {
+			est, eok = cRecursiveRowEst(sq.body)
+		} else {
+			est, eok = cSelectRowEst(p.cStarExpanded(estBody), prog, compile, c.nQueryLoop, c.outer == nil || c.nQueryLoopKnown)
+		}
 		if sq.cte != nil && !sq.co {
 			// A reference that reuses an earlier materialization keeps the
 			// table's own default estimate, 200 (select.c:5752; the reuse at
@@ -1920,8 +1946,12 @@ func (p *ReadOnlyPager) cteVisible(name string) bool {
 // deleted it (select.c:7811-7848: not an aggregate, not a MATERIALIZED CTE, no
 // LIMIT, and the parent orders or joins and is no window's sub-select). Each
 // term's iOrderByCol is the result column resolveOrderGroupBy matched it to.
-// ok is false for a term whose match is not followed.
+// ok is false for a term whose match is not followed. A recursive CTE's ORDER
+// BY orders its queue, not its output, and carries none (where.c:4179).
 func cSubqueryOrderBy(parent *SelectStmt, items []FromItem, i int, body *SelectStmt, cte *cteBinding) ([]whereSubOB, bool) {
+	if cte != nil && cte.recursive != nil {
+		return nil, true
+	}
 	if body != nil && len(body.OrderBy) == 0 && len(body.Compound) != 0 && body.Compound[len(body.Compound)-1].Op != "UNION ALL" {
 		// The ORDER BY multiSelect invents for multiSelectByMerge stays on the
 		// compound (select.c:2997, :3462-3476): every result column, ascending.

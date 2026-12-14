@@ -31,6 +31,11 @@ type resolvedTable struct {
 	cols     []columnInfo
 	ipkIndex int // index into cols of the INTEGER PRIMARY KEY column, or -1
 
+	// catalogName is a schema table's own name, sqlite_master or
+	// sqlite_temp_master, and explainName its FROM item as printf.c's %S
+	// writes it (explainItemName): what EXPLAIN QUERY PLAN calls its scan.
+	catalogName, explainName string
+
 	// withoutRowid/pkColIdx describe a WITHOUT ROWID table (see
 	// schema_write.go's tableMeta.withoutRowid/pkIndex doc comments for the
 	// write side's identical concept): withoutRowid is true, ipkIndex is
@@ -194,7 +199,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 		// The TEMP database's own catalog, under either spelling: this pager IS
 		// aDb[1] (temp_store.go), so its sqlite_schema is page 1 of its own
 		// file, exactly as main's is of main's.
-		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1}, nil
+		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1, catalogName: "sqlite_temp_master"}, nil
 	}
 	if isMainSchemaCatalogName(name) {
 		// "temp.sqlite_master" names the TEMP DATABASE's own schema table, not
@@ -205,7 +210,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 		if scope == scopeTemp {
 			return nil, fmt.Errorf("engine: no such table: %s", name)
 		}
-		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1}, nil
+		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1, catalogName: "sqlite_master"}, nil
 	}
 	rows, err := p.Schema()
 	if err != nil {
