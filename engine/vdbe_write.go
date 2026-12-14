@@ -3088,9 +3088,6 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 	onePassRowid := stmt.indexedBy == "" && !db.pragmaState.ReverseUnorderedSelects() && (!hasIndex || !planned && (stmt.where == nil || stmt.notIndexed))
 	orderLive := !upfrom && (twoPass || onePassRowid)
 	setSub := !upfrom && setsContainSubquery(stmt.sets)
-	// Which rows survive a UNIQUE collision under IGNORE/FAIL is also the
-	// visit order's: the first row to claim a key keeps it.
-	conflictOrder := !upfrom && db.updateConflictOrderMatters(tbl, stmt, colIdx)
 	if upfrom {
 		c.nQueryLoopKnown = false // UPDATE ... FROM's join is not planned here
 	}
