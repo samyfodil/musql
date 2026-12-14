@@ -45,14 +45,17 @@ func fkUpdates(t testing.TB, db *Session, n int) time.Duration {
 }
 
 func TestFkParentNonKeyUpdateDoesNotScanChildren(t *testing.T) {
-	small := fkParentUpdateDB(t, "", 100)
-	defer small.Discard()
-	big := fkParentUpdateDB(t, "", 30000)
-	defer big.Discard()
-	fkUpdates(t, small, 20) // warm up
-	ts, tb := fkUpdates(t, small, 300), fkUpdates(t, big, 300)
-	if tb > 8*ts+50*time.Millisecond {
-		t.Fatalf("300 non-key parent updates: %v with 100 children, %v with 30000: cost grows with the child table", ts, tb)
+	allocs := func(kids int) float64 {
+		db := fkParentUpdateDB(t, "", kids)
+		defer db.Discard()
+		if err := db.Exec(`BEGIN`); err != nil {
+			t.Fatal(err)
+		}
+		return testing.AllocsPerRun(50, func() { fkUpdates(t, db, 1) })
+	}
+	small, big := allocs(100), allocs(30000)
+	if big > small+100 {
+		t.Fatalf("a non-key parent update allocates %.0f times with 100 children, %.0f with 30000: it scans the child table", small, big)
 	}
 }
 
