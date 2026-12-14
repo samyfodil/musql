@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
@@ -144,6 +146,10 @@ func TestVMJITDistinctLoopGoesOnThroughItsTest(t *testing.T) {
 		return out
 	}
 	off := run(false)
+	// With no GC cycle running, whose write barrier sends every copy of a
+	// TEXT or BLOB back to the VDBE while it lasts.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC()
 	vmJITCallsServiced.Store(0)
 	CountVMJITCursorEntersForTest(true)
 	defer CountVMJITCursorEntersForTest(false)
