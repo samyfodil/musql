@@ -319,18 +319,22 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 		// target database (StatementTargetSchema); everything else (PRAGMA, ...)
 		// runs against main.
 		if sch, isDDL := engine.StatementTargetSchema(sqlText); isDDL {
+			if kind, name, ok := engine.UnqualifiedDropOrAlterTarget(sqlText); ok {
+				sch = c.ownerOfObject(kind, name)
+			}
 			p, s, ok := c.dbForSchema(sch)
 			if !ok {
 				return c.path, "", sqlText, nil // unknown qualifier: let main's engine error
 			}
 			addTarget(p, s)
 			// When a DDL statement is routed to an ATTACHed database, the owning
-			// file is already chosen; strip the now-redundant "<name>." target
-			// qualifier so the engine's single-file DDL parser (which accepts
-			// only an unqualified / main / temp target) runs it unchanged.
+			// file is already chosen; its session answers to "main", so the
+			// "<name>." target qualifier becomes "main.", which still pins every
+			// name the statement resolves to that database rather than to a TEMP
+			// object of the same name (MainQualifyDDLTarget).
 			if s != "" {
-				if stripped, ok := engine.StripDDLTargetSchema(sqlText); ok {
-					execSQL = stripped
+				if q, ok := engine.MainQualifyDDLTarget(sqlText); ok {
+					execSQL = q
 				}
 				// ...and CREATE TRIGGER's ON clause may repeat the same
 				// qualifier, which the delegated session cannot resolve.
@@ -801,8 +805,8 @@ func (c *Conn) crossDBExec(sqlText string, args []engine.Value) (driver.Result, 
 
 // ownerOf resolves one table reference to its owning database's (path, schema).
 // Qualified references name their database directly; unqualified references
-// resolve by SQLite's search order: main first, then each attached database
-// in attach order.
+// resolve by SQLite's search order (sqlite3FindTable): temp, then main, then
+// each attached database in attach order.
 func (c *Conn) ownerOf(r engine.TableRef) (path, schema string) {
 	if r.Schema != "" {
 		if r33sIdentEq(r.Schema, "main") || r33sIdentEq(r.Schema, "temp") {
@@ -813,8 +817,8 @@ func (c *Conn) ownerOf(r engine.TableRef) (path, schema string) {
 		}
 		return c.path, "" // unknown database: main's engine reports it
 	}
-	// TEMP is searched first (sqlite3LocateTable), and a temp table lives in the
-	// session, not in the main file, so dbHasTable cannot see it.
+	// A temp object lives in the session, not in the main file, so dbHasTable
+	// cannot see it.
 	if c.tempHasTable(r.Table) || c.dbHasTable(c.path, r.Table) {
 		return c.path, ""
 	}
@@ -826,8 +830,28 @@ func (c *Conn) ownerOf(r engine.TableRef) (path, schema string) {
 	return c.path, ""
 }
 
-// tempHasTable reports whether this connection's TEMP database holds a table named tbl.
-func (c *Conn) tempHasTable(tbl string) bool {
+// ownerOfObject is the database an unqualified DROP or ALTER TABLE target of
+// kind resolves to, temp first and then main (both "") and each attachment in
+// order, or "" when none holds it and main's engine reports it.
+func (c *Conn) ownerOfObject(kind, name string) string {
+	types := []string{"table", "view"}
+	if kind == "INDEX" || kind == "TRIGGER" {
+		types = []string{strings.ToLower(kind)}
+	}
+	if c.tempHasTable(name, types...) || c.dbHasTable(c.path, name, types...) {
+		return ""
+	}
+	for _, a := range c.attached {
+		if c.dbHasTable(a.path, name, types...) {
+			return a.name
+		}
+	}
+	return ""
+}
+
+// tempHasTable reports whether this connection's TEMP database holds an object
+// of one of types (a table or view when none is given) named tbl.
+func (c *Conn) tempHasTable(tbl string, types ...string) bool {
 	if !c.tempOpened {
 		return false
 	}
@@ -840,8 +864,21 @@ func (c *Conn) tempHasTable(tbl string) bool {
 		return false
 	}
 	defer rp.Close()
-	names, err := rp.TableNames()
-	return err == nil && slices.ContainsFunc(names, func(n string) bool { return r33sIdentEq(n, tbl) })
+	return holdsObject(rp, tbl, types)
+}
+
+// holdsObject reports whether p's catalog has an object of one of types named
+// tbl. No types means a table or a view: a view shadows a later database's
+// table of the same name exactly as a table does, since both are in the one
+// table hash sqlite3FindTable searches.
+func holdsObject(p *engine.ReadOnlyPager, tbl string, types []string) bool {
+	if len(types) == 0 {
+		types = []string{"table", "view"}
+	}
+	rows, err := p.Schema()
+	return err == nil && slices.ContainsFunc(rows, func(r engine.SchemaRow) bool {
+		return slices.Contains(types, r.Type) && r33sIdentEq(r.Name, tbl)
+	})
 }
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
@@ -859,9 +896,10 @@ func (c *Conn) dbForSchema(name string) (path, schema string, ok bool) {
 	return "", "", false
 }
 
-// dbHasTable reports whether the database file at path contains an ordinary
-// table named tbl (case-insensitive). A missing or empty file has no tables.
-func (c *Conn) dbHasTable(path, tbl string) bool {
+// dbHasTable reports whether the database file at path contains an object of
+// one of types (a table or view when none is given) named tbl
+// (case-insensitive). A missing or empty file has none.
+func (c *Conn) dbHasTable(path, tbl string, types ...string) bool {
 	// Inside a transaction the held session's own catalog is the truth: a table
 	// it created or dropped is not in the file yet, and resolving against the
 	// file sent "BEGIN; CREATE TABLE t2(..); INSERT INTO t2 .." to an
@@ -873,10 +911,9 @@ func (c *Conn) dbHasTable(path, tbl string) bool {
 		}
 		if nw != nil && nw.InTransaction() {
 			if rp, err := nw.ReadPager(); err == nil {
-				names, nerr := rp.TableNames()
-				rp.Close()
-				if nerr == nil {
-					return slices.ContainsFunc(names, func(n string) bool { return r33sIdentEq(n, tbl) })
+				defer rp.Close()
+				if _, serr := rp.Schema(); serr == nil {
+					return holdsObject(rp, tbl, types)
 				}
 			}
 		}
@@ -890,16 +927,7 @@ func (c *Conn) dbHasTable(path, tbl string) bool {
 		return false
 	}
 	defer p.Close()
-	names, err := p.TableNames()
-	if err != nil {
-		return false
-	}
-	for _, n := range names {
-		if r33sIdentEq(n, tbl) {
-			return true
-		}
-	}
-	return false
+	return holdsObject(p, tbl, types)
 }
 
 // r33sIdentEq and r33sFoldIdent fold identifiers the way SQLite does:

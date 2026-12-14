@@ -1091,7 +1091,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	// no attachments this is the main file unchanged; a cross-database or
 	// in-transaction attached access is declined here. execSQL differs from
 	// sqlText only for a DDL statement routed to an attached database (its
-	// redundant target qualifier is stripped, see route).
+	// target qualifier becomes "main", see route).
 	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine cross-database DML (write to one database, read from others:

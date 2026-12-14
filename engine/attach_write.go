@@ -1270,6 +1270,15 @@ func attachedCreateTriggerOnSelfQualifier(toks2 []token, nameIdx int, q string) 
 	return nameTok.Start, toks2[i+2].Start, true
 }
 
+// pastQualifier moves i from a "schema." qualifier to the name after it, the
+// driver having qualified the statement's target (MainQualifyDDLTarget).
+func pastQualifier(toks []token, i int) int {
+	if i+2 < len(toks) && toks[i+1].kind == tkPunct && toks[i+1].text == "." {
+		return i + 2
+	}
+	return i
+}
+
 // stripAttachedCreateTriggerOnQualifier removes a CREATE TRIGGER's ON-clause
 // qualifier from rewritten when it repeats q (see
 // attachedCreateTriggerOnSelfQualifier). rewritten is re-lexed because the
@@ -1284,7 +1293,7 @@ func stripAttachedCreateTriggerOnQualifier(rewritten, q string) string {
 	if !ok {
 		return rewritten
 	}
-	start, end, ok := attachedCreateTriggerOnSelfQualifier(toks2, nameIdx, q)
+	start, end, ok := attachedCreateTriggerOnSelfQualifier(toks2, pastQualifier(toks2, nameIdx), q)
 	if !ok {
 		return rewritten
 	}
@@ -1728,19 +1737,17 @@ func (p *ReadOnlyPager) schemaHasObjectNamed(name string) bool {
 // starQualifierAmbiguousAcrossDB; dbIdxForSchema, cross_db.go), as C
 // does (resolve.c:125-156, 309-331; select.c:6165-6172, 6304).
 
-
 // StripCreateTriggerOnSelfQualifier is stripAttachedCreateTriggerOnQualifier
-// for the driver's routing: the driver strips the trigger NAME's qualifier
-// (StripDDLTargetSchema) but not the ON clause's, which CREATE TRIGGER's
-// parser (scopeOfQualifier) cannot resolve. schema is the attach name the
-// statement was routed to; any other qualifier is left alone.
+// for the driver's routing: the driver rewrites the trigger NAME's qualifier
+// to "main" (MainQualifyDDLTarget) but not the ON clause's, which CREATE
+// TRIGGER's parser (scopeOfQualifier) cannot resolve. schema is the attach
+// name the statement was routed to; any other qualifier is left alone.
 func StripCreateTriggerOnSelfQualifier(sqlText, schema string) string {
 	if schema == "" {
 		return sqlText
 	}
 	return stripAttachedCreateTriggerOnQualifier(sqlText, schema)
 }
-
 
 // CreateTriggerCrossSchemaError checks, after the self-qualifier is stripped,
 // that no ON-clause qualifier names a different database for a non-TEMP
@@ -1768,6 +1775,7 @@ func CreateTriggerCrossSchemaError(sqlText, schema string, isTemp bool) error {
 	if !ok {
 		return nil
 	}
+	nameIdx = pastQualifier(toks, nameIdx)
 	i, ok := createTriggerOnQualifierIndex(toks, nameIdx+1)
 	if !ok || i+2 >= len(toks) {
 		return nil
