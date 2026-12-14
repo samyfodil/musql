@@ -734,21 +734,31 @@ func (p *ReadOnlyPager) RowidBound(rootPage uint32, max bool) (rid uint64, found
 // log on every seek: a join seeking once per outer row over a log of a few
 // thousand rows was O(outer * log), 17 s at 24k rows.
 type deltaEqIndex struct {
-	batches, nLive int
-	ints           map[int64][]int64
-	floats         map[float64][]int64
-	texts          map[string][]int64 // by foldKey
-	blobs          map[string][]int64
+	ints   map[int64][]int64
+	floats map[float64][]int64
+	texts  map[string][]int64 // by equalFoldKey
+	blobs  map[string][]int64
 	// anyInt, anyFloat, anyText are every row of that type: what a probe of
 	// another numeric/text type may equal under an affinity. short is the rows
-	// without col (a row shorter than the table), kept for every probe.
+	// every probe keeps: those without col (a row shorter than the table) and
+	// those whose value no bucket can key (a NaN).
 	anyInt, anyFloat, anyText, short []int64
 }
 
-// foldKey maps s to one representative per strings.EqualFold class, with
+// deltaEqEntry is one (table, column)'s seeks over the log as it stands at
+// batches/nLive. The index is built only once walks have tested twice the log's
+// rows, so a log that moves between seeks (a commit per statement) never pays
+// for a build it does not earn back.
+type deltaEqEntry struct {
+	batches, nLive int
+	walked         int
+	idx            *deltaEqIndex
+}
+
+// equalFoldKey maps s to one representative per strings.EqualFold class, with
 // trailing spaces trimmed, so equal keys are exactly certainlyUnequal's
 // "may be equal" for two texts.
-func foldKey(s string) string {
+func equalFoldKey(s string) string {
 	s = strings.TrimRight(s, " ")
 	var b strings.Builder
 	b.Grow(len(s))
@@ -766,19 +776,23 @@ func foldKey(s string) string {
 // certainlyUnequal does not rule out against probe.
 func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []int64 {
 	live := st.live[ti]
-	if len(live) < 64 || probe.Typ > Blob { // small log: the plain walk is cheaper than an index
-		for rid, vals := range live {
-			if col < len(vals) && certainlyUnequal(vals[col], probe) {
-				continue
-			}
-			out = append(out, rid)
+	if len(live) >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
+		if x := st.eqIndexOf(ti, col, live); x != nil {
+			return x.candidates(live, col, probe, out)
 		}
-		return out
 	}
-	x := st.eqIndexOf(ti, col)
+	for rid, vals := range live {
+		if col < len(vals) && certainlyUnequal(vals[col], probe) {
+			continue
+		}
+		out = append(out, rid)
+	}
+	return out
+}
+
+func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, out []int64) []int64 {
 	out = append(out, x.short...)
 	switch probe.Typ {
-	case Null:
 	case Blob:
 		out = append(out, x.blobs[string(probe.S)]...)
 	case Int:
@@ -786,7 +800,7 @@ func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []i
 	case Float:
 		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.floats[probe.F]...), x.anyInt), x.anyText)
 	case Text:
-		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.texts[foldKey(string(probe.S))]...), x.anyInt), x.anyFloat)
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.texts[equalFoldKey(string(probe.S))]...), x.anyInt), x.anyFloat)
 	}
 	return out
 }
@@ -796,25 +810,41 @@ func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []i
 // as the plain walk does (a number probe rules out a text that is no number).
 func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []int64 {
 	for _, rid := range rids {
-		if !certainlyUnequal(live[rid][col], probe) {
+		if vals := live[rid]; col >= len(vals) || !certainlyUnequal(vals[col], probe) {
 			out = append(out, rid)
 		}
 	}
 	return out
 }
 
-// eqIndexOf is the kept deltaEqIndex for (ti, col), rebuilt when the log moved
-// (a catch-up folds batches into live).
-func (st *segDeltaState) eqIndexOf(ti, col int) *deltaEqIndex {
-	live := st.live[ti]
+// eqIndexOf is the kept deltaEqIndex for (ti, col), or nil while walking is
+// still the cheaper answer. A catch-up moves batches, so an index of an older
+// log is never read.
+func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEqIndex {
 	st.posMu.Lock()
 	defer st.posMu.Unlock()
 	key := [2]int{ti, col}
-	if x := st.eqCache[key]; x != nil && x.batches == st.batches && x.nLive == len(live) {
-		return x
+	e := st.eqCache[key]
+	if e == nil || e.batches != st.batches || e.nLive != len(live) {
+		if st.eqCache == nil {
+			st.eqCache = map[[2]int]*deltaEqEntry{}
+		}
+		e = &deltaEqEntry{batches: st.batches, nLive: len(live)}
+		st.eqCache[key] = e
 	}
-	x := &deltaEqIndex{batches: st.batches, nLive: len(live), ints: map[int64][]int64{},
-		floats: map[float64][]int64{}, texts: map[string][]int64{}, blobs: map[string][]int64{}}
+	if e.idx == nil {
+		if e.walked < 2*len(live) {
+			e.walked += len(live)
+			return nil
+		}
+		e.idx = buildDeltaEqIndex(live, col)
+	}
+	return e.idx
+}
+
+func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
+	x := &deltaEqIndex{ints: map[int64][]int64{}, floats: map[float64][]int64{},
+		texts: map[string][]int64{}, blobs: map[string][]int64{}}
 	for rid, vals := range live {
 		if col >= len(vals) {
 			x.short = append(x.short, rid)
@@ -822,26 +852,26 @@ func (st *segDeltaState) eqIndexOf(ti, col int) *deltaEqIndex {
 		}
 		v := vals[col]
 		switch v.Typ {
+		case Null:
 		case Int:
 			x.ints[v.I] = append(x.ints[v.I], rid)
 			x.anyInt = append(x.anyInt, rid)
 		case Float:
+			if math.IsNaN(v.F) {
+				x.short = append(x.short, rid)
+				continue
+			}
 			x.floats[v.F] = append(x.floats[v.F], rid)
 			x.anyFloat = append(x.anyFloat, rid)
 		case Text:
-			k := foldKey(string(v.S))
+			k := equalFoldKey(string(v.S))
 			x.texts[k] = append(x.texts[k], rid)
 			x.anyText = append(x.anyText, rid)
 		case Blob:
 			x.blobs[string(v.S)] = append(x.blobs[string(v.S)], rid)
-		case Null:
 		default:
-			x.short = append(x.short, rid) // unknown type: always a candidate
+			x.short = append(x.short, rid)
 		}
 	}
-	if st.eqCache == nil {
-		st.eqCache = map[[2]int]*deltaEqIndex{}
-	}
-	st.eqCache[key] = x
 	return x
 }

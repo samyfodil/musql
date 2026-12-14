@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 )
 
 // TestDeltaEqSeekMatchesScan: an equality seek over a table whose log holds
@@ -56,9 +55,9 @@ func TestDeltaEqSeekMatchesScan(t *testing.T) {
 }
 
 // TestJoinOverLargeDeltaIsLinear: a join seeking a TEXT key once per outer
-// row, over a table whose log holds thousands of rows, does not test the whole
-// log on each seek. Before: 24k seeks x a ~3k-row log took ~3 s (a
-// "sales JOIN sale_lines" app, 17 s at 12k sales).
+// row, over a table whose log holds thousands of rows, reads buckets rather
+// than testing the whole log on each seek. Before: 24k seeks x a ~3k-row log
+// took ~3 s (a "sales JOIN sale_lines" app, 17 s at 12k sales).
 func TestJoinOverLargeDeltaIsLinear(t *testing.T) {
 	compactionOffForTest = true
 	defer func() { compactionOffForTest = false }()
@@ -78,19 +77,24 @@ func TestJoinOverLargeDeltaIsLinear(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	st := deltaStateOf(db)
 	for _, q := range []string{`SELECT count(*) FROM l JOIN s ON s.id = l.sid`, `SELECT count(*) FROM s JOIN l ON l.sid = s.id`} {
-		t0 := time.Now()
+		clear(st.eqCache)
 		_, rows, err := db.QueryArgs(q, nil)
-		el := time.Since(t0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if rows[0][0].I != 26000 {
 			t.Fatalf("%s = %v, want 26000", q, rows[0][0])
 		}
-		t.Logf("%v %s", el, q)
-		if el > 750*time.Millisecond {
-			t.Errorf("%s took %v: a seek walks the whole log", q, el)
+		built := 0
+		for _, e := range st.eqCache {
+			if e.idx != nil {
+				built++
+			}
+		}
+		if built == 0 {
+			t.Errorf("%s: no seek over the log built its buckets", q)
 		}
 	}
 }
@@ -110,8 +114,10 @@ func TestDeltaEqCandidatesMatchWalk(t *testing.T) {
 		}
 		live[int64(i)] = []Value{{Typ: Int, I: int64(i)}, vals[i%len(vals)]}
 	}
+	live[1000] = []Value{{Typ: Int, I: 1000}, {Typ: Float, F: math.NaN()}}
 	st := &segDeltaState{live: map[int]map[int64][]Value{0: live}}
-	probes := append(vals, Value{Typ: Float, F: math.Inf(1)}, Value{Typ: Int, I: 7})
+	x := buildDeltaEqIndex(live, 1)
+	probes := append(vals, Value{Typ: Float, F: math.Inf(1)}, Value{Typ: Int, I: 7}, Value{Typ: Float, F: math.NaN()})
 	for _, p := range probes {
 		var want []int64
 		for rid, v := range live {
@@ -119,11 +125,24 @@ func TestDeltaEqCandidatesMatchWalk(t *testing.T) {
 				want = append(want, rid)
 			}
 		}
-		got := st.eqCandidates(0, 1, p, nil)
-		slices.Sort(got)
 		slices.Sort(want)
-		if !slices.Equal(got, want) {
-			t.Fatalf("probe %v: got %d rows %v, want %d rows %v", p, len(got), got, len(want), want)
+		// A NaN no bucket can key is a candidate for every probe: a superset,
+		// which the seek's own recheck drops.
+		exact := func(got []int64) []int64 {
+			got = slices.DeleteFunc(got, func(rid int64) bool { return rid == 1000 && !slices.Contains(want, 1000) })
+			slices.Sort(got)
+			return got
+		}
+		for range 4 {
+			if got := exact(st.eqCandidates(0, 1, p, nil)); !slices.Equal(got, want) {
+				t.Fatalf("probe %v: got %d rows %v, want %d rows %v", p, len(got), got, len(want), want)
+			}
+		}
+		if p.Typ == Float && math.IsNaN(p.F) {
+			continue // eqCandidates walks a NaN probe
+		}
+		if got := exact(x.candidates(live, 1, p, nil)); !slices.Equal(got, want) {
+			t.Fatalf("index, probe %v: got %d rows %v, want %d rows %v", p, len(got), got, len(want), want)
 		}
 	}
 }
