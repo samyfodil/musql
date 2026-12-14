@@ -829,6 +829,10 @@ func whereReverseKeepsM10d(s *joinSource) bool {
 		return false
 	}
 	body := ci.binding.core
+	if ci.binding.recursive != nil {
+		// generateWithRecursiveQuery gives it no ORDER BY but its own.
+		return len(body.OrderBy) != 0
+	}
 	return len(body.OrderBy) != 0 || len(body.Compound) != 0 && body.Compound[len(body.Compound)-1].Op != "UNION ALL"
 }
 
