@@ -1331,6 +1331,10 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// walks an index whole: where C walks that index for the sub-select's,
 	// the body runs with it again (restoreOrder).
 	orderedWalk, restore := map[int]*autoIndexKey{}, -1
+	// forward is a sub-select with an ORDER BY under reverse_unordered_selects:
+	// C reverses none of its loops (where.c:7126), so the kept bodies run as
+	// compiled without it (windowHandOutHidden).
+	forward := len(sub.OrderBy) != 0 && p.ReverseUnorderedSelects()
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
 		bodies[i] = body
@@ -1360,12 +1364,15 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if body == nil || tbl == nil || len(body.OrderBy) != 0 || body.Distinct || body.Limit != nil || body.Offset != nil {
 			return fail()
 		}
+		if forward && (srcs[i].derivedBody == nil || items[i].Subquery == nil || !windowBodyAlone(body)) {
+			return fail()
+		}
 		followed := false
 		func() {
 			if cte[i] != nil {
 				defer p.enterCTEBodyScope(items[i].Table, cte[i])()
 			}
-			if i == moved && srcs[i].orderMoved != nil && srcs[i].orderMoved.forward {
+			if forward || i == moved && srcs[i].orderMoved != nil && srcs[i].orderMoved.forward {
 				// The sub-select has the ORDER BY: C reverses none of its loops.
 				defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
 				p.reverseHeld = true
@@ -1539,8 +1546,12 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		auto[level] = false
 		srcs[iTab].cFlatPlain = plain
 	}
-	for iTab, h := range hidden {
-		if len(h) != len(srcs[iTab].hiddenCols) && !p.windowHandOutHidden(c, &srcs[iTab], psrcs[iTab].tbl, h) {
+	for iTab := range cte {
+		h, seen := hidden[iTab]
+		if !seen {
+			h = srcs[iTab].hiddenCols
+		}
+		if (forward || len(h) != len(srcs[iTab].hiddenCols)) && !p.windowHandOutHidden(c, &srcs[iTab], psrcs[iTab].tbl, h, forward) {
 			if reordered != nil {
 				*reordered = true
 			}
@@ -1631,9 +1642,10 @@ func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int, hidde
 // the table flattened, and its automatic index carries columns the body only
 // computes others from. Nothing resolved against s moves, since its scope
 // keeps its columns; only the cursor's rows are wider. hidden starts with
-// those s hands out already. false where the body with them would not be
-// read by the plan it is read by without.
-func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *resolvedTable, hidden []int) bool {
+// those s hands out already. forward compiles it with reverse_unordered_selects
+// off, as C codes the table in a sub-select with an ORDER BY. false where the
+// body with them would not be read by the plan it is read by without.
+func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *resolvedTable, hidden []int, forward bool) bool {
 	body := s.derivedBody
 	if body == nil || s.derived == nil || s.tbl == nil || tbl == nil || len(body.From) != 1 || len(body.Compound) != 0 ||
 		len(hidden) < len(s.hiddenCols) || !slices.Equal(hidden[:len(s.hiddenCols)], s.hiddenCols) {
@@ -1652,7 +1664,7 @@ func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *res
 		wide.Columns = append(wide.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: tbl.cols[ci].Name}})
 	}
 	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
-	p.reverseHeld = p.reverseHeld || s.orderMoved != nil && s.orderMoved.forward
+	p.reverseHeld = p.reverseHeld || forward || s.orderMoved != nil && s.orderMoved.forward
 	walk := func(b *SelectStmt) (*autoIndexKey, bool) {
 		tmp := &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
 		one, err := resolveJoinSources(p, tmp, b.From)

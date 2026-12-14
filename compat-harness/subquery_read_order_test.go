@@ -250,6 +250,9 @@ var subqueryReadOrderReverseShapes = []string{
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u JOIN (SELECT b v, c s, a FROM t ORDER BY c, b) x ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x LEFT JOIN u ON x.a=u.a`,
 	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u ORDER BY d) x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
+	`SELECT u.id, x.d, row_number() OVER (PARTITION BY x.a) FROM t u JOIN (SELECT id, a, d FROM u) x ON x.a=u.a`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite

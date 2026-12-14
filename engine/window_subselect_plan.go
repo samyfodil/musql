@@ -735,9 +735,7 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 	}
 	// The sub-select has an ORDER BY, so C reverses none of its loops; a
 	// subquery within the body plans its own.
-	selects := 0
-	forward := r41WalkStmtE(&bare, func(ColumnExpr) bool { return true }, func(string) bool { return true },
-		func(*SelectStmt, bool) func() { selects++; return func() {} }, false) && selects == 1
+	forward := windowBodyAlone(&bare)
 	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
 	p.reverseHeld = p.reverseHeld || forward
 	leave := p.enterFromBody()
@@ -760,6 +758,14 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 	for h := range hidden {
 		s.scope.colIndex[windowHiddenName(h)] = n + h
 	}
+}
+
+// windowBodyAlone is whether body holds no subquery of its own, so compiling
+// it with reverseHeld changes no loop but those C codes in the sub-select.
+func windowBodyAlone(body *SelectStmt) bool {
+	selects := 0
+	return r41WalkStmtE(body, func(ColumnExpr) bool { return true }, func(string) bool { return true },
+		func(*SelectStmt, bool) func() { selects++; return func() {} }, false) && selects == 1
 }
 
 // orderedBody is a body as compiled with its ORDER BY (joinSource.orderMoved).
