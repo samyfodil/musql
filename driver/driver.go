@@ -30,6 +30,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -139,7 +140,14 @@ func (c *Conn) applyDSNPragmas(dsn string) error {
 		}
 		return nil // an unparseable query string opens as before, path only
 	}
-	for _, p := range v["_pragma"] {
+	// busy_timeout first: the others may read the file, and must already wait
+	// as long as the DSN asks ("_pragma=foreign_keys(1)&_pragma=busy_timeout(N)"
+	// waited only the default on its first pragma).
+	ps := v["_pragma"]
+	slices.SortStableFunc(ps, func(a, b string) int {
+		return boolInt(!isBusyTimeoutPragma(a)) - boolInt(!isBusyTimeoutPragma(b))
+	})
+	for _, p := range ps {
 		text := "PRAGMA " + p
 		if _, err := engine.ParsePragma(text); err != nil {
 			return fmt.Errorf("driver: _pragma=%s: %w", p, err)
@@ -149,6 +157,17 @@ func (c *Conn) applyDSNPragmas(dsn string) error {
 		}
 	}
 	return nil
+}
+
+func isBusyTimeoutPragma(p string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), "busy_timeout")
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (c *connector) Driver() driver.Driver { return c.driver }

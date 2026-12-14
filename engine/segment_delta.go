@@ -684,9 +684,10 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 		if sync == syncFull {
 			err = fsyncFile(f, true)
 		} else {
-			err = datasyncFile(f)
+			err = datasyncDelta(f)
 		}
 		if err != nil {
+			unpublishSegDeltaBatch(f, st.bytes, carry)
 			return err
 		}
 		// A DELTA THIS APPEND CREATED is reachable only through its directory
@@ -703,6 +704,25 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	}
 	return nil
 }
+
+// unpublishSegDeltaBatch takes back a batch whose fsync failed, before the
+// caller's write lock lets a reader in: zeros at off end the log, so the commit
+// reported failed is not served afterwards, as C's WAL frames stay invisible
+// when the sync before walIndexWriteHdr fails (wal.c, sqlite3WalFrames). A
+// crash can still bring the batch back if its bytes reached the disk, as it
+// can C's frames. The second sync is best effort: the first one failed.
+func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) {
+	var zero [8]byte
+	if _, err := fsio.WriteAt(f, zero[:], off); err == nil {
+		datasyncFile(f)
+	}
+	if carry != nil {
+		carry.known, carry.lastBatch = false, nil
+	}
+}
+
+// datasyncDelta is datasyncFile, as a variable so a test can fail or slow it.
+var datasyncDelta = datasyncFile
 
 // syncDeltaDir is syncDir, as a variable so a test can see the call.
 var syncDeltaDir = syncDir
