@@ -389,6 +389,10 @@ func segProgColumns(s *segment, want []int, asNull []bool, ipkCol int) (blocks [
 				blocks[i] = make([]int64, s.nRows)
 				continue
 			}
+			if c < len(s.cols) && s.cols[c].nullOff != 0 && !s.fullWidth {
+				// A short row's missing cell reads as the DEFAULT.
+				return nil, nil, false
+			}
 			idx, okIdx := s.nullIndicator(c)
 			if !okIdx {
 				return nil, nil, false

@@ -177,7 +177,9 @@ var schemaPlans = []string{
 // avg over a stored order steps only on a changed value (segDistinctWalk);
 // over TEXT, a column of every class (1 and 1.0 among them), a REAL column
 // holding integers and a NOCASE comparison its answers are C SQLite's, with
-// the rows compacted and with some still in the delta log.
+// the rows compacted and with some still in the delta log. So are a count()
+// of a column holding NULLs or several classes, which counts its NULL
+// indicator.
 func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
 	logged := []string{
 		"CREATE TABLE v(a INTEGER, c TEXT, d, e REAL)",
@@ -206,6 +208,10 @@ func TestCoveringScanDistinctAggregatesMatchC(t *testing.T) {
 		"SELECT count(DISTINCT c) FROM t",
 		"SELECT count(DISTINCT b) FROM m",
 		"SELECT sum(DISTINCT b), avg(DISTINCT b) FROM m",
+		"SELECT count(d) FROM v",
+		"SELECT count(d), count(*) FROM v",
+		"SELECT count(d), count(e), sum(a) FROM v WHERE a > 100",
+		"SELECT count(b) FROM m",
 	}
 	for _, setup := range [][]string{
 		append(coveringScanSetup[:len(coveringScanSetup):len(coveringScanSetup)], append(logged, "VACUUM")...),

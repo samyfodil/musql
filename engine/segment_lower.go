@@ -454,7 +454,7 @@ func segLowerBodyWith(body []Instruction, base int, cursor int, aggAt int, text,
 			if in.P1 != cursor {
 				return nil, false
 			}
-			asNull := nullOnly[in.P3]
+			asNull := nullOnly[in.P3] || kinds.null(in.P2)
 			// The value slot and the indicator slot for one column are
 			// DIFFERENT slots, so the key carries which is wanted. "WHERE v > 0
 			// AND v IS NULL" would otherwise reuse one for both.

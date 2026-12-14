@@ -124,6 +124,7 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 		}
 		if served {
 			segOnePassRuns.Add(1)
+			segProgAnswers.Add(1)
 			return out, true, nil
 		}
 	}
@@ -141,6 +142,9 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 			return nil, false, nil
 		}
 	}
+	if latched == nil {
+		segProgAnswers.Add(1)
+	}
 	return out, latched == nil, latched
 }
 
@@ -153,7 +157,7 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 	var kinds *segKinds
 	newKinds := func() {
 		if kinds == nil {
-			kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}, textCol: map[int]bool{}}
+			kinds = &segKinds{realCol: map[int]bool{}, realParam: map[int]bool{}, textCol: map[int]bool{}, nullCol: map[int]bool{}}
 		}
 	}
 	// A min() or max() reads TEXT cells natively only by memcmp, which is the
@@ -166,6 +170,11 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 		segs := p.segs.byRoot[tbl.root]
 		for _, c := range src.cols {
 			if c == tbl.ipkIndex && c >= 0 {
+				continue
+			}
+			if src.countOnly[c] && segCountsByNull(segs, c, m.encoding() == UTF8) {
+				newKinds()
+				kinds.nullCol[c] = true
 				continue
 			}
 			isReal, isInt, isText, missing := false, false, false, false
@@ -206,6 +215,27 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 		}
 	}
 	return kinds, true
+}
+
+// segCountsByNull reports whether a count() of column c reads its NULL
+// indicator: every segment stores the column, a short row's missing cell
+// (its DEFAULT) is not among its NULLs, and its blocks are not all INTEGERs,
+// or all TEXT a program reads, with no NULL -- those count their rows.
+func segCountsByNull(segs []*segment, c int, utf8 bool) bool {
+	ints, texts := true, utf8
+	for _, s := range segs {
+		if c >= len(s.cols) {
+			return false
+		}
+		col := s.cols[c]
+		if col.nullOff != 0 && !s.fullWidth {
+			return false
+		}
+		clean := col.nullOff == 0 && !s.hasException(c)
+		ints = ints && clean && col.phys == PhysInt64
+		texts = texts && clean && col.phys == PhysText
+	}
+	return !ints && !texts
 }
 
 // lowReadsVirtual reports whether low reads a VIRTUAL generated column. Its
@@ -1460,6 +1490,9 @@ var segTextExtremeRuns atomic.Int64
 // segOnePassRuns counts statements whose aggregates one program answered, for
 // tests.
 var segOnePassRuns atomic.Int64
+
+// segProgAnswers counts statements segRunProgramAll answered, for tests.
+var segProgAnswers atomic.Int64
 
 // segSumApprox counts avg()s and total()s whose run carried the sum into
 // floating point (sumApprox), for tests.
