@@ -60,7 +60,7 @@ func TestSegDistinctWalk(t *testing.T) {
 			if got := ask(q.q); got != want {
 				t.Errorf("%s %s: %s, the loop %s", stage, q.q, got, want)
 			}
-			if got := segDistinctWalks.Load() != walks; got != (q.walk && !logged) {
+			if got := segDistinctWalks.Load() != walks; got != (q.walk && !logged && jitEnabled) {
 				t.Errorf("%s %s: walked the order: %v", stage, q.q, got)
 			}
 		}
