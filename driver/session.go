@@ -232,6 +232,9 @@ func (c *Conn) sessionFor(path string) (*engine.Session, error) {
 	if _, rerr := nw.RefreshIfStale(); rerr != nil {
 		return nil, rerr
 	}
+	// This session also holds the TEMP objects, which main's statements change:
+	// a read here after "DROP TABLE q" dropped a temp q still found it.
+	nw.DB.SetTempDatabase(c.temp)
 	return nw, nil
 }
 
