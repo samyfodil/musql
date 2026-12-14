@@ -3,7 +3,9 @@ package compat
 // ADD COLUMN ... DEFAULT on a table with a VIRTUAL generated column: rows
 // written before the ALTER read the default, as C's short records do
 // (sqlite3ColumnDefault). Checked in one session and with every statement in a
-// fresh connection, so the committed form is what is read back.
+// fresh connection, so the committed form is what is read back. Statements
+// run through Exec (cfaDiffer): C's ADD COLUMN with a CHECK or NOT NULL reports
+// its internal quick_check's column through Query.
 
 import (
 	"database/sql"
@@ -72,7 +74,7 @@ func TestAddColumnAfterVirtualMatchesOracle(t *testing.T) {
 			for _, s := range c.stmts {
 				stmts = append(stmts, s, c.dump)
 			}
-			differ(t, "addcolvirt/"+c.name, stmts)
+			cfaDiffer(t, "addcolvirt/"+c.name, stmts)
 		})
 	}
 }
