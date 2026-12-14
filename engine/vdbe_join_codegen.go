@@ -822,6 +822,9 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 			// errVDBESemantic and reaches the user as the statement's error.
 			return nil, semanticf("%v", relabelMissingTable(it, terr))
 		}
+		if tbl.catalogName != "" {
+			tbl.explainName = explainItemName(it) // a schema table resolves afresh each time
+		}
 		name := it.Alias
 		if name == "" {
 			name = it.Table

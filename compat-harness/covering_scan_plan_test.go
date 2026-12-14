@@ -68,7 +68,7 @@ func TestCoveringScanPlansMatchC(t *testing.T) {
 // carry, which walks the BINARY order where the file stores it. A bare
 // count(*) prints the index select.c's OP_Count opens: the narrowest, whatever
 // INDEXED BY says, none under NOT INDEXED, never a partial or unordered one,
-// and the table under its own name.
+// and the table under its own name, the schema table too (schemaPlans).
 func TestCoveringScanOrderFreeMatchesC(t *testing.T) {
 	for _, c := range []struct {
 		setup []string
@@ -140,12 +140,37 @@ func TestCoveringScanOrderFreeMatchesC(t *testing.T) {
 			"SELECT count(*) FROM s",
 			"SELECT count(a) FROM s",
 		}},
+		{[]string{"CREATE TABLE t(a)", "CREATE INDEX ta ON t(a)", "CREATE TEMP TABLE tt(x)"}, schemaPlans},
+		{[]string{"CREATE TABLE t(a)"}, schemaPlans},
 	} {
 		if _, declined, _ := compareWithC(t, "covering-scan-order-free", c.setup, c.plans); declined != 0 {
 			t.Errorf("%d statements declined where C answers", declined)
 		}
 		plansMatchC(t, c.setup, c.plans)
 	}
+}
+
+// schemaPlans read the schema table under each of its names: a count(*)
+// prints the table's own name, sqlite_master or sqlite_temp_master
+// (explainSimpleCount), and any other scan the item as written.
+var schemaPlans = []string{
+	"SELECT count(*) FROM sqlite_schema",
+	"SELECT count(*) FROM sqlite_master",
+	"SELECT count(*) FROM main.sqlite_schema",
+	"SELECT count(*) FROM sqlite_temp_schema",
+	"SELECT count(*) FROM sqlite_temp_master",
+	"SELECT count(*) FROM temp.sqlite_schema",
+	"SELECT count(*) FROM temp.sqlite_master",
+	"SELECT count(*) FROM sqlite_schema AS s",
+	"SELECT count(*) FROM SQLITE_MASTER",
+	"SELECT count(name) FROM sqlite_schema",
+	"SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+	"SELECT name FROM sqlite_schema",
+	"SELECT name FROM main.sqlite_master",
+	"SELECT name FROM temp.sqlite_master",
+	"SELECT name FROM sqlite_temp_schema",
+	"SELECT name FROM sqlite_schema AS s",
+	"SELECT name FROM SQLITE_MASTER",
 }
 
 // TestCoveringScanDistinctAggregatesMatchC: a DISTINCT count, sum, total or

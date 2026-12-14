@@ -164,6 +164,10 @@ func isSimpleCountShape(stmt *SelectStmt) bool {
 // A WITHOUT ROWID table starts from its PRIMARY KEY, which C does not call
 // covering. false where the index chain is not C's.
 func simpleCountPlan(p *ReadOnlyPager, s *joinSource, stmt *SelectStmt) (wherePlanExplain, bool) {
+	if s.tbl != nil && s.tbl.catalogName != "" {
+		// A schema table has no index; C names it as its Table does.
+		return wherePlanExplain{verb: "SCAN", name: s.tbl.catalogName}, true
+	}
 	if s.tbl == nil || s.derived != nil || s.vtabItem != nil || s.cteItem != nil || s.catalogScope != scopeAny {
 		return wherePlanExplain{}, false
 	}
