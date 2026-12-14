@@ -63,6 +63,13 @@ func TestPragmaVtabMatchesCSQLite(t *testing.T) {
 		`SELECT name FROM pragma_collation_list ORDER BY name`,
 		`SELECT count(*) FROM pragma_collation_list WHERE name='NOCASE'`,
 		`SELECT * FROM pragma_data_version`,
+		`SELECT * FROM main.pragma_collation_list`,
+		`SELECT * FROM temp.pragma_data_version`,
+		`SELECT * FROM pragma_collation_list('main')`,
+		`SELECT * FROM pragma_data_version('main')`,
+		`SELECT * FROM pragma_collation_list WHERE seq=1`,
+		`SELECT seq, name, (SELECT data_version FROM pragma_data_version) FROM pragma_collation_list ORDER BY seq DESC`,
+		`SELECT * FROM pragma_collation_list AS c JOIN pragma_data_version AS d`,
 
 		// The hidden input columns: echoed when named, and schema is NULL --
 		// not 'main' -- when it was not supplied.
