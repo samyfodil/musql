@@ -139,6 +139,8 @@ type segment struct {
 	// per row. See segment_prefix.go.
 	prefMu  eqCountMu
 	prefIdx map[int][]uint64
+	// keyIdx is a clean TEXT column's keys (segment_text_key.go).
+	keyIdx map[int][]int64
 	// Lazily built zone maps, one per int64 column. See segment_zone.go.
 	zoneMu eqCountMu
 	zones  map[int]*segZones

@@ -3742,7 +3742,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			var err error
 			if series {
 				vs, served, err = m.segRunSeries(pplan)
-			} else {
+			} else if vs, served, err = m.segDistinctWalk(cur, pplan, insns, pc); !served && err == nil {
 				// The rows a seek of the PRIMARY KEY lists, where they are
 				// few; the table's otherwise, or where the program cannot
 				// read a list.

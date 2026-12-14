@@ -66,8 +66,10 @@ type segProgSource struct {
 	body                []Instruction
 	base, cursor, aggAt int
 	aggs                []*aggItem
-	cols                []int // the table columns the body loads
-	params              []int // the parameters it reads
+	cols                []int        // the table columns the body loads
+	params              []int        // the parameters it reads
+	countOnly           map[int]bool // the columns it loads only for a count()
+	keyCols             []int        // the columns it compares with a bound parameter (segTextKeyCols)
 	// series is the generate_series cursors the loop reads, outer first, when
 	// it reads them and not a table (segment_series.go): their INTEGER columns
 	// come in blocks, so a body reading nothing still has rows to count.
@@ -144,6 +146,8 @@ func segProgPlanFor(body []Instruction, base, cursor, aggAt int, plan *aggPlan, 
 			src.params = append(src.params, in.P1)
 		}
 	}
+	src.countOnly = segCountOnly(body, cursor, aggs)
+	src.keyCols = segTextKeyCols(body, cursor)
 	lows, one, ok := src.lower(nil)
 	if !ok && series != nil {
 		return nil
@@ -161,6 +165,65 @@ func segProgPlanFor(body []Instruction, base, cursor, aggAt int, plan *aggPlan, 
 		lows, one = nil, nil
 	}
 	return &segProgPlan{lows: lows, one: one, src: src}
+}
+
+// segCountOnly is the columns of cursor that body loads only into the
+// argument of a count(), directly or through copies: whether each row holds
+// a NULL is all the answer reads of them.
+func segCountOnly(body []Instruction, cursor int, aggs []*aggItem) map[int]bool {
+	var rb segRegsBuf
+	writes := map[int]int{}
+	for _, in := range body {
+		_, w, _, ok := segInsnRegsInto(in, &rb)
+		if !ok {
+			return nil
+		}
+		for _, r := range w {
+			writes[r]++
+		}
+	}
+	held := map[int]int{} // register -> the column it holds
+	other := map[int]bool{}
+	for _, in := range body {
+		if in.Op == OpColumn && in.P1 == cursor {
+			if writes[in.P3] == 1 {
+				held[in.P3] = in.P2
+			} else {
+				other[in.P2] = true
+			}
+			continue
+		}
+		if c, ok := held[in.P1]; ok && in.Op == OpSCopy && writes[in.P2] == 1 {
+			held[in.P2] = c
+			continue
+		}
+		r, _, _, _ := segInsnRegsInto(in, &rb)
+		for _, x := range r {
+			if c, ok := held[x]; ok {
+				other[c] = true
+			}
+		}
+	}
+	var out map[int]bool
+	for _, a := range aggs {
+		if a.expr == nil || a.rowRegs[aggExprArg] == 0 {
+			continue
+		}
+		c, ok := held[a.rowRegs[aggExprArg]-1]
+		switch {
+		case !ok:
+		case a.kind != aggCount || a.distinct:
+			other[c] = true
+		case out == nil:
+			out = map[int]bool{c: true}
+		default:
+			out[c] = true
+		}
+	}
+	for c := range other {
+		delete(out, c)
+	}
+	return out
 }
 
 // lower builds one program per aggregate for kinds, and one for them all.
@@ -230,7 +293,9 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 		if isText && a.kind != aggMin && a.kind != aggMax && (a.kind != aggCount || a.distinct) {
 			return nil, nil, false
 		}
-		if one != nil && (isReal || a.distinct && a.kind != aggMin && a.kind != aggMax) {
+		// A count() of a NULL indicator steps on the rows it reads 0 for.
+		indicator := a.kind == aggCount && !a.distinct && !isReal && !isText && low.holdsIndicator(argReg, 4)
+		if one != nil && (isReal || indicator || a.distinct && a.kind != aggMin && a.kind != aggMax) {
 			one = nil
 		}
 		if one != nil {
@@ -266,6 +331,10 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 			low.nRegs--
 			low.distinct = true
 			low.add(jit.ProgInsn{Op: jit.POpEmitVal, A: argReg})
+		case indicator:
+			low.nRegs--
+			low.textVar = nil
+			low.add(jit.ProgInsn{Op: jit.POpJumpIfNotZero, A: jit.ProgNextRow, B: argReg}, jit.ProgInsn{Op: jit.POpAccCount})
 		case a.kind == aggCountStar || (a.kind == aggCount && !isReal):
 			// count(x) is the row count: segCleanInt64Column refuses a column
 			// with a NULL bitmap or an exception, so every value the program
@@ -398,6 +467,38 @@ func (l *segLowered) textArgs(kinds *segKinds) map[int]int {
 		}
 	}
 	return out
+}
+
+// holdsIndicator reports whether every step of l that writes r loads a NULL
+// indicator into it, or copies one, through at most depth copies.
+func (l *segLowered) holdsIndicator(r, depth int) bool {
+	if depth < 0 {
+		return false
+	}
+	seen := false
+	for _, in := range l.insns {
+		_, defs, all := jit.StepRegs(in)
+		if in.Op == jit.POpService {
+			if in.A < 0 || in.A >= len(l.blocks) {
+				return false
+			}
+			defs, all = l.blocks[in.A].writeBack, false
+		}
+		if all {
+			return false
+		}
+		if !slices.Contains(defs, r) {
+			continue
+		}
+		switch {
+		case in.Op == jit.POpLoadCol && in.B < len(l.nullCol) && l.nullCol[in.B]:
+		case in.Op == jit.POpLoadReg && in.B != r && l.holdsIndicator(in.B, depth-1):
+		default:
+			return false
+		}
+		seen = true
+	}
+	return seen
 }
 
 // textAccSlot is the slot whose TEXT cells l's min() or max() keeps, -1 for

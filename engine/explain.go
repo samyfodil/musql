@@ -906,13 +906,16 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 		}
 		switch in.Op {
 		case OpOpenRead:
-			s := &explainScan{cursor: in.P1, name: explainSourceName(in.P4), order: 1 << 30}
+			s := &explainScan{cursor: in.P1, name: explainSourceName(in.P4), order: 1 << 30, plan: prog.scanPlans[in.P1]}
 			scans = append(scans, s)
 			byCursor[in.P1] = s
 		case OpOpenDerived:
 			s := &explainScan{cursor: in.P1, name: explainSourceName(in.P4), order: 1 << 30}
 			if ds, ok := in.P4.(*derivedSource); ok {
 				s.derived = ds.prog
+				if ds.catalogScope != scopeAny {
+					s.plan = prog.scanPlans[in.P1]
+				}
 			}
 			scans = append(scans, s)
 			byCursor[in.P1] = s
@@ -1051,6 +1054,9 @@ func sortStableByOrder(scans []*explainScan) {
 func explainSourceName(p4 any) string {
 	switch v := p4.(type) {
 	case *resolvedTable:
+		if v.explainName != "" {
+			return v.explainName
+		}
 		return v.name
 	case *tableMeta:
 		return v.name // OpOpenWrite: an UPDATE/DELETE scanning its own target
@@ -1062,6 +1068,8 @@ func explainSourceName(p4 any) string {
 			return ""
 		case v.vtab != nil:
 			return v.vtab.Table
+		case v.catalogScope != scopeAny && v.tbl != nil && v.tbl.explainName != "":
+			return v.tbl.explainName
 		case v.catalogScope != scopeAny:
 			return "sqlite_schema"
 		case v.tbl != nil && v.tbl.name != "":

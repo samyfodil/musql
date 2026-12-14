@@ -25,11 +25,17 @@ import (
 // segKinds is what a lowering is specialized to: the table columns whose
 // blocks hold REALs, and the parameters bound to one. The zero value is
 // every column and parameter an INTEGER. textCol is the columns whose blocks
-// hold TEXT cells, which a min() or max() reads natively (textArgs).
+// hold TEXT cells, which a min() or max() reads natively (textArgs). nullCol
+// is the columns read only by a count() whose blocks are not one class
+// without NULLs: they load as their NULL indicator. keyCol is the clean TEXT
+// columns compared with a bound TEXT parameter, which load as keys
+// (segTextKeyCmps).
 type segKinds struct {
 	realCol   map[int]bool
 	realParam map[int]bool
 	textCol   map[int]bool
+	nullCol   map[int]bool
+	keyCol    map[int]bool
 }
 
 // key names the combination, for the plan's cache.
@@ -38,7 +44,7 @@ func (k *segKinds) key() string {
 		return ""
 	}
 	var b strings.Builder
-	for _, m := range []map[int]bool{k.realCol, k.realParam, k.textCol} {
+	for _, m := range []map[int]bool{k.realCol, k.realParam, k.textCol, k.nullCol, k.keyCol} {
 		keys := make([]int, 0, len(m))
 		for c, on := range m {
 			if on {
@@ -55,9 +61,11 @@ func (k *segKinds) key() string {
 	return b.String()
 }
 
-func (k *segKinds) col(c int) bool   { return k != nil && k.realCol[c] }
-func (k *segKinds) param(p int) bool { return k != nil && k.realParam[p] }
-func (k *segKinds) text(c int) bool  { return k != nil && k.textCol[c] }
+func (k *segKinds) col(c int) bool     { return k != nil && k.realCol[c] }
+func (k *segKinds) param(p int) bool   { return k != nil && k.realParam[p] }
+func (k *segKinds) text(c int) bool    { return k != nil && k.textCol[c] }
+func (k *segKinds) null(c int) bool    { return k != nil && k.nullCol[c] }
+func (k *segKinds) textKey(c int) bool { return k != nil && k.keyCol[c] }
 
 // segRegReals types the registers body writes: true for one holding a REAL.
 // A register written as a REAL in one place and an INTEGER in another is

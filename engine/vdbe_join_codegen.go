@@ -825,6 +825,9 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 			// errVDBESemantic and reaches the user as the statement's error.
 			return nil, semanticf("%v", relabelMissingTable(it, terr))
 		}
+		if tbl.catalogName != "" {
+			tbl.explainName = explainItemName(it) // a schema table resolves afresh each time
+		}
 		name := it.Alias
 		if name == "" {
 			name = it.Table
@@ -3676,6 +3679,9 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			continue
 		}
 		if c.rowOrderFree && !key.orderFreeWalk(c.pager, srcs[plan.execOrder[level]].tbl) {
+			if key.plan.verb != "" && key.multiOr == nil {
+				c.scanPlan(srcs[plan.execOrder[level]].scope.cursor, key.plan)
+			}
 			continue
 		}
 		if key.scanOrder {
