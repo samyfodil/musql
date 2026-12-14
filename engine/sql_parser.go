@@ -5946,13 +5946,11 @@ func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool
 		if isColPK {
 			primaryKeyCount++
 		}
-		declType := joinTypeTokens(typeToks)
+		declType := declaredTypeSpan(createSQL, typeToks)
 		aff := typeAffinity(declType)
 		if strict {
 			// STRICT column vocabulary (strictColType/strictColAffinity) with C's
-			// "missing"/"unknown datatype" wording. The echoed type is reconstructed by
-			// joinTypeTokens, which normalizes whitespace inside a multi-token type where C
-			// echoes the raw text.
+			// "missing"/"unknown datatype" wording.
 			st, ok := strictColTypeOf(declType)
 			if !ok {
 				if declType == "" {

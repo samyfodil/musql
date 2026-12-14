@@ -121,12 +121,21 @@ var pragmaStdTypeNames = map[string]string{
 }
 
 // pragmaDeclTypeText is a column's declared type as table_info reports it: the
-// canonical spelling for one of pragmaStdTypeNames, otherwise the verbatim
-// source span of its type tokens -- C preserves interior spacing ("int
-// unsigned" with three spaces stays so), which a token re-join would collapse.
-// The span is then dequoted, as sqlite3AddColumn calls sqlite3Dequote on it
-// (dequoteTypeSpan).
+// canonical spelling for one of pragmaStdTypeNames, otherwise declaredTypeSpan.
 func pragmaDeclTypeText(createSQL string, typeToks []token) string {
+	span := declaredTypeSpan(createSQL, typeToks)
+	if canon, ok := pragmaStdTypeNames[strings.ToUpper(span)]; ok {
+		return canon
+	}
+	return span
+}
+
+// declaredTypeSpan is a column's declared type as sqlite3AddColumn keeps it: the
+// verbatim source span of its type tokens -- C preserves interior spacing
+// ("DECIMAL(10, 2)", "int unsigned" with three spaces), which a token re-join
+// would collapse -- dequoted, as sqlite3AddColumn calls sqlite3Dequote on it
+// (dequoteTypeSpan).
+func declaredTypeSpan(createSQL string, typeToks []token) string {
 	if len(typeToks) == 0 {
 		return ""
 	}
@@ -140,9 +149,6 @@ func pragmaDeclTypeText(createSQL string, typeToks []token) string {
 	// ends up reported as "INT" rather than either the verbatim text or "int".
 	if stripped, ok := stripTypeTokenAlways(span); ok {
 		span = stripped
-	}
-	if canon, ok := pragmaStdTypeNames[strings.ToUpper(span)]; ok {
-		return canon
 	}
 	return span
 }
