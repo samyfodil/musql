@@ -26,8 +26,8 @@
 // the first statement of a deferred one when that statement writes. A deferred
 // transaction that READ before it wrote works from its BEGIN-time snapshot, so
 // if another connection committed meanwhile its COMMIT fails with SQLITE_BUSY
-// (C SQLite's SQLITE_BUSY_SNAPSHOT in WAL mode); use _txlock=immediate for
-// read-modify-write transactions.
+// (C SQLite fails the write itself, with SQLITE_BUSY_SNAPSHOT in WAL mode);
+// use _txlock=immediate for read-modify-write transactions.
 package driver
 
 import (
@@ -238,8 +238,8 @@ func (c *Conn) applyDSNParams(dsn string) error {
 // splitDSN extracts the file path from a DSN, discarding everything from
 // the first "?" onward. The query parameters this driver reads at all are
 // mode=memory/cache=shared (memdb.go), the connection ones applyDSNParams
-// takes just above, and _pragma (applyDSNPragmas); anything else
-// (...) is ignored rather than rejected, so an older DSN still opens.
+// takes just above, and _pragma (applyDSNPragmas); anything else is ignored
+// rather than rejected, so an older DSN still opens.
 func splitDSN(dsn string) string {
 	if i := strings.IndexByte(dsn, '?'); i >= 0 {
 		dsn = dsn[:i]

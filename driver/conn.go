@@ -667,11 +667,14 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 // the transaction has read nothing yet, so starting from the newest state
 // loses nothing, and without it a blind INSERT would fail at COMMIT with
 // SQLITE_BUSY whenever another connection committed since BEGIN. Anything else
-// (a read, a PRAGMA) pins the snapshot as it is, as in C SQLite.
+// (a read, a PRAGMA) pins the snapshot as it is.
+//
+// A busy lock leaves the transaction fresh, so a retried statement waits for
+// it again, as C's does: its transaction has not started either.
 func (c *Conn) lockFreshTx(sqlText string) error {
-	c.txFresh = false
 	// A TEMP database is in play: the write may be to it, which locks nothing.
 	if c.tx == nil || c.txSavepoint != "" || len(c.attached) != 0 || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
+		c.txFresh = false
 		return nil
 	}
 	s := strings.TrimLeft(sqlText, " \t\r\n")
@@ -682,6 +685,7 @@ func (c *Conn) lockFreshTx(sqlText string) error {
 	switch strings.ToUpper(s[:end]) {
 	case "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER":
 	default:
+		c.txFresh = false
 		return nil
 	}
 	nw, err := c.session()
@@ -689,22 +693,32 @@ func (c *Conn) lockFreshTx(sqlText string) error {
 		return err
 	}
 	if err := nw.BeginWriteTxn(false); err != nil {
-		return err // the transaction stays open and unchanged, for the caller to roll back
+		return err
 	}
+	c.txFresh = false
 	// The engine transaction is empty, so ending it undoes nothing; it has to end
-	// for the session to re-read.
-	if err := c.tx.Exec(`ROLLBACK`); err == nil {
-		var db *engine.DB
-		if db, err = c.openWriteOrCreate(); err == nil {
-			err = db.Exec(`BEGIN`)
-			db.MarkHeldTransaction()
-			db.MarkDeferredFKCommitter()
-			c.tx = db
-		}
-	} else {
+	// for the session to re-read. It is open again before this returns: a driver
+	// transaction with no engine one under it would commit each later statement
+	// on its own.
+	if err := c.tx.Exec(`ROLLBACK`); err != nil {
 		nw.EndWriteTxn()
 		return err
 	}
+	db, err := c.openWriteOrCreate()
+	if err != nil {
+		nw.EndWriteTxn()
+		c.txFresh = true
+		db = c.tx
+	}
+	if berr := db.Exec(`BEGIN`); berr != nil {
+		nw.EndWriteTxn()
+		c.tx = nil
+		c.clearTouched()
+		return errors.Join(err, berr)
+	}
+	db.MarkHeldTransaction()
+	db.MarkDeferredFKCommitter()
+	c.tx = db
 	return err
 }
 
