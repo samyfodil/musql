@@ -4338,37 +4338,34 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	// COLUMN t DEFAULT 'x'", read t as NULL; C reads 'x'). So such a table's rows
 	// are taken at full width under the columns they were written for, before the
 	// list grows, and put back one value wider.
+	//
+	// Otherwise the rows are widened after the list grows: the row store holds
+	// values in declared order, while expandStoredRow maps a short row by stored
+	// slots. rowsMutatedThisSession stops the next commit's rewrite from reloading
+	// the table and undoing this (segment_ddl.go).
+	//
+	// Either way the rows are COLLECTED FIRST, then rewritten: rewrite()
+	// invalidates the store's own iteration order, so mutating inside the range
+	// panicked in the segment builder at the next commit. dropColumn takes the
+	// same two-pass shape for the same reason.
+	fill := Value{Typ: Null}
+	if def.hasDefault && def.defaultIsBareLiteral {
+		fill = fillVal
+	}
 	type widened struct {
 		rowid uint64
 		vals  []Value
 	}
-	var full []widened
+	var todo []widened
 	fullWidth := tbl.rows != nil && hasVirtualCols(append(slices.Clone(tbl.cols), col))
 	if fullWidth {
 		for rowid, vals := range tbl.rows.all() {
-			full = append(full, widened{rowid, append(slices.Clone(vals), Value{Typ: Null})})
+			todo = append(todo, widened{rowid, append(slices.Clone(vals), fill)})
 		}
 	}
 	tbl.cols = append(tbl.cols, col)
-	// Widen a segment-backed table's rows here: its row store holds values in
-	// declared order (virtual columns included), while expandStoredRow maps a short
-	// row by stored slots, which would shift values after a VIRTUAL column. Rows stay
-	// declared-order and full width; rowsMutatedThisSession stops the next commit's
-	// rewrite from reloading the table and undoing this (segment_ddl.go).
-	if tbl.rows != nil {
-		fill := Value{Typ: Null}
-		if def.hasDefault && def.defaultIsBareLiteral {
-			fill = fillVal
-		}
-		// COLLECTED FIRST, then rewritten: rewrite() invalidates the store's own
-		// iteration order, so mutating inside the range panicked in the segment
-		// builder at the next commit. dropColumn takes the same two-pass shape
-		// for the same reason.
-		todo := full
+	if tbl.rows != nil && !fullWidth {
 		for rowid, vals := range tbl.rows.all() {
-			if fullWidth {
-				break
-			}
 			if len(vals) >= len(tbl.cols) {
 				continue
 			}
@@ -4380,15 +4377,10 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 			wide[len(tbl.cols)-1] = fill
 			todo = append(todo, widened{rowid, wide})
 		}
-		for i := range todo {
-			if fullWidth {
-				todo[i].vals[len(tbl.cols)-1] = fill
-			}
-		}
-		for _, w := range todo {
-			tbl.rows.rewrite(w.rowid, w.vals)
-			tbl.rowsMutatedThisSession, tbl.rowsWrittenSinceCommit = true, true
-		}
+	}
+	for _, w := range todo {
+		tbl.rows.rewrite(w.rowid, w.vals)
+		tbl.rowsMutatedThisSession, tbl.rowsWrittenSinceCommit = true, true
 	}
 	if def.hasCheck {
 		// checks is the FULL re-derived list (existing checks plus the new
