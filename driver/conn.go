@@ -946,7 +946,7 @@ func (c *Conn) execPlainInTx(sqlText string, args []engine.Value) (driver.Result
 
 // execArgsBody is execArgs once the session is held and the
 // defer_foreign_keys guard has passed.
-func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result, error) {
+func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Result, err error) {
 	if serr := c.schemaCorruptRefuses(sqlText); serr != nil {
 		return nil, serr
 	}
@@ -1100,7 +1100,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	// in-transaction attached access is declined here. execSQL differs from
 	// sqlText only for a DDL statement routed to an attached database (its
 	// target qualifier becomes "main", see route).
-	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
+	targetPath, targetSchema, execSQL, shown, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine cross-database DML (write to one database, read from others:
 		// INSERT ... SELECT, UPDATE ... (SELECT), DELETE ... IN (SELECT)) is not
@@ -1114,6 +1114,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 		return nil, rerr
 	}
 	sqlText = execSQL
+	if shown != "" {
+		defer func() { err = ddlTargetErr(err, shown) }()
+	}
 
 	if c.tx != nil && targetPath != c.path {
 		return c.execAuxTxn(targetPath, targetSchema, sqlText, args)
@@ -1138,7 +1141,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	attempt := 0
 	locked := targetPath == c.path && c.plainDML(sqlText) &&
 		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended())
-	err := busyRetry(c.pragmaState.BusyTimeout(), func() error {
+	err = busyRetry(c.pragmaState.BusyTimeout(), func() error {
 		if attempt++; (attempt > 1 || locked) && targetPath == c.path {
 			nw, err := c.session()
 			if err != nil {
@@ -2450,7 +2453,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		return &Rows{}, nil
 	}
 	// Route to the single database this statement references (attach.go).
-	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
+	targetPath, targetSchema, execSQL, _, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine CROSS-database SELECT (FROM items spanning two or more
 		// databases) is not routable to a single file -- run it against a

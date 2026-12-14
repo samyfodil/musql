@@ -3950,11 +3950,11 @@ func (p *ReadOnlyPager) pragmaIndexList(scope schemaScope, tableName string) (co
 		return cols, rows, nil
 	}
 	// An index row names its table only by tbl_name, so once BOTH catalogs
-	// hold a table of this name there is no way to tell which of them a given
-	// index belongs to -- the interchangeable file format has nowhere to record
-	// it (see markTempSchemaRows, temp_schema.go). Declined rather than
-	// answered with a list that may attribute the other catalog's indexes here.
-	if findSchemaRowIn(schemaRows, scopeMain, "table", tableName) != nil &&
+	// hold a table of this name, rows read from a file cannot tell which of
+	// them a given index belongs to (markTempSchemaRows, temp_schema.go).
+	// Declined rather than answered with a list that may attribute the other
+	// catalog's indexes here. A session's rows carry each object's own flag.
+	if p.tempInferred && findSchemaRowIn(schemaRows, scopeMain, "table", tableName) != nil &&
 		findSchemaRowIn(schemaRows, scopeTemp, "table", tableName) != nil {
 		return nil, nil, fmt.Errorf("engine: unsupported: PRAGMA index_list(%s): a temp and a main table share this name, and an index row records only its tbl_name -- which of the two it belongs to is not recoverable", tableName)
 	}

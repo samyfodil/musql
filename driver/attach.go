@@ -284,10 +284,12 @@ var errCrossDB = errors.New("driver: cross-database statement is not supported (
 // attachments it resolves the statement's referenced tables to their owning
 // databases (SQLite search order for unqualified names) and returns that single
 // database -- or errCrossDB if the statement spans several, or touches an
-// attached database inside an open transaction.
-func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
+// attached database inside an open transaction. shown is set when a DDL
+// statement's target qualifier was rewritten to "main" (see below): the name an
+// error about that database gives it (ddlTargetErr).
+func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err error) {
 	if len(c.attached) == 0 {
-		return c.path, "", sqlText, nil
+		return c.path, "", sqlText, "", nil
 	}
 
 	// Determine the set of databases the statement references.
@@ -295,7 +297,7 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 	if perr != nil {
 		// A genuine parse error: run it against main so the engine reports the
 		// same failure it would without any attachment.
-		return c.path, "", sqlText, nil
+		return c.path, "", sqlText, "", nil
 	}
 
 	type target struct{ path, schema string }
@@ -319,12 +321,13 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 		// target database (StatementTargetSchema); everything else (PRAGMA, ...)
 		// runs against main.
 		if sch, isDDL := engine.StatementTargetSchema(sqlText); isDDL {
+			typed := sch
 			if kind, name, ok := engine.UnqualifiedDropOrAlterTarget(sqlText); ok {
 				sch = c.ownerOfObject(kind, name)
 			}
 			p, s, ok := c.dbForSchema(sch)
 			if !ok {
-				return c.path, "", sqlText, nil // unknown qualifier: let main's engine error
+				return c.path, "", sqlText, "", nil // unknown qualifier: let main's engine error
 			}
 			addTarget(p, s)
 			// When a DDL statement is routed to an ATTACHed database, the owning
@@ -335,6 +338,12 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 			if s != "" {
 				if q, ok := engine.MainQualifyDDLTarget(sqlText); ok {
 					execSQL = q
+					// C names a DROP or ALTER target's database as written, and
+					// the one a CREATE INDEX or TRIGGER is pinned to by its name.
+					shown = s
+					if verb, _ := engine.LeadingStatementVerb(sqlText); typed != "" && verb != "CREATE" {
+						shown = typed
+					}
 				}
 				// ...and CREATE TRIGGER's ON clause may repeat the same
 				// qualifier, which the delegated session cannot resolve.
@@ -343,7 +352,7 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 				// A qualifier still standing after that names a DIFFERENT
 				// database, which a non-TEMP trigger may not reference.
 				if terr := engine.CreateTriggerCrossSchemaError(execSQL, s, engine.StatementIsTempTrigger(sqlText)); terr != nil {
-					return "", "", "", terr
+					return "", "", "", "", terr
 				}
 			}
 		} else {
@@ -384,7 +393,7 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 			path, schema = c.ownerOf(refs[0])
 			break
 		}
-		return "", "", "", errCrossDB
+		return "", "", "", "", errCrossDB
 	}
 
 	// A READ inside a transaction runs on main's session. queryArgs' held-transaction branch already wires
@@ -401,7 +410,24 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL string, err error) {
 	if c.tx != nil && path != c.path && isSelectStmt(sqlText) {
 		path, schema = c.path, ""
 	}
-	return path, schema, execSQL, nil
+	return path, schema, execSQL, shown, nil
+}
+
+// ddlTargetErr names the attached database in an error about a DDL statement
+// route sent there with its target qualified "main" (MainQualifyDDLTarget), as C
+// names it: shown.
+func ddlTargetErr(err error, shown string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, kind := range []string{"table", "index", "view", "trigger"} {
+		pre := "no such " + kind + ": main."
+		if i := strings.Index(msg, pre); i >= 0 {
+			return &parityError{msg: msg[:i] + "no such " + kind + ": " + shown + "." + msg[i+len(pre):], cause: err}
+		}
+	}
+	return err
 }
 
 // auxTxnDB is the held session of the ATTACHed database at path, joined to the

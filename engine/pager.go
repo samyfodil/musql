@@ -254,8 +254,11 @@ type ReadOnlyPager struct {
 	fromColumnsOnly bool
 	// runFold says the statement being compiled built a value of this run into
 	// its program (noteRunFold).
-	runFold        bool
-	schemaLoaded   bool
+	runFold      bool
+	schemaLoaded bool
+	// tempInferred says schemaRows' Temp flags were inferred from the rows'
+	// text and order (markTempSchemaRows) rather than read off the objects.
+	tempInferred   bool
 	resolvedTables map[string]*resolvedTable
 	// viewDefs memoizes, the same way, a view's parsed definition for the
 	// callers that only read it (sharedViewDefIn).
