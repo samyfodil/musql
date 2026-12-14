@@ -1364,6 +1364,8 @@ type Program struct {
 	// joinPlanned: the program is a join under an ORDER BY whose rows reach
 	// the sorter in the order C's plan delivers them (joinArrivesPlanned).
 	joinPlanned bool
+	// scanPlans is compiler.scanPlans.
+	scanPlans map[int]wherePlanExplain
 
 	Insns      []Instruction
 	vmJIT      unsafe.Pointer // *vmJIT: the native code jitCode compiled for Insns, or noVMJIT

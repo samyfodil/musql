@@ -3673,6 +3673,9 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 			continue
 		}
 		if c.rowOrderFree && !key.orderFreeWalk(c.pager, srcs[plan.execOrder[level]].tbl) {
+			if key.plan.verb != "" && key.multiOr == nil {
+				c.scanPlan(srcs[plan.execOrder[level]].scope.cursor, key.plan)
+			}
 			continue
 		}
 		if key.scanOrder {

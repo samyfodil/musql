@@ -156,6 +156,44 @@ func isSimpleCountShape(stmt *SelectStmt) bool {
 		!f.Distinct && f.Filter == nil && f.Over == nil && len(f.OrderBy) == 0
 }
 
+// simpleCountPlan is the line explainSimpleCount (select.c:6974) prints for
+// isSimpleCount's loop over s: the table, by its own name, and the index C
+// counts instead -- the one with the smallest szIdxRow below szTabRow that is
+// neither partial nor unordered, the first in pTab->pIndex on a tie, and
+// none under NOT INDEXED; an INDEXED BY is not consulted (select.c:8805-8816).
+// A WITHOUT ROWID table starts from its PRIMARY KEY, which C does not call
+// covering. false where the index chain is not C's.
+func simpleCountPlan(p *ReadOnlyPager, s *joinSource, stmt *SelectStmt) (wherePlanExplain, bool) {
+	if s.tbl == nil || s.derived != nil || s.vtabItem != nil || s.cteItem != nil || s.catalogScope != scopeAny {
+		return wherePlanExplain{}, false
+	}
+	plan := wherePlanExplain{verb: "SCAN", name: s.tbl.name}
+	if s.notIndexed {
+		return plan, true
+	}
+	idxs, szTabRow, ok := wherePlanPartialIndexList(p, s.tbl, s.tbl.name, "", false, stmt)
+	if !ok {
+		return wherePlanExplain{}, false
+	}
+	_, szTabRow = wherePlanItemStats(p, s.tbl, idxs, szTabRow)
+	var best *whereIndexInfo
+	for i := range idxs {
+		if idxs[i].primaryKey {
+			best = &idxs[i]
+		}
+	}
+	for i := range idxs {
+		ix := &idxs[i]
+		if !ix.ipk && !ix.unordered && ix.szIdxRow < szTabRow && ix.partial == nil && (best == nil || ix.szIdxRow < best.szIdxRow) {
+			best = ix
+		}
+	}
+	if best != nil && !best.primaryKey {
+		plan.using = " USING COVERING INDEX " + best.name
+	}
+	return plan, true
+}
+
 // writeIndexedByNoSolution is indexedByNoSolution for an UPDATE's or DELETE's
 // own scan of tbl (update.c and delete.c both code it with sqlite3WhereBegin),
 // its WHERE planned as the one-pass loop updateOnePassOrder plans. The hinted

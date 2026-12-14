@@ -27,6 +27,10 @@ func BenchmarkCoveringScan(b *testing.B) {
 		{"sum_text", "SELECT sum(DISTINCT c) FROM t"},
 		{"avg_mixed", "SELECT avg(DISTINCT b) FROM m"},
 		{"text_order", "SELECT c FROM t ORDER BY c LIMIT 10 OFFSET 100000"},
+		{"nocase", "SELECT count(DISTINCT c COLLATE NOCASE) FROM t"},
+		{"count_star", "SELECT count(*) FROM t"},
+		{"count_int", "SELECT count(b) FROM t"},
+		{"count_text", "SELECT count(c) FROM t"},
 	}
 	for _, eng := range []struct{ name, driver string }{{"musql", driver.DriverName}, {"c", "sqlite3"}} {
 		path := filepath.Join(b.TempDir(), "cover.db")
