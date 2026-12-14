@@ -146,7 +146,7 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 
 // segKindsOf is which of the columns src loads hold REALs in every segment of
 // the table now, which of its parameters are bound to REALs, and, for a
-// min() or max(), which hold TEXT in every segment: nil when none do. A
+// min(), max() or count(), which hold TEXT in every segment: nil when none do. A
 // column that is REAL in some segments and INTEGER in others declines,
 // since one program reads it one way.
 func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSource) (*segKinds, bool) {
@@ -157,9 +157,10 @@ func (m *vdbe) segKindsOf(p *ReadOnlyPager, tbl *resolvedTable, src *segProgSour
 		}
 	}
 	// A min() or max() reads TEXT cells natively only by memcmp, which is the
-	// BINARY collation's order over UTF-8 alone.
+	// BINARY collation's order over UTF-8 alone. A count() reads none: a clean
+	// TEXT column has a value in every row.
 	texts := m.encoding() == UTF8 && slices.ContainsFunc(src.aggs, func(a *aggItem) bool {
-		return a.kind == aggMin || a.kind == aggMax
+		return a.kind == aggMin || a.kind == aggMax || a.kind == aggCount && !a.distinct
 	})
 	if p != nil && p.segs != nil {
 		segs := p.segs.byRoot[tbl.root]
