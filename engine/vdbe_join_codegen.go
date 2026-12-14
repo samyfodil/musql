@@ -274,8 +274,9 @@ type joinSource struct {
 	// a subquery C does not flatten.
 	derivedOrderAlone bool
 	// orderMoved marks a body run without the ORDER BY a window query's
-	// sub-select sorts by in its place (windowMoveBodyOrder).
-	orderMoved bool
+	// sub-select sorts by in its place (windowMoveBodyOrder), and holds the
+	// body as it was compiled with it.
+	orderMoved *orderedBody
 
 	// derivedOneRow marks a subquery or view whose body returns at most one row
 	// (selectAtMostOneRow). However the loops nest, it cannot change the order the

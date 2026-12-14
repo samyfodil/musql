@@ -3218,7 +3218,7 @@ func (p *ReadOnlyPager) AutomaticIndex() bool { return p == nil || !p.noAutoInde
 // driver via SetPragmaTuningValues). Read at compile time (where.c:7126; see
 // where_plan_gate.go). Nil-tolerant; OFF by default.
 func (p *ReadOnlyPager) ReverseUnorderedSelects() bool {
-	return p != nil && p.pragmaState.ReverseUnorderedSelects()
+	return p != nil && !p.reverseHeld && p.pragmaState.ReverseUnorderedSelects()
 }
 
 // SetTempJournalMode carries the connection's TEMP-database journal mode onto a

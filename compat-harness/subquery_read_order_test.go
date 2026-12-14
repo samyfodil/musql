@@ -203,6 +203,13 @@ var subqueryReadOrderShapes = []string{
 	`SELECT u.id, lag(x.v) OVER (), (SELECT count(*) FROM t WHERE t.b=x.v) FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c DESC) x ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY b) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u JOIN (SELECT b v, c s, a FROM t ORDER BY c, b) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c, b) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x LEFT JOIN u ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x JOIN u ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c, b) x JOIN u ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c DESC) x LEFT JOIN u ON x.a=u.a`,
 	`SELECT DISTINCT u.id, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 	`SELECT DISTINCT x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
 	`SELECT DISTINCT u.id, row_number() OVER (ORDER BY x.s) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
@@ -233,6 +240,9 @@ var subqueryReadOrderReverseShapes = []string{
 	`SELECT u.id, row_number() OVER (PARTITION BY u.d), (SELECT count(*) FROM t WHERE t.c=x.s) FROM u JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
 	`SELECT t.id, lag(v) OVER (), s FROM t JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 	`SELECT t.id, lag(v) OVER (), s FROM t LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM u JOIN (SELECT b v, c s, a FROM t ORDER BY c, b) x ON x.a=u.a`,
+	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x LEFT JOIN u ON x.a=u.a`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite

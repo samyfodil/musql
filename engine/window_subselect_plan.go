@@ -647,9 +647,6 @@ func (p *ReadOnlyPager) windowOrderedBelow(items []FromItem, depth int) bool {
 // batch to be sorted by ahead of every window (windowPlan.subSort). open is
 // set where an ORDER BY may move and is not followed; item is the FROM item
 // the ORDER BY came from.
-//
-// The left operand of a two-item LEFT JOIN is the outer loop: its rows in
-// their order, each with its matches, are the join sorted by it.
 func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *windowPlan) (by *windowCall, item int, open bool) {
 	p := c.pager
 	if p == nil || len(stmt.From) < 2 || stmt.winOverGroups || !slices.ContainsFunc(stmt.From, p.windowItemOrdered) {
@@ -689,9 +686,6 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 		if !flat {
 			continue
 		}
-		if i == 0 && leftJoinPinsOrder(srcs, tableScopesOf(srcs), stmt.Where) {
-			return nil, -1, false
-		}
 		// Past two items the loops C nests under the moved ORDER BY are not
 		// followed.
 		terms, ok := p.windowMovedTerms(stmt, srcs, i, slices.ContainsFunc(asked.From, func(o FromItem) bool { return o.Join != JoinInner && o.Join != JoinCross }))
@@ -719,6 +713,13 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 	}
 	bare := *it.Subquery
 	bare.OrderBy = nil
+	// The sub-select has an ORDER BY, so C reverses none of its loops; a
+	// subquery within the body plans its own.
+	selects := 0
+	forward := r41WalkStmtE(&bare, func(ColumnExpr) bool { return true }, func(string) bool { return true },
+		func(*SelectStmt, bool) func() { selects++; return func() {} }, false) && selects == 1
+	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
+	p.reverseHeld = p.reverseHeld || forward
 	leave := p.enterFromBody()
 	p.sortDeferArmed = true
 	prog, err := compileSubProgram(p, &bare, derivedOuterBarrier(c))
@@ -730,10 +731,28 @@ func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs 
 	if len(bare.CTEs) > 0 {
 		popSubCTEs = p.pushCTEScope(bare.CTEs)
 	}
+	s.orderMoved = &orderedBody{s.derived, s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone, forward}
 	s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &bare)
 	s.derivedOrderAlone = p.derivedOrderAlone(c, &bare)
 	popSubCTEs()
-	s.derived, s.orderMoved = prog, true
+	s.derived = prog
+}
+
+// orderedBody is a body as compiled with its ORDER BY (joinSource.orderMoved).
+type orderedBody struct {
+	prog                              *Program
+	orderProvable, outerSafety, alone bool
+	// forward marks the body run without it compiled as reverse_unordered_selects
+	// off (reverseHeld).
+	forward bool
+}
+
+// restoreOrder runs s with the ORDER BY windowMoveBodyOrder took from it.
+func (s *joinSource) restoreOrder() {
+	if o := s.orderMoved; o != nil {
+		s.derived, s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone = o.prog, o.orderProvable, o.outerSafety, o.alone
+		s.orderMoved = nil
+	}
 }
 
 // windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts

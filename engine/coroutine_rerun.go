@@ -1327,16 +1327,26 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// an index: its rows tied on those terms come in that index's order,
 	// where C's loop hands them over in its own.
 	walkSorted := -1
+	// orderedWalk is the moved body run without its ORDER BY whose ORDER BY
+	// walks an index whole: where C walks that index for the sub-select's,
+	// the body runs with it again (restoreOrder).
+	orderedWalk, restore := map[int]*autoIndexKey{}, -1
 	for i := range cte {
 		body, tbl := p.windowItemPlainBody(items[i])
 		bodies[i] = body
-		if body != nil && i == moved && len(body.OrderBy) != 0 && !srcs[i].orderMoved {
+		if body != nil && i == moved && len(body.OrderBy) != 0 {
 			func() {
 				if cte[i] != nil {
 					defer p.enterCTEBodyScope(items[i].Table, cte[i])()
 				}
 				if one, err := resolveJoinSources(p, tmp(), body.From); err == nil && len(one) == 1 {
-					if key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body); !planned || key != nil {
+					key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
+					switch {
+					case srcs[i].orderMoved != nil:
+						if planned && key != nil && wholeIndexWalk(key) {
+							orderedWalk[i] = key
+						}
+					case !planned || key != nil:
 						walkSorted = i
 					}
 				}
@@ -1354,6 +1364,11 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		func() {
 			if cte[i] != nil {
 				defer p.enterCTEBodyScope(items[i].Table, cte[i])()
+			}
+			if i == moved && srcs[i].orderMoved != nil && srcs[i].orderMoved.forward {
+				// The sub-select has the ORDER BY: C reverses none of its loops.
+				defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
+				p.reverseHeld = true
 			}
 			one, err := resolveJoinSources(p, tmp(), body.From)
 			if err != nil || len(one) != 1 {
@@ -1433,11 +1448,15 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			}
 			return fail()
 		}
-		if w := walks[iTab]; w != nil {
+		w := walks[iTab]
+		if ow := orderedWalk[iTab]; ow != nil && w == nil && sameIndexWalk(auto[level], keys[level], ow) {
+			w, restore = ow, iTab
+		}
+		if w != nil {
 			// The same index walked whole on both sides hands over the same
 			// rows in the same order; the kept body's own scan sorts nothing.
 			k := keys[level]
-			if auto[level] || k == nil || !wholeIndexWalk(k) || k.root != w.root || k.index != w.index || !autoIndexKeysEqual(k, w) {
+			if !sameIndexWalk(auto[level], k, w) {
 				return fail()
 			}
 			kk := *k
@@ -1453,6 +1472,20 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			kk := *k
 			kk.cols, kk.colls, kk.desc, kk.root, kk.index, kk.probeEq = nil, nil, nil, 0, "", 0
 			keys[level] = &kk
+			srcs[iTab].cFlatPlain = plain
+			continue
+		}
+		if k := keys[level]; !auto[level] && k != nil && plain && probeThenBinary(k) {
+			// Each probe pins the leading columns and hands its rows over in
+			// the order of the rest, then the rowid: an automatic index over
+			// the kept body, keyed on the same columns, hands them over so.
+			cols, ok := flatKeyOnBody(k.cols, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols))
+			if !ok {
+				return fail()
+			}
+			keys[level] = &autoIndexKey{cols: cols, colls: slices.Clone(k.colls), autoEq: k.probeEq, level: k.level,
+				groupOrderSat: k.groupOrderSat, pathOrderSat: k.pathOrderSat, nOBSat: k.nOBSat, groupSorter: k.groupSorter}
+			auto[level] = true
 			srcs[iTab].cFlatPlain = plain
 			continue
 		}
@@ -1490,7 +1523,16 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		auto[level] = false
 		srcs[iTab].cFlatPlain = plain
 	}
+	if restore >= 0 {
+		srcs[restore].restoreOrder()
+	}
 	return order, keys, auto, planNRow, true
+}
+
+// sameIndexWalk is whether a level of C's plan, auto marking an automatic
+// index and k its key, walks the index w walks, whole and the same way.
+func sameIndexWalk(auto bool, k, w *autoIndexKey) bool {
+	return !auto && k != nil && wholeIndexWalk(k) && k.root == w.root && k.index == w.index && autoIndexKeysEqual(k, w)
 }
 
 // flatKeyOnBody is the key of an automatic index over tbl, the one table
@@ -1602,6 +1644,23 @@ func probeSeeksByRowid(k *autoIndexKey) bool {
 	n := len(k.cols)
 	return k.index != "" && n > 1 && k.probeEq >= n-1 && k.cols[n-1] == xnRowid && (len(k.desc) != n || !k.desc[n-1]) &&
 		k.multiOr == nil && k.exprs == nil && !k.scanOrder && k.rjSweep == nil && k.autoEq == 0
+}
+
+// probeThenBinary reports a real index each probe of which pins its leading
+// columns by equality, the rest ascending under BINARY and ending in the
+// rowid, as an automatic index's are.
+func probeThenBinary(k *autoIndexKey) bool {
+	n := len(k.cols)
+	if k.index == "" || k.probeEq < 1 || k.probeEq >= n-1 || k.cols[n-1] != xnRowid || len(k.colls) != n ||
+		k.multiOr != nil || k.exprs != nil || k.scanOrder || k.rjSweep != nil || k.autoEq != 0 {
+		return false
+	}
+	for j := k.probeEq; j < n; j++ {
+		if k.cols[j] < 0 && j != n-1 || j < len(k.desc) && k.desc[j] || k.colls[j] != "" && !equalFoldName(k.colls[j], "BINARY") {
+			return false
+		}
+	}
+	return true
 }
 
 // wholeIndexWalk reports a key that is one real index read from end to end:
