@@ -31,8 +31,9 @@ import "testing"
 //
 // O: tied rows of those joins, and the ORDER BY C's flattener moves from a
 // subquery beside another item onto the window's sub-select, which sorts the
-// whole join (windowMovedOrder). One whose terms the item does not hand out,
-// a third item, and a probe an automatic index may reorder decline.
+// whole join (windowMovedOrder). A term that is a column the item does not
+// hand out is read past the item's own columns; a third item and a probe an
+// automatic index may reorder decline.
 //
 // L: a subquery that is the right operand of a LEFT JOIN, which C flattens
 // into the window's sub-select, so the innermost window reads a REAL
@@ -181,9 +182,16 @@ func TestWindowTiedRows(t *testing.T) {
 			{`SELECT k, a, lag(k) OVER () FROM (SELECT k, p FROM g ORDER BY k DESC) c LEFT JOIN (SELECT a FROM t) q ON q.a = c.k`, `9223372036854775805|9223372036854775805| 9223372036854775801|9223372036854775801|9223372036854775805 9223372036854775800|9223372036854775800|9223372036854775801 9223372036854775800|9223372036854775800|9223372036854775800 6||9223372036854775800 5||6 4||5 3|3|4 2|2|3 2|2|2 2|2.0|2 2|2|2 1|1|2 1|1|1`},
 			{`SELECT r, k, lag(k) OVER (), sum(r) OVER (ORDER BY r) FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p DESC) c ON t.a = c.k`, `1|2||1 2|1|2|3 3|3|1|6 4|2|3|10 5|1|2|15 6||1|21 7|||28 8|9223372036854775805||36 9|9223372036854775800|9223372036854775805|45 10|2|9223372036854775800|55 11|2|2|66 12|9223372036854775801|2|78 13|9223372036854775800|9223372036854775801|91`},
 			{`SELECT k, w, lag(w) OVER () FROM h LEFT JOIN (SELECT a, w FROM u ORDER BY w DESC) q ON q.a = h.k`, `1|z| 2|y|z 1|m|y 3|c|m 1|b|c 2|b|b 1|a|b 2|a|a 4||a 5||`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a FROM g ORDER BY p) c ON t.a = c.k`,
+				`6|| 7|| 1|2| 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 2|1|9223372036854775801 3|3|1 5|1|3 8|9223372036854775805|1 9|9223372036854775800|9223372036854775805 13|9223372036854775800|9223372036854775800`},
+			{`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a FROM g ORDER BY p DESC) c ON t.a = c.k`,
+				`9|9223372036854775800| 13|9223372036854775800|9223372036854775800 2|1|9223372036854775800 3|3|1 5|1|3 8|9223372036854775805|1 1|2|9223372036854775805 4|2|2 10|2|2 11|2|2 12|9223372036854775801|2 6||9223372036854775801 7||`},
+			{`SELECT h.k, c.k, lag(c.k) OVER () FROM h LEFT JOIN (SELECT k, p FROM n ORDER BY s) c ON c.p = h.p`,
+				`2|5| 4|5|5 1|2|5 2|3|2 3|2|3 4|3|2 5|2|3 1|4|2 2|1|4 3|4|1 4|1|4 5|4|1`},
+			{`SELECT h.k, c.k, lag(c.k) OVER () FROM h LEFT JOIN (SELECT k, p FROM n ORDER BY s COLLATE BINARY) c ON c.p = h.p`,
+				`2|5| 4|5|5 1|2|5 3|2|2 5|2|2 1|4|2 3|4|4 5|4|4 2|3|4 4|3|3 2|1|3 4|1|1`},
 		}, []string{
 			`SELECT w, lag(w) OVER () FROM (SELECT g.k, u.w FROM g JOIN u ON u.a = g.k ORDER BY g.p)`,
-			`SELECT r, k, lag(k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a FROM g ORDER BY p) c ON t.a = c.k`,
 			`SELECT r, c.k, lag(c.k) OVER () FROM (SELECT rowid r, a FROM t) t LEFT JOIN (SELECT k, a, p FROM g ORDER BY p DESC) c ON t.a = c.k LEFT JOIN h ON h.k = c.p`,
 		})
 	})

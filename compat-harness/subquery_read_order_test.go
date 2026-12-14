@@ -210,6 +210,12 @@ var subqueryReadOrderShapes = []string{
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x JOIN u ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c, b) x JOIN u ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c DESC) x LEFT JOIN u ON x.a=u.a`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
+	`SELECT u.id, x.k, row_number() OVER (ORDER BY x.k COLLATE NOCASE, u.b) FROM t u JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u ORDER BY d) x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u ORDER BY d DESC, id) x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u JOIN (SELECT upper(d) k, a FROM u ORDER BY d COLLATE NOCASE) x ON x.a=u.a`,
+	`SELECT x.id, w.d, lag(x.id) OVER () FROM u w JOIN (SELECT id, a, b FROM t ORDER BY b) x ON x.a=w.a`,
 	`SELECT DISTINCT u.id, lag(v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) USING (a)`,
 	`SELECT DISTINCT x.s, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
 	`SELECT DISTINCT u.id, row_number() OVER (ORDER BY x.s) FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a`,
@@ -243,6 +249,7 @@ var subqueryReadOrderReverseShapes = []string{
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u LEFT JOIN (SELECT b v, c s, a FROM t ORDER BY c) x ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM u JOIN (SELECT b v, c s, a FROM t ORDER BY c, b) x ON x.a=u.a`,
 	`SELECT u.id, lag(x.v) OVER (), x.s FROM (SELECT b v, c s, a FROM t ORDER BY c) x LEFT JOIN u ON x.a=u.a`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u ORDER BY d) x ON x.a=u.b`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite

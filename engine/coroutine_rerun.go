@@ -1434,6 +1434,22 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	if !ok || len(auto) != len(order) || len(order) != len(srcs) {
 		return fail()
 	}
+	// hidden[i] is the columns of kept body i's table it is to hand out past
+	// its own (flatKeyOnBody), those it already does first.
+	hidden := map[int][]int{}
+	onBody := func(iTab int, key []int) ([]int, bool) {
+		h, seen := hidden[iTab]
+		if !seen {
+			h = slices.Clone(srcs[iTab].hiddenCols)
+		}
+		var at *[]int
+		if s := &srcs[iTab]; s.derived != nil && s.derivedBody != nil && items[iTab].Subquery != nil {
+			at = &h
+		}
+		cols, ok := flatKeyOnBody(key, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols), at)
+		hidden[iTab] = h
+		return cols, ok
+	}
 	for level, iTab := range order {
 		if _, isSub := cte[iTab]; !isSub {
 			continue
@@ -1479,7 +1495,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			// Each probe pins the leading columns and hands its rows over in
 			// the order of the rest, then the rowid: an automatic index over
 			// the kept body, keyed on the same columns, hands them over so.
-			cols, ok := flatKeyOnBody(k.cols, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols))
+			cols, ok := onBody(iTab, k.cols)
 			if !ok {
 				return fail()
 			}
@@ -1504,7 +1520,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 				// (constructAutomaticIndex, where.c:1086): a probe's rows come
 				// in their order. The kept body's rows are sorted by the same
 				// columns, where it hands each out.
-				cols, ok := flatKeyOnBody(k.cols, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols))
+				cols, ok := onBody(iTab, k.cols)
 				if !ok {
 					if reordered != nil {
 						*reordered = true
@@ -1523,6 +1539,18 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		auto[level] = false
 		srcs[iTab].cFlatPlain = plain
 	}
+	for iTab, h := range hidden {
+		if len(h) != len(srcs[iTab].hiddenCols) && !p.windowHandOutHidden(c, &srcs[iTab], psrcs[iTab].tbl, h) {
+			if reordered != nil {
+				*reordered = true
+			}
+			return fail()
+		}
+	}
+	if restore >= 0 && len(srcs[restore].hiddenCols) != 0 {
+		// The body run with its ORDER BY hands out none of them.
+		return fail()
+	}
 	if restore >= 0 {
 		srcs[restore].restoreOrder()
 	}
@@ -1538,9 +1566,10 @@ func sameIndexWalk(auto bool, k, w *autoIndexKey) bool {
 // flatKeyOnBody is the key of an automatic index over tbl, the one table
 // body reads, as columns of body's n result columns: each key column is the
 // first result column that is that column of the table, the rowid staying the
-// order the body's scan hands its rows in. false where body hands out no such
-// column.
-func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int) ([]int, bool) {
+// order the body's scan hands its rows in. A column body does not hand out is
+// one more it hands out past the n, listed in hidden, where hidden is given;
+// false where it is not.
+func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int, hidden *[]int) ([]int, bool) {
 	if body == nil || tbl == nil {
 		return nil, false
 	}
@@ -1582,11 +1611,74 @@ func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int) ([]in
 		}
 		d, ok := at[c]
 		if !ok {
-			return nil, false
+			if hidden == nil {
+				return nil, false
+			}
+			h := slices.Index(*hidden, c)
+			if h < 0 {
+				h = len(*hidden)
+				*hidden = append(*hidden, c)
+			}
+			d = n + h
 		}
 		out[i] = d
 	}
 	return out, true
+}
+
+// windowHandOutHidden recompiles s, a kept subquery, to hand out the columns
+// hidden of its table after its own, where flatKeyOnBody placed them: C reads
+// the table flattened, and its automatic index carries columns the body only
+// computes others from. Nothing resolved against s moves, since its scope
+// keeps its columns; only the cursor's rows are wider. hidden starts with
+// those s hands out already. false where the body with them would not be
+// read by the plan it is read by without.
+func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *resolvedTable, hidden []int) bool {
+	body := s.derivedBody
+	if body == nil || s.derived == nil || s.tbl == nil || tbl == nil || len(body.From) != 1 || len(body.Compound) != 0 ||
+		len(hidden) < len(s.hiddenCols) || !slices.Equal(hidden[:len(s.hiddenCols)], s.hiddenCols) {
+		return false
+	}
+	name := body.From[0].Alias
+	if name == "" {
+		name = body.From[0].Table
+	}
+	wide := *body
+	wide.Columns = slices.Clone(body.Columns)
+	for _, ci := range hidden[len(s.hiddenCols):] {
+		if ci < 0 || ci >= len(tbl.cols) {
+			return false
+		}
+		wide.Columns = append(wide.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: tbl.cols[ci].Name}})
+	}
+	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
+	p.reverseHeld = p.reverseHeld || s.orderMoved != nil && s.orderMoved.forward
+	walk := func(b *SelectStmt) (*autoIndexKey, bool) {
+		tmp := &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
+		one, err := resolveJoinSources(p, tmp, b.From)
+		if err != nil || len(one) != 1 {
+			return nil, false
+		}
+		key, _, planned := wherePlanSingleTableIndexOrder(p, tmp, one, b)
+		return key, planned
+	}
+	was, ok := walk(body)
+	if !ok {
+		return false
+	}
+	now, ok := walk(&wide)
+	if !ok || (was == nil) != (now == nil) || was != nil && (was.root != now.root || was.index != now.index || !autoIndexKeysEqual(was, now)) {
+		return false
+	}
+	leave := p.enterFromBody()
+	p.sortDeferArmed = true
+	prog, err := compileSubProgram(p, &wide, derivedOuterBarrier(c))
+	leave()
+	if err != nil || len(prog.ColNames) != len(s.tbl.cols)+len(hidden) || prog.Correlated != s.derived.Correlated {
+		return false
+	}
+	s.derived, s.derivedBody, s.hiddenCols = prog, &wide, hidden
+	return true
 }
 
 // planStarsByItem spells a bare "*" over several FROM items as one star per
