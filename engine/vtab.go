@@ -1395,9 +1395,9 @@ func parseCreateVirtualTableStmt(sqlText string) (name, module string, args []st
 //
 // Only "main" and "temp" qualifiers are accepted; an attachment is an "unknown
 // database" decline (the driver routes such statements to that database's
-// session and strips the qualifier, StripDDLTargetSchema). The leading TEMP
-// marker is accepted because it can only come from a stored row: fresh user
-// text must begin "CREATE VIRTUAL TABLE" to reach here
+// session and rewrites the qualifier to "main", MainQualifyDDLTarget). The
+// leading TEMP marker is accepted because it can only come from a stored row:
+// fresh user text must begin "CREATE VIRTUAL TABLE" to reach here
 // (isCreateVirtualTableStmt).
 func parseCreateVirtualTableStmtScoped(sqlText string) (name, module string, args []string, ifNotExists, isTemp bool, unqualifiedSQL string, err error) {
 	if isTempCreateSQL(sqlText) {
@@ -1461,9 +1461,7 @@ func parseCreateVirtualTableStmtScoped(sqlText string) (name, module string, arg
 		name = second
 		// Splice the "<schema>." prefix back out, leaving everything else --
 		// spacing, quoting, the verbatim module-argument text -- byte-exact.
-		// Mirrors StripDDLTargetSchema's identical splice for every OTHER DDL
-		// kind (engine/attach.go); inlined here since this function already
-		// holds the tokens.
+		// Inlined here since this function already holds the tokens.
 		unqualifiedSQL = sqlText[lead:nt.Start] + sqlText[nt2.Start:]
 	}
 	if lead > 0 && unqualifiedSQL == sqlText {

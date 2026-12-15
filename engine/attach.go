@@ -3,7 +3,7 @@
 //  1. primitives the driver Conn uses to implement ATTACH/DETACH and route a
 //     schema-qualified statement to the owning database's file
 //     (ParseAttachStmt/ParseDetachStmt, ReferencedTables,
-//     StatementTargetSchema/StripDDLTargetSchema, TableNames); and
+//     StatementTargetSchema/MainQualifyDDLTarget, TableNames); and
 //  2. ATTACH/DETACH as engine statements (execAttach/execDetach, via OpDdl's
 //     ddlAttach/ddlDetach) for a caller driving a *DB directly.
 //
@@ -1279,44 +1279,77 @@ func StatementTargetSchema(sqlText string) (schema string, isDDL bool) {
 	return "", true
 }
 
-// StripDDLTargetSchema removes the database qualifier from a CREATE / DROP /
-// ALTER statement's target object name ("CREATE TABLE aux.t (...)" ->
-// "CREATE TABLE t (...)"), returning the rewritten SQL and changed=true. It is
-// used by the driver Conn AFTER it has routed a DDL statement to an
-// ATTACHed database's file: the engine's single-file DDL parsers accept only an
-// unqualified (or "main"/"temp") target, so once the owning file is chosen the
-// qualifier is redundant and is removed, leaving the exact same statement the
-// engine would run to create the object in its own single database. The removal
-// is a byte-exact splice using the tokens' source offsets, so nothing else in
-// the statement text (comments, spacing, the body) changes. changed=false (and
-// the original text) if there is no target qualifier to strip.
-func StripDDLTargetSchema(sqlText string) (rewritten string, changed bool) {
-	toks, err := lex(strings.TrimSpace(sqlText))
-	if err != nil || len(toks) == 0 || toks[0].kind != tkIdent {
+// MainQualifyDDLTarget qualifies a CREATE / DROP / ALTER statement's target
+// object name with "main", replacing any qualifier it has ("CREATE TABLE
+// aux.t (...)" -> "CREATE TABLE main.t (...)", "DROP TABLE t" -> "DROP TABLE
+// main.t"), and returns the rewritten SQL and changed=true. The driver Conn uses
+// it AFTER it has routed a DDL statement to an ATTACHed database's file, whose
+// session answers to "main" for its own catalog. The qualifier decides where
+// every other name in the statement resolves: that session also holds the TEMP
+// objects, and an unqualified "CREATE INDEX i ON t" there found a temp t first,
+// where C pins t to the index's database (sqlite3FixSrcList). The rewrite is a
+// byte-exact splice at the tokens' source offsets, so nothing else in the
+// statement text changes.
+func MainQualifyDDLTarget(sqlText string) (rewritten string, changed bool) {
+	toks, i, ok := ddlTargetToken(sqlText)
+	if !ok {
 		return sqlText, false
+	}
+	t := toks[i]
+	if i+1 < len(toks) && toks[i+1].kind == tkPunct && toks[i+1].text == "." {
+		return sqlText[:t.Start] + "main" + sqlText[t.End:], true
+	}
+	return sqlText[:t.Start] + "main." + sqlText[t.Start:], true
+}
+
+// UnqualifiedDropOrAlterTarget reports the kind ("TABLE", "VIEW", "INDEX" or
+// "TRIGGER") and name of the object a DROP or ALTER TABLE statement names
+// without a database qualifier. C looks such a name up in every database in
+// order (sqlite3LocateTableItem, sqlite3FindIndex, sqlite3DropTrigger), so the
+// driver routes the statement to the database that holds it. ok is false for
+// any other statement.
+func UnqualifiedDropOrAlterTarget(sqlText string) (kind, name string, ok bool) {
+	toks, i, ok := ddlTargetToken(sqlText)
+	if !ok || i < 2 || (i+1 < len(toks) && toks[i+1].kind == tkPunct && toks[i+1].text == ".") {
+		return "", "", false
+	}
+	kind = toks[1].upper()
+	switch toks[0].upper() {
+	case "DROP":
+		if kind != "TABLE" && kind != "VIEW" && kind != "INDEX" && kind != "TRIGGER" {
+			return "", "", false
+		}
+	case "ALTER":
+		if kind != "TABLE" {
+			return "", "", false
+		}
+	default:
+		return "", "", false
+	}
+	return kind, toks[i].text, true
+}
+
+// ddlTargetToken lexes a CREATE / DROP / ALTER statement and finds the token
+// that begins its target name: its qualifier, or the name itself.
+func ddlTargetToken(sqlText string) (toks []token, i int, ok bool) {
+	toks, err := lex(sqlText)
+	if err != nil || len(toks) == 0 || toks[0].kind != tkIdent {
+		return nil, 0, false
 	}
 	switch toks[0].upper() {
 	case "CREATE", "DROP", "ALTER":
 	default:
-		return sqlText, false
+		return nil, 0, false
 	}
-	for i := 0; i < len(toks); i++ {
-		t := toks[i]
+	for i, t := range toks {
 		if t.kind != tkIdent {
-			return sqlText, false
+			return nil, 0, false
 		}
-		if ddlLeadingKeywords[t.upper()] && !t.quoted {
-			continue
+		if !ddlLeadingKeywords[t.upper()] || t.quoted {
+			return toks, i, true
 		}
-		if i+1 < len(toks) && toks[i+1].kind == tkPunct && toks[i+1].text == "." {
-			// Splice out the source bytes of the "<schema>." prefix: from the
-			// start of the schema identifier up to (and including) the dot.
-			dot := toks[i+1]
-			return sqlText[:t.Start] + sqlText[dot.End:], true
-		}
-		return sqlText, false
 	}
-	return sqlText, false
+	return nil, 0, false
 }
 
 // TableNames returns the names of every ordinary table in this database's
@@ -1361,5 +1394,3 @@ func openAttachedRead(path string) (*ReadOnlyPager, error) {
 	}
 	return Open(path)
 }
-
-

@@ -738,7 +738,7 @@ func (db *DB) execPragma(sqlText string) error {
 		if err != nil {
 			return err
 		}
-		scope, _ := scopeOfQualifier(stmt.Schema)
+		scope := qualifiedScope(stmt.Schema)
 		// "PRAGMA temp.foreign_key_check" checks the TEMP DATABASE's tables,
 		// which are in its own file (temp_store.go) and so in its own pager's
 		// schema -- this one's holds main's alone. The QUERY path routes the
@@ -1600,7 +1600,7 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 	// exactly like it does on a FROM item: "PRAGMA main.table_info(tt)" over a
 	// temp-only tt answers ZERO rows while the unqualified form (temp first)
 	// answers its columns -- verified directly. See temp_schema.go.
-	scope, _ := scopeOfQualifier(stmt.Schema)
+	scope := qualifiedScope(stmt.Schema)
 	switch stmt.Name {
 	case "table_info":
 		return p.pragmaTableInfo(scope, stmt.ValueText, false)

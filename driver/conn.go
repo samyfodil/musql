@@ -707,6 +707,14 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetSchemaCorrupt(c.schemaCorruptObj, c.schemaCorruptDetail) // see Conn.schemaCorruptObj
 	}
 	db.SetTempDatabaseOpened(c.tempOpened) // see Conn.tempOpened
+	// A commit publishes the temp database after noteConnState has read the
+	// session, so main's first publication reaches c.temp only with main's next
+	// statement. An attachment's session opened before then published an empty
+	// temp database of its own, which replaced every temp object the
+	// connection held.
+	if c.temp == nil && path != c.path && c.ndb != nil {
+		c.temp = c.ndb.DB.TempDatabase()
+	}
 	db.SetTempDatabase(c.temp)
 	if c.fts3AutomergeCache == nil {
 		c.fts3AutomergeCache = map[string]map[string]int64{}
@@ -1091,7 +1099,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	// no attachments this is the main file unchanged; a cross-database or
 	// in-transaction attached access is declined here. execSQL differs from
 	// sqlText only for a DDL statement routed to an attached database (its
-	// redundant target qualifier is stripped, see route).
+	// target qualifier becomes "main", see route).
 	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine cross-database DML (write to one database, read from others:
