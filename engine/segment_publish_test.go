@@ -4,7 +4,109 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// A publication that fails after the batch's fsync -- another connection holds
+// the publication byte past the committer's busy timeout -- fails the commit
+// within the session's own busy timeout, and leaves a batch no one is ever
+// served: not by the connections still open, and not by the recovery once the
+// last of them closes.
+func TestFailedPublishAfterSyncIsNeverServed(t *testing.T) {
+	path := fsyncTestDB(t)
+	w, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Exec(`PRAGMA busy_timeout=100`); err != nil {
+		t.Fatal(err)
+	}
+	held, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inSync, release := blockDeltaSync(t, datasyncFile)
+	done := startCommit(w, `INSERT INTO t VALUES(2, 'b')`)
+	waitSync(t, inSync, done)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	if err := acquireLock(lf, segPubByte, 1, false, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	close(release)
+	cerr := <-done
+	if cerr == nil {
+		t.Fatal("commit succeeded with its publication held off")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("publication waited %v, want the session's busy timeout (100ms)", took)
+	}
+	releaseLock(lf, segPubByte, 1)
+	if _, err := held.RefreshIfStale(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fsyncIDs(t, held); got != "1" {
+		t.Errorf("after the failed publication, ids %q, want 1", got)
+	}
+	held.Discard()
+	w.Discard()
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1" {
+		t.Errorf("commit failed (%v) but after the last connection closed, ids %q, want 1", cerr, got)
+	}
+}
+
+// A connection entering locking_mode=exclusive while another's commit is
+// between its fsync and its publication waits for the publication, as C's
+// SHARED is not granted inside a writer's EXCLUSIVE: taking the publication
+// byte then would fail a commit whose batch is already on disk.
+func TestLockingModeSharedWaitsForAnInFlightCommit(t *testing.T) {
+	path := fsyncTestDB(t)
+	w, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Discard()
+	s, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Discard()
+	inSync, release := blockDeltaSync(t, datasyncFile)
+	done := startCommit(w, `INSERT INTO t VALUES(2, 'b')`)
+	waitSync(t, inSync, done)
+	held := make(chan error, 1)
+	go func() { held <- s.HoldLockingMode(false) }()
+	select {
+	case err := <-held:
+		close(release)
+		<-done
+		t.Fatalf("locking mode's SHARED granted during a commit's fsync (%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := <-held; err != nil {
+		t.Fatalf("locking mode after the commit: %v", err)
+	}
+	if _, err := s.RefreshIfStale(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fsyncIDs(t, s); got != "1,2" {
+		t.Errorf("locking-mode reader sees %q, want 1,2", got)
+	}
+	s.ReleaseLockingMode()
+}
 
 func copyFormatFixture(t *testing.T, version string) string {
 	path := filepath.Join(t.TempDir(), "old.musq")
@@ -135,4 +237,44 @@ func TestRefreshRecoversUnderItsOwnWriterByte(t *testing.T) {
 		t.Errorf("ids %q, want 1", got)
 	}
 	a.EndWriteTxn()
+}
+
+// A publication stored fenced -- by a writer that could not zero the batch it
+// failed to publish -- is not extended by the recovery once every connection
+// has closed, and the next commit, written over that batch, is served.
+func TestFencedPublicationIsNeverExtended(t *testing.T) {
+	path := fsyncTestDB(t)
+	unpublishedBatch(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	cur.fenced = true
+	if err := pubStore(lf, cur, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	lf.Close()
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fsyncIDs(t, r); got != "1" {
+		t.Errorf("after the last connection closed, ids %q, want 1", got)
+	}
+	if err := r.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.Discard()
+	r, err = OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,3" {
+		t.Errorf("after the next commit, ids %q, want 1,3", got)
+	}
 }

@@ -43,6 +43,12 @@ import (
 //	   the DMS lock: checksum-valid batches past the last publication are
 //	   served, once synced. While anyone holds it, a writer that died between
 //	   its write and its publication changes nothing.
+//	4  the COMMIT lock: exclusive from just before a commit checks the
+//	   publication to just after it stores its own. A connection taking the
+//	   publication byte shared for locking_mode=exclusive takes this one
+//	   shared first, so it waits for a commit already past its check rather
+//	   than failing that commit's publication after its batch is on disk, as
+//	   C grants no SHARED inside a writer's EXCLUSIVE.
 //
 // The record is stored in two slots, alternately, each with a sequence number
 // and a checksum: a store torn by a crash leaves the other slot, the last
@@ -53,6 +59,11 @@ import (
 //
 // The generation changes whenever the files are replaced, so a session's
 // view of an earlier generation is never caught up from a later one.
+//
+// A writer whose commit fails after its write zeroes the batch's first word.
+// Should that write fail too, it stores the record again FENCED: the
+// lifetime-end recovery extends no publication that is, so the batch is never
+// served, and the next commit, which writes over it, stores an unfenced one.
 
 // segPubVersion is the first segment file version under this protocol. A file
 // before it is written as before: every build that can open it holds the
@@ -60,8 +71,9 @@ import (
 const segPubVersion = 10
 
 const (
-	segPubByte  = 2
-	segLiveByte = 3
+	segPubByte    = 2
+	segLiveByte   = 3
+	segCommitByte = 4
 )
 
 const (
@@ -80,6 +92,7 @@ type pubRecord struct {
 	cksum              uint64
 	endCtr, endPages   uint32
 	baseCtr, basePages uint32
+	fenced             bool
 }
 
 // pubBufs holds the buffers a record is read and written through, which
@@ -91,6 +104,9 @@ func (r *pubRecord) encode(b []byte) {
 	copy(b, pubMagic)
 	clear(b[4:8])
 	clear(b[56:60])
+	if r.fenced {
+		b[4] = 1
+	}
 	binary.LittleEndian.PutUint64(b[8:], r.seq)
 	binary.LittleEndian.PutUint64(b[16:], r.gen)
 	binary.LittleEndian.PutUint64(b[24:], uint64(r.end))
@@ -116,6 +132,7 @@ func decodePub(b []byte) (pubRecord, bool) {
 		endPages:  binary.LittleEndian.Uint32(b[44:]),
 		baseCtr:   binary.LittleEndian.Uint32(b[48:]),
 		basePages: binary.LittleEndian.Uint32(b[52:]),
+		fenced:    b[4]&1 != 0,
 	}
 	if r.seq == 0 || r.end < -1 {
 		return pubRecord{}, false
@@ -160,6 +177,17 @@ func pubStore(lf *os.File, r pubRecord, wait time.Duration) error {
 	}
 	defer releaseLock(lf, segPubByte, 1)
 	return writePub(lf, r)
+}
+
+// lockPubShared takes lf's publication byte shared, as locking_mode=exclusive
+// holds it, once no commit is between its check of the publication and its
+// own store (segCommitByte).
+func lockPubShared(lf *os.File, wait time.Duration) error {
+	if err := acquireLock(lf, segCommitByte, 1, false, wait); err != nil {
+		return err
+	}
+	defer releaseLock(lf, segCommitByte, 1)
+	return acquireLock(lf, segPubByte, 1, false, wait)
 }
 
 // pubLoad reads the record, holding the publication byte only for the read.
@@ -305,7 +333,7 @@ func pubRecover(segPath string, lf *os.File, extend bool) error {
 	if valid && cur.end == 0 {
 		valid = cur.endCtr == baseCtr && cur.endPages == basePages
 	}
-	if valid && (!extend || !pubMorePast(dpath, cur)) {
+	if valid && (!extend || cur.fenced || !pubMorePast(dpath, cur)) {
 		return nil
 	}
 	m, data, err := mapSegDelta(dpath)
@@ -549,11 +577,16 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	// A session's commit reads the record with the byte exclusive: a
 	// connection holding it for locking_mode=exclusive refuses the commit
 	// here, before anything is written, as C's SHARED lock refuses a writer's
-	// EXCLUSIVE.
+	// EXCLUSIVE. Under the commit lock, which keeps a new such holder out
+	// until the commit is published (lockPubShared).
 	excl, wait := carry.pubWait > 0, BusyTimeout
 	if excl {
 		wait = carry.pubWait
 	}
+	if err := acquireLock(lf, segCommitByte, 1, true, wait); err != nil {
+		return segmentLockBusy(err, "write")
+	}
+	defer releaseLock(lf, segCommitByte, 1)
 	if err := heldPubAs(segPath, lf, excl, wait, func(lim deltaLimit) error {
 		r = lim.rec
 		if !lim.ok || r.end < 0 {
@@ -631,16 +664,27 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		return errDeltaPredatesCatalog
 	}
 	carry.known = false
+	// From the first byte written, a failure leaves the batch unpublished, so
+	// never served by an open connection; zeroed too, so a recovery after the
+	// last connection closes does not serve it either.
+	unpublish := func(err error) error {
+		if !unpublishSegDeltaBatch(f, off, carry) {
+			fenced := r
+			fenced.fenced = true
+			pubStore(lf, fenced, wait)
+		}
+		return err
+	}
 	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.lastBatch, &carry.buf)
 	if werr != nil {
-		return werr
+		return unpublish(werr)
 	}
 	// What lies past the batch must not read as one to a recovery: a longer
 	// batch that failed before, or the written-ahead tail (zeros already).
 	if end < fileSize {
 		var zero [8]byte
 		if _, err := fsio.WriteAt(f, zero[:min(fileSize-end, 8)], end); err != nil {
-			return err
+			return unpublish(err)
 		}
 	}
 	if sync != syncNone {
@@ -654,20 +698,15 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 			err = datasyncDelta(f)
 		}
 		if err != nil {
-			// Not published, so never served; zeroed too, so a recovery after
-			// the last connection closes does not serve it either, if the
-			// zeros reach the disk.
-			unpublishSegDeltaBatch(f, off, carry)
-			return err
+			return unpublish(err)
 		}
 		if created {
 			syncDeltaDir(segPath)
 		}
 	}
 	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}
-	if err := pubStore(lf, np, BusyTimeout); err != nil {
-		carry.lastBatch = nil
-		return err
+	if err := pubStore(lf, np, wait); err != nil {
+		return unpublish(err)
 	}
 	carry.offset, carry.cksum, carry.version, carry.known = end, cksum, version, true
 	carry.pub = np

@@ -135,7 +135,7 @@ func (db *DB) holdLockingModeLock() error {
 	// Under the publication a commit takes no state byte: the publication
 	// byte is what keeps another connection's commit out (Session.applyLocks).
 	if v, _, _, herr := segHead(db.path); herr == nil && v >= segPubVersion {
-		if lerr := acquireLock(f, segPubByte, 1, false, BusyTimeout); lerr != nil {
+		if lerr := lockPubShared(f, BusyTimeout); lerr != nil {
 			f.Close()
 			return segmentLockBusy(lerr, "write")
 		}

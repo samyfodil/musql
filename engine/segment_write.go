@@ -144,6 +144,10 @@ type Session struct {
 	live         *os.File
 	commitF      *os.File
 	commitPinned bool
+	// pubShared says lockFile holds the publication byte shared, for
+	// locking_mode=exclusive (applyLocks), so it is not taken again: taking it
+	// waits for a commit in flight, which may be waiting for this hold.
+	pubShared bool
 
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
@@ -1375,7 +1379,7 @@ func (n *Session) applyLocks() error {
 			releaseLock(n.lockFile, segStateByte, 2)
 			releaseLock(n.lockFile, segPubByte, 1)
 			n.lockFile.Close()
-			n.lockFile = nil
+			n.lockFile, n.pubShared = nil, false
 		}
 		return nil
 	}
@@ -1411,8 +1415,16 @@ func (n *Session) applyLocks() error {
 	// connection's commit then cannot publish, as it cannot take EXCLUSIVE
 	// past C's SHARED.
 	if stateShared && (n.pubFile || n.promotedToPub()) {
-		return acquireLock(n.lockFile, segPubByte, 1, false, wait)
+		if n.pubShared {
+			return nil
+		}
+		if err := lockPubShared(n.lockFile, wait); err != nil {
+			return err
+		}
+		n.pubShared = true
+		return nil
 	}
+	n.pubShared = false
 	return releaseLock(n.lockFile, segPubByte, 1)
 }
 
