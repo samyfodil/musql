@@ -35,8 +35,10 @@
 //
 // Not wrapped here: page_count, freelist_count and database_list
 // (database_list's file column is the DSN path, never comparable).
-// collation_list, function_list and module_list answer through their own code
-// (queryPragmaStmt, pragma_function_list.go, pragma_module_list.go).
+// function_list and module_list answer through their own code
+// (pragma_function_list.go, pragma_module_list.go); collation_list and
+// data_version have no hidden columns, so they are wrapped with both hidden
+// maps naming them.
 //
 // table_list and foreign_key_check are wrapped (pragma_table_list.go,
 // pragma_fkcheck.go) with two differences:
@@ -74,6 +76,10 @@ var pragmaVtabColumns = map[string][]string{
 	"encoding":          {"encoding"},
 	"integrity_check":   {"integrity_check"},
 	"quick_check":       {"quick_check"},
+	// No hidden columns at all (Result0 only in mkpragmatab.tcl): both lists
+	// below name them, so Connect declares neither "arg" nor "schema".
+	"collation_list": {"seq", "name"},
+	"data_version":   {"data_version"},
 	// cache_size's single column is named after the PRAGMA itself, and that is
 	// not a convention -- it is pragmaVtabConnect's own i==0 fallback
 	// (pragma.c): mkpragmatab.tcl gives cache_size no "COLS:" line, so
@@ -122,7 +128,9 @@ var pragmaVtabAbsentArgListsAll = map[string]bool{
 // vtab.go) already raises once only one hidden column is declared here --
 // nothing pragma-specific has to reproduce that wording.
 var pragmaVtabSingleArgOnly = map[string]bool{
-	"table_list": true,
+	"table_list":     true,
+	"collation_list": true,
+	"data_version":   true,
 }
 
 // pragmaVtabSchemaOnlyHidden is the wrapped pragmas whose Connect declares only
@@ -143,7 +151,9 @@ var pragmaVtabSingleArgOnly = map[string]bool{
 // could now omit a consumed conjunct (omittingVtabModule), but the two-input
 // pragma modules have not been proven against the oracle for it.
 var pragmaVtabSchemaOnlyHidden = map[string]bool{
-	"cache_size": true,
+	"cache_size":     true,
+	"collation_list": true,
+	"data_version":   true,
 }
 
 func init() {
