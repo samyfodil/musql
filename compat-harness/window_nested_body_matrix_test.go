@@ -13,16 +13,16 @@ import (
 // the engine declines where C answers, and windowNestedBodyOrderOnly how many
 // it answers with C's rows in another order. Both may only go down.
 const (
-	windowNestedBodyDeclines  = 541
-	windowNestedBodyOrderOnly = 158
+	windowNestedBodyDeclines  = 483
+	windowNestedBodyOrderOnly = 125
 )
 
 // TestWindowNestedBodyMatrix holds windows over a join to a body that is not
 // a plain subquery of one table to C's rows in C's order: a subquery holding
 // one of its own (in FROM, in WHERE, as a result column), a CTE and a view,
-// each forward and under reverse_unordered_selects (#609). A query may
-// decline or, as pinned, hand C's rows over in another order; none may answer
-// other rows.
+// also beside an EXISTS in the window query's own WHERE, each forward and
+// under reverse_unordered_selects (#609). A query may decline or, as pinned,
+// hand C's rows over in another order; none may answer other rows.
 func TestWindowNestedBodyMatrix(t *testing.T) {
 	base := []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)`,
@@ -33,6 +33,7 @@ func TestWindowNestedBodyMatrix(t *testing.T) {
 		`CREATE VIEW vko AS SELECT coalesce(d,'z') k, a FROM u ORDER BY d`,
 		`CREATE VIEW vkn AS SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)`,
 		`CREATE VIEW vkw AS SELECT coalesce(d,'z') k, a FROM u WHERE a IN (SELECT b FROM t)`,
+		`CREATE VIEW vke AS SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)`,
 	}
 	issue := []string{`CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`}
 	configs := []struct {
@@ -57,7 +58,10 @@ func TestWindowNestedBodyMatrix(t *testing.T) {
 		{"nested", ``, `(` + plain + ` WHERE a IN (SELECT b FROM t))`},
 		{"nested", ``, `(` + plain + ` WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a))`},
 		{"nested", ``, `(` + plain + ` WHERE id <> (SELECT min(id) FROM t))`},
+		{"nested", ``, `(` + plain + ` WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.b=u.a))`},
+		{"nested", ``, `(` + plain + ` WHERE EXISTS (SELECT 1 FROM t WHERE t.a=u.a AND t.c>'w'))`},
 		{"nested", ``, `(SELECT (SELECT max(c) FROM t WHERE t.a=u.a) k, a FROM u)`},
+		{"nested", ``, `(SELECT (SELECT max(c) FROM t WHERE t.a=u.a) k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a))`},
 		{"nested", ``, `(` + plain + ` WHERE a IN (SELECT b FROM t) ORDER BY d)`},
 		{"cte", `WITH x AS (` + plain + `) `, `x`},
 		{"cte", `WITH x AS MATERIALIZED (` + plain + `) `, `x`},
@@ -66,10 +70,12 @@ func TestWindowNestedBodyMatrix(t *testing.T) {
 		{"cte", `WITH x AS MATERIALIZED (` + plain + ` ORDER BY d) `, `x`},
 		{"cte", `WITH x AS (SELECT k, a FROM (` + plain + `)) `, `x`},
 		{"cte", `WITH y AS (` + plain + `) `, `(SELECT k, a FROM y)`},
+		{"cte", `WITH x AS (` + plain + ` WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) `, `x`},
 		{"view", ``, `vk`},
 		{"view", ``, `vko`},
 		{"view", ``, `vkn`},
 		{"view", ``, `vkw`},
+		{"view", ``, `vke`},
 		{"view", ``, `(SELECT k, a FROM vk)`},
 	}
 	joins := []string{
@@ -78,6 +84,7 @@ func TestWindowNestedBodyMatrix(t *testing.T) {
 		`X x LEFT JOIN t o ON o.b=x.a`,
 		`t o LEFT JOIN X x ON x.a=o.a`,
 		`X x JOIN t o ON o.b=x.a`,
+		`t o JOIN X x ON x.a=o.b WHERE exists (SELECT 1 FROM u w WHERE w.a=o.a)`,
 	}
 	wins := []string{
 		`lag(o.id) OVER ()`,
