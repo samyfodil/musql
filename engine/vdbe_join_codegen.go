@@ -248,6 +248,10 @@ type joinSource struct {
 	// statement reaches.
 	derivedBody *SelectStmt
 	hiddenCols  []int
+	// flatSourced marks a view, CTE or pass-through subquery run as the one
+	// table body C flattens it to (windowFlatSourceOf), derivedBody being
+	// that body.
+	flatSourced bool
 	// rjSweepKey, set when the ported planner decided a RIGHT/FULL join
 	// (markWherePlanEligibility), is the order the unmatched-row sweep visits
 	// this item's rows in (rightJoinSweepKey).

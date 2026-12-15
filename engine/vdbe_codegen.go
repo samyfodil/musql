@@ -964,6 +964,10 @@ func enclosingTriggerCtx(outer *compiler) *trigCompileCtx {
 // compileSelectScan. Program.Correlated tells the caller whether to run it once
 // or per evaluation. An unservable body or correlation is errVDBEUnsupported.
 func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*Program, error) {
+	if pager != nil {
+		pager.subNest++
+		defer func() { pager.subNest-- }()
+	}
 	// Taken before anything below compiles a statement of its own.
 	sortDefers := pager != nil && pager.sortDeferArmed
 	if sortDefers {
