@@ -4179,7 +4179,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.regs[op.P1] = Value{Typ: Blob, S: encodeRecord(vals)}
 				break
 			}
-			if sub.OrderUnproven && firstRowDependsOnOrder(rows) {
+			if firstRowUnproven(sub, rows) {
 				return nil, fmt.Errorf("%w: a scalar subquery's first row, over rows whose arrival order is not provably C SQLite's (see anchorPlanOrderProvable)", errVDBEUnsupported)
 			}
 			// P3 is the destination WIDTH: 0/1 for the ordinary scalar form,

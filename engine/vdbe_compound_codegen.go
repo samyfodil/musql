@@ -78,6 +78,11 @@ type compoundProgram struct {
 	viaSubquery bool
 	realCols    []bool
 	rowsOut     bool
+	// cut is a compound whose LIMIT/OFFSET keeps some of the rows the arms
+	// coded one after another deliver, and firstRow one whose first row alone
+	// is read (a scalar subquery): which rows those are depends on each arm's
+	// order (armCutUnproven).
+	cut, firstRow bool
 	// correlated is true when any ARM bound a column of a query enclosing the
 	// compound (compileCompound threads its caller's compile scope into every
 	// arm). It becomes the wrapper Program's Correlated flag, which is what
@@ -140,6 +145,12 @@ func (cp *compoundProgram) streamable() bool {
 // arm's OpOuterColumn level counts the same hops the runtime walks. nil outer
 // leaves every arm uncorrelated.
 func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*compoundProgram, error) {
+	// Taken before anything below compiles a statement of its own: this
+	// compound is itself an arm under an enclosing compound's LIMIT.
+	armOrdered := pager != nil && pager.armOrderArmed
+	if armOrdered {
+		pager.armOrderArmed = false
+	}
 	firstCore := *stmt
 	firstCore.Compound = nil
 	firstCore.OrderBy = nil
@@ -174,6 +185,13 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	// lists and IgnorableDistinct drops their DISTINCT. A merged arm writes to a
 	// co-routine and is evaluated as usual.
 	existsBody := outer != nil && outer.existsStmt == stmt
+	// The arms multiSelect codes one after another under the LIMIT counter
+	// keep the first rows they deliver, as does a scalar subquery, which C
+	// codes with a LIMIT of 1: their order must be C's (compiler.armOrdered,
+	// armCutUnproven). An EXISTS asks only whether a row is left.
+	firstRow := stmt.cLimitOne && !existsBody
+	cut := firstRow || !existsBody && (stmt.Limit != nil && *stmt.Limit != 0 || stmt.Offset != nil ||
+		stmt.LimitParam != nil || stmt.OffsetParam != nil)
 
 	// resolveAllArmOutputsOuter is a second, throwaway resolution of every
 	// arm's FROM, run only for its facts: the collations, and the result
@@ -262,6 +280,9 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 			}
 		}
 		if !existsBody || i < seqFrom {
+			if (armOrdered || cut) && i >= seqFrom && pager != nil {
+				pager.armOrderArmed = true
+			}
 			return compileSubProgram(pager, arm, outer)
 		}
 		cp := *arm
@@ -303,6 +324,8 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		offset:     stmt.Offset,
 		seqFrom:    seqFrom,
 		asMerged:   asMerged,
+		cut:        cut,
+		firstRow:   firstRow,
 	}
 	if realCols != nil {
 		if len(realCols) != firstProg.NResultCol {
@@ -512,9 +535,24 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 				break
 			}
 		}
-		armRows, aerr := runArm(arm, capRows)
+		checked := i >= cp.seqFrom && cp.cut && arm.OrderUnproven
+		runCap := capRows
+		if checked && capRows > 0 {
+			// One row past the cap shows whether the LIMIT cuts this arm.
+			runCap++
+		}
+		armRows, aerr := runArm(arm, runCap)
 		if aerr != nil {
 			return nil, nil, aerr
+		}
+		if checked {
+			truncated := capRows > 0 && len(armRows) > capRows
+			if truncated {
+				armRows = armRows[:capRows]
+			}
+			if cp.armCutUnproven(len(rows), armRows, truncated) {
+				return nil, nil, errCompoundArmOrder
+			}
 		}
 		if !cp.asMerged[i] && !cp.viaSubquery && rowsHoldIntReal(armRows) {
 			return nil, nil, errCompoundIntReal
@@ -562,6 +600,35 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 
 	return cols, rows, nil
 }
+
+// armCutUnproven is whether the rows the compound keeps depend on the order of
+// an arm whose order is not provably C's (Program.OrderUnproven): the arm,
+// whose rows follow the before rows the compound already has, delivers at
+// least one kept row, and its rows are not all one value or are cut by the
+// LIMIT (truncated), so another order keeps others, or the same ones in
+// another order. An arm the window passes over whole, or that is never
+// started, keeps the same rows in any order.
+func (cp *compoundProgram) armCutUnproven(before int, armRows [][]Value, truncated bool) bool {
+	lo, hi := 0, -1
+	if cp.offset != nil && *cp.offset > 0 {
+		lo = int(min(*cp.offset, math.MaxInt32))
+	}
+	if cp.limit != nil && *cp.limit >= 0 {
+		hi = lo + int(min(*cp.limit, math.MaxInt32))
+	}
+	if cp.firstRow && (hi < 0 || hi > lo+1) {
+		hi = lo + 1
+	}
+	if lo == 0 && hi < 0 {
+		return false
+	}
+	kept := before+len(armRows) > lo && (hi < 0 || before < hi)
+	return kept && (truncated || firstRowDependsOnOrder(armRows))
+}
+
+// errCompoundArmOrder declines a compound whose LIMIT/OFFSET, or whose use as
+// a scalar subquery, keeps rows of an arm in an order not provably C's.
+var errCompoundArmOrder = fmt.Errorf("%w: LIMIT/OFFSET of a compound SELECT over an arm whose row order is not provably C SQLite's (see anchorPlanOrderProvable)", errVDBEUnsupported)
 
 // mergeArmStarNamed is whether a "*" over items names each column apart from
 // the others, for mergeArmOrdered to order by: a single table, view or CTE,

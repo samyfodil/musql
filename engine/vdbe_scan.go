@@ -70,6 +70,11 @@ func compileSelectScan(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*Pr
 // because such a compile is never cached: pass rowOuter only for a fresh
 // per-enclosing-row compile.
 func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, rowOuter *evalCtx) (*Program, error) {
+	// Taken before anything below compiles a statement of its own.
+	armOrdered := p != nil && p.armOrdered
+	if armOrdered {
+		p.armOrdered = false
+	}
 	// SQLite's count-of-view optimization runs BEFORE anything else looks at
 	// the FROM clause (sqlite3Select, select.c:7938), and it is not optional
 	// here: it DELETES each compound arm's own select list, which is the only
@@ -90,9 +95,9 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 	// (errors are rewrapped with %v on the way out), and only after a failed
 	// attempt.
 	box := &hoistBox{}
-	prog, err := compileScanAttempt(p, stmt, outer, rowOuter, box, nil)
+	prog, err := compileScanAttempt(p, stmt, outer, rowOuter, box, nil, armOrdered)
 	if err != nil && len(box.specs) > 0 {
-		prog, err = compileScanAttempt(p, stmt, outer, rowOuter, &hoistBox{}, box.specs)
+		prog, err = compileScanAttempt(p, stmt, outer, rowOuter, &hoistBox{}, box.specs, armOrdered)
 	}
 	if err != nil {
 		if nerr := p.resultListNameError(stmt, outer, rowOuter); nerr != nil {
@@ -148,7 +153,7 @@ func (p *ReadOnlyPager) resultListNameError(stmt *SelectStmt, outer *compiler, r
 	s := *stmt
 	s.Where, s.GroupBy, s.Having, s.OrderBy = nil, nil, nil, nil
 	restore := p.nfSnapshotCounts()
-	_, err := compileScanAttempt(p, &s, outer, rowOuter, &hoistBox{}, nil)
+	_, err := compileScanAttempt(p, &s, outer, rowOuter, &hoistBox{}, nil, false)
 	restore()
 	if err == nil || errors.Is(err, errVDBEUnsupported) {
 		return nil
@@ -175,9 +180,9 @@ func skipLimitZeroBody(stmt *SelectStmt, prog *Program) {
 
 // compileScanAttempt is one pass of the above: box collects the aggregates an
 // inner compile decides THIS query owns, and hoisted is what a previous pass
-// collected (empty on the first). Everything else is compileSelectScanRow's own
-// documented behavior.
-func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, rowOuter *evalCtx, box *hoistBox, hoisted []hoistSpec) (prog *Program, err error) {
+// collected (empty on the first). armOrdered is compiler.armOrdered. Everything
+// else is compileSelectScanRow's own documented behavior.
+func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, rowOuter *evalCtx, box *hoistBox, hoisted []hoistSpec, armOrdered bool) (prog *Program, err error) {
 	// noSolution is where.c's "no query solution" for this statement
 	// (selectIndexedByNoSolution below). C raises it from sqlite3WhereBegin,
 	// AFTER sqlite3SelectPrep has resolved every name, so any error the rest
@@ -242,7 +247,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	}
 
 	c := &compiler{pager: p, outer: outer, rowOuter: rowOuter, hoist: box, hoisted: hoisted,
-		trig: enclosingTriggerCtx(outer)}
+		trig: enclosingTriggerCtx(outer), armOrdered: armOrdered}
 	c.nQueryLoop, c.nQueryLoopKnown = inheritedNQueryLoop(outer)
 	defer func() {
 		if prog != nil {
@@ -595,15 +600,18 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	// b LIKE 'x1%' LIMIT 2" is 25,21 in C and 1,5 in a rowid scan. Asked before
 	// the nQueryLoop bump below, with the trust the FROM clause was planned
 	// under. Plain tables only, as for the aggregates (aggPlanOrderProvable): a
-	// derived table or CTE arrives in an order its own compile settled.
-	unproven := !c.planNRowOK && aggSourcesArePlainTables(srcs) && !joinHasRightOuter(srcs) && (stmt.Limit != nil || stmt.Offset != nil ||
-		stmt.LimitParam != nil || stmt.OffsetParam != nil || c.outer != nil) &&
+	// derived table or CTE arrives in an order its own compile settled. A
+	// compound's arm coded under the compound's LIMIT/OFFSET (armOrdered) is
+	// held to the same proof, when the compound's rows are cut
+	// (compoundProgram.armCutUnproven).
+	limited := stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil
+	unproven := !c.planNRowOK && aggSourcesArePlainTables(srcs) && !joinHasRightOuter(srcs) && (limited || c.armOrdered || c.outer != nil) &&
 		!anchorPlanOrderProvable(c.pager, c, srcs, tableScopesOf(srcs), stmt)
 	// LIMIT 0 keeps no row whatever order they arrive in.
 	limitZero := stmt.Limit != nil && *stmt.Limit == 0
 	// A DISTINCT whose rows cannot repeat tests nothing, as in C.
 	distinct := stmt.Distinct && !srcs[0].distinctUnique
-	if unproven && !limitZero && (stmt.Limit != nil || stmt.Offset != nil || stmt.LimitParam != nil || stmt.OffsetParam != nil) {
+	if unproven && !limitZero && limited {
 		return nil, fmt.Errorf("%w: LIMIT/OFFSET with no ORDER BY over rows whose arrival order is not provably C SQLite's (see anchorPlanOrderProvable)", errVDBEUnsupported)
 	}
 	defer func() {
@@ -1823,6 +1831,13 @@ func joinHasRightOuter(srcs []joinSource) bool {
 		}
 	}
 	return false
+}
+
+// firstRowUnproven is whether the first of rows, sub's result, could be
+// another row in C's order (Program.OrderUnproven). A scalar compound checked
+// its arms as it ran them (compoundProgram.firstRow).
+func firstRowUnproven(sub *Program, rows [][]Value) bool {
+	return sub.OrderUnproven && (sub.Compound == nil || !sub.Compound.firstRow) && firstRowDependsOnOrder(rows)
 }
 
 func firstRowDependsOnOrder(rows [][]Value) bool {
