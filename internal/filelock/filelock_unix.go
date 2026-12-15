@@ -57,7 +57,13 @@ func UnlockRange(f *os.File, start, length int64) error {
 // reaches a caller says it came from the lock.
 func setlk(f *os.File, lk *unix.Flock_t) error {
 	for i := 0; ; i++ {
-		err := fcntlFlock(f.Fd(), ofdSetlk, lk)
+		var err error
+		if fcntlFlock != nil {
+			c := *lk // passed through a variable, lk itself would escape to the heap
+			err = fcntlFlock(f.Fd(), ofdSetlk, &c)
+		} else {
+			err = unix.FcntlFlock(f.Fd(), ofdSetlk, lk)
+		}
 		if err == nil {
 			return nil
 		}
@@ -67,4 +73,5 @@ func setlk(f *os.File, lk *unix.Flock_t) error {
 	}
 }
 
-var fcntlFlock = unix.FcntlFlock
+// fcntlFlock, when set, stands in for unix.FcntlFlock in a test.
+var fcntlFlock func(fd uintptr, cmd int, lk *unix.Flock_t) error
