@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/samyfodil/musql/cloud/store"
+	"github.com/samyfodil/musql/engine"
 )
 
 // backupCmd copies a local database's history to an S3-compatible bucket,
@@ -89,27 +90,28 @@ func (a *app) stream(ctx context.Context, h *store.History, m *mirror, db string
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	lastSnapshot := time.Now()
-	var stamp string
+	var stamp engine.CommitInfo
+	stamped := false
 	round := func(ctx context.Context) {
-		s := fileStamp(db)
+		s, serr := commitStamp(db)
 		due := snapshotAge > 0 && time.Since(lastSnapshot) >= snapshotAge
-		if s == stamp && !due {
+		if serr == nil && stamped && s == stamp && !due {
 			return
 		}
-		err := h.Sync()
+		err := syncHistory(h)
 		if err == nil && due {
 			if err = h.SnapshotIfChanged(); err == nil {
 				lastSnapshot = time.Now()
 			}
 		}
 		if err == nil {
-			_, err = m.push(ctx, h)
+			_, err = pushHistory(m, ctx, h)
 		}
 		if err != nil {
 			fmt.Fprintf(a.env.Stderr, "musql: backup: %v (retrying)\n", err)
 			return
 		}
-		stamp = s
+		stamp, stamped = s, serr == nil
 	}
 	for {
 		select {
@@ -124,18 +126,24 @@ func (a *app) stream(ctx context.Context, h *store.History, m *mirror, db string
 	}
 }
 
-// fileStamp changes when the database's files do; an unchanged one has no
-// commit to copy.
-func fileStamp(db string) string {
-	var s string
-	for _, p := range []string{db, db + ".delta"} {
-		if fi, err := os.Stat(p); err == nil {
-			s += fmt.Sprintf("%d.%d;", fi.Size(), fi.ModTime().UnixNano())
-		} else {
-			s += "-;"
-		}
-	}
-	return s
+// The stream's steps, variables so a test can stand in for them.
+var (
+	syncHistory = (*store.History).Sync
+	pushHistory = (*mirror).push
+)
+
+// commitStamp is the database's committed state, which every commit moves,
+// read as the history reads it: the counter and where the committed log ends.
+// The files' size and mtime are no stamp: a commit is published after its
+// fsync, which changes neither file, a batch written into a written-ahead
+// tail keeps the size, and two commits within one mtime tick keep the mtime.
+func commitStamp(db string) (engine.CommitInfo, error) {
+	var s engine.CommitInfo
+	err := engine.CommitState(db, func(c engine.CommitInfo) error {
+		s = c
+		return nil
+	})
+	return s, err
 }
 
 // restoreCmd writes a database back out of a backup.

@@ -150,11 +150,22 @@ func Open(dbPath, dir string, opts ...OpenOption) (*History, error) {
 		h.log.Close()
 		return nil, fmt.Errorf("store: %s already has an open history", p)
 	}
-	if err := engine.CommitState(p, func(c engine.CommitInfo) error {
+	err = engine.CommitState(p, func(c engine.CommitInfo) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		return h.repairLocked(c)
-	}); err != nil {
+		return h.repairLocked(c, false)
+	})
+	if errors.Is(err, errRepairReplaces) {
+		// The shared lock keeps the files in place, not commits out: one may
+		// be in its fsync. A repair that replaces the files runs again under
+		// the write lock, on the state it finds there.
+		err = engine.ReplaceStateFrom(p, func(c engine.CommitInfo) error {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.repairLocked(c, true)
+		})
+	}
+	if err != nil {
 		h.Close()
 		return nil, err
 	}
@@ -392,6 +403,13 @@ func (h *History) syncLocked(c engine.CommitInfo, force byte) error {
 		return err
 	}
 	sameDelta := h.loggedEnd == 0 || (h.deltaFI != nil && dfi != nil && os.SameFile(h.deltaFI, dfi))
+	if sameBase && sameDelta && end < h.loggedEnd && len(h.entries) > 0 {
+		// c was read before a commit whose hook has logged it since: the hook
+		// runs once the commit is published, so a reader can take the state
+		// before it and then wait on h.mu behind the hook. The log is already
+		// past c, and never goes back.
+		c.Counter, end = h.entries[len(h.entries)-1].counter, h.loggedEnd
+	}
 	if force != 0 || !sameBase || !sameDelta || end < h.loggedEnd {
 		k := force
 		if k == 0 {
@@ -753,8 +771,15 @@ func (h *History) Prune(cutoff time.Time) error {
 	return nil
 }
 
+// errRepairReplaces is a repair that would replace the database's files, asked
+// of a caller holding only the shared lock.
+var errRepairReplaces = errors.New("store: the repair replaces the database's files")
+
 // repairLocked brings a freshly loaded log and the file to one state.
-func (h *History) repairLocked(c engine.CommitInfo) error {
+//
+// A repair that replaces the files needs the write lock (exclusive), or it
+// answers errRepairReplaces.
+func (h *History) repairLocked(c engine.CommitInfo, exclusive bool) error {
 	if len(h.entries) == 0 {
 		return h.syncLocked(c, kindBase)
 	}
@@ -809,6 +834,9 @@ func (h *History) repairLocked(c engine.CommitInfo) error {
 			return h.syncLocked(c, 0)
 		}
 		if !h.keepFile && atEntryBoundary(h, bi, spanLast, logged, fileDelta) {
+			if !exclusive {
+				return errRepairReplaces
+			}
 			return h.rollForward()
 		}
 		break
