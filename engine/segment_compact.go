@@ -26,7 +26,8 @@ import (
 //     overwritten by the next attempt.
 //   - after the rename, before the delta is gone: the NEW segments plus a delta
 //     whose header names the OLD file's identity, so replaySegDelta rejects the
-//     pairing (errDeltaNotForThisFile) rather than applying the log twice.
+//     pairing (errDeltaNotForThisFile) rather than applying the log twice, and
+//     a recovery serves the new file alone (pubRecover).
 //
 // That last case is the one worth stating plainly, because applying a log twice
 // is not a slow answer, it is a wrong one: the log's rows would be re-put over

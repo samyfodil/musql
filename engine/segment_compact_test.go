@@ -156,10 +156,13 @@ func TestCompactionPreservesTheStoredRowShape(t *testing.T) {
 }
 
 // TestCompactionIsCrashSafe: a delta left beside a file that already absorbed it
-// -- a crash between the rename and the delta's removal -- is refused, because
-// its tombstones would be re-applied to rowids a later insert could reuse.
+// -- a crash between the rename and the delta's removal -- is never applied
+// again, because its tombstones would be re-applied to rowids a later insert
+// could reuse. It names the old file, so it is no log of the new one, which
+// stands alone; the next commit replaces it.
 func TestCompactionIsCrashSafe(t *testing.T) {
-	path := deltaFixture(t, 6, `INSERT INTO t VALUES(35,350,'mid')`)
+	path := deltaFixture(t, 6, `INSERT INTO t VALUES(35,350,'mid')`, `DELETE FROM t WHERE id=20`)
+	want := renderT(t, path)
 	delta, err := os.ReadFile(segDeltaPath(path))
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +174,7 @@ func TestCompactionIsCrashSafe(t *testing.T) {
 		t.Fatal(werr)
 	}
 	// A crash inside the replacement also leaves its marker published
-	// (pubReplace), so the files are read whole, delta and all.
+	// (pubReplace), so the files are recovered whole.
 	lf, err := openSegmentLockFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -181,9 +184,12 @@ func TestCompactionIsCrashSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	lf.Close()
-	if rp, oerr := Open(path); oerr == nil {
-		rp.Close()
-		t.Error("a delta left beside the file that already absorbed it was accepted")
+	if got := renderT(t, path); got != want {
+		t.Errorf("after the crash:\n%s\nwant:\n%s", got, want)
+	}
+	execDB(t, path, `INSERT INTO t VALUES(20,21,'again')`)
+	if got := renderT(t, path); !strings.Contains(got, "again") {
+		t.Errorf("a rowid the stale delta deleted, inserted again, is missing:\n%s", got)
 	}
 	ents, _ := os.ReadDir(filepath.Dir(path))
 	for _, e := range ents {

@@ -726,13 +726,14 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 // the log, so the commit reported failed is not served afterwards, as C's WAL
 // frames stay invisible when the sync before walIndexWriteHdr fails (wal.c,
 // sqlite3WalFrames). A crash can still bring the batch back if its bytes
-// reached the disk, as it can C's frames. The sync is best effort: the commit
-// has failed already. It reports whether the zeros were written.
+// reached the disk, as it can C's frames. The commit has failed already, so
+// a failure here is not reported; it reports whether the zeros were written
+// and synced, so a caller under the publication can fence the batch instead.
 func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) bool {
 	var zero [8]byte
 	_, err := fsio.WriteAt(f, zero[:], off)
 	if err == nil {
-		datasyncFile(f)
+		err = datasyncFile(f)
 	}
 	if carry != nil {
 		carry.known, carry.lastBatch = false, nil
@@ -1619,10 +1620,11 @@ func withSegmentReadLockWait(segPath string, wait time.Duration, fn func(lim del
 // committed log ends. When the record does not describe the files fn finds,
 // fn returns errPubRecover, and the files are recovered under the writer byte
 // -- with the shared one given back first, so this waits for no one who waits
-// for it -- and read again. A caller that holds the writer byte already, on
-// writer, recovers under that: OFD locks conflict between descriptors, so
-// taking it again on lf would wait for itself.
-func withSegmentReadLockOn(segPath string, lf, writer *os.File, wait time.Duration, fn func(lim deltaLimit) error) error {
+// for it -- and read again. A caller whose own lock file holds the writer byte
+// or the publication byte already passes recover, which recovers through that
+// descriptor (Session.ownRecovery): OFD locks conflict between descriptors, so
+// a recovery on lf would wait for the caller itself.
+func withSegmentReadLockOn(segPath string, lf *os.File, recover func() error, wait time.Duration, fn func(lim deltaLimit) error) error {
 	for attempt := 0; ; attempt++ {
 		if lerr := acquireLock(lf, segStateByte, 1, false, wait); lerr != nil {
 			return segmentLockBusy(lerr, "read")
@@ -1636,8 +1638,8 @@ func withSegmentReadLockOn(segPath string, lf, writer *os.File, wait time.Durati
 			return err
 		}
 		var rerr error
-		if writer != nil {
-			rerr = pubRecover(segPath, writer, false)
+		if recover != nil {
+			rerr = recover()
 		} else {
 			rerr = recoverUnderWriter(segPath, lf, wait)
 		}

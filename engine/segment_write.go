@@ -253,11 +253,11 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		}
 		return nil, false, err
 	}
-	var writer *os.File
+	var recover func() error
 	if prev != nil {
-		writer = prev.writerHeld()
+		recover = prev.ownRecovery(wait)
 	}
-	if lerr := withSegmentReadLockOn(segPath, live, writer, wait, func(lim deltaLimit) error {
+	if lerr := withSegmentReadLockOn(segPath, live, recover, wait, func(lim deltaLimit) error {
 		// The pair's stamp, taken under the same lock as the read and before it,
 		// so it describes no newer a file than the rows: the first statement's
 		// freshness check (RefreshIfStale) then answers from it, where a zero
@@ -710,6 +710,47 @@ func (n *Session) writerHeld() *os.File {
 		return n.lockFile
 	}
 	return nil
+}
+
+// pubHolder is the lock file this session holds the publication byte shared
+// on, for locking_mode=exclusive, if any: its own (applyLocks), or the
+// engine-direct one (holdLockingModeLock), except while a commit on it has
+// given the byte back (withLockingModeCommit).
+func (n *Session) pubHolder() *os.File {
+	if n.pubShared {
+		return n.lockFile
+	}
+	if n.DB != nil && n.segLockFile != nil && n.pubFile && n.commitF != n.segLockFile {
+		return n.segLockFile
+	}
+	return nil
+}
+
+// ownRecovery is how this session recovers a record that does not describe
+// the files (withSegmentReadLockOn) when its own lock files hold what a
+// recovery on another descriptor would wait for: the writer byte, or the
+// publication byte shared. It recovers through that descriptor, and a
+// publication hold comes back as it was. nil when the session holds neither.
+func (n *Session) ownRecovery(wait time.Duration) func() error {
+	writer, holder := n.writerHeld(), n.pubHolder()
+	if writer == nil && holder == nil {
+		return nil
+	}
+	return func() error {
+		f := writer
+		if f == nil {
+			f = holder
+			if err := acquireLock(f, segReservedByte, 1, true, wait); err != nil {
+				return segmentLockBusy(err, "read")
+			}
+			defer releaseLock(f, segReservedByte, 1)
+		}
+		err := pubRecover(n.segPath, f, false, wait, f == holder)
+		if errors.Is(err, errPubHoldLost) && f == n.lockFile {
+			n.pubShared = false
+		}
+		return err
+	}
 }
 
 // promotedToPub reports that the file this session opened before

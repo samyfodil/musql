@@ -172,11 +172,30 @@ func writePub(f *os.File, r pubRecord) error {
 
 // pubStore publishes r, holding the publication byte only for the store.
 func pubStore(lf *os.File, r pubRecord, wait time.Duration) error {
+	return pubStoreAs(lf, r, wait, false)
+}
+
+// errPubHoldLost says a store through a descriptor holding the publication
+// byte shared could not take that hold back after it.
+var errPubHoldLost = errors.New("engine: segment publication hold not retaken")
+
+// pubStoreAs is pubStore through a descriptor that, when shared, holds the
+// publication byte shared for locking_mode=exclusive: the store converts that
+// hold and gives it back as it was. The caller holds the writer byte, which
+// every exclusive taker of the publication byte holds too, so nothing takes it
+// in between.
+func pubStoreAs(lf *os.File, r pubRecord, wait time.Duration, shared bool) error {
 	if err := acquireLock(lf, segPubByte, 1, true, wait); err != nil {
 		return segmentLockBusy(err, "publication")
 	}
-	defer releaseLock(lf, segPubByte, 1)
-	return writePub(lf, r)
+	err := writePub(lf, r)
+	releaseLock(lf, segPubByte, 1)
+	if shared {
+		if lerr := acquireLock(lf, segPubByte, 1, false, wait); lerr != nil {
+			return errors.Join(err, fmt.Errorf("%w: %w", errPubHoldLost, lerr))
+		}
+	}
+	return err
 }
 
 // lockPubShared takes lf's publication byte shared, as locking_mode=exclusive
@@ -304,8 +323,9 @@ func segHead(segPath string) (version, ctr, pages uint32, err error) {
 }
 
 // pubRecover publishes what the files hold, as walIndexRecover rebuilds the
-// wal-index from the WAL. The caller holds the writer byte, so no commit or
-// replacement runs meanwhile.
+// wal-index from the WAL. The caller holds the writer byte on lf, so no commit
+// or replacement runs meanwhile; shared says lf holds the publication byte
+// shared too (pubStoreAs), and wait bounds the store's wait for that byte.
 //
 // A record that describes the files is kept, unless extend: then the
 // checksum-valid batches past it are served too, which is right only once the
@@ -313,7 +333,14 @@ func segHead(segPath string) (version, ctr, pages uint32, err error) {
 // time are synced first, and the directory with them, since the writer may
 // have died before its own sync; a failed sync is reported and serves
 // nothing.
-func pubRecover(segPath string, lf *os.File, extend bool) error {
+//
+// A delta that names another segment file is no log of this one: a
+// replacement renamed a file holding every row over the one it named, and
+// stopped before it published that file or removed the delta. The file alone
+// is the state, as a reader with nothing published past the file ignores such
+// a delta (cut), and as C ignores WAL frames whose salts are not the header's.
+// The next commit replaces it rather than writing into it (appendPublished).
+func pubRecover(segPath string, lf *os.File, extend bool, wait time.Duration, shared bool) error {
 	version, baseCtr, basePages, err := segHead(segPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -344,6 +371,9 @@ func pubRecover(segPath string, lf *os.File, extend bool) error {
 		defer m.Close()
 	}
 	st, err := replaySegDelta(data, baseCtr, basePages, nil)
+	if errors.Is(err, errDeltaNotForThisFile) {
+		st, err = replaySegDelta(nil, baseCtr, basePages, nil)
+	}
 	if err != nil {
 		if valid {
 			return nil // nothing to extend by: the publication stands
@@ -376,7 +406,7 @@ func pubRecover(segPath string, lf *os.File, extend bool) error {
 		return err
 	}
 	defer done()
-	return pubStore(lf, r, BusyTimeout)
+	return pubStoreAs(lf, r, wait, shared)
 }
 
 // recoverSyncDir is syncDirStrict, a variable so a test can fail it.
@@ -441,7 +471,7 @@ func joinLive(segPath string, lf *os.File, wait time.Duration) error {
 			if wok, werr := filelock.LockRange(lf, segReservedByte, 1, true); werr != nil {
 				rerr = werr
 			} else if wok {
-				rerr = pubRecover(segPath, lf, true)
+				rerr = pubRecover(segPath, lf, true, wait, false)
 				releaseLock(lf, segReservedByte, 1)
 			}
 		}
@@ -464,7 +494,7 @@ func recoverUnderWriter(segPath string, lf *os.File, wait time.Duration) error {
 		return segmentLockBusy(err, "read")
 	}
 	defer releaseLock(lf, segReservedByte, 1)
-	return pubRecover(segPath, lf, false)
+	return pubRecover(segPath, lf, false, wait, false)
 }
 
 // pubReplace runs install, which replaces segPath's files, so that a crash
@@ -472,7 +502,7 @@ func recoverUnderWriter(segPath string, lf *os.File, wait time.Duration) error {
 // generation as unknown first, and the files' state after. The caller owns
 // the files: it holds the pin and writer bytes exclusive.
 func pubReplace(segPath string, lf *os.File, install func() error) error {
-	if _, err := pubReplaceBegin(lf); err != nil {
+	if _, err := pubReplaceBegin(segPath, lf); err != nil {
 		return err
 	}
 	if err := install(); err != nil {
@@ -480,18 +510,59 @@ func pubReplace(segPath string, lf *os.File, install func() error) error {
 		// byte; a failure before it changed anything recovers the old state.
 		return err
 	}
-	return pubRecover(segPath, lf, false)
+	return pubRecover(segPath, lf, false, BusyTimeout, false)
 }
 
 // pubReplaceBegin publishes a new generation as unknown, for a replacement
 // about to begin, and returns it.
-func pubReplaceBegin(lf *os.File) (uint64, error) {
+//
+// A fenced record's batch is zeroed first, or the replacement does not begin:
+// should it stop before installing anything, the recovery after it has no
+// publication to stop at and replays the whole log, and only the zeros keep
+// that failed commit out of it.
+func pubReplaceBegin(segPath string, lf *os.File) (uint64, error) {
 	cur, ok := readPub(lf)
 	gen := rand.Uint64()
 	if ok {
 		gen = cur.gen + 1
 	}
+	if ok && cur.fenced && cur.end >= 0 {
+		if err := zeroFencedBatch(segDeltaPath(segPath), cur); err != nil {
+			return 0, err
+		}
+	}
 	return gen, pubStore(lf, pubRecord{gen: gen, end: -1}, BusyTimeout)
+}
+
+// zeroFencedBatch zeroes and syncs the first word of the batch past r, the
+// one a fenced r keeps unserved.
+func zeroFencedBatch(dpath string, r pubRecord) error {
+	f, err := os.OpenFile(dpath, os.O_RDWR, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	// Another file's log is no part of the state (pubRecover), and is never
+	// written into: another connection may still be reading it.
+	var hdr [segDeltaHdrSize]byte
+	if n, _ := fsio.ReadAt(f, hdr[:], 0); n < len(hdr) {
+		return nil
+	}
+	if _, ok := deltaHeaderFor(hdr[:], r.baseCtr, r.basePages); !ok {
+		return nil
+	}
+	at := r.end
+	if at == 0 {
+		at = segDeltaHdrSize
+	}
+	var zero [8]byte
+	if _, err := fsio.WriteAt(f, zero[:], at); err != nil {
+		return err
+	}
+	return datasyncDelta(f)
 }
 
 // pubReplaceAlone is pubReplace for an install that renames a segment file
@@ -501,7 +572,7 @@ func pubReplaceBegin(lf *os.File) (uint64, error) {
 // the old file and so is never replayed with the new one (cut). A recovery
 // would refuse the pair instead, as it refuses one a crash left.
 func pubReplaceAlone(segPath string, lf *os.File, install func() error) error {
-	gen, err := pubReplaceBegin(lf)
+	gen, err := pubReplaceBegin(segPath, lf)
 	if err != nil {
 		return err
 	}
@@ -531,7 +602,7 @@ func heldPubAs(segPath string, lf *os.File, excl bool, wait time.Duration, fn fu
 		if attempt > 0 || !errors.Is(err, errPubRecover) {
 			return err
 		}
-		if rerr := pubRecover(segPath, lf, false); rerr != nil {
+		if rerr := pubRecover(segPath, lf, false, wait, false); rerr != nil {
 			return rerr
 		}
 	}
@@ -642,7 +713,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		}
 	}
 	created := false
-	if f == nil {
+	openDelta := func() error {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			created = true
 		}
@@ -652,9 +723,16 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		}
 		if runtime.GOOS != "windows" {
 			carry.f, carry.fi = f, nil
-		} else {
-			defer f.Close()
 		}
+		return nil
+	}
+	if f == nil {
+		if err := openDelta(); err != nil {
+			return err
+		}
+	}
+	if runtime.GOOS == "windows" {
+		defer func() { f.Close() }()
 	}
 	fi, err := f.Stat()
 	if err != nil {
@@ -668,7 +746,21 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		var hdr [segDeltaHdrSize]byte
 		n, _ := fsio.ReadAt(f, hdr[:], 0)
 		var ok bool
-		if version, ok = deltaHeaderFor(hdr[:n], baseCtr, basePages); !ok {
+		if version, ok = deltaHeaderFor(hdr[:n], baseCtr, basePages); !ok && n > 0 {
+			// Another file's log, left by a replacement that stopped before it
+			// removed it, or could not: a connection still reading it may hold
+			// it mapped, so it is replaced, never written into.
+			f.Close()
+			carry.f, carry.fi = nil, nil
+			if err := writeDeltaTail(segPath, baseCtr, basePages, 0); err != nil {
+				return err
+			}
+			if err := openDelta(); err != nil {
+				return err
+			}
+			copy(hdr[:], segDeltaHeader(baseCtr, basePages))
+			version, fileSize = segDeltaVersion, segDeltaHdrSize
+		} else if !ok {
 			copy(hdr[:], segDeltaHeader(baseCtr, basePages))
 			if _, err := fsio.WriteAt(f, hdr[:], 0); err != nil {
 				return err

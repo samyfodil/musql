@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -347,5 +348,233 @@ func TestReadersDoNotWaitForACompactionsSyncs(t *testing.T) {
 	}
 	if _, err := os.Stat(segDeltaPath(path)); !os.IsNotExist(err) {
 		t.Errorf("the delta is still there after the compaction: %v", err)
+	}
+}
+
+// storeReplacementInProgress stores the record a replacement that stopped
+// after its first store leaves: a new generation, end -1.
+func storeReplacementInProgress(t *testing.T, path string) {
+	t.Helper()
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	cur, _ := readPub(lf)
+	if err := pubStore(lf, pubRecord{gen: cur.gen + 1, end: -1}, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A connection holding locking_mode=exclusive's SHARED lock, which holds the
+// publication byte shared, refreshes over a record a stopped replacement left:
+// it recovers through its own lock file instead of waiting for itself, and
+// another connection opens after it.
+func TestLockingModeReaderRecoversAStaleRecord(t *testing.T) {
+	path := fsyncTestDB(t)
+	a, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Discard()
+	if err := a.Exec(`PRAGMA busy_timeout=300`); err != nil {
+		t.Fatal(err)
+	}
+	storeReplacementInProgress(t, path)
+	if err := a.HoldLockingMode(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RefreshIfStale(); err != nil {
+		t.Fatalf("locking-mode reader refreshing over a stale record: %v", err)
+	}
+	if got := fsyncIDs(t, a); got != "1" {
+		t.Errorf("ids %q, want 1", got)
+	}
+	b, err := OpenWriteWait(path, 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("another connection opening beside the locking-mode reader: %v", err)
+	}
+	b.Discard()
+}
+
+// A recovery run under BEGIN IMMEDIATE inside locking_mode=exclusive's SHARED
+// lock stores through the lock file that holds the publication byte shared:
+// the hold survives it, so once the write transaction ends another
+// connection's commit is still refused, as C's SHARED refuses its EXCLUSIVE.
+func TestLockingModeHoldSurvivesARecovery(t *testing.T) {
+	path := fsyncTestDB(t)
+	a, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Discard()
+	if err := a.Exec(`PRAGMA busy_timeout=300`); err != nil {
+		t.Fatal(err)
+	}
+	b, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Discard()
+	if err := b.Exec(`PRAGMA busy_timeout=300`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.HoldLockingMode(false); err != nil {
+		t.Fatal(err)
+	}
+	// Through a's own descriptor: it holds the publication byte shared, so
+	// another could not store.
+	cur, _ := readPub(a.lockFile)
+	if err := writePub(a.lockFile, pubRecord{gen: cur.gen + 1, end: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BeginWriteTxn(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RefreshIfStale(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	a.EndWriteTxn()
+	if !a.pubShared {
+		t.Fatal("the locking mode no longer says it holds the publication byte")
+	}
+	if err := b.Exec(`INSERT INTO t VALUES(6, 'y')`); err != nil {
+		return // refused at the statement: what is wanted
+	}
+	if _, err := b.Commit(); err == nil {
+		t.Error("another connection committed under the locking mode's SHARED lock")
+	}
+}
+
+// A compaction that stops after publishing its file and before removing the
+// old delta (the old delta's inode is linked aside at its first directory sync
+// and put back after) leaves that inode at the delta's path, mapped by a
+// session holding a read transaction on the old generation. The next commit
+// replaces it rather than writing its header and batch into it, so the held
+// transaction goes on reading what it read.
+func TestCommitNeverWritesIntoAnotherFilesDelta(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')`)
+	held, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Discard()
+	if err := held.Exec(`BEGIN`); err != nil {
+		t.Fatal(err)
+	}
+	rows := func(s *Session) string {
+		_, rows, err := s.Query(`SELECT group_concat(id||':'||v) FROM t`, nil)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return string(rows[0][0].S)
+	}
+	before := rows(held)
+	dpath := segDeltaPath(path)
+	aside := dpath + ".aside"
+	linked := false
+	syncDir = func(p string) error {
+		if !linked {
+			linked = true
+			if err := os.Link(dpath, aside); err != nil {
+				t.Errorf("link: %v", err)
+			}
+		}
+		return fsyncDirBestEffort(p)
+	}
+	defer func() { syncDir = fsyncDirBestEffort }()
+	if did, err := CompactSegmentFile(path); err != nil || !did {
+		t.Fatalf("compact: %v %v", did, err)
+	}
+	syncDir = fsyncDirBestEffort
+	if err := os.Rename(aside, dpath); err != nil {
+		t.Fatal(err)
+	}
+	execDB(t, path, `INSERT INTO t VALUES(3, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz')`)
+	if after := rows(held); after != before {
+		t.Errorf("a held read transaction's rows changed under it: %q -> %q", before, after)
+	}
+	if err := held.Exec(`COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2,3" {
+		t.Errorf("ids %q, want 1,2,3", got)
+	}
+}
+
+// A crash between a compaction's rename and its final store leaves the new
+// file, the old delta, and a record saying a replacement is in progress. The
+// old delta names the old file, so it is no log of the new one, which holds
+// every row: the next open serves the file alone.
+func TestOpenAfterACrashBetweenRenameAndPublication(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	dpath := segDeltaPath(path)
+	aside := dpath + ".aside"
+	if err := os.Link(dpath, aside); err != nil {
+		t.Fatal(err)
+	}
+	if did, err := CompactSegmentFile(path); err != nil || !did {
+		t.Fatalf("compact: %v %v", did, err)
+	}
+	if err := os.Rename(aside, dpath); err != nil {
+		t.Fatal(err)
+	}
+	storeReplacementInProgress(t, path)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatalf("open after the crash: %v", err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2" {
+		t.Errorf("ids %q, want 1,2", got)
+	}
+	if err := r.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fsyncIDs(t, r); got != "1,2,3" {
+		t.Errorf("after a commit, ids %q, want 1,2,3", got)
+	}
+}
+
+// A replacement that begins over a fenced publication and stops before it
+// installs anything leaves no publication for the recovery to stop at: the
+// fenced batch is zeroed before it begins, so that recovery does not serve the
+// failed commit.
+func TestStoppedReplacementNeverServesAFencedBatch(t *testing.T) {
+	path := fsyncTestDB(t)
+	unpublishedBatch(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	cur.fenced = true
+	if err := pubStore(lf, cur, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	lf.Close()
+	stop := errors.New("stopped")
+	if err := withSegmentWriteLock(path, func(lf *os.File) error {
+		return pubReplace(path, lf, func() error { return stop })
+	}); !errors.Is(err, stop) {
+		t.Fatalf("replacement: %v", err)
+	}
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1" {
+		t.Errorf("ids %q, want 1", got)
 	}
 }
