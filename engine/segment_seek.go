@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"unicode"
 )
 
 // A point lookup on our format: seekRowid finds a row by rowid through segments,
@@ -482,12 +483,7 @@ func (src *segSource) deltaIsSmallFor(rootPage uint32, segs []*segment) bool {
 func (src *segSource) withDeltaRowids(rootPage uint32, rowids []int64, col int, probe Value) []int64 {
 	if src.delta != nil {
 		if ti, known := src.tableOf[rootPage]; known {
-			for rid, vals := range src.delta.live[ti] {
-				if col < len(vals) && certainlyUnequal(vals[col], probe) {
-					continue
-				}
-				rowids = append(rowids, rid)
-			}
+			rowids = src.delta.eqCandidates(ti, col, probe, rowids)
 		}
 	}
 	// The segments' hits come ascending and distinct, segment after segment;
@@ -731,4 +727,151 @@ func (p *ReadOnlyPager) RowidBound(rootPage uint32, max bool) (rid uint64, found
 	}
 	rid, found = rows.rowidBound(max)
 	return rid, found, true
+}
+
+// deltaEqIndex buckets one table column's live log rows so an equality seek
+// reads only the rows certainlyUnequal would keep, instead of testing the whole
+// log on every seek: a join seeking once per outer row over a log of a few
+// thousand rows was O(outer * log), 17 s at 24k rows.
+type deltaEqIndex struct {
+	ints   map[int64][]int64
+	floats map[float64][]int64
+	texts  map[string][]int64 // by equalFoldKey
+	blobs  map[string][]int64
+	// anyInt, anyFloat, anyText are every row of that type: what a probe of
+	// another numeric/text type may equal under an affinity. short is the rows
+	// every probe keeps: those without col (a row shorter than the table) and
+	// those whose value no bucket can key (a NaN).
+	anyInt, anyFloat, anyText, short []int64
+}
+
+// deltaEqEntry is one (table, column)'s seeks over the log as it stands at
+// batches/nLive. The index is built only once walks have tested twice the log's
+// rows, so a log that moves between seeks (a commit per statement) never pays
+// for a build it does not earn back.
+type deltaEqEntry struct {
+	batches, nLive int
+	walked         int
+	idx            *deltaEqIndex
+}
+
+// equalFoldKey maps s to one representative per strings.EqualFold class, with
+// trailing spaces trimmed, so equal keys are exactly certainlyUnequal's
+// "may be equal" for two texts.
+func equalFoldKey(s string) string {
+	s = strings.TrimRight(s, " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			m = min(m, f)
+		}
+		b.WriteRune(m)
+	}
+	return b.String()
+}
+
+// eqCandidates appends to out every rowid table ti's log holds live whose col
+// certainlyUnequal does not rule out against probe.
+func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []int64 {
+	live := st.live[ti]
+	if len(live) >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
+		if x := st.eqIndexOf(ti, col, live); x != nil {
+			return x.candidates(live, col, probe, out)
+		}
+	}
+	for rid, vals := range live {
+		if col < len(vals) && certainlyUnequal(vals[col], probe) {
+			continue
+		}
+		out = append(out, rid)
+	}
+	return out
+}
+
+func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, out []int64) []int64 {
+	out = append(out, x.short...)
+	switch probe.Typ {
+	case Blob:
+		out = append(out, x.blobs[string(probe.S)]...)
+	case Int:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.ints[probe.I]...), x.anyFloat), x.anyText)
+	case Float:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.floats[probe.F]...), x.anyInt), x.anyText)
+	case Text:
+		out = keptOf(live, col, probe, keptOf(live, col, probe, append(out, x.texts[equalFoldKey(string(probe.S))]...), x.anyInt), x.anyFloat)
+	}
+	return out
+}
+
+// keptOf appends the rowids of rids that certainlyUnequal keeps against probe:
+// another type's rows are tested, not all taken, so the buckets answer exactly
+// as the plain walk does (a number probe rules out a text that is no number).
+func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []int64 {
+	for _, rid := range rids {
+		if vals := live[rid]; col >= len(vals) || !certainlyUnequal(vals[col], probe) {
+			out = append(out, rid)
+		}
+	}
+	return out
+}
+
+// eqIndexOf is the kept deltaEqIndex for (ti, col), or nil while walking is
+// still the cheaper answer. A catch-up moves batches, so an index of an older
+// log is never read.
+func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEqIndex {
+	st.posMu.Lock()
+	defer st.posMu.Unlock()
+	key := [2]int{ti, col}
+	e := st.eqCache[key]
+	if e == nil || e.batches != st.batches || e.nLive != len(live) {
+		if st.eqCache == nil {
+			st.eqCache = map[[2]int]*deltaEqEntry{}
+		}
+		e = &deltaEqEntry{batches: st.batches, nLive: len(live)}
+		st.eqCache[key] = e
+	}
+	if e.idx == nil {
+		if e.walked < 2*len(live) {
+			e.walked += len(live)
+			return nil
+		}
+		e.idx = buildDeltaEqIndex(live, col)
+	}
+	return e.idx
+}
+
+func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
+	x := &deltaEqIndex{ints: map[int64][]int64{}, floats: map[float64][]int64{},
+		texts: map[string][]int64{}, blobs: map[string][]int64{}}
+	for rid, vals := range live {
+		if col >= len(vals) {
+			x.short = append(x.short, rid)
+			continue
+		}
+		v := vals[col]
+		switch v.Typ {
+		case Null:
+		case Int:
+			x.ints[v.I] = append(x.ints[v.I], rid)
+			x.anyInt = append(x.anyInt, rid)
+		case Float:
+			if math.IsNaN(v.F) {
+				x.short = append(x.short, rid)
+				continue
+			}
+			x.floats[v.F] = append(x.floats[v.F], rid)
+			x.anyFloat = append(x.anyFloat, rid)
+		case Text:
+			k := equalFoldKey(string(v.S))
+			x.texts[k] = append(x.texts[k], rid)
+			x.anyText = append(x.anyText, rid)
+		case Blob:
+			x.blobs[string(v.S)] = append(x.blobs[string(v.S)], rid)
+		default:
+			x.short = append(x.short, rid)
+		}
+	}
+	return x
 }
