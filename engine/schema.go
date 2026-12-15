@@ -84,6 +84,7 @@ func (p *ReadOnlyPager) Schema() ([]SchemaRow, error) {
 	if p != nil {
 		p.schemaRows = rows
 		p.schemaLoaded = true
+		p.tempInferred = true
 	}
 	return rows, nil
 }

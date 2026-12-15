@@ -540,7 +540,13 @@ func (db *DB) CreateIndex(sqlText string) error {
 			return fmt.Errorf("engine: no such table: main.%s", stmt.table)
 		}
 		if stmt.scope == scopeTemp {
-			return fmt.Errorf("engine: cannot create a TEMP index on non-TEMP table")
+			// C finds the table wherever it is (main, then each attachment) and
+			// names it as that database stores it.
+			name := db.nonTempTableName(stmt.table)
+			if name == "" {
+				return fmt.Errorf("engine: no such table: %s", stmt.table)
+			}
+			return fmt.Errorf("engine: cannot create a TEMP index on non-TEMP table \"%s\"", name)
 		}
 		// C names the SCHEMA here and no statement context: "CREATE INDEX i2
 		// ON nosuch(a)" is `no such table: main.nosuch` (verified against
@@ -1690,4 +1696,51 @@ func indexKeyEntryAsColumn(text string) (name, collate string, ok bool) {
 		return "", c.Name, false
 	}
 	return "", "", false
+}
+
+// nonTempTableName is the name, as its database stores it, of the first table
+// or view called name outside TEMP: main's, then each attached database's in
+// order (sqlite3LocateTableItem). "" when there is none.
+func (db *DB) nonTempTableName(name string) string {
+	if t := db.findTableMetaIn(scopeMain, name); t != nil {
+		return t.name
+	}
+	if v := db.findViewMetaIn(scopeMain, name); v != nil {
+		return v.name
+	}
+	find := func(p *ReadOnlyPager) string {
+		if p == nil {
+			return ""
+		}
+		rows, err := p.Schema()
+		if err != nil {
+			return ""
+		}
+		for _, r := range rows {
+			if !r.Temp && (r.Type == "table" || r.Type == "view") && equalFoldName(r.Name, name) {
+				return r.Name
+			}
+		}
+		return ""
+	}
+	for _, ad := range db.attached {
+		if ad.wdb != nil {
+			if t := ad.wdb.findTableMetaIn(scopeMain, name); t != nil {
+				return t.name
+			}
+			if v := ad.wdb.findViewMetaIn(scopeMain, name); v != nil {
+				return v.name
+			}
+			continue
+		}
+		if n := find(ad.pager); n != "" {
+			return n
+		}
+	}
+	for _, ar := range db.attachedReaders {
+		if n := find(ar.pager); n != "" {
+			return n
+		}
+	}
+	return ""
 }
