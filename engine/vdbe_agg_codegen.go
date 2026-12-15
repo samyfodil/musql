@@ -3951,6 +3951,13 @@ func anchorPlanOrderProvable(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	if cPlanDecidedAll(srcs) || wherePlanIndexOrderDecided(p, c, srcs, stmt) || anchorBodyAloneProved(p, c, srcs, scopes, stmt) {
 		return true
 	}
+	// The proofs below are of the forward walk. With no ORDER BY or GROUP BY
+	// for sqlite3WhereBegin to keep, whereReverseScanOrder (where.c:7126) walks
+	// C's loops backwards under reverse_unordered_selects, and the plain tables
+	// here are walked forwards.
+	if p.ReverseUnorderedSelects() && len(stmt.OrderBy) == 0 && len(stmt.GroupBy) == 0 && aggSourcesArePlainTables(srcs) {
+		return false
+	}
 	// anchorNoIndexInPlay is a proxy; an index that yields no WhereLoop leaves the
 	// plan identical, which wherePlanIndexesProvablyInert proves. A WHERE_MULTI_OR
 	// loop comes from an OR term, not an index, and returns rows as concatenated
