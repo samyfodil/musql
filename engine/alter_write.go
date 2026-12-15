@@ -3800,7 +3800,7 @@ func parseAddColumnDef(p *parser) (*addColumnDef, error) {
 		typeToks = append(typeToks, t)
 		p.next()
 	}
-	def.declType = joinTypeTokens(typeToks)
+	def.declType = declaredTypeSpan(p.src, typeToks)
 	def.aff = typeAffinity(def.declType)
 
 	for {
