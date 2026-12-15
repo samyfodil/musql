@@ -429,6 +429,9 @@ func (p *ReadOnlyPager) QueryArgs(sqlText string, args []Value) (cols []string, 
 		return names, rows, err
 	}
 	p.runFold = false
+	prevArgs, prevKnown := p.planArgs, p.planArgsKnown
+	p.planArgs, p.planArgsKnown = args, true
+	defer func() { p.planArgs, p.planArgsKnown = prevArgs, prevKnown }()
 	trimmed := strings.TrimSpace(sqlText)
 	if toks, lerr := lex(trimmed); lerr == nil && isPragmaStmt(toks) {
 		return p.queryPragma(trimmed)
