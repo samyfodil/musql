@@ -472,12 +472,7 @@ func recoverUnderWriter(segPath string, lf *os.File, wait time.Duration) error {
 // generation as unknown first, and the files' state after. The caller owns
 // the files: it holds the pin and writer bytes exclusive.
 func pubReplace(segPath string, lf *os.File, install func() error) error {
-	cur, ok := readPub(lf)
-	gen := rand.Uint64()
-	if ok {
-		gen = cur.gen + 1
-	}
-	if err := pubStore(lf, pubRecord{gen: gen, end: -1}, BusyTimeout); err != nil {
+	if _, err := pubReplaceBegin(lf); err != nil {
 		return err
 	}
 	if err := install(); err != nil {
@@ -486,6 +481,38 @@ func pubReplace(segPath string, lf *os.File, install func() error) error {
 		return err
 	}
 	return pubRecover(segPath, lf, false)
+}
+
+// pubReplaceBegin publishes a new generation as unknown, for a replacement
+// about to begin, and returns it.
+func pubReplaceBegin(lf *os.File) (uint64, error) {
+	cur, ok := readPub(lf)
+	gen := rand.Uint64()
+	if ok {
+		gen = cur.gen + 1
+	}
+	return gen, pubStore(lf, pubRecord{gen: gen, end: -1}, BusyTimeout)
+}
+
+// pubReplaceAlone is pubReplace for an install that renames a segment file
+// into place which stands alone -- a compaction's or a rewrite's, holding
+// every row -- with the old delta still beside it: the file is published by
+// itself, so readers go on before the caller removes that delta, which names
+// the old file and so is never replayed with the new one (cut). A recovery
+// would refuse the pair instead, as it refuses one a crash left.
+func pubReplaceAlone(segPath string, lf *os.File, install func() error) error {
+	gen, err := pubReplaceBegin(lf)
+	if err != nil {
+		return err
+	}
+	if err := install(); err != nil {
+		return err
+	}
+	_, ctr, pages, err := segHead(segPath)
+	if err != nil {
+		return err
+	}
+	return pubStore(lf, pubRecord{gen: gen, endCtr: ctr, endPages: pages, baseCtr: ctr, basePages: pages}, BusyTimeout)
 }
 
 // heldPub runs fn with the publication, for a caller holding lf's writer

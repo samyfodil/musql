@@ -176,6 +176,10 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 			return serr
 		}
 	}
+	// The swap is the rename and its directory sync: the new file holds this
+	// commit, which no reader is served before it is durable. The old delta,
+	// left beside the new file, names the old file, so no reader replays it;
+	// it goes once readers are back, and the next commit replaces it if not.
 	renamed := false
 	if rerr := n.replaceFiles(n.busyTimeout(), func() error {
 		if rerr := fsio.Rename(tmpPath, n.segPath); rerr != nil { // see fsio.Rename
@@ -185,20 +189,18 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 		if !db.inMemory {
 			syncDir(n.segPath)
 		}
-		// The delta is gone: its rows are in the segments now, and its records
-		// named table indexes the new directory may not use.
-		if rerr := fsio.Remove(segDeltaPath(n.segPath)); rerr != nil && !os.IsNotExist(rerr) {
-			return rerr
-		}
-		if !db.inMemory {
-			syncDir(n.segPath)
-		}
 		return nil
 	}); rerr != nil {
 		if !renamed {
 			n.endCtr--
 		}
 		return rerr
+	}
+	// Its rows are in the segments now, and its records named table indexes
+	// the new directory may not use.
+	fsio.Remove(segDeltaPath(n.segPath))
+	if !db.inMemory {
+		syncDir(n.segPath)
 	}
 	// A direct-path load's segments are in the file now. Its table's row store
 	// holds none of them, which is right only once rebase below has pointed the

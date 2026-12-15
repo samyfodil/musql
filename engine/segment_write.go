@@ -1525,15 +1525,17 @@ func (n *Session) compactIfLargerThanAt(pair [2]fileStamp, nBytes int64) (bool, 
 			return n.replaceFiles(0, install)
 		})
 	} else {
-		cerr = withSegmentWriteLockWait(n.segPath, n.busyTimeout(), func(lf *os.File) error {
+		cerr = withSegmentWriterWait(n.segPath, n.busyTimeout(), func(lf *os.File, pin func(func() error) error) error {
 			var err error
 			did, err = compactSegmentFile(n.segPath, tail, lf, func(install func() error) error {
-				if err := pubReplace(n.segPath, lf, install); err != nil {
-					return err
-				}
-				n.pubFile = true
-				n.viewPub, _ = readPub(lf)
-				return nil
+				return pin(func() error {
+					if err := pubReplaceAlone(n.segPath, lf, install); err != nil {
+						return err
+					}
+					n.pubFile = true
+					n.viewPub, _ = readPub(lf)
+					return nil
+				})
 			})
 			return err
 		})
@@ -2908,9 +2910,9 @@ func (n *Session) installPin(wait time.Duration) func(install func() error) erro
 	}
 }
 
-// replaceFiles runs install, which replaces the session's files with ones it
-// wrote, under exclusive ownership (installPin), publishes what it leaves
-// (pubReplace), and takes that publication as the session's view.
+// replaceFiles runs install, which renames a segment file the session wrote
+// over its own, under exclusive ownership (installPin), publishes that file
+// alone (pubReplaceAlone), and takes that publication as the session's view.
 func (n *Session) replaceFiles(wait time.Duration, install func() error) error {
 	return n.installPin(wait)(func() error {
 		lf := n.commitF
@@ -2922,7 +2924,7 @@ func (n *Session) replaceFiles(wait time.Duration, install func() error) error {
 			defer f.Close()
 			lf = f
 		}
-		if err := pubReplace(n.segPath, lf, install); err != nil {
+		if err := pubReplaceAlone(n.segPath, lf, install); err != nil {
 			return err
 		}
 		v, _, _, err := segHead(n.segPath)

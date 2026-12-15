@@ -1528,6 +1528,44 @@ func withSegmentWriteLockWait(segPath string, wait time.Duration, fn func(lf *os
 	return fn(f)
 }
 
+// withSegmentWriterWait runs fn holding segPath's writer byte, as a commit
+// does, for a replacement that builds its files first: readers read on while
+// it builds and syncs them, and pin runs the swap itself with the pin
+// exclusive too, as C's checkpoint copies and syncs frames while readers read
+// the WAL. A file before segPubVersion, whose readers read no publication, is
+// held under the state byte throughout, as withSegmentWriteLockWait holds it.
+func withSegmentWriterWait(segPath string, wait time.Duration, fn func(lf *os.File, pin func(install func() error) error) error) error {
+	f, err := openSegmentLockFile(segPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := joinLive(segPath, f, wait); err != nil {
+		return err
+	}
+	defer releaseLock(f, segLiveByte, 1)
+	if lerr := acquireLock(f, segReservedByte, 1, true, wait); lerr != nil {
+		return segmentLockBusy(lerr, "write")
+	}
+	defer releaseLock(f, segReservedByte, 1)
+	pin := func(install func() error) error {
+		if lerr := acquireLock(f, segStateByte, 1, true, wait); lerr != nil {
+			return segmentLockBusy(lerr, "write")
+		}
+		defer releaseLock(f, segStateByte, 1)
+		return install()
+	}
+	// Under the writer byte, which a rewrite into another version takes too.
+	if v, _, _, herr := segHead(segPath); herr != nil || v < segPubVersion {
+		if lerr := acquireLock(f, segStateByte, 1, true, wait); lerr != nil {
+			return segmentLockBusy(lerr, "write")
+		}
+		defer releaseLock(f, segStateByte, 1)
+		pin = func(install func() error) error { return install() }
+	}
+	return fn(f, pin)
+}
+
 // The lock file's two bytes, C's SHARED/RESERVED split (os_unix.c's
 // unixLock): a reader holds the STATE byte shared, a state transition holds it
 // exclusive, and a write transaction holds the RESERVED byte from its BEGIN

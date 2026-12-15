@@ -41,10 +41,10 @@ import (
 // and not work.
 func CompactSegmentFile(segPath string) (bool, error) {
 	var did bool
-	err := withSegmentWriteLock(segPath, func(lf *os.File) error {
+	err := withSegmentWriterWait(segPath, BusyTimeout, func(lf *os.File, pin func(func() error) error) error {
 		var cerr error
 		did, cerr = compactSegmentFile(segPath, false, lf, func(install func() error) error {
-			return pubReplace(segPath, lf, install)
+			return pin(func() error { return pubReplaceAlone(segPath, lf, install) })
 		})
 		return cerr
 	})
@@ -144,20 +144,22 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 	if serr := syncSegFile(tmpPath); serr != nil {
 		return false, serr
 	}
+	// Only the rename is the swap. The new file holds exactly the published
+	// state, so it is published at once, before the directory's sync: a reader
+	// can see nothing the old pair did not hold, and a crash before the sync
+	// leaves the old pair, the same state. The old delta, left beside the new
+	// file until it goes, names the old file, so no reader replays it.
 	if rerr := replace(func() error {
-		if rerr := fsio.Rename(tmpPath, segPath); rerr != nil { // see fsio.Rename
-			return rerr
-		}
-		syncDir(segPath)
-		// Only now: before the rename the delta is the only record of these rows.
-		if rerr := fsio.Remove(deltaPath); rerr != nil && !os.IsNotExist(rerr) {
-			return rerr
-		}
-		syncDir(segPath)
-		return nil
+		return fsio.Rename(tmpPath, segPath) // see fsio.Rename
 	}); rerr != nil {
 		return false, rerr
 	}
+	syncDir(segPath)
+	// Only now: before the rename is durable the delta is the only record of
+	// these rows. Left behind, it is harmless (above) and the next commit or
+	// rewrite replaces it.
+	fsio.Remove(deltaPath)
+	syncDir(segPath)
 	// Already durable: a tail that fails to write leaves no delta, as before.
 	if tail {
 		if fi, serr := os.Stat(segPath); serr == nil {
@@ -305,8 +307,11 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 }
 
 // syncSegFile fsyncs a freshly written segment file, so the rename that follows
-// publishes bytes that are actually on the device.
-func syncSegFile(path string) error {
+// publishes bytes that are actually on the device. A variable, so a test can
+// hold it.
+var syncSegFile = fsyncSegFile
+
+func fsyncSegFile(path string) error {
 	// Opened for writing: Windows' FlushFileBuffers refuses a read-only handle.
 	fh, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -321,8 +326,10 @@ func syncSegFile(path string) error {
 
 // syncDir fsyncs the directory containing path so a create or rename of its
 // entry is itself durable. Best-effort: some filesystems and platforms do not
-// permit fsync on a directory handle.
-func syncDir(path string) error {
+// permit fsync on a directory handle. A variable, so a test can hold it.
+var syncDir = fsyncDirBestEffort
+
+func fsyncDirBestEffort(path string) error {
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return nil

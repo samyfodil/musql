@@ -278,3 +278,74 @@ func TestFencedPublicationIsNeverExtended(t *testing.T) {
 		t.Errorf("after the next commit, ids %q, want 1,3", got)
 	}
 }
+
+// A compaction holds readers off for its rename alone: while it syncs the
+// file it built, and the directory after the rename, a new connection opens
+// and a held one refreshes within a busy timeout far shorter than either sync,
+// and both read every row.
+func TestReadersDoNotWaitForACompactionsSyncs(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	held, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Discard()
+	if err := held.Exec(`PRAGMA busy_timeout=50`); err != nil {
+		t.Fatal(err)
+	}
+	type syncCall struct {
+		kind    string
+		release chan struct{}
+	}
+	calls := make(chan syncCall)
+	hold := func(kind string) {
+		c := syncCall{kind, make(chan struct{})}
+		calls <- c
+		<-c.release
+	}
+	syncSegFile = func(p string) error { hold("file"); return fsyncSegFile(p) }
+	syncDir = func(p string) error { hold("dir"); return fsyncDirBestEffort(p) }
+	defer func() { syncSegFile, syncDir = fsyncSegFile, fsyncDirBestEffort }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := CompactSegmentFile(path)
+		done <- err
+	}()
+	read := func(when string) {
+		t.Helper()
+		r, err := OpenWriteWait(path, 50*time.Millisecond)
+		if err != nil {
+			t.Errorf("opening %s: %v", when, err)
+			return
+		}
+		defer r.Discard()
+		if got := fsyncIDs(t, r); got != "1,2" {
+			t.Errorf("a new connection %s reads %q, want 1,2", when, got)
+		}
+		if _, err := held.RefreshIfStale(); err != nil {
+			t.Errorf("refreshing %s: %v", when, err)
+		} else if got := fsyncIDs(t, held); got != "1,2" {
+			t.Errorf("a held connection %s reads %q, want 1,2", when, got)
+		}
+	}
+	for want := []string{"file", "dir", "dir"}; len(want) > 0; want = want[1:] {
+		var c syncCall
+		select {
+		case c = <-calls:
+		case err := <-done:
+			t.Fatalf("compaction ended (%v) before its %s sync", err, want[0])
+		}
+		if c.kind != want[0] {
+			t.Fatalf("sync of the %s, want the %s", c.kind, want[0])
+		}
+		read("during the compaction's " + c.kind + " sync")
+		close(c.release)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("compaction: %v", err)
+	}
+	if _, err := os.Stat(segDeltaPath(path)); !os.IsNotExist(err) {
+		t.Errorf("the delta is still there after the compaction: %v", err)
+	}
+}
