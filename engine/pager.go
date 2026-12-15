@@ -147,8 +147,13 @@ type ReadOnlyPager struct {
 	sortDefers     *SelectStmt
 	// reverseHeld plans and compiles as if reverse_unordered_selects were
 	// off: a body C flattens into a query with an ORDER BY, whose loops it
-	// never reverses (where.c:7126).
-	reverseHeld bool
+	// never reverses (where.c:7126). It holds down to compileSubProgram's
+	// reverseHeldNest: a subquery within the body is a select of its own,
+	// whose loops C does reverse.
+	reverseHeld     bool
+	reverseHeldNest int
+	// subNest is how many compileSubProgram calls are compiling.
+	subNest int
 
 	// r41ArmsHeld is non-zero while compileCompound compiles the arms of a
 	// compound this package does not combine the way SQLite does -- an ORDER

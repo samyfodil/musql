@@ -3218,7 +3218,18 @@ func (p *ReadOnlyPager) AutomaticIndex() bool { return p == nil || !p.noAutoInde
 // driver via SetPragmaTuningValues). Read at compile time (where.c:7126; see
 // where_plan_gate.go). Nil-tolerant; OFF by default.
 func (p *ReadOnlyPager) ReverseUnorderedSelects() bool {
-	return p != nil && !p.reverseHeld && p.pragmaState.ReverseUnorderedSelects()
+	return p != nil && !(p.reverseHeld && p.subNest <= p.reverseHeldNest) && p.pragmaState.ReverseUnorderedSelects()
+}
+
+// holdReverse plans the statement in hand, and compiles it with one
+// compileSubProgram, as if reverse_unordered_selects were off; the selects
+// within it keep the pragma. The returned func restores the hold before.
+func (p *ReadOnlyPager) holdReverse() func() {
+	was, nest := p.reverseHeld, p.reverseHeldNest
+	if !was || nest < p.subNest+1 {
+		p.reverseHeld, p.reverseHeldNest = true, p.subNest+1
+	}
+	return func() { p.reverseHeld, p.reverseHeldNest = was, nest }
 }
 
 // SetTempJournalMode carries the connection's TEMP-database journal mode onto a

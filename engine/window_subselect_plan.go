@@ -500,6 +500,180 @@ func (p *ReadOnlyPager) windowItemPlainBody(item FromItem) (*SelectStmt, *resolv
 	return body, tbl
 }
 
+// windowFlatSource is the body that reads the one table a subquery, view or
+// CTE item stands for once C has flattened it: flattenSubquery leaves a body
+// that only names its own one subquery's columns as that subquery, and the
+// FROM loop looks at the item again (select.c:4549-4590, 7656), through views
+// and CTEs alike, each of which is a subquery by then.
+type windowFlatSource struct {
+	body *SelectStmt
+	tbl  *resolvedTable
+	// frames enter, in turn, the scope of each view and CTE on the way.
+	frames []func() func()
+	// view is whether one is a view, whose body binds no enclosing query.
+	view bool
+	// passes counts the bodies passed through.
+	passes int
+	// last is the item whose body body is.
+	last FromItem
+	// direct is whether body is the item's own subquery.
+	direct bool
+}
+
+// in runs fn with the scope body resolves in.
+func (f *windowFlatSource) in(fn func()) {
+	leaves := make([]func(), 0, len(f.frames))
+	for _, fr := range f.frames {
+		leaves = append(leaves, fr())
+	}
+	defer func() {
+		for i := len(leaves) - 1; i >= 0; i-- {
+			leaves[i]()
+		}
+	}()
+	fn()
+}
+
+// compile compiles s, a form of body, in body's scope, as the source's rows.
+func (p *ReadOnlyPager) windowFlatCompile(c *compiler, f *windowFlatSource, s *SelectStmt, forward bool) (prog *Program, err error) {
+	outer := derivedOuterBarrier(c)
+	if f.view {
+		outer = nil
+	}
+	p.keepingCTEUses(func() {
+		f.in(func() {
+			if forward {
+				defer p.holdReverse()()
+			}
+			leave := p.enterFromBody()
+			p.sortDeferArmed = true
+			prog, err = compileSubProgram(p, s, outer)
+			leave()
+		})
+	})
+	return prog, err
+}
+
+// windowFlatSourceOf is item's windowFlatSource, where the body reads one
+// ordinary table with no aggregate, window or compound.
+func (p *ReadOnlyPager) windowFlatSourceOf(item FromItem) (f windowFlatSource, ok bool) {
+	if p == nil {
+		return f, false
+	}
+	var leaves []func()
+	defer func() {
+		for i := len(leaves) - 1; i >= 0; i-- {
+			leaves[i]()
+		}
+	}()
+	it := item
+	// order is the ORDER BY of the item's own body where that body is
+	// otherwise a pass-through: the flattener hands it to the parent, which
+	// takes the subquery left in its place under it (restriction (11) holds
+	// that subquery to none of its own).
+	var order []OrderTerm
+	for depth := 0; depth < 8; depth++ {
+		body, cte, view, isSub := p.cSubqueryBody(it)
+		if !isSub || body == nil {
+			return f, false
+		}
+		switch {
+		case cte != nil:
+			if cte.recursive != nil || cte.selfRef != nil || cte.m10d == cteM10dYes {
+				return f, false
+			}
+			name := it.Table
+			fr := func() func() { return p.enterCTEBodyScope(name, cte) }
+			f.frames, leaves = append(f.frames, fr), append(leaves, fr())
+		case view:
+			f.frames, leaves, f.view = append(f.frames, p.hideCTEScopes), append(leaves, p.hideCTEScopes()), true
+		}
+		if in, pass := p.cPassThroughAny(body); pass {
+			it, f.passes = in, f.passes+1
+			continue
+		}
+		if depth == 0 && item.Subquery != nil && len(body.OrderBy) != 0 && windowOrderByResults(body) {
+			bare := *body
+			bare.OrderBy = nil
+			if in, pass := cPassThroughItem(&bare); pass {
+				it, f.passes, order = in, f.passes+1, body.OrderBy
+				continue
+			}
+		}
+		if len(body.From) != 1 || len(body.Compound) != 0 || len(body.CTEs) != 0 || body.LimitParam != nil || body.OffsetParam != nil ||
+			cSelectIsAggregate(body) || cHasWindow(body) {
+			return f, false
+		}
+		tbl, isTbl := p.r37cOrdinaryBase(body.From[0])
+		if !isTbl || tbl == nil || tbl.withoutRowid {
+			return f, false
+		}
+		if order != nil {
+			if it.Subquery == nil || len(body.OrderBy) != 0 || body.Limit != nil || body.Offset != nil || body.Distinct {
+				return f, false
+			}
+			cp := *body
+			cp.OrderBy = order
+			body = &cp
+		}
+		f.body, f.tbl, f.direct, f.last = body, tbl, depth == 0 && item.Subquery != nil, it
+		return f, true
+	}
+	return f, false
+}
+
+// windowOrderByResults is whether each ORDER BY term of body names one of its
+// result columns, by position or by the name it hands out, which a body that
+// hands out its one subquery's columns as they are resolves as that subquery
+// would.
+func windowOrderByResults(body *SelectStmt) bool {
+	names, ok := cResultNames(body)
+	if !ok {
+		return false
+	}
+	for _, ot := range body.OrderBy {
+		switch e := stripOrderCollate(ot.Expr).(type) {
+		case ColumnExpr:
+			if e.Schema != "" || e.Qualifier != "" || !slices.ContainsFunc(names, func(n string) bool { return equalFoldName(n, e.Name) }) {
+				return false
+			}
+		default:
+			if n, isOrd := orderByOrdinal(e); !isOrd || n < 1 || int(n) > len(names) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// cPassThroughAny is cPassThroughItem where the one item may also name a view
+// or CTE with no column list of its own, looked up in the scope in hand.
+func (p *ReadOnlyPager) cPassThroughAny(body *SelectStmt) (FromItem, bool) {
+	if it, ok := cPassThroughItem(body); ok {
+		return it, true
+	}
+	if body == nil || len(body.From) != 1 || body.From[0].Subquery != nil {
+		return FromItem{}, false
+	}
+	it := body.From[0]
+	sub, cte, view, ok := p.cSubqueryBody(it)
+	if !ok || sub == nil || cte != nil && (cte.colNames != nil || cte.recursive != nil || cte.selfRef != nil || cte.m10d == cteM10dYes) {
+		return FromItem{}, false
+	}
+	if view {
+		if pcv, found, err := p.sharedViewDefIn(fromItemScope(it), it.Table); err != nil || !found || pcv == nil || pcv.colNames != nil {
+			return FromItem{}, false
+		}
+	}
+	named := *body
+	named.From = []FromItem{it}
+	named.From[0].Subquery = sub
+	if _, ok := cPassThroughItem(&named); !ok {
+		return FromItem{}, false
+	}
+	return it, true
+}
+
 // windowItemPinned is whether item i of a two-item FROM clause is a subquery,
 // view or CTE held to one row for each row of the other item: a term of the
 // WHERE or of an ON clause equates a column that is its table's INTEGER
@@ -701,71 +875,81 @@ func windowMovedOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, plan *wi
 	return nil, -1, nil, false
 }
 
-// windowMoveBodyOrder runs item i, the subquery whose ORDER BY
+// windowMoveBodyOrder runs item i, the subquery, view or CTE whose ORDER BY
 // windowMovedOrder moved onto the sub-select, without that ORDER BY: C sorts
 // the joined rows by it once, ties in the order its loops hand them over, and
 // the body's own sort, an index walked for it among them, would reorder the
 // rows of a probe first. The body hands out the columns hidden of its table
-// past its own, under the names windowHiddenColumn binds to; where it cannot,
-// a term reading one declines.
-func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, i int, hidden []int) {
+// past its own, under the names windowHiddenColumn binds to. It reports false
+// where it hands out none of them, so that no term can read one.
+func (p *ReadOnlyPager) windowMoveBodyOrder(c *compiler, stmt *SelectStmt, srcs []joinSource, i int, hidden []int) bool {
 	if i < 0 || i >= len(stmt.From) || len(srcs) != len(stmt.From) {
-		return
+		return len(hidden) == 0
 	}
 	it, s := stmt.From[i], &srcs[i]
-	if it.Subquery == nil || s.derived == nil || s.cteItem != nil || s.vtabItem != nil || len(it.Subquery.OrderBy) == 0 ||
-		len(it.Subquery.Compound) != 0 || it.Subquery.Limit != nil || it.Subquery.LimitParam != nil {
-		return
+	var f *windowFlatSource
+	var bare SelectStmt
+	fs, flat := p.windowFlatSourceOf(it)
+	if it.Subquery != nil && (!flat || fs.direct) {
+		if s.derived == nil || s.cteItem != nil || s.vtabItem != nil || len(it.Subquery.OrderBy) == 0 ||
+			len(it.Subquery.Compound) != 0 || it.Subquery.Limit != nil || it.Subquery.LimitParam != nil {
+			return len(hidden) == 0
+		}
+		bare = *it.Subquery
+		f = &windowFlatSource{direct: true}
+		if len(hidden) != 0 {
+			body, tbl := p.windowItemPlainBody(it)
+			if body != it.Subquery || tbl == nil {
+				return false
+			}
+			f.body, f.tbl = body, tbl
+		}
+	} else {
+		// A view or CTE C flattens is a subquery by then, and a body handing
+		// out its subquery's columns under an ORDER BY is that subquery.
+		if !flat || s.vtabItem != nil || s.derived == nil && s.cteItem == nil || len(fs.body.OrderBy) == 0 ||
+			fs.body.Limit != nil || fs.body.Offset != nil || fs.body.Distinct {
+			return len(hidden) == 0
+		}
+		f, bare = &fs, *fs.body
 	}
-	bare := *it.Subquery
 	bare.OrderBy = nil
 	if len(hidden) != 0 {
-		body, tbl := p.windowItemPlainBody(it)
-		if body != it.Subquery || tbl == nil || s.scope.colIndex == nil {
-			return
+		if s.scope.colIndex == nil {
+			return false
 		}
-		name := body.From[0].Alias
+		name := f.body.From[0].Alias
 		if name == "" {
-			name = body.From[0].Table
+			name = f.body.From[0].Table
 		}
 		bare.Columns = slices.Clone(bare.Columns)
 		for _, tc := range hidden {
-			bare.Columns = append(bare.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: tbl.cols[tc].Name}})
+			bare.Columns = append(bare.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: f.tbl.cols[tc].Name}})
 		}
 	}
 	// The sub-select has an ORDER BY, so C reverses none of its loops; a
-	// subquery within the body plans its own.
-	forward := windowBodyAlone(&bare)
-	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
-	p.reverseHeld = p.reverseHeld || forward
-	leave := p.enterFromBody()
-	p.sortDeferArmed = true
-	prog, err := compileSubProgram(p, &bare, derivedOuterBarrier(c))
-	leave()
-	n := len(s.derived.ColNames)
-	if err != nil || len(prog.ColNames) != n+len(hidden) || !slices.Equal(prog.ColNames[:n], s.derived.ColNames) {
-		return
+	// subquery within the body plans its own (holdReverse).
+	prog, err := p.windowFlatCompile(c, f, &bare, true)
+	n := len(s.tbl.cols)
+	if err != nil || len(prog.ColNames) != n+len(hidden) || s.derived != nil && !slices.Equal(prog.ColNames[:n], s.derived.ColNames) ||
+		s.derived == nil && prog.Correlated {
+		return len(hidden) == 0
 	}
-	popSubCTEs := func() {}
-	if len(bare.CTEs) > 0 {
-		popSubCTEs = p.pushCTEScope(bare.CTEs)
-	}
-	s.orderMoved = &orderedBody{s.derived, s.derivedBody, s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone, forward}
-	s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &bare)
-	s.derivedOrderAlone = p.derivedOrderAlone(c, &bare)
-	popSubCTEs()
-	s.derived, s.derivedBody, s.hiddenCols = prog, &bare, hidden
+	s.orderMoved = &orderedBody{s.derived, s.derivedBody, s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone, true, s.flatSourced}
+	f.in(func() {
+		popSubCTEs := func() {}
+		if len(bare.CTEs) > 0 {
+			popSubCTEs = p.pushCTEScope(bare.CTEs)
+		}
+		s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &bare)
+		s.derivedOrderAlone = p.derivedOrderAlone(c, &bare)
+		popSubCTEs()
+	})
+	s.derived, s.derivedBody, s.hiddenCols, s.flatSourced = prog, &bare, hidden, !f.direct
 	for h := range hidden {
 		s.scope.colIndex[windowHiddenName(h)] = n + h
 	}
-}
-
-// windowBodyAlone is whether body holds no subquery of its own, so compiling
-// it with reverseHeld changes no loop but those C codes in the sub-select.
-func windowBodyAlone(body *SelectStmt) bool {
-	selects := 0
-	return r41WalkStmtE(body, func(ColumnExpr) bool { return true }, func(string) bool { return true },
-		func(*SelectStmt, bool) func() { selects++; return func() {} }, false) && selects == 1
+	return true
 }
 
 // orderedBody is a body as compiled with its ORDER BY (joinSource.orderMoved).
@@ -776,6 +960,8 @@ type orderedBody struct {
 	// forward marks the body run without it compiled as reverse_unordered_selects
 	// off (reverseHeld).
 	forward bool
+	// flatSourced is joinSource.flatSourced with it.
+	flatSourced bool
 }
 
 // restoreOrder runs s with the ORDER BY windowMoveBodyOrder took from it.
@@ -783,6 +969,7 @@ func (s *joinSource) restoreOrder() {
 	if o := s.orderMoved; o != nil {
 		s.derived, s.derivedBody = o.prog, o.body
 		s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety, s.derivedOrderAlone = o.orderProvable, o.outerSafety, o.alone
+		s.flatSourced = o.flatSourced
 		s.orderMoved = nil
 	}
 }
@@ -798,6 +985,9 @@ func (s *joinSource) restoreOrder() {
 func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i int, nullRow bool) (terms []OrderTerm, hidden []int, ok bool) {
 	it := stmt.From[i]
 	body, tbl := p.windowItemPlainBody(it)
+	if f, ok := p.windowFlatSourceOf(it); body == nil && ok && f.passes != 0 && len(f.body.OrderBy) != 0 {
+		body, tbl = f.body, f.tbl
+	}
 	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
 		return nil, nil, false
 	}

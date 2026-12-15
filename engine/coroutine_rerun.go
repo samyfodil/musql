@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -1361,26 +1362,33 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// C reverses none of its loops (where.c:7126), so the kept bodies run as
 	// compiled without it (windowHandOutHidden).
 	forward := len(sub.OrderBy) != 0 && p.ReverseUnorderedSelects()
+	// flats[i] is kept item i as the one table body C flattens it to.
+	flats := map[int]*windowFlatSource{}
 	for i := range cte {
-		body, tbl := p.windowItemPlainBody(items[i])
+		if len(sub.From) != len(items) {
+			return fail()
+		}
+		f, isFlat := p.windowFlatSourceOf(sub.From[i])
+		if !isFlat {
+			return fail()
+		}
+		flats[i] = &f
+		body, tbl := f.body, f.tbl
 		bodies[i] = body
 		if body != nil && i == moved && len(body.OrderBy) != 0 {
-			func() {
-				if cte[i] != nil {
-					defer p.enterCTEBodyScope(items[i].Table, cte[i])()
-				}
+			f.in(func() {
 				if one, err := resolveJoinSources(p, tmp(), body.From); err == nil && len(one) == 1 {
 					key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
 					switch {
 					case srcs[i].orderMoved != nil:
-						if planned && key != nil && wholeIndexWalk(key) {
+						if planned && key != nil && wholeIndexWalk(key) && f.passes == 0 {
 							orderedWalk[i] = key
 						}
 					case !planned || key != nil:
 						walkSorted = i
 					}
 				}
-			}()
+			})
 		}
 		if body != nil && (i == moved || cDeletesOrderBy(sub, body)) {
 			cp := *body
@@ -1390,29 +1398,22 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if body == nil || tbl == nil || len(body.OrderBy) != 0 || body.Distinct || body.Limit != nil || body.Offset != nil {
 			return fail()
 		}
-		if forward && (srcs[i].derivedBody == nil || items[i].Subquery == nil || !windowBodyAlone(body)) {
-			return fail()
-		}
 		followed := false
-		func() {
-			if cte[i] != nil {
-				defer p.enterCTEBodyScope(items[i].Table, cte[i])()
-			}
+		f.in(func() {
 			if forward || i == moved && srcs[i].orderMoved != nil && srcs[i].orderMoved.forward {
 				// The sub-select has the ORDER BY: C reverses none of its loops.
-				defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
-				p.reverseHeld = true
+				defer p.holdReverse()()
 			}
 			one, err := resolveJoinSources(p, tmp(), body.From)
 			if err != nil || len(one) != 1 {
 				return
 			}
 			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
-			followed = planned && (key == nil || wholeIndexWalk(key))
+			followed = planned && (key == nil || wholeIndexWalk(key) || reversedRowidWalk(key))
 			if followed && key != nil {
 				walks[i] = key
 			}
-		}()
+		})
 		if !followed {
 			return fail()
 		}
@@ -1424,7 +1425,23 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	defer func(was bool) { p.r41PlanOnly = was }(p.r41PlanOnly)
 	p.r41PlanOnly = true
 	flat := *sub
-	flat.From = items
+	flat.From = slices.Clone(items)
+	for i, f := range flats {
+		if f.passes == 0 {
+			continue
+		}
+		// What C's flattener leaves in the item's place, named as it is.
+		in := f.last
+		if len(f.body.OrderBy) != 0 {
+			sq := *f.body
+			in.Subquery = &sq
+		}
+		in.Join, in.On, in.Using, in.Natural, in.CrossKeyword = items[i].Join, items[i].On, items[i].Using, items[i].Natural, items[i].CrossKeyword
+		if name := cmp.Or(items[i].Alias, items[i].Table); name != "" {
+			in.Alias = name
+		}
+		flat.From[i] = in
+	}
 	cur := p.r41UsingAsOn(&flat)
 	// A USING it could not spell as an ON (a subquery with no name) would be
 	// planned as a join of the table with itself, not C's.
@@ -1458,6 +1475,9 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if psrcs[i].derived != nil || psrcs[i].cteItem != nil || psrcs[i].vtabItem != nil || psrcs[i].tbl == nil {
 			return fail()
 		}
+		if f := flats[i]; f != nil && !equalFoldName(psrcs[i].tbl.name, f.tbl.name) {
+			return fail()
+		}
 		if _, isSub := cte[i]; !isSub && (srcs[i].tbl == nil || srcs[i].derived != nil || srcs[i].cteItem != nil ||
 			!equalFoldName(psrcs[i].tbl.name, srcs[i].tbl.name) || psrcs[i].dbIdx != srcs[i].dbIdx) {
 			return fail()
@@ -1475,11 +1495,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if !seen {
 			h = slices.Clone(srcs[iTab].hiddenCols)
 		}
-		var at *[]int
-		if s := &srcs[iTab]; s.derived != nil && s.derivedBody != nil && items[iTab].Subquery != nil {
-			at = &h
-		}
-		cols, ok := flatKeyOnBody(key, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols), at)
+		cols, ok := flatKeyOnBody(key, bodies[iTab], psrcs[iTab].tbl, len(srcs[iTab].tbl.cols), &h)
 		hidden[iTab] = h
 		return cols, ok
 	}
@@ -1577,7 +1593,8 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if !seen {
 			h = srcs[iTab].hiddenCols
 		}
-		if (forward || len(h) != len(srcs[iTab].hiddenCols)) && !p.windowHandOutHidden(c, &srcs[iTab], psrcs[iTab].tbl, h, forward) {
+		reSource := !flats[iTab].direct && !srcs[iTab].flatSourced
+		if (forward || reSource || len(h) != len(srcs[iTab].hiddenCols)) && !p.windowHandOutHidden(c, &srcs[iTab], flats[iTab], psrcs[iTab].tbl, h, forward) {
 			if reordered != nil {
 				*reordered = true
 			}
@@ -1597,7 +1614,14 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 // sameIndexWalk is whether a level of C's plan, auto marking an automatic
 // index and k its key, walks the index w walks, whole and the same way.
 func sameIndexWalk(auto bool, k, w *autoIndexKey) bool {
-	return !auto && k != nil && wholeIndexWalk(k) && k.root == w.root && k.index == w.index && autoIndexKeysEqual(k, w)
+	return !auto && k != nil && (wholeIndexWalk(k) || reversedRowidWalk(k)) && k.root == w.root && k.index == w.index && autoIndexKeysEqual(k, w)
+}
+
+// reversedRowidWalk is whether k walks the whole table by rowid backwards, as
+// whereReverseScanOrder has a loop of a statement that asks no order do.
+func reversedRowidWalk(k *autoIndexKey) bool {
+	return k != nil && k.root == 0 && k.index == "" && slices.Equal(k.cols, []int{xnRowid}) && slices.Equal(k.desc, []bool{true}) &&
+		k.multiOr == nil && k.exprs == nil && !k.scanOrder && k.rjSweep == nil && k.nEq == 0 && k.autoEq == 0
 }
 
 // flatKeyOnBody is the key of an automatic index over tbl, the one table
@@ -1663,17 +1687,23 @@ func flatKeyOnBody(key []int, body *SelectStmt, tbl *resolvedTable, n int, hidde
 	return out, true
 }
 
-// windowHandOutHidden recompiles s, a kept subquery, to hand out the columns
-// hidden of its table after its own, where flatKeyOnBody placed them: C reads
-// the table flattened, and its automatic index carries columns the body only
-// computes others from. Nothing resolved against s moves, since its scope
-// keeps its columns; only the cursor's rows are wider. hidden starts with
-// those s hands out already. forward compiles it with reverse_unordered_selects
-// off, as C codes the table in a sub-select with an ORDER BY. false where the
-// body with them would not be read by the plan it is read by without.
-func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *resolvedTable, hidden []int, forward bool) bool {
+// windowHandOutHidden recompiles s, a kept subquery, view or CTE, as f, the
+// one table body C flattens it to, to hand out the columns hidden of its table
+// after its own, where flatKeyOnBody placed them: C reads the table
+// flattened, and its automatic index carries columns the body only computes
+// others from. Nothing resolved against s moves, since its scope keeps its
+// columns; only the cursor's rows are wider. hidden starts with those s hands
+// out already. forward compiles it with reverse_unordered_selects off, as C
+// codes the table in a sub-select with an ORDER BY. false where the body with
+// them would not be read by the plan it is read by without.
+func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, f *windowFlatSource, tbl *resolvedTable, hidden []int, forward bool) bool {
 	body := s.derivedBody
-	if body == nil || s.derived == nil || s.tbl == nil || tbl == nil || len(body.From) != 1 || len(body.Compound) != 0 ||
+	if !f.direct && !s.flatSourced {
+		cp := *f.body
+		cp.OrderBy = nil
+		body = &cp
+	}
+	if body == nil || s.tbl == nil || tbl == nil || len(body.From) != 1 || len(body.Compound) != 0 ||
 		len(hidden) < len(s.hiddenCols) || !slices.Equal(hidden[:len(s.hiddenCols)], s.hiddenCols) {
 		return false
 	}
@@ -1689,33 +1719,43 @@ func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, tbl *res
 		}
 		wide.Columns = append(wide.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: tbl.cols[ci].Name}})
 	}
-	defer func(was bool) { p.reverseHeld = was }(p.reverseHeld)
-	p.reverseHeld = p.reverseHeld || forward || s.orderMoved != nil && s.orderMoved.forward
-	walk := func(b *SelectStmt) (*autoIndexKey, bool) {
-		tmp := &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
-		one, err := resolveJoinSources(p, tmp, b.From)
-		if err != nil || len(one) != 1 {
-			return nil, false
+	forward = forward || s.orderMoved != nil && s.orderMoved.forward
+	same := false
+	f.in(func() {
+		if forward {
+			defer p.holdReverse()()
 		}
-		key, _, planned := wherePlanSingleTableIndexOrder(p, tmp, one, b)
-		return key, planned
-	}
-	was, ok := walk(body)
-	if !ok {
+		walk := func(b *SelectStmt) (*autoIndexKey, bool) {
+			tmp := &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
+			one, err := resolveJoinSources(p, tmp, b.From)
+			if err != nil || len(one) != 1 {
+				return nil, false
+			}
+			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp, one, b)
+			return key, planned
+		}
+		was, ok := walk(body)
+		if !ok {
+			return
+		}
+		now, ok := walk(&wide)
+		same = ok && (was == nil) == (now == nil) && (was == nil || was.root == now.root && was.index == now.index && autoIndexKeysEqual(was, now))
+	})
+	if !same {
 		return false
 	}
-	now, ok := walk(&wide)
-	if !ok || (was == nil) != (now == nil) || was != nil && (was.root != now.root || was.index != now.index || !autoIndexKeysEqual(was, now)) {
+	prog, err := p.windowFlatCompile(c, f, &wide, forward)
+	if err != nil || len(prog.ColNames) != len(s.tbl.cols)+len(hidden) || s.derived != nil && prog.Correlated != s.derived.Correlated ||
+		s.derived == nil && prog.Correlated {
 		return false
 	}
-	leave := p.enterFromBody()
-	p.sortDeferArmed = true
-	prog, err := compileSubProgram(p, &wide, derivedOuterBarrier(c))
-	leave()
-	if err != nil || len(prog.ColNames) != len(s.tbl.cols)+len(hidden) || prog.Correlated != s.derived.Correlated {
-		return false
+	if !s.flatSourced && !f.direct {
+		f.in(func() {
+			s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &wide)
+			s.derivedOrderAlone = p.derivedOrderAlone(c, &wide)
+		})
 	}
-	s.derived, s.derivedBody, s.hiddenCols = prog, &wide, hidden
+	s.derived, s.derivedBody, s.hiddenCols, s.flatSourced = prog, &wide, hidden, !f.direct
 	return true
 }
 
