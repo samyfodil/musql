@@ -7,12 +7,12 @@ import "testing"
 // answers where the answer follows from C's plan of a source this engine did
 // not plan. Measured against C SQLite 3.53.2:
 //
-//   - a WITHOUT ROWID table is planned with its CREATE INDEX indexes. An
-//     aggregate reads its rows in the order of the loop C chose (an index,
-//     or the PRIMARY KEY walked either way), so a bare column comes from
-//     C's row of its group; any other statement takes C's verdicts on its
-//     sorters and keeps this engine's scan. One with a UNIQUE constraint is
-//     still not planned;
+//   - a WITHOUT ROWID table is planned with its CREATE INDEX indexes and
+//     its UNIQUE constraints' automatic ones. An aggregate reads its rows in
+//     the order of the loop C chose (an index, or the PRIMARY KEY walked
+//     either way), so a bare column comes from C's row of its group; any
+//     other statement takes C's verdicts on its sorters and keeps this
+//     engine's scan;
 //   - a join holding a subquery C does not flatten takes the planner's
 //     verdict that its path delivers the ORDER BY, so C codes no sorter; and
 //     the CROSS of a join to a view is kept;
@@ -124,7 +124,6 @@ func TestIntRealPlannedSources(t *testing.T) {
 		{`SELECT b, count(*) FROM g RIGHT JOIN h USING (b) WHERE b > (SELECT 1) GROUP BY b`, `2.0|1 2.5|1 3.0|1 4.0|1`},
 		{`SELECT b, count(*) FROM g RIGHT JOIN h USING (b) WHERE g.k IN (SELECT k FROM w3) GROUP BY b`, `1.0|1 2.0|1 2.5|1 3.0|1 4.0|1`},
 		{`SELECT b, count(*) FROM g FULL JOIN h USING (b) WHERE b > 1 GROUP BY b`, `2|1 2.5|1 3|1 4|1`},
-	}, []string{
-		`SELECT p, k, b FROM w7 GROUP BY p`,
-	})
+		{`SELECT p, k, b FROM w7 GROUP BY p`, `1|B|1.0 2|d| 3|a|4.0`},
+	}, nil)
 }

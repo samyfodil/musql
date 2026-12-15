@@ -436,7 +436,7 @@ func wherePlanIndexChain(p *ReadOnlyPager, tbl *resolvedTable, tableName, indexe
 	}
 	szTabRow := whereTableSzRow(tbl.cols, tbl.ipkIndex)
 	if tbl.withoutRowid {
-		return wherePlanWithoutRowidIndexList(p, tbl, tableName, indexedBy, szTabRow)
+		return wherePlanWithoutRowidIndexList(p, tbl, tableName, indexedBy, szTabRow, stmt, partialOK)
 	}
 
 	// sPk: whereLoopAddBtree's fake Index for the rowid. memset to zero first,
@@ -1610,6 +1610,7 @@ func (b *wherePlanIdxBuild) addBtree(iTab int, mPrereq whereMask) {
 		} else {
 			m := it.colUsed & idx.colNotIdxed
 			st.exprIdx = false
+			byMask := false
 			if idx.isCovering {
 				m = 0
 			} else {
@@ -1622,9 +1623,15 @@ func (b *wherePlanIdxBuild) addBtree(iTab int, mPrereq whereMask) {
 					// handed no pSelect (wherecode.c).
 					m = 0
 					st.exprIdx = idx.exprCov == whereCovExprIdx
+				} else {
+					byMask = m == 0
 				}
 			}
-			st.idxOnly = m == 0 && !st.exprIdx
+			// Covering by its columns makes a WITHOUT ROWID table's index
+			// index-only in a SELECT alone (where.c:4222, "HasRowid(pTab) ||
+			// pWInfo->pSelect!=0"): an UPDATE's or DELETE's loop still reads
+			// the table, so its range scans pay the lookups.
+			st.idxOnly = m == 0 && !st.exprIdx && !(byMask && it.noRowid && it.onePass)
 			// "Full scan via index" (where.c:4231-4241): b
 			// (indexMightHelpWithOrderBy), "!HasRowid(pTab)" -- a WITHOUT ROWID
 			// table's every index loop is this arm, because it has no sPk arm to

@@ -3078,12 +3078,16 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 		}
 	}
 	twoPass := beforePlan != nil || firePlan != nil || containsSubquery(stmt.where)
-	onePassRowid := stmt.indexedBy == "" && !db.pragmaState.ReverseUnorderedSelects() && (stmt.where == nil || !hasIndex || stmt.notIndexed)
-	orderLive := !upfrom && (twoPass || onePassRowid)
-	setSub := !upfrom && setsContainSubquery(stmt.sets)
 	// Which rows survive a UNIQUE collision under IGNORE/FAIL is also the
 	// visit order's: the first row to claim a key keeps it.
 	conflictOrder := !upfrom && db.updateConflictOrderMatters(tbl, stmt, colIdx)
+	// A WITHOUT ROWID table has no rowid scan to fall back on: every index is
+	// a full-scan candidate (where.c, "!HasRowid(pTab)"), with or without a
+	// WHERE, and NOT INDEXED does not remove them.
+	planned := tbl.withoutRowid && conflictOrder
+	onePassRowid := stmt.indexedBy == "" && !db.pragmaState.ReverseUnorderedSelects() && (!hasIndex || !planned && (stmt.where == nil || stmt.notIndexed))
+	orderLive := !upfrom && (twoPass || onePassRowid)
+	setSub := !upfrom && setsContainSubquery(stmt.sets)
 	if upfrom {
 		c.nQueryLoopKnown = false // UPDATE ... FROM's join is not planned here
 	}
@@ -3104,6 +3108,8 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 				if key != nil && !forced && !inRowid {
 					c.emit(Instruction{Op: OpAutoIndexOrder, P1: scanCur, P4: key})
 				}
+			} else if planned {
+				return nil, fmt.Errorf("%w: UPDATE OR IGNORE/FAIL on WITHOUT ROWID table %s whose index order is not planned", errVDBEUnsupported, tbl.name)
 			}
 		}
 		switch {

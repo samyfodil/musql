@@ -10,8 +10,9 @@ import (
 // ANALYZE (issue #554; a C built with SQLITE_ENABLE_STAT4 scans the table
 // there, this oracle does not), a LIMIT and a subquery's first row over a
 // WITHOUT ROWID table read through a secondary index, an automatic index on
-// one, IS NOT NULL over a NOT NULL column, and a one-element IN list priced as
-// the equality the parser makes of it.
+// one, IS NOT NULL over a NOT NULL column, a GROUP BY walking a descending
+// index beside a partial one, and a one-element IN list priced as the equality
+// the parser makes of it.
 func TestScanOrderFollowsThePlan(t *testing.T) {
 	base := []string{
 		"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT)",
@@ -57,6 +58,7 @@ func TestScanOrderFollowsThePlan(t *testing.T) {
 		"SELECT group_concat(c0) FROM n WHERE c0 IS NOT NULL",
 		"SELECT group_concat(b) FROM nn WHERE a IS NOT NULL",
 		"SELECT b FROM nn WHERE a IS NOT NULL LIMIT 2",
+		"SELECT c1, count(*) FROM g GROUP BY c1 LIMIT 3",
 		"SELECT c1, count(*) FROM h GROUP BY c1 LIMIT 3",
 		"SELECT DISTINCT c2, c1 FROM s WHERE c0 IN (9)",
 		"SELECT DISTINCT c2, c1 FROM s WHERE c0 = 9",
