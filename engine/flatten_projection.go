@@ -2036,7 +2036,15 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			if _, peeled := skipCollateAndLikely(c.Expr).(ColumnExpr); peeled && !c.HasAlias {
 				return nil, false
 			}
-			rw, ok := r41Rewrite(c.Expr, inBody)
+			// A subquery is copied into the parent with the rest of the
+			// expression (substSelect), renamed onto the base table's new
+			// name like one of the WHERE. Only a plan is made of it: run, the
+			// body keeps its own.
+			var subRW func(*SelectStmt) (*SelectStmt, bool)
+			if p.r41PlanOnly {
+				subRW = f.bodySub(bName)
+			}
+			rw, ok := r41RewriteS(c.Expr, inBody, subRW)
 			if !ok {
 				return nil, false
 			}

@@ -1378,7 +1378,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		if body != nil && i == moved && len(body.OrderBy) != 0 {
 			f.in(func() {
 				if one, err := resolveJoinSources(p, tmp(), body.From); err == nil && len(one) == 1 {
-					key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
+					key, planned := wherePlanOneTableOrder(p, tmp(), one, body)
 					switch {
 					case srcs[i].orderMoved != nil:
 						if planned && key != nil && wholeIndexWalk(key) && f.passes == 0 {
@@ -1408,7 +1408,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			if err != nil || len(one) != 1 {
 				return
 			}
-			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp(), one, body)
+			key, planned := wherePlanOneTableOrder(p, tmp(), one, body)
 			followed = planned && (key == nil || wholeIndexWalk(key) || reversedRowidWalk(key))
 			if followed && key != nil {
 				walks[i] = key
@@ -1483,7 +1483,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			return fail()
 		}
 	}
-	order, keys, planNRow, ok = wherePlanMultiTableOrderWith(p, tmp(), psrcs, cur, kept, &auto)
+	order, keys, planNRow, ok = windowFlatOrder(p, tmp(), psrcs, cur, kept, &auto)
 	if !ok || len(auto) != len(order) || len(order) != len(srcs) {
 		return fail()
 	}
@@ -1611,6 +1611,32 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	return order, keys, auto, planNRow, true
 }
 
+// windowFlatOrder is wherePlanMultiTableOrderWith for cur, C's statement of a
+// window query's sub-select, which existsToJoin (select.c:7326) then rewrites
+// where a body C flattened brought a WHERE EXISTS: the join is planned with
+// the EXISTS tables in it, and their levels dropped (wherePlanExistsOrder).
+func windowFlatOrder(p *ReadOnlyPager, c *compiler, srcs []joinSource, cur *SelectStmt,
+	der map[int]wherePlanDerivedItem, auto *[]bool) ([]int, []*autoIndexKey, logEst, bool) {
+	ej, applies, ok := wherePlanExistsToJoin(p, c, srcs, cur)
+	if !applies {
+		return wherePlanMultiTableOrderWith(p, c, srcs, cur, der, auto)
+	}
+	if !ok {
+		return nil, nil, 0, false
+	}
+	var byTab []bool
+	keyOf, levels, nRow, ok := wherePlanExistsOrderWith(p, c, cur, ej, der, &byTab)
+	if !ok || ej.distinctGroup {
+		return nil, nil, 0, false
+	}
+	order, keys := make([]int, len(srcs)), make([]*autoIndexKey, len(srcs))
+	*auto = make([]bool, len(srcs))
+	for iTab, level := range levels {
+		order[level], keys[level], (*auto)[level] = iTab, keyOf[iTab], byTab[iTab]
+	}
+	return order, keys, nRow, true
+}
+
 // sameIndexWalk is whether a level of C's plan, auto marking an automatic
 // index and k its key, walks the index w walks, whole and the same way.
 func sameIndexWalk(auto bool, k, w *autoIndexKey) bool {
@@ -1731,7 +1757,7 @@ func (p *ReadOnlyPager) windowHandOutHidden(c *compiler, s *joinSource, f *windo
 			if err != nil || len(one) != 1 {
 				return nil, false
 			}
-			key, _, planned := wherePlanSingleTableIndexOrder(p, tmp, one, b)
+			key, planned := wherePlanOneTableOrder(p, tmp, one, b)
 			return key, planned
 		}
 		was, ok := walk(body)
