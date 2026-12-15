@@ -2636,7 +2636,38 @@ func (cur *vdbeCursor) applyWriteOrder() {
 	if cur.pager != nil {
 		enc = cur.pager.encoding()
 	}
-	autoIndexOrderCursor(cur, cur.writeOrder, enc)
+	key := cur.writeOrder
+	if key.multiOr != nil || key.exprs != nil {
+		autoIndexOrderCursor(cur, key, enc)
+		return
+	}
+	// The rows are the rewind's own, so they are moved in place, left as
+	// stored (lazyNorm), and sorted in the point source's kept scratch, which
+	// a row-store cursor does not otherwise use.
+	ps := &cur.pointSrc
+	perm, flat, ok := autoIndexOrderPerm(cur, key, enc, cur.pager.interruptFlag(), ps.listPerm, ps.listKeys)
+	ps.listPerm, ps.listKeys = perm[:0], flat[:0]
+	if !ok {
+		return
+	}
+	for i := range perm {
+		// Each cycle of the permutation, its entries spent as they are moved.
+		if perm[i] < 0 {
+			continue
+		}
+		row, rid := cur.rows[i], cur.rowids[i]
+		j := i
+		for {
+			k := perm[j]
+			perm[j] = -1
+			if k == i {
+				cur.rows[j], cur.rowids[j] = row, rid
+				break
+			}
+			cur.rows[j], cur.rowids[j] = cur.rows[k], cur.rowids[k]
+			j = k
+		}
+	}
 }
 
 // orderByWithoutRowidPKOf is orderByWithoutRowidPK for a write-path cursor,

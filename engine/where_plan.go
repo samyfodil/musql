@@ -259,7 +259,8 @@ type wherePlanWinner struct {
 
 // wherePlanAccess is a winning loop's access path: eq are the columns whose
 // equality it consumes (xnRowid for the rowid), rangeCol the column a range
-// bound constrains.
+// bound constrains. eqVaries is an equality that holds more than one value
+// across the loop's rows: an IN list, or columns a skip-scan steps over.
 type wherePlanAccess struct {
 	known    bool
 	auto     bool
@@ -267,6 +268,7 @@ type wherePlanAccess struct {
 	eq       []int
 	rangeCol int
 	hasRange bool
+	eqVaries bool
 }
 
 // wherePlanOrder returns the FROM-item order SQLite binds its nested loops in,

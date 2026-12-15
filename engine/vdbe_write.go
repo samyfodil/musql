@@ -3081,24 +3081,27 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 	onePassRowid := stmt.indexedBy == "" && !db.pragmaState.ReverseUnorderedSelects() && (stmt.where == nil || !hasIndex || stmt.notIndexed)
 	orderLive := !upfrom && (twoPass || onePassRowid)
 	setSub := !upfrom && setsContainSubquery(stmt.sets)
+	// Which rows survive a UNIQUE collision under IGNORE/FAIL is also the
+	// visit order's: the first row to claim a key keeps it.
+	conflictOrder := !upfrom && db.updateConflictOrderMatters(tbl, stmt, colIdx)
 	if upfrom {
 		c.nQueryLoopKnown = false // UPDATE ... FROM's join is not planned here
 	}
-	if setSub || !upfrom && returningContainsSubquery(stmt.returning) {
+	if setSub || conflictOrder || !upfrom && returningContainsSubquery(stmt.returning) {
 		neverOnePass := twoPass || db.updateNeverOnePass(tbl, stmt, colIdx)
 		var key *autoIndexKey
 		var nRow logEst
-		oneRow, ok := false, false
+		oneRow, inRowid, ok := false, false, false
 		if !neverOnePass {
-			key, nRow, oneRow, ok = db.updateOnePassOrder(tbl, stmt, trig)
+			key, nRow, oneRow, inRowid, ok = db.updateOnePassOrder(tbl, stmt, trig)
 		}
 		forced := key != nil && updateKeyForcesTwoPass(key, colIdx, tbl.cols)
-		if setSub && !orderLive {
+		if (setSub || conflictOrder) && !orderLive {
 			if neverOnePass || db.updateEveryIndexForcesTwoPass(tbl, stmt, colIdx) {
 				orderLive = true // two passes, or no plan that is not rowid order
 			} else if ok {
 				orderLive = true
-				if key != nil && !forced {
+				if key != nil && !forced && !inRowid {
 					c.emit(Instruction{Op: OpAutoIndexOrder, P1: scanCur, P4: key})
 				}
 			}

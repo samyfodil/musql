@@ -846,38 +846,85 @@ func autoIndexOrderCursorUntil(cur *vdbeCursor, key *autoIndexKey, enc TextEncod
 		multiOrOrderCursor(cur, key.multiOr, enc)
 		return
 	}
-	if key == nil || len(key.cols) == 0 || len(cur.rowids) != len(cur.rows) || len(cur.rows) < 2 {
-		return
-	}
-	at, ok := autoIndexKeyValues(cur, key)
+	perm, _, ok := autoIndexOrderPerm(cur, key, enc, intr, nil, nil)
 	if !ok {
 		return
 	}
-	perm := make([]int, len(cur.rows))
-	for i := range perm {
-		perm[i] = i
+	rows := make([][]Value, len(perm))
+	rowids := make([]uint64, len(perm))
+	for i, p := range perm {
+		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
 	}
-	stop := &sortStop{f: intr}
+	cur.rows, cur.rowids = rows, rowids
+}
+
+// autoIndexOrderPerm sorts the positions of cur's rows into key's order, in
+// perm's storage and with flat's as scratch, both handed back for reuse. ok is
+// false when there is nothing to sort or the order cannot be computed, and the
+// rows then stay as they are. A lazyNorm cursor's stored rows are read as
+// advance fixes them up.
+func autoIndexOrderPerm(cur *vdbeCursor, key *autoIndexKey, enc TextEncoding, intr *atomic.Bool, perm []int, flat []int64) ([]int, []int64, bool) {
+	if key == nil || len(key.cols) == 0 || len(cur.rowids) != len(cur.rows) || len(cur.rows) < 2 {
+		return perm, flat, false
+	}
+	r, ok := autoIndexKeyReaderOf(cur, key)
+	if !ok {
+		return perm, flat, false
+	}
 	// An integer -- an INTEGER column's, and the rowid -- compares as one under
 	// any collating sequence: the leading key columns every row holds as an
 	// INTEGER are copied out flat once and compared as int64s, and only rows
 	// they leave tied fetch the rest as Values.
-	nk := len(key.cols)
+	n, nk := len(cur.rows), len(key.cols)
+	if last := nk - 1; key.cols[last] == xnRowid && !cur.seqIDs && (last >= len(key.desc) || !key.desc[last]) && rowidsAscend(cur.rowids) {
+		// Rows already in rowid order tie on the rest of the key in it too:
+		// the trailing rowid is their position, which settles every tie.
+		nk = last
+		if nk == 0 {
+			return perm, flat, false
+		}
+	}
+	// Column-major, flat[k*n+i] for row i: a column is copied while it holds
+	// INTEGERs, and the first that does not ends the run.
 	lead := 0
-	for lead < nk && !slices.ContainsFunc(perm, func(i int) bool { return at(i, lead).Typ != Int }) {
+	flat = flat[:0]
+	for lead < nk && r.at(0, lead).Typ == Int {
+		at := len(flat)
+		flat = slices.Grow(flat, (nk-lead)*n)
+		i := 0
+		for ; i < n; i++ {
+			v := r.at(i, lead)
+			if v.Typ != Int {
+				break
+			}
+			flat = append(flat, v.I)
+		}
+		if i < n {
+			flat = flat[:at]
+			break
+		}
 		lead++
 	}
+	extra := 0
+	if lead == nk {
+		extra = n // the radix sort's scratch
+	}
+	buf := slices.Grow(perm[:0], n+extra)[:n+extra]
+	perm = buf[:n]
+	for i := range perm {
+		perm[i] = i
+	}
+	stop := &sortStop{f: intr}
 	if lead == 0 {
-		autoIndexSortValues(perm, key, at, enc, stop)
+		autoIndexSortValues(perm, key, r.at, enc, stop)
 	} else {
-		flat := make([]int64, 0, len(perm)*lead)
-		for i := range perm {
-			for k := range lead {
-				flat = append(flat, at(i, k).I)
-			}
+		isDesc := func(k int) bool { return k < len(key.desc) && key.desc[k] }
+		if lead == nk {
+			radixSortPerm(perm, buf[n:], flat, lead, isDesc)
+			return perm, flat, true
 		}
 		desc := func(k, c int) int {
-			if k < len(key.desc) && key.desc[k] {
+			if isDesc(k) {
 				return -c // a DESC column, as autoIndexSortValues explains
 			}
 			return c
@@ -891,26 +938,74 @@ func autoIndexOrderCursorUntil(cur *vdbeCursor, key *autoIndexKey, enc TextEncod
 			if stop.now() {
 				return 0
 			}
-			ka, kb := flat[a*lead:a*lead+lead], flat[b*lead:b*lead+lead]
-			for k := range ka {
-				if ka[k] != kb[k] {
-					return desc(k, cmp.Compare(ka[k], kb[k]))
+			for k := range lead {
+				if ka, kb := flat[k*n+a], flat[k*n+b]; ka != kb {
+					return desc(k, cmp.Compare(ka, kb))
 				}
 			}
 			for k := lead; k < nk; k++ {
-				if c := compareValuesCollatedEnc(at(a, k), at(b, k), key.colls[k], enc); c != 0 {
+				if c := compareValuesCollatedEnc(r.at(a, k), r.at(b, k), key.colls[k], enc); c != 0 {
 					return desc(k, c)
 				}
 			}
 			return a - b
 		})
 	}
-	rows := make([][]Value, len(perm))
-	rowids := make([]uint64, len(perm))
-	for i, p := range perm {
-		rows[i], rowids[i] = cur.rows[p], cur.rowids[p]
+	return perm, flat, true
+}
+
+func rowidsAscend(rowids []uint64) bool {
+	for i := 1; i < len(rowids); i++ {
+		if int64(rowids[i-1]) >= int64(rowids[i]) {
+			return false
+		}
 	}
-	cur.rows, cur.rowids = rows, rowids
+	return true
+}
+
+// radixSortPerm stably sorts perm, row positions, by the lead int64 keys flat
+// holds for each, column-major, descending where desc says: the comparison
+// sort with nothing past the integers, in linear time. An LSD radix sort, one
+// pass per byte that differs between the keys; tmp is perm's length.
+func radixSortPerm(perm, tmp []int, flat []int64, lead int, desc func(int) bool) {
+	out, n := perm, len(perm)
+	var count [256]int
+	for k := lead - 1; k >= 0; k-- {
+		// The sign bit flipped orders int64s as uint64s; every other bit
+		// flipped too reverses them.
+		flip := uint64(1) << 63
+		if desc(k) {
+			flip = ^flip
+		}
+		col := flat[k*n : k*n+n]
+		or, and := uint64(0), ^uint64(0)
+		for _, v := range col {
+			u := uint64(v) ^ flip
+			or, and = or|u, and&u
+		}
+		for shift := 0; shift < 64; shift += 8 {
+			if (or^and)>>shift&0xff == 0 {
+				continue
+			}
+			count = [256]int{}
+			for _, v := range col {
+				count[(uint64(v)^flip)>>shift&0xff]++
+			}
+			sum := 0
+			for b, c := range count {
+				count[b], sum = sum, sum+c
+			}
+			for _, p := range perm {
+				b := (uint64(col[p]) ^ flip) >> shift & 0xff
+				tmp[count[b]] = p
+				count[b]++
+			}
+			perm, tmp = tmp, perm
+		}
+	}
+	if &perm[0] != &out[0] {
+		copy(out, perm)
+	}
 }
 
 // autoIndexKeyValues returns the value of key column k for the cursor's row i:
@@ -921,13 +1016,29 @@ func autoIndexOrderCursorUntil(cur *vdbeCursor, key *autoIndexKey, enc TextEncod
 // no program or fails on a row: the walk's order is then unknown, and the
 // cursor is left as it is.
 func autoIndexKeyValues(cur *vdbeCursor, key *autoIndexKey) (at func(i, k int) Value, ok bool) {
-	var exprVals [][]Value // [k][row], only for xnExpr positions
+	r, ok := autoIndexKeyReaderOf(cur, key)
+	if !ok {
+		return nil, false
+	}
+	return r.at, true
+}
+
+// autoIndexKeyReader is autoIndexKeyValues' reader without the closure, which
+// is an allocation.
+type autoIndexKeyReader struct {
+	cur      *vdbeCursor
+	key      *autoIndexKey
+	exprVals [][]Value // [k][row], only for xnExpr positions
+}
+
+func autoIndexKeyReaderOf(cur *vdbeCursor, key *autoIndexKey) (autoIndexKeyReader, bool) {
+	var exprVals [][]Value
 	for k, kc := range key.cols {
 		if kc != xnExpr {
 			continue
 		}
 		if k >= len(key.exprs) || key.exprs[k] == nil || cur.tbl == nil {
-			return nil, false
+			return autoIndexKeyReader{}, false
 		}
 		if exprVals == nil {
 			exprVals = make([][]Value, len(key.cols))
@@ -943,30 +1054,44 @@ func autoIndexKeyValues(cur *vdbeCursor, key *autoIndexKey) (at func(i, k int) V
 			ctx := &evalCtx{tables: []tableScope{scope}, vals: row, rowids: []Value{{Typ: Int, I: int64(cur.rowids[i])}}, pager: cur.pager, params: cur.params}
 			v, err := key.exprs[k].eval(ctx)
 			if err != nil {
-				return nil, false
+				return autoIndexKeyReader{}, false
 			}
 			vals[i] = v
 		}
 		exprVals[k] = vals
 	}
-	return func(i, k int) Value {
-		kc := key.cols[k]
-		if kc == xnExpr {
-			return exprVals[k][i]
+	return autoIndexKeyReader{cur: cur, key: key, exprVals: exprVals}, true
+}
+
+func (r *autoIndexKeyReader) at(i, k int) Value {
+	cur := r.cur
+	kc := r.key.cols[k]
+	if kc == xnExpr {
+		return r.exprVals[k][i]
+	}
+	if kc < 0 {
+		// The trailing XN_ROWID column. Compared as the signed integer
+		// OpRowid reports, which is how the b-tree orders it.
+		if cur.seqIDs {
+			return Value{Typ: Int, I: int64(i)}
 		}
-		if kc < 0 {
-			// The trailing XN_ROWID column. Compared as the signed integer
-			// OpRowid reports, which is how the b-tree orders it.
-			if cur.seqIDs {
-				return Value{Typ: Int, I: int64(i)}
-			}
-			return Value{Typ: Int, I: int64(cur.rowids[i])}
-		}
-		if row := cur.rows[i]; kc < len(row) {
-			return row[kc]
-		}
+		return Value{Typ: Int, I: int64(cur.rowids[i])}
+	}
+	row := cur.rows[i]
+	if kc >= len(row) {
 		return Value{Typ: Null}
-	}, true
+	}
+	v := row[kc]
+	if cur.lazyNorm {
+		// normalizeStored's fix-ups, for this one column.
+		switch tbl := cur.rowStore; {
+		case kc == tbl.ipkIndex && v.Typ == Null:
+			v = Value{Typ: Int, I: int64(cur.rowids[i])}
+		case kc < len(tbl.cols) && tbl.cols[kc].Aff == affReal && v.Typ == Int:
+			v = Value{Typ: Float, F: float64(v.I)}
+		}
+	}
+	return v
 }
 
 // sweepOrderCursor is autoIndexOrderCursor for a RIGHT/FULL join operand
