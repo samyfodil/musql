@@ -147,8 +147,13 @@ type ReadOnlyPager struct {
 	sortDefers     *SelectStmt
 	// reverseHeld plans and compiles as if reverse_unordered_selects were
 	// off: a body C flattens into a query with an ORDER BY, whose loops it
-	// never reverses (where.c:7126).
-	reverseHeld bool
+	// never reverses (where.c:7126). It holds down to compileSubProgram's
+	// reverseHeldNest: a subquery within the body is a select of its own,
+	// whose loops C does reverse.
+	reverseHeld     bool
+	reverseHeldNest int
+	// subNest is how many compileSubProgram calls are compiling.
+	subNest int
 
 	// r41ArmsHeld is non-zero while compileCompound compiles the arms of a
 	// compound this package does not combine the way SQLite does -- an ORDER
@@ -182,6 +187,12 @@ type ReadOnlyPager struct {
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).
 	r41LimitHeld int
+	// armOrderArmed marks the next compileSubProgram or compileCompound as a
+	// compound arm coded under the compound's LIMIT/OFFSET counter, which
+	// keeps the first rows the arm delivers; armOrdered hands that on from
+	// compileSubProgram to the scan it compiles (compiler.armOrdered).
+	armOrderArmed bool
+	armOrdered    bool
 	// eagerAggProbing is set while eagerAggregate compiles the statement as
 	// written, so that compile does not rewrite it again.
 	eagerAggProbing bool
@@ -258,8 +269,14 @@ type ReadOnlyPager struct {
 	fromColumnsOnly bool
 	// runFold says the statement being compiled built a value of this run into
 	// its program (noteRunFold).
-	runFold      bool
-	schemaLoaded bool
+	runFold bool
+	// planArgs are the values bound to the read being compiled, known when
+	// planArgsKnown (QueryArgs). The planner reads a bound LIKE pattern from
+	// them as C does from the statement it re-prepares (isLikeOrGlob), and a
+	// program that read one is not kept (noteRunFold).
+	planArgs      []Value
+	planArgsKnown bool
+	schemaLoaded  bool
 	// tempInferred says schemaRows' Temp flags were inferred from the rows'
 	// text and order (markTempSchemaRows) rather than read off the objects.
 	tempInferred   bool

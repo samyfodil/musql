@@ -17,6 +17,9 @@ func subqueryReadOrderDDL(indexed bool) []string {
 		`INSERT INTO u VALUES (1,1,'p'),(2,2,'q'),(3,3,'p'),(4,1,'r')`,
 		`CREATE VIEW vq AS SELECT a+0 y, c x, b FROM t LIMIT 5 OFFSET 1`,
 		`CREATE VIEW vx AS SELECT b v, c s, a FROM t`,
+		`CREATE VIEW vk AS SELECT coalesce(d,'z') k, a FROM u`,
+		`CREATE VIEW vko AS SELECT coalesce(d,'z') k, a FROM u ORDER BY d`,
+		`CREATE VIEW vkn AS SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)`,
 	}
 	if indexed {
 		ddl = append(ddl, `CREATE INDEX ta ON t(a)`, `CREATE INDEX tcb ON t(c,b)`, `CREATE INDEX ub ON u(a)`)
@@ -224,6 +227,19 @@ var subqueryReadOrderShapes = []string{
 	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a ORDER BY 1`,
 	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b v, c s, a FROM t) x ON x.a=u.a LIMIT 4`,
 	`SELECT DISTINCT u.id, lag(x.v) OVER () FROM u LEFT JOIN (SELECT b+1 v, c s, a FROM t) x ON x.a=u.a`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN vk x ON x.a=u.b`,
+	`WITH x AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN x ON x.a=u.b`,
+	`WITH x AS NOT MATERIALIZED (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u JOIN x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN vko x ON x.a=u.b`,
+	`SELECT u.id, x.k, row_number() OVER () FROM vko x JOIN t u ON u.b=x.a`,
+	`WITH x AS (SELECT coalesce(d,'z') k, a FROM u ORDER BY d) SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)) x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN vkn x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT k, a FROM vk) x ON x.a=u.b`,
+	`WITH y AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN (SELECT k, a FROM y) x ON x.a=u.b`,
+	`WITH y AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, count(*) OVER (PARTITION BY u.b) FROM t u JOIN (SELECT k, a FROM y) x ON x.a=u.b`,
+	`WITH x AS (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)) SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN x ON x.a=u.b`,
+	`SELECT u.id, x.k, row_number() OVER () FROM (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u) ORDER BY 1) x JOIN t u ON u.b=x.a`,
 }
 
 // subqueryReadOrderReverseShapes are run under reverse_unordered_selects too,
@@ -253,6 +269,14 @@ var subqueryReadOrderReverseShapes = []string{
 	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
 	`SELECT u.id, x.k, lag(u.id) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u) x ON x.a=u.b`,
 	`SELECT u.id, x.d, row_number() OVER (PARTITION BY x.a) FROM t u JOIN (SELECT id, a, d FROM u) x ON x.a=u.a`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN vk x ON x.a=u.b`,
+	`WITH x AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN x ON x.a=u.b`,
+	`SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN vko x ON x.a=u.b`,
+	`WITH x AS (SELECT coalesce(d,'z') k, a FROM u ORDER BY d) SELECT u.id, x.k, lag(u.id) OVER () FROM t u LEFT JOIN x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN vkn x ON x.a=u.b`,
+	`WITH y AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, lag(u.id) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT k, a FROM y) x ON x.a=u.b`,
+	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u WHERE a IN (SELECT b FROM t)) x ON x.a=u.b`,
+	`SELECT u.id, x.k, row_number() OVER () FROM (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u) ORDER BY 1) x JOIN t u ON u.b=x.a`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite
