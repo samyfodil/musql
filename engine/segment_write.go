@@ -634,7 +634,7 @@ func (n *Session) Commit() (bool, error) {
 func (n *Session) nothingToCommit() bool {
 	db := n.DB
 	if db == nil || n.segmentVacuumPending || db.changeLog.len() != 0 || len(db.txBulks) != 0 ||
-		db.tempPair != nil || db.holdsAnyTempObject() {
+		(!db.tempBorrowed && (db.tempPair != nil || db.holdsAnyTempObject())) {
 		return false
 	}
 	for _, t := range db.tables {
@@ -682,6 +682,9 @@ func (n *Session) commitLocked() (bool, error) {
 	// order they landed (CommitOrderHookForTest).
 	if wrote && CommitOrderHookForTest != nil {
 		CommitOrderHookForTest(n.lastExecSQL, n.lastExecArgs)
+	}
+	if n.tempBorrowed {
+		return wrote, nil // the TEMP database is committed by the session it is borrowed from
 	}
 	if terr := n.commitTempFile(tempChanges); terr != nil {
 		return wrote, terr
@@ -1176,6 +1179,56 @@ func (n *Session) BeginWriteTxn(exclusive bool) error {
 		return segmentLockBusy(err, "write")
 	}
 	return nil
+}
+
+// PrepareCommit is phase one of a commit that spans several databases, as
+// vdbeCommit runs every Btree's sqlite3BtreeCommitPhaseOne before any phase two
+// (vdbeaux.c): when this session has its own file to write, it takes the
+// RESERVED byte a BEGIN IMMEDIATE takes, so no other connection commits to the
+// file before this session's Commit (or EndWriteTxn), and refuses with ErrBusy,
+// writing nothing, when another connection has committed since its rows were
+// read -- the refusal its Commit would otherwise make after the other databases
+// had already committed. took reports whether it took the lock.
+func (n *Session) PrepareCommit() (took bool, err error) {
+	if n.closed || n.poisoned || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || !n.fileWorkPending() {
+		return false, nil
+	}
+	if err := n.BeginWriteTxn(false); err != nil {
+		return false, err
+	}
+	if !n.sameStamp(n.pairStamp()) {
+		if err := n.refreshPairIdentity(); err != nil {
+			n.EndWriteTxn()
+			return false, err
+		}
+	}
+	if n.loadedCtr != n.endCtr || n.loadedPages != n.endPages {
+		n.EndWriteTxn()
+		return false, fmt.Errorf("%w: another connection committed while this transaction was open", ErrBusy)
+	}
+	return true, nil
+}
+
+// fileWorkPending reports whether a commit would write this session's own
+// file, not only its TEMP database.
+func (n *Session) fileWorkPending() bool {
+	db := n.DB
+	if n.segmentVacuumPending || len(db.txBulks) != 0 || n.catalogMoved() {
+		return true
+	}
+	for _, t := range db.tables {
+		if !t.isTemp && t.rowsWrittenSinceCommit {
+			return true
+		}
+	}
+	found := false
+	for ch := range db.changeLog.all() {
+		if !ch.Temp {
+			found = true
+			break
+		}
+	}
+	return found
 }
 
 // EndWriteTxn releases BeginWriteTxn's lock. Idempotent; every end of a

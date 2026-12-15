@@ -232,10 +232,26 @@ func (c *Conn) sessionFor(path string) (*engine.Session, error) {
 	if _, rerr := nw.RefreshIfStale(); rerr != nil {
 		return nil, rerr
 	}
-	// This session also holds the TEMP objects, which main's statements change:
-	// a read here after "DROP TABLE q" dropped a temp q still found it.
-	nw.DB.SetTempDatabase(c.temp)
+	if err := c.borrowTemp(nw.DB); err != nil {
+		return nil, err
+	}
 	return nw, nil
+}
+
+// borrowTemp gives an attachment's session main's TEMP database as it stands,
+// inside a transaction too, where nothing has published it yet
+// (engine.BorrowTemp).
+func (c *Conn) borrowTemp(db *engine.DB) error {
+	var owner *engine.DB
+	if c.ndb != nil && (c.tempOpened || c.temp != nil) {
+		mn, err := c.sessionFor(c.path)
+		if err != nil {
+			return err
+		}
+		owner = mn.DB
+	}
+	db.BorrowTemp(owner)
+	return nil
 }
 
 // sessionOwning is the session a *engine.DB belongs to, or nil if it belongs to

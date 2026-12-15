@@ -784,15 +784,9 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetSchemaCorrupt(c.schemaCorruptObj, c.schemaCorruptDetail) // see Conn.schemaCorruptObj
 	}
 	db.SetTempDatabaseOpened(c.tempOpened) // see Conn.tempOpened
-	// A commit publishes the temp database after noteConnState has read the
-	// session, so main's first publication reaches c.temp only with main's next
-	// statement. An attachment's session opened before then published an empty
-	// temp database of its own, which replaced every temp object the
-	// connection held.
-	if c.temp == nil && path != c.path && c.ndb != nil {
-		c.temp = c.ndb.DB.TempDatabase()
+	if path == c.path {
+		db.SetTempDatabase(c.temp) // an attachment's session borrows main's (sessionFor)
 	}
-	db.SetTempDatabase(c.temp)
 	if c.fts3AutomergeCache == nil {
 		c.fts3AutomergeCache = map[string]map[string]int64{}
 	}
@@ -2928,15 +2922,17 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		c.deferFKs = false
 		// A COMMIT ends whatever started the transaction, savepoint or BEGIN;
 		// the savepoint stack goes with it. When a forwarded SAVEPOINT started
-		// an ENGINE-level transaction, end that first: Close DISCARDS a session
-		// whose engine transaction is still active (the abandoned-BEGIN rule),
-		// so committing without this dropped every row written under the
-		// savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored nothing.
-		if err := c.commitEngineTxn(db); err != nil {
-			c.discardAux()
+		// an ENGINE-level transaction, end that before main commits: Close
+		// DISCARDS a session whose engine transaction is still active (the
+		// abandoned-BEGIN rule), so committing without this dropped every row
+		// written under the savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored
+		// nothing. Not before the attachments commit, though: one that fails
+		// rolls main back, which needs main's transaction still open.
+		if err := c.commitAux(db); err != nil {
 			return nil, err
 		}
-		if err := c.commitAux(db); err != nil {
+		if err := c.commitEngineTxn(db); err != nil {
+			c.discardSession(db)
 			return nil, err
 		}
 		if err := c.commitSession(db); err != nil {

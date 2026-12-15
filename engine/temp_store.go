@@ -198,6 +198,26 @@ func (db *DB) SetTempDatabase(t *TempDatabase) {
 	db.tempHandle, db.tempSeen = t, t.version
 }
 
+// BorrowTemp makes src's TEMP database, as it stands now, this session's too:
+// the same objects over the same row stores. A driver gives it to the session
+// of an ATTACHed database, where C has one connection-wide transaction over
+// every database (db->aDb[], TEMP at aDb[1]): src's transaction undoes a temp
+// write whatever session it ran in, and src commits the TEMP database. This
+// session only reads it, so it never logs, undoes, commits or publishes it.
+// A nil src borrows an empty TEMP database.
+func (db *DB) BorrowTemp(src *DB) {
+	if db == nil {
+		return
+	}
+	db.tempBorrowed = true
+	if src == nil || src == db || (!src.OwnsTempDatabase() && !db.OwnsTempDatabase()) {
+		return
+	}
+	var cur TempDatabase
+	src.tempContents(&cur)
+	db.installTemp(&cur)
+}
+
 // installTemp replaces this session's temp objects and header with t's.
 func (db *DB) installTemp(t *TempDatabase) {
 	db.dropTempFromLists()
@@ -279,6 +299,7 @@ func (db *DB) adoptTempFrom(old *DB) {
 	old.tempContents(&cur)
 	db.installTemp(&cur)
 	db.tempHandle, db.tempSeen = old.tempHandle, old.tempSeen
+	db.tempBorrowed = old.tempBorrowed
 	db.tempAtCommit = old.tempAtCommit
 	db.tempStore = old.tempStore
 	db.tempJournalMode = old.tempJournalMode
@@ -296,12 +317,18 @@ func (db *DB) adoptTempCommittedFrom(old *DB) {
 	if c := old.tempAtCommit.cloneTemp(); c != nil {
 		db.installTemp(c)
 	}
-	db.tempHandle, db.tempSeen = old.tempHandle, 0 // a failed commit's state was published; this replaces it
+	db.tempHandle = old.tempHandle
+	db.tempBorrowed = old.tempBorrowed
 	db.tempAtCommit = old.tempAtCommit
 	db.tempDatabaseOpened = db.tempDatabaseOpened || old.tempDatabaseOpened
 	db.tempStore, db.tempJournalMode = old.tempStore, old.tempJournalMode
 	old.dropTempFromLists()
 	old.temp = nil
+	// The handle still lists the objects the failed transaction wrote into, over
+	// their live row stores: installing it again would bring those rows back.
+	if !db.tempBorrowed {
+		db.publishTemp()
+	}
 }
 
 // OwnsTempDatabase reports whether this session has a TEMP database of its own.
