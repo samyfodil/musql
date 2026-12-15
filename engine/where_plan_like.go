@@ -2,8 +2,9 @@ package engine
 
 // Package engine optimizes LIKE and GLOB in WHERE clauses: a LIKE/GLOB with
 // a literal prefix prefix gains virtual range terms for index seeks; non-wildcard
-// length reduces output estimate. A parameterized pattern is refused unless
-// its optimization is inert (whereLikeParamInert).
+// length reduces output estimate. A parameterized pattern is planned with its
+// bound value (whereLikeBound), or refused where that is unknown unless its
+// optimization is inert (whereLikeParamInert).
 
 // whereLikeShape describes a LIKE/GLOB term: like(pattern, x [, escape]).
 type whereLikeShape struct {
@@ -292,11 +293,68 @@ func whereLikeParamInert(jts []joinedTable, scopes []tableScope, e Expr) bool {
 	return len(refs) > 0
 }
 
+// whereLikeArgs is the compile's pager when the values bound to the
+// statement are known to it, which they are for a read (QueryArgs) and not
+// for a write.
+func whereLikeArgs(scopes []tableScope) (*ReadOnlyPager, bool) {
+	if len(scopes) == 0 || scopes[0].planPager == nil || !scopes[0].planPager.planArgsKnown {
+		return nil, false
+	}
+	return scopes[0].planPager, true
+}
+
+// whereLikeParamBound reports a LIKE or GLOB whose pattern is a bound
+// parameter the planner knows the value of, which it plans with
+// (whereLikeBound).
+func whereLikeParamBound(scopes []tableScope, e Expr) bool {
+	s, ok := whereLikeOf(e)
+	if !ok {
+		return false
+	}
+	if _, isParam := whereSkipCollate(s.pattern).(ParamExpr); !isParam {
+		return false
+	}
+	_, known := whereLikeArgs(scopes)
+	return known && whereTermAnalyzable(s.x) && whereTermAnalyzable(s.escape)
+}
+
+// whereLikeBound is s with a bound pattern replaced by its value, which
+// isLikeOrGlob reads the prefix from (sqlite3VdbeGetBoundValue): its text,
+// and no prefix for any other type. The program then holds the value, so it
+// is not kept (noteRunFold), as sqlite3VdbeSetVarmask makes C re-prepare the
+// statement when the parameter is bound again. A pattern whose range terms
+// are inert is left a parameter, and its plan kept.
+func whereLikeBound(jts []joinedTable, scopes []tableScope, e Expr, s whereLikeShape) whereLikeShape {
+	pe, isParam := whereSkipCollate(s.pattern).(ParamExpr)
+	if !isParam || whereLikeParamInert(jts, scopes, e) {
+		return s
+	}
+	p, known := whereLikeArgs(scopes)
+	if !known {
+		return s
+	}
+	p.noteRunFold()
+	v := paramAt(p.planArgs, pe.Index)
+	if pe.shapeLit != nil {
+		v = *pe.shapeLit
+	}
+	if v.Typ != Text {
+		v = Value{Typ: Null}
+	}
+	s.pattern = LiteralExpr{Val: v}
+	return s
+}
+
 // whereLikePairMayCombine reports two disjuncts of an OR whose LIKE or GLOB
 // conjuncts, one of them with a bound pattern, may test the same column: the
 // range terms of the two could share a bound, which whereCombineDisjuncts
-// (whereexpr.c:557) folds into a term of the outer clause.
+// (whereexpr.c:557) folds into a term of the outer clause. Never when the
+// values are known: each LIKE is then planned with its own (whereLikeBound),
+// and one left a parameter is inert, as is a term combined from it.
 func whereLikePairMayCombine(jts []joinedTable, scopes []tableScope, a, b Expr) bool {
+	if _, known := whereLikeArgs(scopes); known {
+		return false
+	}
 	type like struct {
 		x     Expr
 		param bool

@@ -1304,7 +1304,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		if top && whereTermNeedsUnportedRewrite(r.e) {
 			return nil, false
 		}
-		if !whereTermAnalyzable(r.e) && !whereLikeParamInert(jts, scopes, r.e) {
+		if !whereTermAnalyzable(r.e) && !whereLikeParamInert(jts, scopes, r.e) && !whereLikeParamBound(scopes, r.e) {
 			// whereTermAnalyzable refuses every OR outright; the two shapes
 			// exprAnalyzeOrTerm turns into something this port CAN price are
 			// admitted here instead -- case 1's virtual IN (built below) and
@@ -1411,6 +1411,7 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 		// upper as "&pTerm[1]" -- and the LIKE term's children only when the
 		// range alone decides it (isComplete).
 		if s, isLike := whereLikeOf(r.e); isLike && andClause && len(scopes) > 0 {
+			s = whereLikeBound(jts, scopes, r.e, s)
 			tab, col, isCol := wherePlanColumnRef(jts, scopes, s.x)
 			textCol := isCol && col >= 0 && jts[tab].tbl.cols[col].Aff == affText
 			if lo, hi, complete, ok := whereLikeRange(s, scopes[0].planCaseSensitiveLike, scopes[0].planUTF16LE, textCol); ok {

@@ -258,7 +258,13 @@ type ReadOnlyPager struct {
 	fromColumnsOnly bool
 	// runFold says the statement being compiled built a value of this run into
 	// its program (noteRunFold).
-	runFold        bool
+	runFold bool
+	// planArgs are the values bound to the read being compiled, known when
+	// planArgsKnown (QueryArgs). The planner reads a bound LIKE pattern from
+	// them as C does from the statement it re-prepares (isLikeOrGlob), and a
+	// program that read one is not kept (noteRunFold).
+	planArgs       []Value
+	planArgsKnown  bool
 	schemaLoaded   bool
 	resolvedTables map[string]*resolvedTable
 	// viewDefs memoizes, the same way, a view's parsed definition for the
