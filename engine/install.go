@@ -32,14 +32,18 @@ func InstallSegmentFile(path, src string, counter uint32) error {
 	if fi, err := os.Stat(segDeltaPath(src)); err == nil && fi.Size() > 0 {
 		return fmt.Errorf("engine: %s has a delta; compact it before installing it", src)
 	}
-	return withSegmentWriteLock(path, func() error {
+	return withSegmentWriteLock(path, func(lf *os.File) error {
 		done, err := segChangeBegin(path)
 		if err != nil {
 			return err
 		}
 		defer done()
-		cur, err := commitStateUnlocked(path)
-		if err != nil {
+		var cur CommitInfo
+		if err := heldPub(path, lf, func(lim deltaLimit) error {
+			var serr error
+			cur, serr = commitStateUnlocked(path, lim)
+			return serr
+		}); err != nil {
 			return err
 		}
 		if cur.Counter != counter {
@@ -54,14 +58,16 @@ func InstallSegmentFile(path, src string, counter uint32) error {
 				return err
 			}
 		}
-		if err := fsio.Remove(segDeltaPath(path)); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		syncDir(path)
-		if err := fsio.Rename(src, path); err != nil { // see fsio.Rename
-			return err
-		}
-		return syncDir(path)
+		return pubReplace(path, lf, func() error {
+			if err := fsio.Remove(segDeltaPath(path)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			syncDir(path)
+			if err := fsio.Rename(src, path); err != nil { // see fsio.Rename
+				return err
+			}
+			return syncDir(path)
+		})
 	})
 }
 
@@ -95,8 +101,8 @@ var openFilesStopRenames = runtime.GOOS == "windows"
 // copied into dir instead.
 func PinCommittedFiles(path, dir string) (*PinnedFiles, error) {
 	p := &PinnedFiles{}
-	err := withSegmentReadLock(path, func() error {
-		info, err := commitStateUnlocked(path)
+	err := withSegmentReadLock(path, func(lim deltaLimit) error {
+		info, err := commitStateUnlocked(path, lim)
 		if err != nil {
 			return err
 		}

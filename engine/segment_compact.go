@@ -39,11 +39,23 @@ import (
 //
 // It reports whether anything was done: a missing or empty delta is not an error
 // and not work.
-func CompactSegmentFile(segPath string) (bool, error) { return compactSegmentFile(segPath, false) }
+func CompactSegmentFile(segPath string) (bool, error) {
+	var did bool
+	err := withSegmentWriteLock(segPath, func(lf *os.File) error {
+		var cerr error
+		did, cerr = compactSegmentFile(segPath, false, lf, func(install func() error) error {
+			return pubReplace(segPath, lf, install)
+		})
+		return cerr
+	})
+	return did, err
+}
 
 // compactSegmentFile is CompactSegmentFile, leaving a written-ahead delta tail
-// behind when tail is set (segment_delta_tail.go).
-func compactSegmentFile(segPath string, tail bool) (bool, error) {
+// behind when tail is set (segment_delta_tail.go). The caller holds the writer
+// byte on lf; replace runs the swap of the files, under exclusive ownership,
+// and publishes what it leaves.
+func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(install func() error) error) (bool, error) {
 	// Every change to the pair is announced in the lock file's change word
 	// (segment_change.go), so a reader's freshness check can skip the stamps.
 	endChange, cerr := segChangeBegin(segPath)
@@ -68,7 +80,13 @@ func compactSegmentFile(segPath string, tail bool) (bool, error) {
 		return false, derr
 	}
 	defer dm.Close()
-	st, rerr := replaySegDelta(dm.Data(), baseCtr, basePages, f.committedRows())
+	// The published log only: past it lies what a failed commit left.
+	var st *segDeltaState
+	rerr := heldPub(segPath, lf, func(lim deltaLimit) error {
+		var err error
+		st, err = replayPublished(f, dm.Data(), lim, f.committedRows())
+		return err
+	})
 	if rerr == nil {
 		rerr = f.applyDeltaCatalog(st.catalog)
 	}
@@ -126,15 +144,20 @@ func compactSegmentFile(segPath string, tail bool) (bool, error) {
 	if serr := syncSegFile(tmpPath); serr != nil {
 		return false, serr
 	}
-	if rerr := fsio.Rename(tmpPath, segPath); rerr != nil { // see fsio.Rename
+	if rerr := replace(func() error {
+		if rerr := fsio.Rename(tmpPath, segPath); rerr != nil { // see fsio.Rename
+			return rerr
+		}
+		syncDir(segPath)
+		// Only now: before the rename the delta is the only record of these rows.
+		if rerr := fsio.Remove(deltaPath); rerr != nil && !os.IsNotExist(rerr) {
+			return rerr
+		}
+		syncDir(segPath)
+		return nil
+	}); rerr != nil {
 		return false, rerr
 	}
-	syncDir(segPath)
-	// Only now: before the rename the delta is the only record of these rows.
-	if rerr := fsio.Remove(deltaPath); rerr != nil && !os.IsNotExist(rerr) {
-		return false, rerr
-	}
-	syncDir(segPath)
 	// Already durable: a tail that fails to write leaves no delta, as before.
 	if tail {
 		if fi, serr := os.Stat(segPath); serr == nil {

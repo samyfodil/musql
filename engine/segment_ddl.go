@@ -176,12 +176,29 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 			return serr
 		}
 	}
-	if rerr := fsio.Rename(tmpPath, n.segPath); rerr != nil { // see fsio.Rename
-		n.endCtr--
+	renamed := false
+	if rerr := n.replaceFiles(n.busyTimeout(), func() error {
+		if rerr := fsio.Rename(tmpPath, n.segPath); rerr != nil { // see fsio.Rename
+			return rerr
+		}
+		renamed = true
+		if !db.inMemory {
+			syncDir(n.segPath)
+		}
+		// The delta is gone: its rows are in the segments now, and its records
+		// named table indexes the new directory may not use.
+		if rerr := fsio.Remove(segDeltaPath(n.segPath)); rerr != nil && !os.IsNotExist(rerr) {
+			return rerr
+		}
+		if !db.inMemory {
+			syncDir(n.segPath)
+		}
+		return nil
+	}); rerr != nil {
+		if !renamed {
+			n.endCtr--
+		}
 		return rerr
-	}
-	if !db.inMemory {
-		syncDir(n.segPath)
 	}
 	// A direct-path load's segments are in the file now. Its table's row store
 	// holds none of them, which is right only once rebase below has pointed the
@@ -191,14 +208,6 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 		if t.bulk != nil {
 			bulked = append(bulked, t)
 		}
-	}
-	// The delta is gone: its rows are in the segments now, and its records named
-	// table indexes the new directory may not use.
-	if rerr := fsio.Remove(segDeltaPath(n.segPath)); rerr != nil && !os.IsNotExist(rerr) {
-		return rerr
-	}
-	if !db.inMemory {
-		syncDir(n.segPath)
 	}
 	// The next commit's batch goes into space written now, off its path
 	// (segment_delta_tail.go). Not under max_size, which counts the file's
@@ -765,8 +774,12 @@ func (n *Session) refreshPairIdentity() error {
 	if berr != nil {
 		return berr
 	}
-	endCtr, endPages, serr := segmentFileStateUnlocked(n.segPath)
-	if serr != nil {
+	var endCtr, endPages uint32
+	if serr := withPubLimit(n.segPath, func(lim deltaLimit) error {
+		var err error
+		endCtr, endPages, err = segmentFileStateUnlocked(n.segPath, lim)
+		return err
+	}); serr != nil {
 		return serr
 	}
 	if baseCtr != n.baseCtr || basePages != n.basePages {

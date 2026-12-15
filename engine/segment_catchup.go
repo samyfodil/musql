@@ -27,9 +27,10 @@ type deltaBatch struct {
 }
 
 // deltaBatchesFrom reads the complete batches from byte from on, as
-// replaySegDelta walks them. ok is false when the checksum stored before from
-// is not cksum, or past limit bytes.
-func deltaBatchesFrom(f *os.File, version uint32, from int64, cksum uint64, limit int64) (batches []deltaBatch, ok bool) {
+// replaySegDelta walks them, stopping at byte stop when it is not negative.
+// ok is false when the checksum stored before from is not cksum, or past
+// limit bytes.
+func deltaBatchesFrom(f *os.File, version uint32, from int64, cksum uint64, limit, stop int64) (batches []deltaBatch, ok bool) {
 	if version < 1 || version > segDeltaVersion || from < segDeltaHdrSize {
 		return nil, false
 	}
@@ -39,7 +40,7 @@ func deltaBatchesFrom(f *os.File, version uint32, from int64, cksum uint64, limi
 	}
 	w := segDeltaLenWidth(version)
 	read := int64(0)
-	for off := from; ; {
+	for off := from; stop < 0 || off < stop; {
 		if k, _ := fsio.ReadAt(f, word[:w], off); k < int(w) {
 			break // the log ends here
 		}
@@ -109,8 +110,9 @@ func (n *Session) deltaMoved(now [2]fileStamp) (moved, ok bool) {
 // with nothing changed, unless the segment file and the checksum the replay
 // ended on are still there. On success the caller must take the state over
 // (ReadOnlyPager.detachDelta) or rebuild the session. before sees the batches
-// while the session still reads the old state. Under the caller's read lock.
-func (n *Session) caughtUp(segPath string, before func([]deltaBatch)) (f *SegmentFile, st *segDeltaState, ok bool) {
+// while the session still reads the old state. Under the caller's read lock,
+// whose publication (lim) it reads exactly as far as.
+func (n *Session) caughtUp(segPath string, before func([]deltaBatch), lim deltaLimit) (f *SegmentFile, st *segDeltaState, ok bool) {
 	if n.src == nil || n.src.segs == nil || n.src.segs.file == nil || n.src.segs.file.shared == nil {
 		return nil, nil, false
 	}
@@ -127,13 +129,31 @@ func (n *Session) caughtUp(segPath string, before func([]deltaBatch)) (f *Segmen
 		f.Close()
 		return nil, nil, false
 	}
+	stop := int64(-1)
+	if f.version >= segPubVersion {
+		// The published end, which the batches must reach exactly; a view
+		// the record does not extend is read whole.
+		r := lim.rec
+		if !lim.ok || r.end < st.bytes || r.baseCtr != n.baseCtr || r.basePages != n.basePages {
+			f.Close()
+			return nil, nil, false
+		}
+		stop = r.end
+	}
 	df, err := os.Open(segDeltaPath(segPath))
 	if err != nil {
 		f.Close()
 		return nil, nil, false
 	}
-	batches, ok := deltaBatchesFrom(df, st.version, st.bytes, st.cksum, catchUpMaxBytes-st.heap)
+	batches, ok := deltaBatchesFrom(df, st.version, st.bytes, st.cksum, catchUpMaxBytes-st.heap, stop)
 	df.Close()
+	if ok && stop >= 0 {
+		end, cksum := st.bytes, st.cksum
+		if len(batches) > 0 {
+			end, cksum = batches[len(batches)-1].end, batches[len(batches)-1].cksum
+		}
+		ok = end == stop && cksum == lim.rec.cksum
+	}
 	if !ok {
 		f.Close()
 		return nil, nil, false

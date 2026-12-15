@@ -1,0 +1,675 @@
+package engine
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"math/rand/v2"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/samyfodil/musql/internal/filelock"
+	"github.com/samyfodil/musql/internal/fsio"
+	"github.com/samyfodil/musql/internal/fsstamp"
+)
+
+// THE PUBLICATION: what C's wal-index header is to its WAL.
+//
+// A commit appends its batch to the delta and fsyncs it. Up to segment file
+// version 9 it held the state byte exclusive across both, so a reader waited
+// for the fsync -- seconds on a loaded disk. From version 10 (segPubVersion) a
+// reader never waits for a commit: it replays the delta only up to the end the
+// lock file publishes, and a commit moves that end only after its fsync
+// returns, as sqlite3WalFrames syncs before walIndexWriteHdr. A failed fsync
+// publishes nothing, so its batch is never served; the next writer starts at
+// the published end and overwrites it, as C's next transaction overwrites
+// frames past mxFrame.
+//
+// The lock file's bytes under this protocol:
+//
+//	0  the PIN: a reader holds it shared while it reads the files; replacing
+//	   them (rewrite, compaction, install, VACUUM) takes it exclusive.
+//	1  the WRITER lock: exclusive from a commit's append to its publication,
+//	   and from a BEGIN IMMEDIATE to its end. Readers never take it.
+//	2  the PUBLICATION lock: shared for a moment while a reader loads the
+//	   record, exclusive for a moment while a writer stores it. Never held
+//	   across an fsync.
+//	3  LIVE: every session holds it shared for its lifetime. Whoever takes it
+//	   exclusive is alone with the files, the publication's lifetime has ended,
+//	   and it recovers as walIndexRecover does after C's first connection takes
+//	   the DMS lock: checksum-valid batches past the last publication are
+//	   served, once synced. While anyone holds it, a writer that died between
+//	   its write and its publication changes nothing.
+//
+// The record is stored in two slots, alternately, each with a sequence number
+// and a checksum: a store torn by a crash leaves the other slot, the last
+// publication before it, which is the newest commit that can have returned.
+// A record that does not describe the files -- another segment file, a delta
+// that does not end where it says -- is never used; the reader takes the
+// writer lock and recovers instead (walIndexReadHdr's fallback).
+//
+// The generation changes whenever the files are replaced, so a session's
+// view of an earlier generation is never caught up from a later one.
+
+// segPubVersion is the first segment file version under this protocol. A file
+// before it is written as before: every build that can open it holds the
+// state byte across a commit's fsync, and readers replay the whole log.
+const segPubVersion = 10
+
+const (
+	segPubByte  = 2
+	segLiveByte = 3
+)
+
+const (
+	pubMagic    = "MQPB"
+	pubSlotOff  = changeWordOff + 64
+	pubSlotSize = 64
+)
+
+// pubRecord is a published state: the segment file it pairs with (base), and
+// how far into the delta a reader may replay (end, where the chain's checksum
+// is cksum and the pair is at endCtr/endPages). end 0 is the segment file
+// alone; end -1 is a replacement in progress, which a reader recovers from.
+type pubRecord struct {
+	seq, gen           uint64
+	end                int64
+	cksum              uint64
+	endCtr, endPages   uint32
+	baseCtr, basePages uint32
+}
+
+// pubBufs holds the buffers a record is read and written through, which
+// escape to the file calls: a commit reads and stores the record several
+// times.
+var pubBufs = sync.Pool{New: func() any { return new([2 * pubSlotSize]byte) }}
+
+func (r *pubRecord) encode(b []byte) {
+	copy(b, pubMagic)
+	clear(b[4:8])
+	clear(b[56:60])
+	binary.LittleEndian.PutUint64(b[8:], r.seq)
+	binary.LittleEndian.PutUint64(b[16:], r.gen)
+	binary.LittleEndian.PutUint64(b[24:], uint64(r.end))
+	binary.LittleEndian.PutUint64(b[32:], r.cksum)
+	binary.LittleEndian.PutUint32(b[40:], r.endCtr)
+	binary.LittleEndian.PutUint32(b[44:], r.endPages)
+	binary.LittleEndian.PutUint32(b[48:], r.baseCtr)
+	binary.LittleEndian.PutUint32(b[52:], r.basePages)
+	binary.LittleEndian.PutUint32(b[60:], crc32.Checksum(b[:60], crc32.MakeTable(crc32.Castagnoli)))
+}
+
+func decodePub(b []byte) (pubRecord, bool) {
+	if len(b) < pubSlotSize || string(b[:4]) != pubMagic ||
+		binary.LittleEndian.Uint32(b[60:]) != crc32.Checksum(b[:60], crc32.MakeTable(crc32.Castagnoli)) {
+		return pubRecord{}, false
+	}
+	r := pubRecord{
+		seq:       binary.LittleEndian.Uint64(b[8:]),
+		gen:       binary.LittleEndian.Uint64(b[16:]),
+		end:       int64(binary.LittleEndian.Uint64(b[24:])),
+		cksum:     binary.LittleEndian.Uint64(b[32:]),
+		endCtr:    binary.LittleEndian.Uint32(b[40:]),
+		endPages:  binary.LittleEndian.Uint32(b[44:]),
+		baseCtr:   binary.LittleEndian.Uint32(b[48:]),
+		basePages: binary.LittleEndian.Uint32(b[52:]),
+	}
+	if r.seq == 0 || r.end < -1 {
+		return pubRecord{}, false
+	}
+	return r, true
+}
+
+// readPub is the newest slot that decodes.
+func readPub(f *os.File) (pubRecord, bool) {
+	b := pubBufs.Get().(*[2 * pubSlotSize]byte)
+	defer pubBufs.Put(b)
+	n, _ := fsio.ReadAt(f, b[:], pubSlotOff)
+	var best pubRecord
+	ok := false
+	for i := 0; (i+1)*pubSlotSize <= n; i++ {
+		if r, rok := decodePub(b[i*pubSlotSize:]); rok && (!ok || r.seq > best.seq) {
+			best, ok = r, true
+		}
+	}
+	return best, ok
+}
+
+// writePub stores r over the older slot. The caller holds the publication
+// byte exclusive and the writer byte, so nothing else stores meanwhile.
+func writePub(f *os.File, r pubRecord) error {
+	cur, ok := readPub(f)
+	r.seq = 1
+	if ok {
+		r.seq = cur.seq + 1
+	}
+	b := pubBufs.Get().(*[2 * pubSlotSize]byte)
+	defer pubBufs.Put(b)
+	r.encode(b[:pubSlotSize])
+	_, err := fsio.WriteAt(f, b[:pubSlotSize], pubSlotOff+int64(r.seq%2)*pubSlotSize)
+	return err
+}
+
+// pubStore publishes r, holding the publication byte only for the store.
+func pubStore(lf *os.File, r pubRecord, wait time.Duration) error {
+	if err := acquireLock(lf, segPubByte, 1, true, wait); err != nil {
+		return segmentLockBusy(err, "publication")
+	}
+	defer releaseLock(lf, segPubByte, 1)
+	return writePub(lf, r)
+}
+
+// pubLoad reads the record, holding the publication byte only for the read.
+func pubLoad(lf *os.File, wait time.Duration) (deltaLimit, error) {
+	return pubLoadAs(lf, false, wait)
+}
+
+// pubLoadAs is pubLoad holding the byte exclusive when excl.
+func pubLoadAs(lf *os.File, excl bool, wait time.Duration) (deltaLimit, error) {
+	if err := acquireLock(lf, segPubByte, 1, excl, wait); err != nil {
+		if excl {
+			return deltaLimit{}, segmentLockBusy(err, "write")
+		}
+		return deltaLimit{}, segmentLockBusy(err, "read")
+	}
+	r, ok := readPub(lf)
+	releaseLock(lf, segPubByte, 1)
+	return deltaLimit{rec: r, ok: ok}, nil
+}
+
+// errPubRecover says a record does not describe the files a reader found. It
+// never reaches a caller: the reader recovers and reads again.
+var errPubRecover = errors.New("engine: segment publication does not describe the files")
+
+// deltaLimit is how far a reader may replay a delta: the published end, for a
+// file at segPubVersion or later.
+type deltaLimit struct {
+	rec pubRecord
+	ok  bool
+}
+
+// cut is the part of data a reader of f may replay: all of it before
+// segPubVersion, the published bytes from it.
+func (lim deltaLimit) cut(f *SegmentFile, data []byte) ([]byte, error) {
+	if f.version < segPubVersion {
+		return data, nil
+	}
+	r := lim.rec
+	if !lim.ok || r.end < 0 || r.baseCtr != f.srcChangeCounter || r.basePages != f.srcPageCount {
+		return nil, errPubRecover
+	}
+	if r.end == 0 {
+		if r.endCtr != r.baseCtr || r.endPages != r.basePages {
+			return nil, errPubRecover
+		}
+		// The header alone, when it is this file's, so the log's version is
+		// known; anything else there is a log no commit published.
+		if _, ok := deltaHeaderFor(data, r.baseCtr, r.basePages); ok {
+			return data[:segDeltaHdrSize], nil
+		}
+		return nil, nil
+	}
+	if r.end < segDeltaHdrSize || int64(len(data)) < r.end {
+		return nil, errPubRecover
+	}
+	return data[:r.end], nil
+}
+
+// deltaHeaderFor is the version of the delta header that b starts with, when
+// it is whole and names the segment file of baseCtr and basePages.
+func deltaHeaderFor(b []byte, baseCtr, basePages uint32) (uint32, bool) {
+	if len(b) < segDeltaHdrSize || string(b[:4]) != segDeltaMagic {
+		return 0, false
+	}
+	version := binary.LittleEndian.Uint32(b[4:])
+	if version < 1 || version > segDeltaVersion ||
+		binary.LittleEndian.Uint64(b[24:]) != segDeltaChecksum(version, b[:24], 0) ||
+		binary.LittleEndian.Uint32(b[8:]) != baseCtr || binary.LittleEndian.Uint32(b[12:]) != basePages {
+		return 0, false
+	}
+	return version, true
+}
+
+// check confirms a replay of cut's bytes ended where the record says.
+func (lim deltaLimit) check(f *SegmentFile, st *segDeltaState) error {
+	if f.version < segPubVersion || lim.rec.end == 0 {
+		return nil
+	}
+	r := lim.rec
+	if st.bytes != r.end || st.cksum != r.cksum || st.endCtr != r.endCtr || st.endPages != r.endPages {
+		return errPubRecover
+	}
+	return nil
+}
+
+// replayPublished replays data as far as lim lets a reader of f.
+func replayPublished(f *SegmentFile, data []byte, lim deltaLimit, base func(ti int, rowid int64) ([]Value, bool)) (*segDeltaState, error) {
+	data, err := lim.cut(f, data)
+	if err != nil {
+		return nil, err
+	}
+	st, err := replaySegDelta(data, f.srcChangeCounter, f.srcPageCount, base)
+	if err != nil {
+		return nil, err
+	}
+	if err := lim.check(f, st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// segHead is a segment file's version and identity, read from its header.
+func segHead(segPath string) (version, ctr, pages uint32, err error) {
+	f, err := os.Open(segPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer f.Close()
+	var b [24]byte
+	if n, _ := fsio.ReadAt(f, b[:], 0); n < len(b) || string(b[:4]) != segFileMagic {
+		return 0, 0, 0, errors.New("segment file: not a segment file")
+	}
+	return binary.LittleEndian.Uint32(b[4:]), binary.LittleEndian.Uint32(b[16:]), binary.LittleEndian.Uint32(b[20:]), nil
+}
+
+// pubRecover publishes what the files hold, as walIndexRecover rebuilds the
+// wal-index from the WAL. The caller holds the writer byte, so no commit or
+// replacement runs meanwhile.
+//
+// A record that describes the files is kept, unless extend: then the
+// checksum-valid batches past it are served too, which is right only once the
+// publication's lifetime has ended (segLiveByte). Bytes served for the first
+// time are synced first, and the directory with them, since the writer may
+// have died before its own sync; a failed sync is reported and serves
+// nothing.
+func pubRecover(segPath string, lf *os.File, extend bool) error {
+	version, baseCtr, basePages, err := segHead(segPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if version < segPubVersion {
+		return nil
+	}
+	cur, curOK := readPub(lf)
+	valid := curOK && cur.end >= 0 && cur.baseCtr == baseCtr && cur.basePages == basePages
+	dpath := segDeltaPath(segPath)
+	if valid && cur.end > 0 {
+		valid = pubEndsAt(dpath, cur)
+	}
+	if valid && cur.end == 0 {
+		valid = cur.endCtr == baseCtr && cur.endPages == basePages
+	}
+	if valid && (!extend || !pubMorePast(dpath, cur)) {
+		return nil
+	}
+	m, data, err := mapSegDelta(dpath)
+	if err != nil {
+		return err
+	}
+	if m != nil {
+		defer m.Close()
+	}
+	st, err := replaySegDelta(data, baseCtr, basePages, nil)
+	if err != nil {
+		if valid {
+			return nil // nothing to extend by: the publication stands
+		}
+		return err
+	}
+	r := pubRecord{gen: cur.gen, endCtr: st.endCtr, endPages: st.endPages, baseCtr: baseCtr, basePages: basePages}
+	if !valid {
+		r.gen = cur.gen + 1
+		if !curOK {
+			r.gen = rand.Uint64()
+		}
+	}
+	if st.version != 0 && st.batches > 0 {
+		r.end, r.cksum = st.bytes, st.cksum
+	}
+	if valid && r.end <= cur.end {
+		return nil
+	}
+	if r.end > 0 {
+		if err := syncDeltaPath(dpath); err != nil {
+			return err
+		}
+		if err := recoverSyncDir(segPath); err != nil {
+			return err
+		}
+	}
+	done, err := segChangeBeginOn(segPath, lf)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return pubStore(lf, r, BusyTimeout)
+}
+
+// recoverSyncDir is syncDirStrict, a variable so a test can fail it.
+var recoverSyncDir = syncDirStrict
+
+// pubEndsAt reports whether r's checksum is stored where r ends: the trailer
+// of the batch r published.
+func pubEndsAt(dpath string, r pubRecord) bool {
+	f, err := os.Open(dpath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var b [16]byte
+	if n, _ := fsio.ReadAt(f, b[:], r.end-16); n < 16 {
+		return false
+	}
+	return binary.LittleEndian.Uint32(b[:]) == r.endCtr && binary.LittleEndian.Uint32(b[4:]) == r.endPages &&
+		binary.LittleEndian.Uint64(b[8:]) == r.cksum
+}
+
+// pubMorePast reports whether the delta has bytes where a batch past r would
+// begin: a length word that is not zero.
+func pubMorePast(dpath string, r pubRecord) bool {
+	f, err := os.Open(dpath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	at := r.end
+	if at == 0 {
+		at = segDeltaHdrSize
+	}
+	var b [8]byte
+	n, _ := fsio.ReadAt(f, b[:], at)
+	return n > 0 && binary.LittleEndian.Uint64(b[:]) != 0
+}
+
+// syncDeltaPath fsyncs the delta at dpath through datasyncDelta.
+func syncDeltaPath(dpath string) error {
+	f, err := os.OpenFile(dpath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return datasyncDelta(f)
+}
+
+// joinLive takes lf's share of the publication's lifetime. When nobody else
+// holds one, the lifetime ended with the last connection and the files are
+// recovered first (pubRecover, extending). The recovery takes the writer byte
+// without waiting: anyone holding it is alive, whatever the live byte said.
+func joinLive(segPath string, lf *os.File, wait time.Duration) error {
+	if ok, err := filelock.LockRange(lf, segLiveByte, 1, true); err != nil {
+		return err
+	} else if ok {
+		var rerr error
+		// A file before the publication has nothing to recover, and an older
+		// build's writer is not held off even for a try; a missing or
+		// unreadable file is the reader's own error to find.
+		if v, _, _, herr := segHead(segPath); herr == nil && v >= segPubVersion {
+			if wok, werr := filelock.LockRange(lf, segReservedByte, 1, true); werr != nil {
+				rerr = werr
+			} else if wok {
+				rerr = pubRecover(segPath, lf, true)
+				releaseLock(lf, segReservedByte, 1)
+			}
+		}
+		releaseLock(lf, segLiveByte, 1)
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err := acquireLock(lf, segLiveByte, 1, false, wait); err != nil {
+		return segmentLockBusy(err, "read")
+	}
+	return nil
+}
+
+// recoverUnderWriter is a reader's fallback for a record that does not
+// describe the files: it waits for the writer byte -- holding nothing else,
+// so it waits for no one who waits for it -- and recovers under it.
+func recoverUnderWriter(segPath string, lf *os.File, wait time.Duration) error {
+	if err := acquireLock(lf, segReservedByte, 1, true, wait); err != nil {
+		return segmentLockBusy(err, "read")
+	}
+	defer releaseLock(lf, segReservedByte, 1)
+	return pubRecover(segPath, lf, false)
+}
+
+// pubReplace runs install, which replaces segPath's files, so that a crash
+// anywhere inside it leaves a record no reader uses: it publishes a new
+// generation as unknown first, and the files' state after. The caller owns
+// the files: it holds the pin and writer bytes exclusive.
+func pubReplace(segPath string, lf *os.File, install func() error) error {
+	cur, ok := readPub(lf)
+	gen := rand.Uint64()
+	if ok {
+		gen = cur.gen + 1
+	}
+	if err := pubStore(lf, pubRecord{gen: gen, end: -1}, BusyTimeout); err != nil {
+		return err
+	}
+	if err := install(); err != nil {
+		// What install left is recovered at the next read, under the writer
+		// byte; a failure before it changed anything recovers the old state.
+		return err
+	}
+	return pubRecover(segPath, lf, false)
+}
+
+// heldPub runs fn with the publication, for a caller holding lf's writer
+// byte, recovering the record once when it does not describe the files.
+func heldPub(segPath string, lf *os.File, fn func(lim deltaLimit) error) error {
+	return heldPubAs(segPath, lf, false, BusyTimeout, fn)
+}
+
+// heldPubAs is heldPub reading the record as pubLoadAs does.
+func heldPubAs(segPath string, lf *os.File, excl bool, wait time.Duration, fn func(lim deltaLimit) error) error {
+	for attempt := 0; ; attempt++ {
+		lim, err := pubLoadAs(lf, excl, wait)
+		if err == nil {
+			err = fn(lim)
+		}
+		if attempt > 0 || !errors.Is(err, errPubRecover) {
+			return err
+		}
+		if rerr := pubRecover(segPath, lf, false); rerr != nil {
+			return rerr
+		}
+	}
+}
+
+// withPubLimit is heldPub for a caller holding the writer byte on a lock file
+// of its own.
+func withPubLimit(segPath string, fn func(lim deltaLimit) error) error {
+	lf, err := openSegmentLockFile(segPath)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	return heldPub(segPath, lf, fn)
+}
+
+// pubLimitOf is the publication for a caller that takes no lock and cannot
+// recover: one reading what its own session committed. A missing lock file
+// is no record.
+func pubLimitOf(segPath string) (deltaLimit, error) {
+	lf, err := os.OpenFile(segPath+segmentLockSuffix, os.O_RDWR, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return deltaLimit{}, nil
+		}
+		return deltaLimit{}, err
+	}
+	defer lf.Close()
+	return pubLoad(lf, BusyTimeout)
+}
+
+// viewIs reports whether lim publishes exactly the state this session's rows
+// are at.
+func (n *Session) viewIs(lim deltaLimit) bool {
+	r, v := lim.rec, n.viewPub
+	return lim.ok && r.gen == v.gen && r.end == v.end && r.cksum == v.cksum &&
+		r.baseCtr == v.baseCtr && r.basePages == v.basePages
+}
+
+// CommitSyncHookForTest, when set, is called by a commit under the
+// publication once its batch is written and before its fsync, with the writer
+// byte held: a test outside this package holds a commit there.
+var CommitSyncHookForTest func()
+
+// appendPublished is appendSegmentDeltaAt for a file under the protocol: the
+// batch goes at the published end, over whatever a failed or dead writer left
+// there, and is published once synced. The caller holds the writer byte and
+// has checked its view against the publication, so the published end is the
+// end of the log it read.
+func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaRecord, endCtr, endPages uint32, carry *SegDeltaAppendState, sync syncMode) error {
+	lf := carry.lockF
+	if lf == nil {
+		var err error
+		if lf, err = openSegmentLockFile(segPath); err != nil {
+			return err
+		}
+		if runtime.GOOS != "windows" {
+			carry.lockF = lf
+		} else {
+			defer lf.Close()
+		}
+	}
+	endChange, cerr := segChangeBeginOn(segPath, lf)
+	if cerr != nil {
+		return cerr
+	}
+	defer endChange()
+	path := segDeltaPath(segPath)
+	var r pubRecord
+	// A session's commit reads the record with the byte exclusive: a
+	// connection holding it for locking_mode=exclusive refuses the commit
+	// here, before anything is written, as C's SHARED lock refuses a writer's
+	// EXCLUSIVE.
+	excl, wait := carry.pubWait > 0, BusyTimeout
+	if excl {
+		wait = carry.pubWait
+	}
+	if err := heldPubAs(segPath, lf, excl, wait, func(lim deltaLimit) error {
+		r = lim.rec
+		if !lim.ok || r.end < 0 {
+			return errPubRecover
+		}
+		if r.baseCtr != baseCtr || r.basePages != basePages {
+			return fmt.Errorf("%w (delta was built for counter %d pages %d; this file is counter %d pages %d)",
+				errDeltaNotForThisFile, baseCtr, basePages, r.baseCtr, r.basePages)
+		}
+		// The carried append point vouches for the trailer when it is where
+		// the record ends; otherwise the trailer is read.
+		if r.end > 0 && !(carry.known && carry.offset == r.end && carry.cksum == r.cksum) && !pubEndsAt(path, r) {
+			return errPubRecover
+		}
+		return nil
+	}); err != nil {
+		carry.known = false
+		return err
+	}
+	// The held descriptor answers while its file is still linked.
+	f := carry.f
+	if f != nil {
+		if _, _, linked, ok := fsstamp.OfFile(f.Fd()); !ok || !linked {
+			f.Close()
+			carry.f, carry.fi, f = nil, nil, nil
+		}
+	}
+	created := false
+	if f == nil {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			created = true
+		}
+		var err error
+		if f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644); err != nil {
+			return err
+		}
+		if runtime.GOOS != "windows" {
+			carry.f, carry.fi = f, nil
+		} else {
+			defer f.Close()
+		}
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	fileSize := fi.Size()
+	off, seed, version := r.end, r.cksum, carry.version
+	if r.end == 0 {
+		// The segment file alone: the delta starts again from its header,
+		// which a rewrite may have written ahead (writeDeltaTail).
+		var hdr [segDeltaHdrSize]byte
+		n, _ := fsio.ReadAt(f, hdr[:], 0)
+		var ok bool
+		if version, ok = deltaHeaderFor(hdr[:n], baseCtr, basePages); !ok {
+			copy(hdr[:], segDeltaHeader(baseCtr, basePages))
+			if _, err := fsio.WriteAt(f, hdr[:], 0); err != nil {
+				return err
+			}
+			version = segDeltaVersion
+			fileSize = max(fileSize, segDeltaHdrSize)
+		}
+		off, seed = segDeltaHdrSize, segDeltaChecksum(version, hdr[:24], 0)
+	} else if !carry.known || carry.offset != r.end {
+		var v [4]byte
+		if n, _ := fsio.ReadAt(f, v[:], 4); n < 4 {
+			return errPubRecover
+		}
+		version = binary.LittleEndian.Uint32(v[:])
+	}
+	if version < 3 && hasSegRecord(recs) || version < 6 && hasNumericSegRecord(recs) {
+		return errDeltaPredatesSegments
+	}
+	if version < 7 && hasCatalogRecord(recs) {
+		return errDeltaPredatesCatalog
+	}
+	carry.known = false
+	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.lastBatch, &carry.buf)
+	if werr != nil {
+		return werr
+	}
+	// What lies past the batch must not read as one to a recovery: a longer
+	// batch that failed before, or the written-ahead tail (zeros already).
+	if end < fileSize {
+		var zero [8]byte
+		if _, err := fsio.WriteAt(f, zero[:min(fileSize-end, 8)], end); err != nil {
+			return err
+		}
+	}
+	if sync != syncNone {
+		if CommitSyncHookForTest != nil {
+			CommitSyncHookForTest()
+		}
+		var err error
+		if sync == syncFull {
+			err = fsyncFile(f, true)
+		} else {
+			err = datasyncDelta(f)
+		}
+		if err != nil {
+			// Not published, so never served; zeroed too, so a recovery after
+			// the last connection closes does not serve it either, if the
+			// zeros reach the disk.
+			unpublishSegDeltaBatch(f, off, carry)
+			return err
+		}
+		if created {
+			syncDeltaDir(segPath)
+		}
+	}
+	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}
+	if err := pubStore(lf, np, BusyTimeout); err != nil {
+		carry.lastBatch = nil
+		return err
+	}
+	carry.offset, carry.cksum, carry.version, carry.known = end, cksum, version, true
+	carry.pub = np
+	return nil
+}

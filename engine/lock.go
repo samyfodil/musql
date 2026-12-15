@@ -123,6 +123,14 @@ func (db *DB) holdLockingModeLock() error {
 		f.Close()
 		return segmentLockBusy(lerr, "write")
 	}
+	// Under the publication a commit takes no state byte: the publication
+	// byte is what keeps another connection's commit out (Session.applyLocks).
+	if v, _, _, herr := segHead(db.path); herr == nil && v >= segPubVersion {
+		if lerr := acquireLock(f, segPubByte, 1, false, BusyTimeout); lerr != nil {
+			f.Close()
+			return segmentLockBusy(lerr, "write")
+		}
+	}
 	db.segLockFile = f
 	db.noteLockingHeld(true)
 	return nil

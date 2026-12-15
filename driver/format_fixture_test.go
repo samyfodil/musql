@@ -24,14 +24,15 @@ import (
 // format version is added, into a directory of its own, leaving the old one.
 
 // formatFixtureDir is the fixture the current format writes: segment file
-// version 9, which holds a table's rows in the order of an index on INTEGERs
-// (ord_k), on TEXT (tord_t) and on every class (tord_m), with a version-7
-// delta.
-const formatFixtureDir = "testdata/format/v9"
+// version 10, whose delta is committed under the lock file's publication
+// (engine/segment_publish.go), with version 9's layout -- a table's rows in
+// the order of an index on INTEGERs (ord_k), on TEXT (tord_t) and on every
+// class (tord_m) -- and a version-7 delta.
+const formatFixtureDir = "testdata/format/v10"
 
 // formatVersionWritten is the segment file version a rewrite writes: a
 // fixture of any older version is written back as this one by its VACUUM.
-const formatVersionWritten = 9
+const formatVersionWritten = 10
 
 // formatFixtureSetup builds the fixture: every storage class and NULL, a
 // NUMERIC column of INTEGERs and a REAL (PhysNumeric, from version 7), a

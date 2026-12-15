@@ -145,11 +145,11 @@ func TestDeltaBatchesFrom(t *testing.T) {
 	for _, v := range []uint32{1, segDeltaVersion} {
 		data, ends, sums := craftDelta(v, 99, craftedBodies()...)
 		whole := write("whole", data)
-		got, ok := deltaBatchesFrom(whole, v, segDeltaHdrSize, 99, 1<<20)
+		got, ok := deltaBatchesFrom(whole, v, segDeltaHdrSize, 99, 1<<20, -1)
 		if !ok || len(got) != 2 || got[1].end != ends[1] || got[1].cksum != sums[1] || got[0].endCtr != 1 || got[1].endPages != 7 {
 			t.Fatalf("v%d: %v %v", v, got, ok)
 		}
-		if got, ok := deltaBatchesFrom(whole, v, ends[0], sums[0], 1<<20); !ok || len(got) != 1 {
+		if got, ok := deltaBatchesFrom(whole, v, ends[0], sums[0], 1<<20, -1); !ok || len(got) != 1 {
 			t.Fatalf("v%d: from the second batch: %d batches, %v", v, len(got), ok)
 		}
 	}
@@ -168,21 +168,21 @@ func TestDeltaBatchesFrom(t *testing.T) {
 		"wrong checksum":     {v, segDeltaHdrSize, 98, 1 << 20},
 		"past the limit":     {v, segDeltaHdrSize, 99, 10},
 	} {
-		if got, ok := deltaBatchesFrom(whole, tc.version, tc.from, tc.cksum, tc.limit); ok {
+		if got, ok := deltaBatchesFrom(whole, tc.version, tc.from, tc.cksum, tc.limit, -1); ok {
 			t.Errorf("%s: %d batches, ok", name, len(got))
 		}
 	}
 	torn := write("torn", data[:ends[1]-3])
-	if got, ok := deltaBatchesFrom(torn, v, segDeltaHdrSize, 99, 1<<20); !ok || len(got) != 1 {
+	if got, ok := deltaBatchesFrom(torn, v, segDeltaHdrSize, 99, 1<<20, -1); !ok || len(got) != 1 {
 		t.Errorf("torn: %d batches, %v; want the first", len(got), ok)
 	}
 	corrupt := slices.Clone(data)
 	corrupt[ends[0]+10] ^= 0xff
-	if got, ok := deltaBatchesFrom(write("corrupt", corrupt), v, segDeltaHdrSize, 99, 1<<20); !ok || len(got) != 1 {
+	if got, ok := deltaBatchesFrom(write("corrupt", corrupt), v, segDeltaHdrSize, 99, 1<<20, -1); !ok || len(got) != 1 {
 		t.Errorf("corrupt: %d batches, %v; want the first", len(got), ok)
 	}
 	zero := slices.Concat(data[:ends[0]], make([]byte, 8))
-	if got, ok := deltaBatchesFrom(write("zero", zero), v, segDeltaHdrSize, 99, 1<<20); !ok || len(got) != 1 || got[0].cksum != sums[0] {
+	if got, ok := deltaBatchesFrom(write("zero", zero), v, segDeltaHdrSize, 99, 1<<20, -1); !ok || len(got) != 1 || got[0].cksum != sums[0] {
 		t.Errorf("zero length: %d batches, %v", len(got), ok)
 	}
 }

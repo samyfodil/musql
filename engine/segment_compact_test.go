@@ -170,6 +170,17 @@ func TestCompactionIsCrashSafe(t *testing.T) {
 	if werr := os.WriteFile(segDeltaPath(path), delta, 0o644); werr != nil {
 		t.Fatal(werr)
 	}
+	// A crash inside the replacement also leaves its marker published
+	// (pubReplace), so the files are read whole, delta and all.
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	if err := pubStore(lf, pubRecord{gen: cur.gen + 1, end: -1}, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	lf.Close()
 	if rp, oerr := Open(path); oerr == nil {
 		rp.Close()
 		t.Error("a delta left beside the file that already absorbed it was accepted")
