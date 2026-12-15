@@ -446,6 +446,44 @@ func TestLockingModeHoldSurvivesARecovery(t *testing.T) {
 	}
 }
 
+// PRAGMA busy_timeout=0 means try once: a commit against a connection holding
+// locking_mode=exclusive's SHARED lock is refused before it writes or syncs
+// anything, at once, not after the global busy timeout.
+func TestZeroBusyTimeoutCommitRefusedBeforeItWrites(t *testing.T) {
+	path := fsyncTestDB(t)
+	a, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Discard()
+	b, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Discard()
+	if err := b.Exec(`PRAGMA busy_timeout=0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.HoldLockingMode(false); err != nil {
+		t.Fatal(err)
+	}
+	synced := 0
+	datasyncDelta = func(f *os.File) error { synced++; return datasyncFile(f) }
+	defer func() { datasyncDelta = datasyncFile }()
+	if err := b.Exec(`INSERT INTO t VALUES(5, 'x')`); err != nil {
+		return
+	}
+	start := time.Now()
+	_, cerr := b.Commit()
+	took := time.Since(start)
+	if cerr == nil {
+		t.Fatal("committed under the locking mode's SHARED lock")
+	}
+	if took > time.Second || synced > 0 {
+		t.Errorf("a busy_timeout=0 commit synced its batch %d times and failed after %v", synced, took)
+	}
+}
+
 // A compaction that stops after publishing its file and before removing the
 // old delta (the old delta's inode is linked aside at its first directory sync
 // and put back after) leaves that inode at the delta's path, mapped by a

@@ -453,9 +453,12 @@ type SegDeltaAppendState struct {
 	buf []byte
 	// pub is what the last append published (appendPublished).
 	pub pubRecord
-	// pubWait, when set, is how long an append waits to find the publication
-	// free before it writes: a session's busy timeout.
-	pubWait time.Duration
+	// pubCheck says the append is a session's commit, which reads the
+	// publication with the byte exclusive before it writes, and waits at most
+	// pubWait, the session's busy timeout, for any lock on its way: zero waits
+	// for none.
+	pubCheck bool
+	pubWait  time.Duration
 }
 
 // release closes the held delta, if any, and forgets the append point.

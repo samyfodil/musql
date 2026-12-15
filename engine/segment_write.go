@@ -1016,7 +1016,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	}
 	wasCurrent := n.loadedCtr == n.endCtr && n.loadedPages == n.endPages
 	n.endCtr++
-	n.appendAt.pubWait = n.busyTimeout()
+	n.appendAt.pubCheck, n.appendAt.pubWait = true, n.busyTimeout()
 	aerr := appendSegmentDeltaAt(n.segPath, n.baseCtr, n.basePages, recs, n.endCtr, n.endPages, &n.appendAt, n.commitSync(), n.pubFile)
 	if aerr != nil {
 		n.endCtr-- // the append failed, so the state did not move

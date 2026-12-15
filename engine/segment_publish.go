@@ -677,7 +677,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	// here, before anything is written, as C's SHARED lock refuses a writer's
 	// EXCLUSIVE. Under the commit lock, which keeps a new such holder out
 	// until the commit is published (lockPubShared).
-	excl, wait := carry.pubWait > 0, BusyTimeout
+	excl, wait := carry.pubCheck, BusyTimeout
 	if excl {
 		wait = carry.pubWait
 	}
