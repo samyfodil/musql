@@ -296,6 +296,13 @@ func (db *DB) captureSnapshotWith(cloneTable func(*tableMeta) *tableMeta) *txSna
 func (db *DB) captureSharedSnapshot() *txSnapshot {
 	marks := make(map[*rowStore]int, len(db.tables))
 	for _, t := range db.tables {
+		if t.isTemp && db.tempBorrowed {
+			// Shared but not this transaction's to undo (BorrowTemp): no mark.
+			if t.rows != nil {
+				marks[t.rows] = -1
+			}
+			continue
+		}
 		if m := t.rows.startUndo(); m >= 0 {
 			marks[t.rows] = m
 		}
@@ -680,7 +687,9 @@ func (db *DB) clearTxnState() {
 	db.txSnapshot = nil
 	// The transaction's undo logs end with it (row_store_undo.go).
 	for _, t := range db.tables {
-		t.rows.stopUndo()
+		if !t.isTemp || !db.tempBorrowed {
+			t.rows.stopUndo()
+		}
 	}
 	// Whatever this transaction dirtied is no longer this transaction's. Note
 	// that it is cleared on the way OUT rather than only at BEGIN, so a

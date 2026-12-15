@@ -784,15 +784,9 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetSchemaCorrupt(c.schemaCorruptObj, c.schemaCorruptDetail) // see Conn.schemaCorruptObj
 	}
 	db.SetTempDatabaseOpened(c.tempOpened) // see Conn.tempOpened
-	// A commit publishes the temp database after noteConnState has read the
-	// session, so main's first publication reaches c.temp only with main's next
-	// statement. An attachment's session opened before then published an empty
-	// temp database of its own, which replaced every temp object the
-	// connection held.
-	if c.temp == nil && path != c.path && c.ndb != nil {
-		c.temp = c.ndb.DB.TempDatabase()
+	if path == c.path {
+		db.SetTempDatabase(c.temp) // an attachment's session borrows main's (sessionFor)
 	}
-	db.SetTempDatabase(c.temp)
 	if c.fts3AutomergeCache == nil {
 		c.fts3AutomergeCache = map[string]map[string]int64{}
 	}
@@ -1028,7 +1022,7 @@ func (c *Conn) execPlainInTx(sqlText string, args []engine.Value) (driver.Result
 
 // execArgsBody is execArgs once the session is held and the
 // defer_foreign_keys guard has passed.
-func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result, error) {
+func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Result, err error) {
 	if serr := c.schemaCorruptRefuses(sqlText); serr != nil {
 		return nil, serr
 	}
@@ -1182,7 +1176,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	// in-transaction attached access is declined here. execSQL differs from
 	// sqlText only for a DDL statement routed to an attached database (its
 	// target qualifier becomes "main", see route).
-	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
+	targetPath, targetSchema, execSQL, shown, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine cross-database DML (write to one database, read from others:
 		// INSERT ... SELECT, UPDATE ... (SELECT), DELETE ... IN (SELECT)) is not
@@ -1196,6 +1190,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 		return nil, rerr
 	}
 	sqlText = execSQL
+	if shown != "" {
+		defer func() { err = ddlTargetErr(err, shown) }()
+	}
 
 	if c.tx != nil && targetPath != c.path {
 		return c.execAuxTxn(targetPath, targetSchema, sqlText, args)
@@ -1220,7 +1217,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (driver.Result,
 	attempt := 0
 	locked := targetPath == c.path && c.plainDML(sqlText) &&
 		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended())
-	err := busyRetry(c.pragmaState.BusyTimeout(), func() error {
+	err = busyRetry(c.pragmaState.BusyTimeout(), func() error {
 		if attempt++; (attempt > 1 || locked) && targetPath == c.path {
 			nw, err := c.session()
 			if err != nil {
@@ -2537,7 +2534,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		return &Rows{}, nil
 	}
 	// Route to the single database this statement references (attach.go).
-	targetPath, targetSchema, execSQL, rerr := c.route(sqlText)
+	targetPath, targetSchema, execSQL, _, rerr := c.route(sqlText)
 	if rerr != nil {
 		// A genuine CROSS-database SELECT (FROM items spanning two or more
 		// databases) is not routable to a single file -- run it against a
@@ -2925,15 +2922,17 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		c.deferFKs = false
 		// A COMMIT ends whatever started the transaction, savepoint or BEGIN;
 		// the savepoint stack goes with it. When a forwarded SAVEPOINT started
-		// an ENGINE-level transaction, end that first: Close DISCARDS a session
-		// whose engine transaction is still active (the abandoned-BEGIN rule),
-		// so committing without this dropped every row written under the
-		// savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored nothing.
-		if err := c.commitEngineTxn(db); err != nil {
-			c.discardAux()
+		// an ENGINE-level transaction, end that before main commits: Close
+		// DISCARDS a session whose engine transaction is still active (the
+		// abandoned-BEGIN rule), so committing without this dropped every row
+		// written under the savepoint -- "SAVEPOINT c; INSERT; COMMIT" stored
+		// nothing. Not before the attachments commit, though: one that fails
+		// rolls main back, which needs main's transaction still open.
+		if err := c.commitAux(db); err != nil {
 			return nil, err
 		}
-		if err := c.commitAux(db); err != nil {
+		if err := c.commitEngineTxn(db); err != nil {
+			c.discardSession(db)
 			return nil, err
 		}
 		if err := c.commitSession(db); err != nil {

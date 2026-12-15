@@ -263,9 +263,12 @@ type ReadOnlyPager struct {
 	// planArgsKnown (QueryArgs). The planner reads a bound LIKE pattern from
 	// them as C does from the statement it re-prepares (isLikeOrGlob), and a
 	// program that read one is not kept (noteRunFold).
-	planArgs       []Value
-	planArgsKnown  bool
-	schemaLoaded   bool
+	planArgs      []Value
+	planArgsKnown bool
+	schemaLoaded  bool
+	// tempInferred says schemaRows' Temp flags were inferred from the rows'
+	// text and order (markTempSchemaRows) rather than read off the objects.
+	tempInferred   bool
 	resolvedTables map[string]*resolvedTable
 	// viewDefs memoizes, the same way, a view's parsed definition for the
 	// callers that only read it (sharedViewDefIn).

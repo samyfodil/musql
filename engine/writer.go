@@ -715,6 +715,9 @@ type DB struct {
 	// reflects (SetTempDatabase).
 	tempHandle *TempDatabase
 	tempSeen   uint64
+	// tempBorrowed marks a session whose TEMP objects are another session's
+	// (BorrowTemp): that session's transaction logs, undoes and commits them.
+	tempBorrowed bool
 	// tempPair is the TEMP database's file (temp_file.go), nil until a commit
 	// first writes one or when it is kept in memory.
 	tempPair *tempPair
