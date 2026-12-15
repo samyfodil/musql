@@ -182,6 +182,12 @@ type ReadOnlyPager struct {
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).
 	r41LimitHeld int
+	// armOrderArmed marks the next compileSubProgram or compileCompound as a
+	// compound arm coded under the compound's LIMIT/OFFSET counter, which
+	// keeps the first rows the arm delivers; armOrdered hands that on from
+	// compileSubProgram to the scan it compiles (compiler.armOrdered).
+	armOrderArmed bool
+	armOrdered    bool
 	// eagerAggProbing is set while eagerAggregate compiles the statement as
 	// written, so that compile does not rewrite it again.
 	eagerAggProbing bool

@@ -621,7 +621,7 @@ func (m *vdbe) segPlanPreds(plan *segFilterPlan) ([]segPred, bool) {
 				return nil, false
 			}
 			rows, err := m.runSub(false, p.SubSlot, p.SubProg)
-			if err != nil || (p.SubProg.OrderUnproven && firstRowDependsOnOrder(rows)) {
+			if err != nil || firstRowUnproven(p.SubProg, rows) {
 				return nil, false
 			}
 			v = Value{Typ: Null}

@@ -484,6 +484,11 @@ type compiler struct {
 	planNRow   logEst
 	planNRowOK bool
 
+	// armOrdered marks a compound's arm that multiSelect codes under the
+	// compound's LIMIT/OFFSET counter: which of its rows are kept depends on
+	// the order they arrive in, as under a LIMIT of its own.
+	armOrdered bool
+
 	// winSubPlan is which of a window query's FROM items C's plan of the
 	// innermost window sub-select reads through an automatic index
 	// (markCoroutineReruns). ok is false where that plan is not followed.
@@ -969,6 +974,10 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	if sortDefers {
 		pager.sortDeferArmed = false
 	}
+	armOrdered := pager != nil && pager.armOrderArmed
+	if armOrdered {
+		pager.armOrderArmed = false
+	}
 	bound, berr := pager.nfBindSelect(stmt, false)
 	if berr != nil {
 		return nil, berr
@@ -1068,6 +1077,9 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 			// new.a" wrote THREE rows where 3.53.3 writes two.
 			return nil, fmt.Errorf("%w: LIMIT/OFFSET naming the firing row on a compound SELECT", errVDBEUnsupported)
 		}
+		if armOrdered {
+			pager.armOrderArmed = true
+		}
 		return compileSubProgramCompound(pager, stmt, outer)
 	}
 	var (
@@ -1086,13 +1098,14 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	case pager == nil:
 		return nil, fmt.Errorf("%w: subquery over a table needs an open database", errVDBEUnsupported)
 	default:
-		saved := pager.sortDefers
+		saved, savedOrdered := pager.sortDefers, pager.armOrdered
 		pager.sortDefers = nil
 		if sortDefers {
 			pager.sortDefers = stmt
 		}
+		pager.armOrdered = armOrdered
 		prog, err = compileSelectScan(pager, stmt, outer)
-		pager.sortDefers = saved
+		pager.sortDefers, pager.armOrdered = saved, savedOrdered
 	}
 	if err != nil {
 		return nil, err
@@ -1451,12 +1464,18 @@ func compileSubProgramCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *co
 	if err != nil {
 		return nil, err
 	}
-	return &Program{
+	prog := &Program{
 		Compound:   cp,
 		NResultCol: cp.arms[0].NResultCol,
 		ColNames:   cp.arms[0].ColNames,
 		Correlated: cp.correlated,
-	}, nil
+	}
+	// The arms coded one after another deliver their rows in their own
+	// order; a merged arm's rows come out of the merge in key order.
+	for _, arm := range cp.arms[min(cp.seqFrom, len(cp.arms)):] {
+		prog.OrderUnproven = prog.OrderUnproven || arm.OrderUnproven
+	}
+	return prog, nil
 }
 
 // selectNeedsNoRowSource reports whether stmt reads no table of its own: no
