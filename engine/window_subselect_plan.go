@@ -124,6 +124,8 @@ func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub Se
 	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
+	defer func(was bool) { p.r41PlanOnly = was }(p.r41PlanOnly)
+	p.r41PlanOnly = true
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
 		flat = p.r41Flatten(s, true)
 		if flat == s || len(flat.From) != 1 || len(flat.Compound) != 0 || len(flat.GroupBy) != 0 || flat.Distinct ||
@@ -151,7 +153,7 @@ func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub Se
 				name: name, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 			}},
 		}}
-		key, _, ok = wherePlanSingleTableIndexOrder(p, c, one, flat)
+		key, ok = wherePlanOneTableOrder(p, c, one, flat)
 		// A WITHOUT ROWID table's rows are in the order of any one walk
 		// (windowSameWalk), and so are those of a body that follows the
 		// plan made of it on its own.
@@ -535,6 +537,11 @@ type windowFlatSource struct {
 	last FromItem
 	// direct is whether body is the item's own subquery.
 	direct bool
+	// orderUp is whether body's ORDER BY is the item's own pass-through
+	// body's, naming the columns of the subquery under it: once flattened,
+	// each term is a copy of such a column (substExpr), which reads NULL on
+	// the row a LEFT JOIN extends with NULLs (TK_IF_NULL_ROW).
+	orderUp bool
 }
 
 // in runs fn with the scope body resolves in.
@@ -641,7 +648,7 @@ func (p *ReadOnlyPager) windowFlatSourceOf(item FromItem) (f windowFlatSource, o
 			cp.OrderBy = order
 			body = &cp
 		}
-		f.body, f.tbl, f.direct, f.last = body, tbl, depth == 0 && item.Subquery != nil && !flat, it
+		f.body, f.tbl, f.direct, f.last, f.orderUp = body, tbl, depth == 0 && item.Subquery != nil && !flat, it, order != nil
 		return f, true
 	}
 	return f, false
@@ -1012,6 +1019,7 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 	body, tbl := p.windowItemPlainBody(it)
 	if f, ok := p.windowFlatSourceOf(it); body == nil && ok && f.passes != 0 && len(f.body.OrderBy) != 0 {
 		body, tbl = f.body, f.tbl
+		nullRow = nullRow && !f.orderUp
 	}
 	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
 		return nil, nil, false

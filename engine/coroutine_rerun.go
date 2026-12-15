@@ -1521,6 +1521,17 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			// The same index walked whole on both sides hands over the same
 			// rows in the same order; the kept body's own scan sorts nothing.
 			k := keys[level]
+			if auto[level] && plain && k != nil && len(k.cols) <= k.autoEq+1 && reversedRowidWalk(w) {
+				// whereReverseScanOrder reverses the automatic index's probe
+				// too: each hands its rows over by rowid backwards, as the
+				// kept body's reversed scan does.
+				kk := *k
+				kk.exprs, kk.cols, kk.colls, kk.desc = nil, nil, nil, nil
+				keys[level] = &kk
+				auto[level] = false
+				srcs[iTab].cFlatPlain = plain
+				continue
+			}
 			if !sameIndexWalk(auto[level], k, w) {
 				return fail()
 			}
@@ -2400,6 +2411,10 @@ func (p *ReadOnlyPager) cPostFlattenDeep(parent *SelectStmt, entries []cFromEntr
 						if e.sub == nil {
 							return nil, false
 						}
+						// A subquery written in a view or CTE body, over
+						// tables its names find in this scope too, is followed
+						// as one written here.
+						e.here = deep != nil && it.GroupLen == 0 && p.cTablesAlike(e.sub, scope, scopeName)
 					} else if !it.TableFunc && it.Schema == "" {
 						// A name in a view or CTE body: whether it is a table,
 						// a view or a CTE is that body's scope's question.
@@ -2464,6 +2479,52 @@ func (p *ReadOnlyPager) cteRefPlacementIn(parent *SelectStmt, items []FromItem, 
 	}
 	// The reference itself was flattened away: not a placement at all.
 	return cteRefUnknown
+}
+
+// cTablesAlike is whether every name the FROM clauses of sub and of the
+// subqueries in them read is one no CTE takes, in this scope or in the scope
+// of the CTE scope (scopeName) where given, or is qualified by this pager's
+// schema: a table or a view either way.
+func (p *ReadOnlyPager) cTablesAlike(sub *SelectStmt, scope *cteBinding, scopeName string) bool {
+	if sub == nil || len(sub.CTEs) != 0 {
+		return false
+	}
+	for _, it := range sub.From {
+		if it.Subquery != nil {
+			if !p.cTablesAlike(it.Subquery, scope, scopeName) {
+				return false
+			}
+			continue
+		}
+		if it.TableFunc || it.Table == "" {
+			return false
+		}
+		if it.Schema != "" {
+			// A view's body is fixed to its own database (sqlite3FixSrcList),
+			// a name no CTE takes.
+			if local, err := p.qualifierResolvesLocally(it.Schema); err != nil || !local {
+				return false
+			}
+			continue
+		}
+		if _, isCTE := p.lookupCTE(it.Table); isCTE {
+			return false
+		}
+		if scope != nil {
+			leave := p.enterCTEBodyScope(scopeName, scope)
+			_, isCTE := p.lookupCTE(it.Table)
+			leave()
+			if isCTE {
+				return false
+			}
+		}
+	}
+	for _, a := range sub.Compound {
+		if !p.cTablesAlike(a.Stmt, scope, scopeName) {
+			return false
+		}
+	}
+	return true
 }
 
 // cRefPlacementInList is fromClauseTermCanBeCoroutine (select.c:7266) for
