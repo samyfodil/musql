@@ -17,25 +17,25 @@ import (
 // the single-token lookahead used to disambiguate "NOT IN/BETWEEN/LIKE" from
 // a leading unary NOT.
 type parser struct {
-	src    string
-	toks   []token
-	pos    int
+	src  string
+	toks []token
+	pos  int
 	// nestedGroupSeq numbers each OUTERMOST non-leading parenthesized join
 	// group this statement contains -- see FromItem.NestedGroupID.
 	nestedGroupSeq int
-	params *paramTracker // this statement's bound-parameter numbering state; see paramTracker's doc comment
+	params         *paramTracker // this statement's bound-parameter numbering state; see paramTracker's doc comment
 
 	// shape, when set, turns the literals the outermost select's WHERE and ON
 	// compare with a column into hidden parameters (plan_shape.go); coreDepth
 	// is how many select cores are being parsed, the outermost being 1.
-	shape     *shapeRecorder
+	shape *shapeRecorder
 	// inLits is, for the IN list parseInClause last parsed, each element's
 	// literal token (litTok), for shapeInList; betweenLits the same for the
 	// bounds parseBetweenBounds last parsed, for shapeBetween.
 	inLits      []int
 	betweenLits [2]int
-	coreDepth int
-	selIDs    int // the last SelectStmt.selID handed out
+	coreDepth   int
+	selIDs      int // the last SelectStmt.selID handed out
 
 	// sawIfNotExists records that the DDL prefix just parsed carried an
 	// "IF NOT EXISTS" clause, so the caller can turn a name collision into a
@@ -3872,8 +3872,7 @@ func (p *parser) parseBetweenBounds() (lo, hi Expr, err error) {
 // parseLikeEscape parses an optional "ESCAPE <expr>" clause trailing a LIKE
 // pattern (C SQLite's grammar allows an arbitrary expression here, not
 // just a literal -- verified directly: a computed concatenation as the
-// ESCAPE expression is accepted and evaluated per row -- so this is just
-// another parseConcat, same precedence as the pattern itself). Returns
+// ESCAPE expression is accepted and evaluated per row). Returns
 // nil, nil when no ESCAPE keyword follows.
 func (p *parser) parseLikeEscape() (Expr, error) {
 	if !p.consumeKeyword("ESCAPE") {
@@ -3882,42 +3881,21 @@ func (p *parser) parseLikeEscape() (Expr, error) {
 	return p.parseBitwise()
 }
 
-// parseBitwise implements SQLite's binary bitwise tier (& | << >>): looser
-// than + and -, tighter than the comparison operators, all four sharing one
-// left-associative tier. It sits directly above parseConcat here because
-// this package's "||" is (pre-existing, see parseArrow's comment) parsed at
-// a looser tier than C SQLite's -- so the bitwise tier is inserted
-// relative to the EXISTING chain, keeping & | << >> looser than || and +/-
-// and tighter than comparisons, which is what C SQLite does for every
-// operand shape the corpus exercises.
+// parseBitwise is the & | << >> tier, then + -, then * / %, then || -> ->>,
+// each tighter than the one before, as in parse.y. "->" and "->>" become a
+// FuncExpr named after the operator (jsonExtractFunc).
 func (p *parser) parseBitwise() (Expr, error) {
-	l, err := p.parseConcat()
+	l, err := p.parseAddSub()
 	if err != nil {
 		return nil, err
 	}
 	for p.peekIsPunct("&") || p.peekIsPunct("|") || p.peekIsPunct("<<") || p.peekIsPunct(">>") {
 		op := p.next().text
-		r, err := p.parseConcat()
-		if err != nil {
-			return nil, err
-		}
-		l = BinaryExpr{Op: op, L: l, R: r}
-	}
-	return l, nil
-}
-
-func (p *parser) parseConcat() (Expr, error) {
-	l, err := p.parseAddSub()
-	if err != nil {
-		return nil, err
-	}
-	for p.peekIsPunct("||") {
-		p.next()
 		r, err := p.parseAddSub()
 		if err != nil {
 			return nil, err
 		}
-		l = BinaryExpr{Op: "||", L: l, R: r}
+		l = BinaryExpr{Op: op, L: l, R: r}
 	}
 	return l, nil
 }
@@ -3943,7 +3921,7 @@ func (p *parser) parseAddSub() (Expr, error) {
 
 func (p *parser) parseMulDiv() (Expr, error) {
 	ls := p.pos
-	l, err := p.parseArrow()
+	l, err := p.parseConcat()
 	if err != nil {
 		return nil, err
 	}
@@ -3951,7 +3929,7 @@ func (p *parser) parseMulDiv() (Expr, error) {
 	for p.peekIsPunct("*") || p.peekIsPunct("/") || p.peekIsPunct("%") {
 		op := p.next().text
 		rs := p.pos
-		r, err := p.parseArrow()
+		r, err := p.parseConcat()
 		if err != nil {
 			return nil, err
 		}
@@ -3960,22 +3938,22 @@ func (p *parser) parseMulDiv() (Expr, error) {
 	return l, nil
 }
 
-// parseArrow implements the json1 "->" and "->>" operators, which bind tighter
-// than * and / ("'{"a":1}' -> '$.a' * 2" is 2). In SQLite they share a tier with
-// "||", which this parser places lower. Each becomes a FuncExpr named "->" or
-// "->>" (jsonExtractFunc), run by the ordinary function machinery.
-func (p *parser) parseArrow() (Expr, error) {
+func (p *parser) parseConcat() (Expr, error) {
 	l, err := p.parseCollate()
 	if err != nil {
 		return nil, err
 	}
-	for p.peekIsPunct("->") || p.peekIsPunct("->>") {
+	for p.peekIsPunct("||") || p.peekIsPunct("->") || p.peekIsPunct("->>") {
 		op := p.next().text
 		r, err := p.parseCollate()
 		if err != nil {
 			return nil, err
 		}
-		l = FuncExpr{Name: op, Args: []Expr{l, r}}
+		if op == "||" {
+			l = BinaryExpr{Op: op, L: l, R: r}
+		} else {
+			l = FuncExpr{Name: op, Args: []Expr{l, r}}
+		}
 	}
 	return l, nil
 }
@@ -3989,7 +3967,7 @@ var knownCollations = map[string]bool{
 }
 
 // parseCollate implements postfix "expr COLLATE name", which binds tighter than
-// concatenation and arithmetic but looser than unary operators: "-x COLLATE
+// every binary operator but looser than unary operators: "-x COLLATE
 // NOCASE" is "(-x) COLLATE NOCASE". Chained clauses are accepted.
 func (p *parser) parseCollate() (Expr, error) {
 	x, err := p.parseUnary()
