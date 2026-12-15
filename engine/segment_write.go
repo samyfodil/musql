@@ -634,6 +634,24 @@ func (n *Session) Commit() (bool, error) {
 		}
 		return cerr
 	}
+	err := n.commitUnderLock(commit)
+	if errors.Is(err, errPromotedToPub) {
+		// Nothing was written: commit again, under the publication's locks.
+		err = n.commitUnderLock(commit)
+	}
+	if !n.InTransaction() {
+		n.EndWriteTxn() // the transaction a BEGIN IMMEDIATE opened is over
+	}
+	return wrote, err
+}
+
+// errPromotedToPub says a commit found its file rewritten into the
+// publication's version since the session opened it (promotedToPub), before
+// writing anything. Commit runs it again under that protocol's locks.
+var errPromotedToPub = errors.New("engine: segment file now under the publication")
+
+// commitUnderLock runs commit under the lock this session's commit takes.
+func (n *Session) commitUnderLock(commit func() error) error {
 	var err error
 	if n.modeHeld {
 		// A WRITE under the held lock escalates it to EXCLUSIVE and KEEPS it, which
@@ -671,10 +689,24 @@ func (n *Session) Commit() (bool, error) {
 		err = n.withCommitLock(commit)
 	}
 	n.commitF, n.commitPinned = nil, false
-	if !n.InTransaction() {
-		n.EndWriteTxn() // the transaction a BEGIN IMMEDIATE opened is over
+	return err
+}
+
+// promotedToPub reports that the file this session opened before
+// segPubVersion has since been rewritten into it by another connection (a
+// compaction, which need not move the counter), and switches the session to
+// the publication; its view is then unknown, so the next commit or refresh
+// re-reads the published state. Only a file before the publication pays for
+// the header read: no build writes one back from a later version.
+func (n *Session) promotedToPub() bool {
+	if n.pubFile || n.DB == nil || n.DB.inMemory {
+		return false
 	}
-	return wrote, err
+	if v, _, _, err := segHead(n.segPath); err != nil || v < segPubVersion {
+		return false
+	}
+	n.pubFile, n.viewPub = true, pubRecord{}
+	return true
 }
 
 // nothingToCommit reports, without the commit lock, that a commit would write
@@ -715,6 +747,13 @@ func (n *Session) commitSync() syncMode {
 
 // commitLocked is Commit with the segment-file write lock already held.
 func (n *Session) commitLocked() (bool, error) {
+	// Under the commit's lock, so the version cannot change before the append:
+	// an older file's commit appends past every byte and publishes nothing,
+	// which under the publication is a batch no reader sees and the next
+	// commit writes over.
+	if n.promotedToPub() {
+		return false, errPromotedToPub
+	}
 	// The temp database is committed to its own file (commitTempFile),
 	// since it belongs to the connection and a rebuilt session must recover
 	// it from the file; it is committed even when main produced no delta.
@@ -1355,7 +1394,7 @@ func (n *Session) applyLocks() error {
 	// locking mode's SHARED holds the publication byte too: another
 	// connection's commit then cannot publish, as it cannot take EXCLUSIVE
 	// past C's SHARED.
-	if stateShared && n.pubFile {
+	if stateShared && (n.pubFile || n.promotedToPub()) {
 		return acquireLock(n.lockFile, segPubByte, 1, false, wait)
 	}
 	return releaseLock(n.lockFile, segPubByte, 1)
@@ -2297,7 +2336,7 @@ func (n *Session) RefreshIfStale() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if known && !moved || !known && ctr == n.loadedCtr && pages == n.loadedPages {
+	if (known && !moved || !known && ctr == n.loadedCtr && pages == n.loadedPages) && !n.promotedToPub() {
 		// Touched but not MOVED -- our own append, or a stat granularity artefact.
 		// Record the stamp so the cheap check answers next time.
 		n.seenStat = now
