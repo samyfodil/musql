@@ -249,7 +249,11 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		}
 		return nil, false, err
 	}
-	if lerr := withSegmentReadLockOn(segPath, live, wait, func(lim deltaLimit) error {
+	var writer *os.File
+	if prev != nil {
+		writer = prev.writerHeld()
+	}
+	if lerr := withSegmentReadLockOn(segPath, live, writer, wait, func(lim deltaLimit) error {
 		// The pair's stamp, taken under the same lock as the read and before it,
 		// so it describes no newer a file than the rows: the first statement's
 		// freshness check (RefreshIfStale) then answers from it, where a zero
@@ -690,6 +694,18 @@ func (n *Session) commitUnderLock(commit func() error) error {
 	}
 	n.commitF, n.commitPinned = nil, false
 	return err
+}
+
+// writerHeld is the lock file this session holds the writer byte on, if any:
+// a commit's, or a write transaction's or exclusive locking mode's.
+func (n *Session) writerHeld() *os.File {
+	if n.commitF != nil {
+		return n.commitF
+	}
+	if n.lockFile != nil && (n.txnLock || n.modeHeld && n.lockExclusive) {
+		return n.lockFile
+	}
+	return nil
 }
 
 // promotedToPub reports that the file this session opened before

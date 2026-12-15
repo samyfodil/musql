@@ -101,3 +101,38 @@ func TestCommitAfterPromotionToThePublication(t *testing.T) {
 		})
 	}
 }
+
+// A record left at "replacement in progress" (end -1, as a failed install
+// leaves it) is recovered by a session that holds the writer byte itself
+// (BEGIN IMMEDIATE), under that lock: OFD locks conflict between descriptors,
+// so taking the byte again on another would wait for itself.
+func TestRefreshRecoversUnderItsOwnWriterByte(t *testing.T) {
+	path := fsyncTestDB(t)
+	a, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Discard()
+	if err := a.Exec(`PRAGMA busy_timeout=200`); err != nil {
+		t.Fatal(err)
+	}
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	if err := pubStore(lf, pubRecord{gen: cur.gen + 1, end: -1}, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	lf.Close()
+	if err := a.BeginWriteTxn(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RefreshIfStale(); err != nil {
+		t.Fatalf("refresh under its own writer byte: %v", err)
+	}
+	if got := fsyncIDs(t, a); got != "1" {
+		t.Errorf("ids %q, want 1", got)
+	}
+	a.EndWriteTxn()
+}

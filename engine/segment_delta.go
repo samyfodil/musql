@@ -1566,7 +1566,7 @@ func withSegmentReadLockWait(segPath string, wait time.Duration, fn func(lim del
 		return err
 	}
 	defer releaseLock(f, segLiveByte, 1)
-	return withSegmentReadLockOn(segPath, f, wait, fn)
+	return withSegmentReadLockOn(segPath, f, nil, wait, fn)
 }
 
 // withSegmentReadLockOn is withSegmentReadLockWait through lf, a lock file
@@ -1578,8 +1578,10 @@ func withSegmentReadLockWait(segPath string, wait time.Duration, fn func(lim del
 // committed log ends. When the record does not describe the files fn finds,
 // fn returns errPubRecover, and the files are recovered under the writer byte
 // -- with the shared one given back first, so this waits for no one who waits
-// for it -- and read again.
-func withSegmentReadLockOn(segPath string, lf *os.File, wait time.Duration, fn func(lim deltaLimit) error) error {
+// for it -- and read again. A caller that holds the writer byte already, on
+// writer, recovers under that: OFD locks conflict between descriptors, so
+// taking it again on lf would wait for itself.
+func withSegmentReadLockOn(segPath string, lf, writer *os.File, wait time.Duration, fn func(lim deltaLimit) error) error {
 	for attempt := 0; ; attempt++ {
 		if lerr := acquireLock(lf, segStateByte, 1, false, wait); lerr != nil {
 			return segmentLockBusy(lerr, "read")
@@ -1592,7 +1594,13 @@ func withSegmentReadLockOn(segPath string, lf *os.File, wait time.Duration, fn f
 		if attempt > 0 || !errors.Is(err, errPubRecover) {
 			return err
 		}
-		if rerr := recoverUnderWriter(segPath, lf, wait); rerr != nil {
+		var rerr error
+		if writer != nil {
+			rerr = pubRecover(segPath, writer, false)
+		} else {
+			rerr = recoverUnderWriter(segPath, lf, wait)
+		}
+		if rerr != nil {
 			return rerr
 		}
 	}
