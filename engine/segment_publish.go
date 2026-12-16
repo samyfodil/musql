@@ -14,6 +14,7 @@ import (
 	"github.com/samyfodil/musql/internal/filelock"
 	"github.com/samyfodil/musql/internal/fsio"
 	"github.com/samyfodil/musql/internal/fsstamp"
+	"github.com/samyfodil/musql/internal/mmapfile"
 )
 
 // THE PUBLICATION, from segment file version 10: what C's wal-index header is
@@ -286,11 +287,11 @@ func (lim deltaLimit) cut(f *SegmentFile, data []byte) ([]byte, error) {
 			return nil, errPubRecover
 		}
 		// The header alone, when it is this file's, so the log's version is
-		// known; anything else there is a log no commit published.
+		// known; a stale log is nothing, and any other is refused.
 		if _, ok := deltaHeaderFor(data, r.baseCtr, r.basePages); ok {
 			return data[:segDeltaHdrSize], nil
 		}
-		return nil, nil
+		return nil, staleDelta(data, r.baseCtr, r.basePages)
 	}
 	if r.end < segDeltaHdrSize || int64(len(data)) < r.end {
 		return nil, errPubRecover
@@ -301,16 +302,43 @@ func (lim deltaLimit) cut(f *SegmentFile, data []byte) ([]byte, error) {
 // deltaHeaderFor is the version of the delta header that b starts with, when
 // it is whole and names the segment file of baseCtr and basePages.
 func deltaHeaderFor(b []byte, baseCtr, basePages uint32) (uint32, bool) {
-	if len(b) < segDeltaHdrSize || string(b[:4]) != segDeltaMagic {
-		return 0, false
-	}
-	version := binary.LittleEndian.Uint32(b[4:])
-	if version < 1 || version > segDeltaVersion ||
-		binary.LittleEndian.Uint64(b[24:]) != segDeltaChecksum(version, b[:24], 0) ||
-		binary.LittleEndian.Uint32(b[8:]) != baseCtr || binary.LittleEndian.Uint32(b[12:]) != basePages {
+	version, ctr, pages, ok := deltaHeader(b)
+	if !ok || ctr != baseCtr || pages != basePages {
 		return 0, false
 	}
 	return version, true
+}
+
+// deltaHeader is the version of the whole delta header b starts with, and the
+// segment file it names.
+func deltaHeader(b []byte) (version, ctr, pages uint32, ok bool) {
+	if len(b) < segDeltaHdrSize || string(b[:4]) != segDeltaMagic {
+		return 0, 0, 0, false
+	}
+	version = binary.LittleEndian.Uint32(b[4:])
+	if version < 1 || version > segDeltaVersion ||
+		binary.LittleEndian.Uint64(b[24:]) != segDeltaChecksum(version, b[:24], 0) {
+		return 0, 0, 0, false
+	}
+	return version, binary.LittleEndian.Uint32(b[8:]), binary.LittleEndian.Uint32(b[12:]), true
+}
+
+// staleDelta checks b, the start of a delta that is not the log of the segment
+// file of ctr and pages, and returns nil when the file may stand alone: b is
+// no whole header, so no commit can have published a batch in it, or it names
+// an older file, which a replacement absorbed -- a compaction gives its file
+// the log's end counter, a rewrite one past it and an install one past the
+// state it replaces. A delta naming any other file may hold commits this file
+// lacks (an older file put back, or a rename that did not reach the disk) and
+// is errDeltaNotForThisFile: it is never served beside this file nor
+// replaced.
+func staleDelta(b []byte, ctr, pages uint32) error {
+	_, dctr, dpages, ok := deltaHeader(b)
+	if !ok || dctr < ctr {
+		return nil
+	}
+	return fmt.Errorf("%w (delta was built for counter %d pages %d; this file is counter %d pages %d)",
+		errDeltaNotForThisFile, dctr, dpages, ctr, pages)
 }
 
 // check confirms a replay of cut's bytes ended where the record says.
@@ -367,12 +395,13 @@ func segHead(segPath string) (version, ctr, pages uint32, err error) {
 // have died before its own sync; a failed sync is reported and serves
 // nothing.
 //
-// A delta that names another segment file is no log of this one: a
+// A delta that names an older segment file is no log of this one: a
 // replacement renamed a file holding every row over the one it named, and
 // stopped before it published that file or removed the delta. The file alone
 // is the state, as a reader with nothing published past the file ignores such
 // a delta (cut), and as C ignores WAL frames whose salts are not the header's.
 // The next commit replaces it rather than writing into it (appendPublished).
+// A delta naming any other file is refused (staleDelta).
 func pubRecover(segPath string, lf *os.File, extend bool, wait time.Duration, shared bool) error {
 	version, baseCtr, basePages, err := segHead(segPath)
 	if err != nil {
@@ -405,6 +434,9 @@ func pubRecover(segPath string, lf *os.File, extend bool, wait time.Duration, sh
 	}
 	st, err := replaySegDelta(data, baseCtr, basePages, nil)
 	if errors.Is(err, errDeltaNotForThisFile) {
+		if err = staleDelta(data, baseCtr, basePages); err != nil {
+			return err
+		}
 		st, err = replaySegDelta(nil, baseCtr, basePages, nil)
 	}
 	if err != nil {
@@ -688,6 +720,24 @@ func (n *Session) viewIs(lim deltaLimit) bool {
 		r.baseCtr == v.baseCtr && r.basePages == v.basePages
 }
 
+// renameOverStaleDelta puts a fresh delta for the segment file of ctr and
+// pages over a stale one; a variable so a test can refuse it as a handle held
+// open elsewhere does on Windows.
+var renameOverStaleDelta = func(segPath string, ctr, pages uint32) error {
+	return writeDeltaTail(segPath, ctr, pages, 0)
+}
+
+// staleDeltaWritable reports whether a stale delta whose replacement failed
+// with err may be written in place instead: the rename was refused only
+// because a handle elsewhere holds it open, on a platform where no delta is
+// mapped (mmapfile reads a copy), so no reader's view lives in its bytes. A
+// reader of it reads the header and finds the file alone, either header.
+// Without it a commit would fail for as long as that handle stays open. A
+// variable so a test can take it where deltas are mapped.
+var staleDeltaWritable = func(err error) bool {
+	return !mmapfile.CanMapAt && fsio.HeldOpen(err)
+}
+
 // CommitSyncHookForTest, when set, is called by a commit under the
 // publication once its batch is written and before its fsync, with the writer
 // byte held: a test outside this package holds a commit there.
@@ -796,22 +846,37 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		var hdr [segDeltaHdrSize]byte
 		n, _ := fsio.ReadAt(f, hdr[:], 0)
 		var ok bool
-		if version, ok = deltaHeaderFor(hdr[:n], baseCtr, basePages); !ok && n > 0 {
-			// Another file's log, left by a replacement that stopped before it
-			// removed it, or could not: a connection still reading it may hold
-			// it mapped, so it is replaced, never written into.
+		version, ok = deltaHeaderFor(hdr[:n], baseCtr, basePages)
+		inPlace := !ok
+		if !ok && n > 0 {
+			// Another file's log. An older file's, left by a replacement that
+			// stopped before it removed it, or could not, is replaced and never
+			// written into, since a connection still reading it may hold it
+			// mapped; any other may hold commits this file lacks.
+			if err := staleDelta(hdr[:n], baseCtr, basePages); err != nil {
+				return err
+			}
 			f.Close()
 			carry.f, carry.fi = nil, nil
-			if err := writeDeltaTail(segPath, baseCtr, basePages, 0); err != nil {
+			err := renameOverStaleDelta(segPath, baseCtr, basePages)
+			if err == nil {
+				inPlace, version, fileSize = false, segDeltaVersion, segDeltaHdrSize
+			} else if !staleDeltaWritable(err) {
 				return err
 			}
 			if err := openDelta(); err != nil {
 				return err
 			}
-			copy(hdr[:], segDeltaHeader(baseCtr, basePages))
-			version, fileSize = segDeltaVersion, segDeltaHdrSize
-		} else if !ok {
-			copy(hdr[:], segDeltaHeader(baseCtr, basePages))
+			if inPlace {
+				fi, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				fileSize = fi.Size()
+			}
+		}
+		copy(hdr[:], segDeltaHeader(baseCtr, basePages))
+		if inPlace {
 			if _, err := fsio.WriteAt(f, hdr[:], 0); err != nil {
 				return err
 			}

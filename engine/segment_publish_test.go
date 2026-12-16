@@ -9,6 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/samyfodil/musql/internal/fsio"
+	"github.com/samyfodil/musql/internal/mmapfile"
 )
 
 // A publication that fails after the batch's fsync fails the commit and leaves
@@ -682,6 +685,96 @@ func TestReadersNeverFailABusyTimeoutZeroCommit(t *testing.T) {
 	}
 }
 
+// A segment file older than the delta beside it -- an older file put back, a
+// compaction's rename that never reached the disk, a copy taken across a
+// compaction -- is refused: the delta holds acknowledged commits the file
+// lacks. Neither an open's recovery, nor a reader of a record publishing the
+// file alone, nor a commit serves the file alone or replaces the delta.
+func TestOldFileBesideNewerDeltaIsRefused(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if did, err := CompactSegmentFile(path); err != nil || !did {
+		t.Fatalf("compact: %v %v", did, err)
+	}
+	execDB(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	compacted, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dpath := segDeltaPath(path)
+	delta, err := os.ReadFile(dpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile := func(b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFile(old)
+	if r, err := OpenWrite(path); !errors.Is(err, errDeltaNotForThisFile) {
+		if err == nil {
+			t.Errorf("opened, ids %q", fsyncIDs(t, r))
+			r.Discard()
+		}
+		t.Fatalf("open beside a newer delta: %v, want errDeltaNotForThisFile", err)
+	}
+
+	// A record publishing the old file alone, with the lifetime live so no
+	// recovery runs: the reader refuses the delta rather than ignoring it.
+	_, ctr, pages, err := segHead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone := pubRecord{gen: 7, endCtr: ctr, endPages: pages, baseCtr: ctr, basePages: pages}
+	live, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if err := acquireLock(live, segLiveByte, 1, false, BusyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if err := withSegmentWriteLock(path, func(lf *os.File) error { return pubStore(lf, alone, BusyTimeout) }); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := OpenWrite(path); !errors.Is(err, errDeltaNotForThisFile) {
+		if err == nil {
+			t.Errorf("opened, ids %q", fsyncIDs(t, r))
+			r.Discard()
+		}
+		t.Errorf("read beside a newer delta: %v, want errDeltaNotForThisFile", err)
+	}
+	recs := []SegDeltaRecord{{Table: 0, Rowid: 4, Vals: []Value{{Typ: Null}, {Typ: Text, S: []byte("d")}}}}
+	if err := withSegmentWriteLock(path, func(lf *os.File) error {
+		return appendSegmentDeltaAt(path, ctr, pages, recs, ctr+1, pages, nil, syncNormal, true)
+	}); !errors.Is(err, errDeltaNotForThisFile) {
+		t.Errorf("commit beside a newer delta: %v, want errDeltaNotForThisFile", err)
+	}
+	releaseLock(live, segLiveByte, 1)
+	if now, err := os.ReadFile(dpath); err != nil || string(now) != string(delta) {
+		t.Fatalf("the newer delta changed (%v)", err)
+	}
+
+	putFile(compacted)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2,3" {
+		t.Errorf("the file the delta names put back: ids %q, want 1,2,3", got)
+	}
+}
+
 // A writer that died between its write and its publication, with another
 // connection live: a replacement that stops before installing anything
 // publishes no end, and the recovery after it replays the whole log -- which
@@ -717,5 +810,62 @@ func TestStoppedReplacementNeverServesADeadWritersBatch(t *testing.T) {
 	}
 	if got := fsyncIDs(t, r); got != "1,3" {
 		t.Errorf("after a commit, ids %q, want 1,3", got)
+	}
+}
+
+// A stale delta left beside a compacted file that cannot be renamed over --
+// on Windows, a handle held open elsewhere -- is written in place where no
+// delta is mapped, so commits go on; where deltas are mapped, the commit fails
+// rather than write into it, and nothing is lost.
+func TestStaleDeltaHeldOpenStillTakesCommits(t *testing.T) {
+	for _, writable := range []bool{true, false} {
+		t.Run(fmt.Sprint(writable), func(t *testing.T) {
+			path := fsyncTestDB(t)
+			execDB(t, path, `INSERT INTO t VALUES(2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')`)
+			dpath := segDeltaPath(path)
+			stale, err := os.ReadFile(dpath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if did, err := CompactSegmentFile(path); err != nil || !did {
+				t.Fatalf("compact: %v %v", did, err)
+			}
+			if err := os.WriteFile(dpath, stale, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			held := errors.New("held open")
+			renameOverStaleDelta = func(string, uint32, uint32) error { return held }
+			staleDeltaWritable = func(err error) bool { return writable && errors.Is(err, held) }
+			defer func() {
+				renameOverStaleDelta = func(segPath string, ctr, pages uint32) error { return writeDeltaTail(segPath, ctr, pages, 0) }
+				staleDeltaWritable = func(err error) bool { return !mmapfile.CanMapAt && fsio.HeldOpen(err) }
+			}()
+			w, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
+				t.Fatal(err)
+			}
+			_, cerr := w.Commit()
+			w.Discard()
+			want := "1,2,3"
+			if !writable {
+				want = "1,2"
+				if !errors.Is(cerr, held) {
+					t.Errorf("commit: %v, want the rename's error", cerr)
+				}
+			} else if cerr != nil {
+				t.Fatalf("commit: %v", cerr)
+			}
+			r, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Discard()
+			if got := fsyncIDs(t, r); got != want {
+				t.Errorf("ids %q, want %s", got, want)
+			}
+		})
 	}
 }
