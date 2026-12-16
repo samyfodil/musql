@@ -589,7 +589,7 @@ func clearFence(segPath string, lf *os.File, r pubRecord) error {
 	// the one slot already stored, may hold it still.
 	restore := func() {
 		if pubStore(lf, r, BusyTimeout) == nil {
-			syncLockFile(lf)
+			syncFence(segPath, lf)
 		}
 	}
 	for range 2 {
@@ -627,6 +627,15 @@ func heldStillLinked(f *os.File, path string) bool {
 // syncLockFile makes the lock file's record durable; a variable so a test can
 // see what a power loss would leave.
 var syncLockFile = func(f *os.File) error { return fsyncFile(f, false) }
+
+// syncFence makes a stored fence durable: the lock file, and its directory
+// entry, which a creator that died or failed its directory sync may have left
+// unsynced -- a power loss dropping the lock file would drop the fence.
+func syncFence(segPath string, lf *os.File) {
+	if syncLockFile(lf) == nil {
+		syncLockDir(segPath)
+	}
+}
 
 // syncDeltaPath fsyncs the delta at dpath through datasyncDelta.
 func syncDeltaPath(dpath string) error {
@@ -1035,7 +1044,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 			fenced := r
 			fenced.fenced, fenced.fence = true, cksum
 			if pubStore(lf, fenced, BusyTimeout) == nil {
-				syncLockFile(lf)
+				syncFence(segPath, lf)
 			}
 		}
 		return err

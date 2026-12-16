@@ -154,3 +154,61 @@ func TestAFailedFenceTakeBackStoresTheFenceAgain(t *testing.T) {
 		t.Errorf("after the failed take-back the record is fenced=%v fence=%x, want the fence stored again", got.fenced, got.fence)
 	}
 }
+
+// A creator whose directory sync fails leaves the lock file in place: an
+// opener that reached it meanwhile keeps the inode every later opener gets,
+// so the exclusive lock still excludes.
+func TestAFailedLockDirSyncNeverRemovesTheLockFile(t *testing.T) {
+	if !dirSyncs {
+		t.Skip("no directory sync on this platform")
+	}
+	path := fsyncTestDB(t)
+	lp := path + segmentLockSuffix
+	os.Remove(lp)
+	eio := errors.New("injected EIO")
+	var other *os.File
+	syncLockDir = func(string) error {
+		f, err := os.OpenFile(lp, os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other = f
+		return eio
+	}
+	defer func() { syncLockDir = syncDirStrict }()
+	if _, err := openSegmentLockFile(path); !errors.Is(err, eio) {
+		t.Fatalf("open with the directory sync failing: %v, want its error", err)
+	}
+	syncLockDir = syncDirStrict
+	defer other.Close()
+	later, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer later.Close()
+	a, _ := other.Stat()
+	b, _ := later.Stat()
+	if !os.SameFile(a, b) {
+		t.Fatal("a later opener got a new lock file beside the one already held")
+	}
+}
+
+// Storing a fence syncs the lock file's directory entry as well as the file.
+func TestAStoredFenceSyncsTheLockDirectory(t *testing.T) {
+	if !dirSyncs {
+		t.Skip("no directory sync on this platform")
+	}
+	path := fsyncTestDB(t)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	calls := 0
+	syncLockDir = func(string) error { calls++; return nil }
+	defer func() { syncLockDir = syncDirStrict }()
+	syncFence(path, lf)
+	if calls != 1 {
+		t.Fatalf("storing a fence synced the directory %d times, want 1", calls)
+	}
+}

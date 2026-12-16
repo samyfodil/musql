@@ -1727,8 +1727,10 @@ func RemoveDatabaseFiles(path string) {
 // both, which means living somewhere neither touches.
 //
 // From segment file version 10 a lock file it creates has its directory entry
-// synced before it is returned: a fence or a record stored in a lock file a
-// power loss then drops would be lost with it.
+// synced before it is returned. Only a fence must survive a power loss (an
+// ordinary record is rebuilt by the recovery), and storing one syncs the
+// directory too, so a file whose creator died or failed its directory sync is
+// covered there.
 func openSegmentLockFile(segPath string) (*os.File, error) {
 	lp := segPath + segmentLockSuffix
 	f, err := os.OpenFile(lp, os.O_RDWR, 0o644)
@@ -1746,8 +1748,11 @@ func openSegmentLockFile(segPath string) (*os.File, error) {
 		return f, nil
 	}
 	if err := syncLockDir(segPath); err != nil {
+		// Never removed: another opener may hold it by now, and a second
+		// inode under the same name would let two writers each take the
+		// exclusive lock. A fence, the one record whose loss matters, syncs
+		// the directory again when it is stored (syncFence).
 		f.Close()
-		os.Remove(lp) // so the retry creates, and syncs, it again
 		return nil, err
 	}
 	return f, nil
