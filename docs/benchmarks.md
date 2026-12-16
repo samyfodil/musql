@@ -396,8 +396,8 @@ From the repository root (requires CGo and a C compiler):
 ```sh
 cd compat-harness
 BENCH_ROWS=100000 \
-BENCH_SKIP='min/max,GROUP BY with HAVING,OR predicate,BETWEEN,IN list,IS NULL,LIKE,ORDER BY text,group_concat,DISTINCT,subquery,EXISTS,UNION,OFFSET,join projecting,UPDATE,INSERT,DELETE' \
-  go test -run '^TestBenchColumnarVsC$' -count=1 -v -timeout 2h .
+BENCH_SKIP='min/max,GROUP BY with HAVING,OR predicate,BETWEEN,IN list,IS NULL,LIKE,ORDER BY text,group_concat,DISTINCT,subquery,EXISTS,UNION,OFFSET,UPDATE,INSERT,DELETE' \
+  go test -tags sqlite_math_functions -run '^TestBenchColumnarVsC$' -count=1 -v -timeout 2h .
 ```
 
 The run logs each query's plan from both engines (`PLAN` lines, before any
