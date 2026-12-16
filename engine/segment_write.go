@@ -1563,7 +1563,7 @@ func (n *Session) compactIfLargerThanAt(pair [2]fileStamp, nBytes int64) (bool, 
 		// After a commit, whose writer byte is still held: readers are waited
 		// for not at all, and a compaction they hold off is left for later.
 		did, cerr = compactSegmentFile(n.segPath, tail, n.commitF, func(install func() error) error {
-			return n.replaceFiles(0, install)
+			return n.replaceFiles(0, false, install)
 		})
 	} else {
 		cerr = withSegmentWriterWait(n.segPath, n.busyTimeout(), func(lf *os.File, pin func(func() error) error) error {
@@ -2924,17 +2924,31 @@ func (n *Session) withLockingModeCommit(fn func() error) error {
 // state byte exclusive on the commit's lock file -- for install alone when the
 // commit does not hold it already, so the replacement files are prepared and
 // synced while readers read on. wait bounds the wait for readers to finish.
-func (n *Session) installPin(wait time.Duration) func(install func() error) error {
+//
+// readers says a commit rides on the install. Under the publication its
+// readers hold the pin only while they read the files, so they are waited
+// for whatever the session's timeout, and wait governs only a
+// locking_mode=exclusive connection, which holds the publication byte shared
+// besides the pin and refuses the commit, as C's SHARED does, before the pin
+// is waited for.
+func (n *Session) installPin(wait time.Duration, readers bool) func(install func() error) error {
 	return func(install func() error) error {
 		f := n.commitF
 		if n.commitPinned || f == nil {
 			return install()
 		}
 		shared := f == n.segLockFile // locking mode's SHARED, given back after
+		pinWait := wait
+		if readers && n.pubFile && !shared {
+			if _, err := pubLoadAs(f, true, wait); err != nil {
+				return err
+			}
+			pinWait = max(wait, BusyTimeout)
+		}
 		if shared {
 			releaseLock(f, segStateByte, 1)
 		}
-		if err := acquireLock(f, segStateByte, 1, true, wait); err != nil {
+		if err := acquireLock(f, segStateByte, 1, true, pinWait); err != nil {
 			if shared {
 				acquireLock(f, segStateByte, 1, false, n.busyTimeout())
 			}
@@ -2954,8 +2968,9 @@ func (n *Session) installPin(wait time.Duration) func(install func() error) erro
 // replaceFiles runs install, which renames a segment file the session wrote
 // over its own, under exclusive ownership (installPin), publishes that file
 // alone (pubReplaceAlone), and takes that publication as the session's view.
-func (n *Session) replaceFiles(wait time.Duration, install func() error) error {
-	return n.installPin(wait)(func() error {
+// wait and readers are installPin's.
+func (n *Session) replaceFiles(wait time.Duration, readers bool, install func() error) error {
+	return n.installPin(wait, readers)(func() error {
 		lf := n.commitF
 		if lf == nil {
 			f, err := openSegmentLockFile(n.segPath)

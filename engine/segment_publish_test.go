@@ -870,6 +870,58 @@ func TestStaleDeltaHeldOpenStillTakesCommits(t *testing.T) {
 	}
 }
 
+// A rewrite commit (CREATE TABLE) under PRAGMA busy_timeout=0 is not failed
+// by readers that hold the pin only while they read the files.
+func TestReadersNeverFailABusyTimeoutZeroRewrite(t *testing.T) {
+	path := fsyncTestDB(t)
+	w, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { w.Discard() }()
+	if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				CommitState(path, func(CommitInfo) error { return nil })
+			}
+		}()
+	}
+	fails := 0
+	var first error
+	for i := range 40 {
+		if err := w.Exec(fmt.Sprintf(`CREATE TABLE t%d(x)`, i)); err != nil {
+			if fails++; first == nil {
+				first = err
+			}
+			w.Discard()
+			if w, err = OpenWrite(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if _, err := w.Commit(); err != nil {
+			if fails++; first == nil {
+				first = err
+			}
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if fails > 0 {
+		t.Errorf("%d of 40 CREATE TABLEs failed beside readers; first: %v", fails, first)
+	}
+}
+
 // An install whose rename fails leaves the database as it was: path's delta,
 // holding acknowledged commits, is removed only once the new file is in.
 func TestInstallThatFailsItsRenameKeepsTheDelta(t *testing.T) {

@@ -181,7 +181,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// left beside the new file, names the old file, so no reader replays it;
 	// it goes once readers are back, and the next commit replaces it if not.
 	renamed := false
-	if rerr := n.replaceFiles(n.busyTimeout(), func() error {
+	if rerr := n.replaceFiles(n.busyTimeout(), true, func() error {
 		if rerr := fsio.Rename(tmpPath, n.segPath); rerr != nil { // see fsio.Rename
 			return rerr
 		}
