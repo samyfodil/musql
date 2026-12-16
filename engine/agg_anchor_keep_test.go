@@ -39,6 +39,7 @@ func TestGroupByAnchorKeepSpellsAsCopied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE TABLE u(x, y TEXT COLLATE NOCASE, z)`); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,7 @@ func TestGroupByJoinKeysFromNarrowAnchor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE a(id INTEGER, p1, p2, p3, k TEXT COLLATE NOCASE, q REAL)`,
 		`CREATE TABLE b(id INTEGER, r1, r2, r3, r4, r5, y)`,

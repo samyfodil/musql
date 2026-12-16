@@ -101,6 +101,7 @@ func argRegsFixture(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, s TEXT)`); err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +321,7 @@ func TestAggArgRegsLeftJoinBothBodyEmissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t1(a, b)`,
 		`CREATE TABLE t2(c, d)`,

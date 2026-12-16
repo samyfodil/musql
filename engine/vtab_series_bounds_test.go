@@ -19,6 +19,7 @@ func TestSeriesBoundsAsC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}

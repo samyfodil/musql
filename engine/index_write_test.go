@@ -18,6 +18,7 @@ func TestCreateIndexSchemaRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INTEGER)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,a,b) VALUES(%d,%s,%d)", i, sqlString(fmt.Sprintf("v%d", i)), i*10))
@@ -175,6 +176,7 @@ func TestDropIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)")
 	mustExec(t, db, "INSERT INTO t(id,a) VALUES(1,'x')")
 	mustExec(t, db, "CREATE INDEX idx_a ON t(a)")
@@ -213,6 +215,7 @@ func TestOpenWriteRecoversIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,a) VALUES(%d,%s)", i, sqlString(fmt.Sprintf("v%d", i))))
@@ -226,6 +229,7 @@ func TestOpenWriteRecoversIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	if names := db2.IndexNamesForTest(); len(names) != 1 || names[0] != "idx_a" {
 		t.Fatalf("engine.OpenWrite did not recover the index: indexes = %+v", names)
 	}

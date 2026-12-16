@@ -21,6 +21,7 @@ func TestVMJITSegCapableRowList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE o (id INTEGER PRIMARY KEY, k INTEGER, r REAL, s TEXT)`,
 		`CREATE TABLE i (id INTEGER PRIMARY KEY, fk INTEGER, r REAL, s TEXT, n)`,
@@ -124,6 +125,7 @@ func TestVMJITSegCapableUnpredicted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { db.Discard() })
 			defer func() { db.Close() }()
 			for _, q := range []string{`CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, s TEXT, r REAL, m, b BLOB)`, fmt.Sprintf(fill, 1, 3000)} {
 				if err := db.Exec(q); err != nil {

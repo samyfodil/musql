@@ -126,6 +126,7 @@ func TestSegLazyRowsAddColumnDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	tbl := n.findTableMetaIn(scopeMain, "t")
 	raw, err := buildSegment(tbl.cols, []uint64{1, 2, 3}, [][]Value{
 		{{Typ: Int, I: 1}},

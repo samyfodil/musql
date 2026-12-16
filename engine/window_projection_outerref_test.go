@@ -54,6 +54,7 @@ func windowOuterRefFixture(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE o(c TEXT COLLATE NOCASE, i INTEGER, n, t TEXT)`,
 		`INSERT INTO o VALUES('apple', 5, '-1', 'x')`,

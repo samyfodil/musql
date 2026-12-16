@@ -37,20 +37,24 @@ var busyRetryInterval = 5 * time.Millisecond
 // process holds is still polled for.
 var lockFreed = struct {
 	sync.Mutex
-	ch chan struct{}
+	ch    chan struct{}
+	taken bool // a waiter holds ch; until one does, a release has no one to wake
 }{ch: make(chan struct{})}
 
 // lockFreedChan is closed by the next release in this process.
 func lockFreedChan() <-chan struct{} {
 	lockFreed.Lock()
 	defer lockFreed.Unlock()
+	lockFreed.taken = true
 	return lockFreed.ch
 }
 
 func noteLockFreed() {
 	lockFreed.Lock()
-	close(lockFreed.ch)
-	lockFreed.ch = make(chan struct{})
+	if lockFreed.taken {
+		close(lockFreed.ch)
+		lockFreed.ch, lockFreed.taken = make(chan struct{}), false
+	}
 	lockFreed.Unlock()
 }
 
@@ -65,10 +69,8 @@ func noteLockFreed() {
 func acquireLock(f *os.File, start, length int64, exclusive bool, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var poll *time.Timer
+	var freed <-chan struct{}
 	for {
-		// Taken before the attempt, so a release that lands after it wakes the
-		// wait below.
-		freed := lockFreedChan()
 		ok, err := filelock.LockRange(f, start, length, exclusive)
 		if err != nil {
 			return err
@@ -82,6 +84,12 @@ func acquireLock(f *os.File, start, length int64, exclusive bool, timeout time.D
 		if time.Now().After(deadline) {
 			return ErrBusy
 		}
+		if freed == nil {
+			// Taken before another attempt, so a release that lands after it
+			// wakes the wait below.
+			freed = lockFreedChan()
+			continue
+		}
 		if poll == nil {
 			poll = time.NewTimer(busyRetryInterval)
 		} else {
@@ -91,6 +99,7 @@ func acquireLock(f *os.File, start, length int64, exclusive bool, timeout time.D
 		case <-freed:
 		case <-poll.C:
 		}
+		freed = nil
 	}
 }
 
@@ -122,6 +131,14 @@ func (db *DB) holdLockingModeLock() error {
 	if lerr := acquireLock(f, segStateByte, 1, false, BusyTimeout); lerr != nil {
 		f.Close()
 		return segmentLockBusy(lerr, "write")
+	}
+	// Under the publication a commit takes no state byte: the publication
+	// byte is what keeps another connection's commit out (Session.applyLocks).
+	if v, _, _, herr := segHead(db.path); herr == nil && v >= segPubVersion {
+		if lerr := lockPubShared(f, BusyTimeout); lerr != nil {
+			f.Close()
+			return segmentLockBusy(lerr, "write")
+		}
 	}
 	db.segLockFile = f
 	db.noteLockingHeld(true)

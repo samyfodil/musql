@@ -177,9 +177,9 @@ func SegmentFileTableIndex(f *SegmentFile) (tableIndex map[string]int, ipkOf map
 func SegmentFileState(segPath string) (endCtr, endPages uint32, err error) {
 	// Under a SHARED lock, for the reason Open takes one: the file and its
 	// delta are two files and a rewrite moves them one at a time.
-	lerr := withSegmentReadLock(segPath, func() error {
+	lerr := withSegmentReadLock(segPath, func(lim deltaLimit) error {
 		var serr error
-		endCtr, endPages, serr = segmentFileStateUnlocked(segPath)
+		endCtr, endPages, serr = segmentFileStateUnlocked(segPath, lim)
 		return serr
 	})
 	return endCtr, endPages, lerr
@@ -187,14 +187,14 @@ func SegmentFileState(segPath string) (endCtr, endPages uint32, err error) {
 
 // segmentFileStateUnlocked is SegmentFileState taking no lock, for a caller that
 // already holds the segment file's write lock -- see openSegmentsUnlocked for why
-// re-locking from inside a locked section deadlocks against itself.
-func segmentFileStateUnlocked(segPath string) (endCtr, endPages uint32, err error) {
+// re-locking from inside a locked section deadlocks against itself. It reads
+// the delta as far as lim, the publication the caller loaded.
+func segmentFileStateUnlocked(segPath string, lim deltaLimit) (endCtr, endPages uint32, err error) {
 	f, oerr := OpenSegmentFile(segPath)
 	if oerr != nil {
 		return 0, 0, oerr
 	}
 	defer f.Close()
-	base, basePages := f.srcChangeCounter, f.srcPageCount
 	// MAPPED, and released before return: only the end state is kept.
 	m, data, rerr := mapSegDelta(segDeltaPath(segPath))
 	if rerr != nil {
@@ -203,7 +203,7 @@ func segmentFileStateUnlocked(segPath string) (endCtr, endPages uint32, err erro
 	if m != nil {
 		defer m.Close()
 	}
-	st, serr := replaySegDelta(data, base, basePages, nil) // where it ends only
+	st, serr := replayPublished(f, data, lim, nil) // where it ends only
 	if serr != nil {
 		return 0, 0, serr
 	}

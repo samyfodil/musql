@@ -31,6 +31,7 @@ func TestLoadIntoAnEmptyTableCommitsBySize(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { w.Discard() })
 			w.DB.SetCommitsEachStatement(true)
 			run := func(s string, commit bool) {
 				t.Helper()
@@ -92,6 +93,7 @@ func TestLoadIntoAnEmptyTableCommitsBySize(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { r.Discard() })
 			if got := count(r); got != want {
 				t.Errorf("a second session read %q, want %q", got, want)
 			}

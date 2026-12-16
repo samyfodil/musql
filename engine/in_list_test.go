@@ -145,6 +145,7 @@ func TestInListWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { n.Discard() })
 			inListOffForTest = off
 			sfx := ""
 			if off {

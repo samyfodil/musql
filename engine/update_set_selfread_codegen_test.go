@@ -266,6 +266,7 @@ func TestUpdateSetSelfReadCompiledAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range tc.setup {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("[%s] setup %q: %v", tc.name, s, err)

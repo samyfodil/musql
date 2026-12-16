@@ -18,6 +18,7 @@ func TestExternalContentOverARaisingColumn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { s.Discard() })
 		declines := 0
 		check := func(what string, err error) bool {
 			t.Helper()

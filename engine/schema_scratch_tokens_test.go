@@ -63,6 +63,7 @@ func TestOpenKeepsNoCatalogTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	texts := []string{
 		`CREATE TABLE a(x INTEGER PRIMARY KEY, y TEXT UNIQUE, z REAL DEFAULT 1.5)`,
 		`CREATE TABLE b(p INT, q TEXT COLLATE NOCASE, CHECK (p > 0), UNIQUE(p, q))`,

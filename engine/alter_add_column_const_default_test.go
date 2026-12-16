@@ -30,6 +30,7 @@ func TestAddColumnConstantDefault(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{`CREATE TABLE t5(a)`, `INSERT INTO t5 DEFAULT VALUES`} {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("%s: %v", s, err)

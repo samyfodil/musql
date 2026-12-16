@@ -16,6 +16,7 @@ func TestPragmaTableXInfoOnAVirtualTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE r USING rtree(id,x0,x1)`,
 		`CREATE VIRTUAL TABLE f USING fts4(x)`,

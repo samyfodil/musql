@@ -38,6 +38,7 @@ func TestSegmentStaleImageCommitIsRefused(t *testing.T) {
 	if berr != nil {
 		t.Fatal(berr)
 	}
+	t.Cleanup(func() { b.Discard() })
 	if eerr := b.Exec(`INSERT INTO t VALUES(99,99,'b')`); eerr != nil {
 		t.Fatal(eerr)
 	}

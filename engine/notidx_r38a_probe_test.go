@@ -12,6 +12,7 @@ func TestR38ANotIndexedDistinctAgg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t1( x INTEGER, y VARCHAR(8) )",
 		"INSERT INTO t1 VALUES(1,'true')",

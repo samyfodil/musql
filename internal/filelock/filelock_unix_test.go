@@ -25,7 +25,7 @@ func TestLockRangeEINVAL(t *testing.T) {
 		}
 		return unix.FcntlFlock(fd, cmd, lk)
 	}
-	defer func() { fcntlFlock = unix.FcntlFlock }()
+	defer func() { fcntlFlock = nil }()
 
 	fails = einvalRetries
 	if ok, err := LockRange(f, 0, 10, true); !ok || err != nil {

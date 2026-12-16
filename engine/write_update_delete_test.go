@@ -33,6 +33,7 @@ func TestDeletePartialRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	for i := 1; i <= 10; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(%d,%s)", i, sqlString(fmt.Sprintf("row-%d", i))))
@@ -74,6 +75,7 @@ func TestDeleteAllRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	for i := 1; i <= 10; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(%d,'x')", i))
@@ -109,6 +111,7 @@ func TestDeleteNoRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	for i := 1; i <= 10; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(%d,'x')", i))
@@ -152,6 +155,7 @@ func TestDeleteWhereRowid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE ipk(id INTEGER PRIMARY KEY, v TEXT)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO ipk(id,v) VALUES(%d,'x')", i))
@@ -225,6 +229,7 @@ func TestUpdateWhereRowid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(%d,%d)", i, i*10))
@@ -277,6 +282,7 @@ func TestDeleteFromLargeMultiPageTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE big(id INTEGER PRIMARY KEY, name TEXT)")
 	const n = 2000
 	for i := 1; i <= n; i++ {
@@ -325,6 +331,7 @@ func TestUpdateNonKeyColumnGrowAndShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	mustExec(t, db, "INSERT INTO t(id,v) VALUES(1,'short')")
 	mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(2,%s)", sqlString(strRepeat("z", 2000))))
@@ -364,6 +371,7 @@ func TestUpdateIPKToNewValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	mustExec(t, db, "INSERT INTO t(id,v) VALUES(1,'a')")
 	mustExec(t, db, "INSERT INTO t(id,v) VALUES(2,'b')")
@@ -405,6 +413,7 @@ func TestUpdateWhereAndCurrentValueReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,n) VALUES(%d,%d)", i, i*10))
@@ -447,6 +456,7 @@ func TestOpenWriteMixedSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 	for i := 1; i <= 5; i++ {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t(id,v) VALUES(%d,%s)", i, sqlString(fmt.Sprintf("v%d", i))))
@@ -459,6 +469,7 @@ func TestOpenWriteMixedSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	mustExec(t, db2, "INSERT INTO t(id,v) VALUES(6,'v6')")
 	if _, err := db2.Update("UPDATE t SET v=v||'-upd' WHERE id IN (2,4)"); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -747,6 +758,7 @@ func TestUpdateSetMinInt64LiteralStaysInteger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
 	mustExec(t, db, "INSERT INTO t(id,x) VALUES(1,0)")
 

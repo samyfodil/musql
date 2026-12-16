@@ -16,6 +16,7 @@ func TestSessionLoadsOnlyTheTablesItReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { sess.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER)`,
 		`CREATE TABLE b(id INTEGER PRIMARY KEY, v INTEGER)`,

@@ -786,6 +786,7 @@ func TestVtabInsertReachesTheFile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create: %v", err)
 			}
+			t.Cleanup(func() { db.Discard() })
 			for _, s := range schema {
 				if err := db.Exec(s); err != nil {
 					t.Fatalf("%q: %v", s, err)
@@ -802,6 +803,7 @@ func TestVtabInsertReachesTheFile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenWrite: %v", err)
 			}
+			t.Cleanup(func() { db2.Discard() })
 			if _, cerr := db2.compileWrite(stmt); cerr != nil {
 				t.Fatalf("compile: %v", cerr)
 			}

@@ -106,7 +106,7 @@ func (db *DB) commitTempFile(changes []RowChange) error {
 	}
 	tp.endCtr++
 	// No fsync: temp database doesn't outlive the connection.
-	aerr := appendSegmentDeltaAt(tp.path, tp.baseCtr, 0, recs, tp.endCtr, 0, &tp.appendAt, syncNone)
+	aerr := appendSegmentDeltaAt(tp.path, tp.baseCtr, 0, recs, tp.endCtr, 0, &tp.appendAt, syncNone, true)
 	// The temp file is deleted when its connection closes, so its delta is not
 	// held open between commits.
 	if tp.appendAt.f != nil {

@@ -193,6 +193,7 @@ func TestIndexSeekListWriteReadsSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { n.Discard() })
 		for _, s := range []string{
 			`INSERT INTO b(label, w, g) SELECT 'n' || t.id || '-' || b.id, b.w, 7 FROM t, b WHERE b.g = 7 AND t.id < 4`,
 			`UPDATE b SET w = w + 1 WHERE id IN (SELECT id FROM b WHERE g = 7)`,

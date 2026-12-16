@@ -14,6 +14,7 @@ func TestFts3AutomergeCacheSurvivesWipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('placeholder')`,
@@ -42,6 +43,7 @@ func TestFts3AutomergeCacheSurvivesRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('placeholder')`,
@@ -71,6 +73,7 @@ func TestFts3AutomergeCommandOverwritesAnAlreadyResolvedCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('placeholder')`,
@@ -108,6 +111,7 @@ func TestFts3AutomergeCacheDoesNotLeakAcrossDropAndRecreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('placeholder')`,
@@ -146,6 +150,7 @@ func TestFts3AutomergeWipeThenGrowthTriggersThenDeclinesCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	// page_size=512 keeps the run fast: fts3 sizes its leaves from it.
 	if err := db.Exec(`PRAGMA page_size=512`); err != nil {
 		t.Fatal(err)

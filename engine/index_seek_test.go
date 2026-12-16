@@ -16,6 +16,7 @@ func buildIndexSeekTestDB(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	stmts := []string{
 		`CREATE TABLE t (
 			id INTEGER PRIMARY KEY,
@@ -220,6 +221,7 @@ func TestIndexSeekAcrossBtreeLevels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE TABLE big (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)`); err != nil {
 		t.Fatal(err)
 	}

@@ -22,6 +22,7 @@ func rowPlanFixture(t *testing.T, names ...string) ([]joinedTable, []tableScope)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t(a, b, c, d)", "CREATE TABLE u(x, y, z)",
 		"CREATE TABLE w(a INTEGER, s TEXT COLLATE NOCASE, n INTEGER)",

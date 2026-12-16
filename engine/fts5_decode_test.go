@@ -18,6 +18,7 @@ func newFts5DecodeTestDB(t *testing.T) *Session {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	return db
 }
 

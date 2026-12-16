@@ -250,6 +250,7 @@ func TestUpsertReturningBadColumnStaysAnError(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{`CREATE TABLE t(a INTEGER PRIMARY KEY, b)`, `INSERT INTO t VALUES(1,'one')`} {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("setup %q: %v", s, err)

@@ -25,6 +25,7 @@ func TestVMJITSortSeek(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	defer func() { db.Close() }()
 	if err := db.Exec(`CREATE TABLE u(a INT, s TEXT)`); err != nil {
 		t.Fatal(err)

@@ -21,6 +21,7 @@ func TestPointReadBesideTheDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { sess.Discard() })
 	exec := func(q string) {
 		t.Helper()
 		if err := sess.Exec(q); err != nil {

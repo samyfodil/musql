@@ -562,3 +562,120 @@ func TestPruneAndInPlace(t *testing.T) {
 		}
 	}
 }
+
+// TestStaleStateNeverRewindsTheLog: a commit's hook runs after it is
+// published, so a Sync can read the state before that commit, then wait on
+// the history's mutex while the hook logs it. Logging the older state
+// afterwards must not take the log back: a restore to any time after the
+// commit holds it.
+func TestStaleStateNeverRewindsTheLog(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.musq")
+	db := openDB(t, path)
+	defer db.Close()
+	exec(t, db, `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)`)
+	exec(t, db, `INSERT INTO t(b) VALUES ('one')`)
+	h, err := Open(path, filepath.Join(dir, "history"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	var stale engine.CommitInfo
+	if err := engine.CommitState(path, func(c engine.CommitInfo) error { stale = c; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db, `INSERT INTO t(b) VALUES ('two')`) // the hook logs it
+	want := dump(t, path)
+	for _, force := range []byte{0, kindBase} {
+		h.mu.Lock()
+		end := h.loggedEnd
+		err := h.syncLocked(stale, force)
+		after := h.loggedEnd
+		h.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after != end {
+			t.Errorf("force %d: logging a state older than the log moved its end %d -> %d", force, end, after)
+		}
+		at := time.Now()
+		time.Sleep(time.Millisecond)
+		dst := filepath.Join(t.TempDir(), "r.musq")
+		h.mu.Lock()
+		i, err := h.entryAt(at)
+		if err == nil {
+			err = h.materialize(i, dst)
+		}
+		h.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dump(t, dst); got != want {
+			t.Errorf("force %d: the restore after the stale sync lost the commit:\n%s\nwant\n%s", force, got, want)
+		}
+	}
+}
+
+// TestOpenRollsForwardOnlyUnderTheWriteLock: a history opened over a file
+// behind its log rolls the file forward, which removes the delta. During
+// another connection's fsync a reader sees the file without that commit, at
+// the log's boundary, and a roll forward taken from there would remove the
+// delta the commit is syncing: the commit would report success and be gone.
+func TestOpenRollsForwardOnlyUnderTheWriteLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.musq")
+	hdir := filepath.Join(dir, "history")
+	db := openDB(t, path)
+	exec(t, db, `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)`)
+	exec(t, db, `INSERT INTO t(b) VALUES ('one')`)
+	h, err := Open(path, hdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var end int64
+	if err := engine.CommitState(path, func(c engine.CommitInfo) error { end = c.DeltaEnd; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db, `INSERT INTO t(b) VALUES ('two')`)
+	db.Close()
+	h.Close()
+	// The file goes back behind the log, to the base the log began at.
+	if err := os.Truncate(path+".delta", end); err != nil {
+		t.Fatal(err)
+	}
+	in, rel := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	engine.CommitSyncHookForTest = func() { once.Do(func() { close(in); <-rel }) }
+	defer func() { engine.CommitSyncHookForTest = nil }()
+	db = openDB(t, path)
+	defer db.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Exec(`INSERT INTO t(b) VALUES ('three')`)
+		done <- err
+	}()
+	select {
+	case <-in:
+	case err := <-done:
+		t.Fatalf("the commit never reached its fsync: %v", err)
+	}
+	opened := make(chan error, 1)
+	go func() {
+		h, err := Open(path, hdir)
+		if err == nil {
+			h.Close()
+		}
+		opened <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(rel)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatal(err)
+	}
+	if got := dump(t, path); !strings.Contains(got, "three") {
+		t.Errorf("a commit reported while the history opened is gone:\n%s", got)
+	}
+}

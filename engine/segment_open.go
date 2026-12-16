@@ -84,9 +84,9 @@ func Open(path string) (*ReadOnlyPager, error) {
 	// withSegmentReadLock.
 	var f *SegmentFile
 	var st *segDeltaState
-	if lerr := withSegmentReadLock(path, func() error {
+	if lerr := withSegmentReadLock(path, func(lim deltaLimit) error {
 		var err error
-		f, st, err = readSegmentPairUnlocked(path)
+		f, st, err = readSegmentPairUnlocked(path, lim)
 		return err
 	}); lerr != nil {
 		return nil, lerr
@@ -210,7 +210,13 @@ func buildSchemaSegmentFromValues(rowids []uint64, stored [][]Value) (*segment, 
 // is about to replace -- and every CREATE TABLE answered "database is locked".
 // Two ATTACH aliases of one file are the same self-conflict (attach_write.go).
 func openSegmentsUnlocked(path string) (*ReadOnlyPager, error) {
-	f, st, err := readSegmentPairUnlocked(path)
+	var f *SegmentFile
+	var st *segDeltaState
+	err := withPubLimit(path, func(lim deltaLimit) error {
+		var rerr error
+		f, st, rerr = readSegmentPairUnlocked(path, lim)
+		return rerr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -221,16 +227,20 @@ func openSegmentsUnlocked(path string) (*ReadOnlyPager, error) {
 // segments only (DB.segColumns): no catalog rows and no sqlite_master segment,
 // which the session's own pager already rendered at open.
 func openSegmentColumnsUnlocked(path string) (*ReadOnlyPager, error) {
-	f, st, err := readSegmentPairUnlocked(path)
+	lim, err := pubLimitOf(path)
+	if err != nil {
+		return nil, err
+	}
+	f, st, err := readSegmentPairUnlocked(path, lim)
 	if err != nil {
 		return nil, err
 	}
 	return buildSegmentPagerOf(path, f, st, false)
 }
 
-// readSegmentPairUnlocked reads the segment file and replays its delta, taking no
-// lock of its own.
-func readSegmentPairUnlocked(path string) (*SegmentFile, *segDeltaState, error) {
+// readSegmentPairUnlocked reads the segment file and replays its delta as far
+// as lim, taking no lock of its own.
+func readSegmentPairUnlocked(path string, lim deltaLimit) (*SegmentFile, *segDeltaState, error) {
 	f, err := OpenSegmentFile(path)
 	if err != nil {
 		return nil, nil, err
@@ -244,7 +254,7 @@ func readSegmentPairUnlocked(path string) (*SegmentFile, *segDeltaState, error) 
 		f.Close()
 		return nil, nil, derr
 	}
-	st, rerr := replaySegDelta(data, f.srcChangeCounter, f.srcPageCount, f.committedRows())
+	st, rerr := replayPublished(f, data, lim, f.committedRows())
 	if rerr == nil {
 		rerr = f.applyDeltaCatalog(st.catalog)
 	}

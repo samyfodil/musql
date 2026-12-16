@@ -20,6 +20,7 @@ func TestTempDatabaseLeavesMainFileUntouched(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { n.Discard() })
 		stmts := []string{`CREATE TABLE m(a)`, `INSERT INTO m VALUES(1)`}
 		if temp {
 			stmts = append(stmts,
@@ -60,6 +61,7 @@ func TestTempObjectsSurviveTheSessionThatCreatedThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, s := range []string{`CREATE TABLE m(a)`, `CREATE TEMP TABLE tt(z)`, `INSERT INTO tt VALUES(7)`} {
 		if err := n.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

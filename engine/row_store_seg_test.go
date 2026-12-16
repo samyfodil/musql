@@ -24,6 +24,7 @@ func TestScanDoesNotLoadTheTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	if err := n.Exec(`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, p TEXT)`); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +93,7 @@ func TestSegRowStoreAgreesWithMapStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, q := range []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)`,
 		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 300) INSERT INTO t SELECT i*3, i FROM c`,

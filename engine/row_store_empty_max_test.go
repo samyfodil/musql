@@ -18,6 +18,7 @@ func TestRowStoreRemembersItHasNoRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	// One session per statement, as the driver commits each one.
 	for _, q := range []string{
 		`CREATE TABLE t(a TEXT, b TEXT)`,

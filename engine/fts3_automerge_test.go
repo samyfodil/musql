@@ -48,6 +48,7 @@ func TestFts3AutomergeMinedFts4Growth2Statement0(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE x1 USING fts4`,
 		`INSERT INTO x1(x1) VALUES('automerge=2')`,
@@ -71,6 +72,7 @@ func TestFts3AutomergeMinedFts3Fault2Statement8(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t8 USING fts3`,
 		`INSERT INTO t8 VALUES('the quick brown fox')`,
@@ -137,6 +139,7 @@ func TestFts3AutomergeCommandClampsValue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { db.Discard() })
 			if err := db.Exec(`CREATE VIRTUAL TABLE t USING fts4(a)`); err != nil {
 				t.Fatal(err)
 			}
@@ -210,6 +213,7 @@ func TestFts3AutomergeTriggerBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE VIRTUAL TABLE t USING fts4(a)`,
 			`INSERT INTO t(a) VALUES('alpha')`,
@@ -307,6 +311,7 @@ func TestFts3AutomergeServedInsideExplicitTransactionAtLevelZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('alpha')`,
@@ -354,6 +359,7 @@ func TestFts3AutomergeDeclinesMultiFlushInsert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a, languageid="lid")`,
 		`INSERT INTO t(t) VALUES('automerge=2')`,
@@ -420,6 +426,7 @@ func TestFts3AutomergeGrowthTriggersThenDeclinesCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	// page_size=512 keeps the run fast: fts3 sizes its leaves from it.
 	if err := db.Exec(`PRAGMA page_size=512`); err != nil {
 		t.Fatal(err)

@@ -91,6 +91,7 @@ func TestTxLoadIntoATableTheTransactionEmptied(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { w.Discard() })
 		w.DB.SetCommitsEachStatement(true)
 		for _, s := range append(append([]string(nil), c.schema...), c.seed...) {
 			if err := w.Exec(s); err != nil {
@@ -133,6 +134,7 @@ func TestTxLoadIntoATableTheTransactionEmptied(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { r.Discard() })
 		if got := read(t, r, c.tables); got != c.want {
 			t.Errorf("a second session read %q, want %q", got, c.want)
 		}

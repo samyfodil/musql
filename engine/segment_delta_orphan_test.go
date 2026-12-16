@@ -41,6 +41,7 @@ func TestSegmentDeltaOrphanBatchNotResurrectedByNextCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	exec(n, `CREATE TABLE t(a)`, `CREATE TABLE u(b)`, `INSERT INTO t VALUES('base1'),('base2')`)
 	if err := n.Close(); err != nil {
 		t.Fatal(err)

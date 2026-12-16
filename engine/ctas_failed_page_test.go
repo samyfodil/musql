@@ -13,6 +13,7 @@ func TestFailedCTASFreesItsBtree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{`CREATE TABLE m1(a)`, `INSERT INTO m1 VALUES(1)`} {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

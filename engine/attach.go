@@ -565,6 +565,13 @@ type attachedDB struct {
 	touchedInTxn bool
 	pager        *ReadOnlyPager
 
+	// dirKeep is a descriptor of the delta whose directory entry a commit
+	// through this attachment made durable. The write session closes at every
+	// COMMIT; the next one starts from it (openAttachedWriteSession), so its
+	// first commit does not sync the directory again. Held, so the inode
+	// cannot be reused; closed with the attachment.
+	dirKeep *os.File
+
 	// reservedInTxn is the RESERVED lock C SQLite's write through this
 	// handle takes and holds until the transaction ends: set when a WRITE
 	// through it is admitted inside an explicit transaction
@@ -891,6 +898,10 @@ func (db *DB) execDetach(trimmed string) error {
 // reference (from every attachment, in every session in this process) has
 // released (see memdbRelease).
 func (a *attachedDB) close() {
+	if a.dirKeep != nil {
+		a.dirKeep.Close()
+		a.dirKeep = nil
+	}
 	if a.pager != nil {
 		a.pager.Close()
 		a.pager = nil

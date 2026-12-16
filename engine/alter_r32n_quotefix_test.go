@@ -105,6 +105,7 @@ func TestR32NQuotefixSelfReferentialView(t *testing.T) {
 					done <- err
 					return
 				}
+				t.Cleanup(func() { db.Discard() })
 				for _, s := range tc.setup {
 					if err := db.Exec(s); err != nil {
 						db.Close()

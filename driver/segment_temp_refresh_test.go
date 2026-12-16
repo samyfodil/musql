@@ -103,7 +103,7 @@ func TestTempSurvivesABusyCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holder.Close()
-	if ok, lerr := filelock.LockRange(holder, 0, 0, true); lerr != nil || !ok {
+	if ok, lerr := filelock.LockRange(holder, 1, 1, true); lerr != nil || !ok {
 		t.Fatalf("holder: locking the lock file: ok=%v err=%v", ok, lerr)
 	}
 	oldTimeout := engine.BusyTimeout
@@ -112,7 +112,7 @@ func TestTempSurvivesABusyCommit(t *testing.T) {
 		t.Fatal("expected the commit to fail while the lock is held")
 	}
 	engine.BusyTimeout = oldTimeout
-	filelock.UnlockRange(holder, 0, 0)
+	filelock.UnlockRange(holder, 1, 1)
 
 	checkTempObjects(t, a, "after a poisoned session was rebuilt")
 }

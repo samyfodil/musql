@@ -18,6 +18,7 @@ func explainDB(t *testing.T) *engine.ReadOnlyPager {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)`,
 		`CREATE INDEX i1 ON t(b)`,
@@ -199,6 +200,7 @@ func TestExplainIsNotAPrefixOfATableNamedExplain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, `CREATE TABLE explain(a)`)
 	mustExec(t, db, `INSERT INTO explain VALUES(7)`)
 	if err := db.Close(); err != nil {
@@ -360,6 +362,7 @@ func TestExplainQueryPlanExistsJoin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE b(id INTEGER PRIMARY KEY, label TEXT, w REAL, g INTEGER)`,
 		`CREATE INDEX b_g ON b(g)`,

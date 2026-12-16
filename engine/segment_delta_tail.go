@@ -42,7 +42,10 @@ func deltaTailSize(segSize int64) int64 {
 // torn header, which would make the pair unreadable.
 //
 // It is an optimisation: a caller that has already committed ignores its
-// error, and the next commit creates the delta the slower way.
+// error, and the next commit creates the delta the slower way. A commit that
+// puts it over a stale delta (renameOverStaleDelta) fails on it instead,
+// before it writes. A directory that will not sync leaves no delta, so no
+// commit is written into a name a power loss can take back.
 func writeDeltaTail(segPath string, baseCtr, basePages uint32, size int64) error {
 	tmp, err := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+".delta-*")
 	if err != nil {
@@ -60,7 +63,10 @@ func writeDeltaTail(segPath string, baseCtr, basePages uint32, size int64) error
 	if err := fsio.Rename(tmpPath, segDeltaPath(segPath)); err != nil {
 		return err
 	}
-	syncDeltaDir(segPath)
+	if err := syncDeltaDir(segPath); err != nil {
+		fsio.Remove(segDeltaPath(segPath))
+		return err
+	}
 	return nil
 }
 

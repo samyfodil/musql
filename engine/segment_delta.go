@@ -438,6 +438,14 @@ type SegDeltaAppendState struct {
 	// handle stops another process renaming or deleting the file.
 	f  *os.File
 	fi os.FileInfo
+	// dirSynced is the descriptor through which the delta's directory entry
+	// was made durable. A durable commit through any other descriptor syncs
+	// the directory first, whoever created the file: a commit that created it
+	// may have failed or died before its directory sync, or run under
+	// synchronous=OFF. C does the same through UNIXFILE_DIRSYNC (os_unix.c),
+	// on the first sync through a file it opened to create. Holding the
+	// descriptor keeps its file's identity from being reused meanwhile.
+	dirSynced *os.File
 	// lockF is the lock file held open for the change word (segment_change.go):
 	// two stores a commit, which an open and a close each would have doubled
 	// the cost of. Never renamed, so nothing to re-verify; not kept on Windows,
@@ -451,6 +459,15 @@ type SegDeltaAppendState struct {
 	// buf is the buffer the session's commits encode their batches into
 	// (writeSegDeltaBatch's encBuf), kept from one to the next.
 	buf []byte
+	// pub is what the last append published (appendPublished).
+	pub pubRecord
+	// pubCheck says the append is a session's commit, which reads the
+	// publication with the byte exclusive before it writes, and waits at most
+	// pubWait, the session's busy timeout, for a locking_mode=exclusive
+	// holder of it: zero tries once. Every other lock on its way is held by
+	// others only for a moment, and waited for (appendPublished).
+	pubCheck bool
+	pubWait  time.Duration
 }
 
 // release closes the held delta, if any, and forgets the append point.
@@ -464,10 +481,55 @@ func (c *SegDeltaAppendState) release() {
 	*c = SegDeltaAppendState{}
 }
 
+// handTo releases c, moving its held delta into next, which holds none:
+// a reopen keeps the descriptor, and so does not sync the directory again.
+// An append drops it when its file is no longer linked, as it does its own.
+func (c *SegDeltaAppendState) handTo(next *SegDeltaAppendState) {
+	if c.f != nil && next.f == nil {
+		next.f, next.fi, next.dirSynced = c.f, c.fi, c.dirSynced
+		c.f = nil
+	}
+	c.release()
+}
+
+// dirSyncOwed reports whether a durable commit through f, which created the
+// delta when created, syncs its directory first (dirSynced, which may be a
+// descriptor of the same file an earlier session held). Where a directory has
+// no sync, only a creation asks for one, as before.
+func (c *SegDeltaAppendState) dirSyncOwed(f *os.File, created bool) bool {
+	return created || dirSyncs && (c == nil || !sameOpenFile(c.dirSynced, f))
+}
+
+// sameOpenFile reports whether a and b are descriptors of one file. A held
+// descriptor keeps its inode from being reused, so the identity is sound.
+func sameOpenFile(a, b *os.File) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ai, err := a.Stat()
+	if err != nil {
+		return false
+	}
+	bi, err := b.Stat()
+	return err == nil && os.SameFile(ai, bi)
+}
+
 // appendSegmentDeltaAt is AppendSegmentDelta carrying the append point forward.
-func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegDeltaRecord, endCtr, endPages uint32, carry *SegDeltaAppendState, sync syncMode) error {
+// pub says the file is at segPubVersion or later: the batch is published
+// once synced (appendPublished).
+func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegDeltaRecord, endCtr, endPages uint32, carry *SegDeltaAppendState, sync syncMode, pub bool) error {
 	if len(recs) == 0 {
 		return nil
+	}
+	if pub {
+		if carry == nil {
+			carry = &SegDeltaAppendState{}
+			defer carry.release()
+		}
+		return appendPublished(segPath, baseCtr, basePages, recs, endCtr, endPages, carry, sync)
 	}
 	// Every change to the pair is announced in the lock file's change word
 	// (segment_change.go), so a reader's freshness check can skip the stamps.
@@ -697,8 +759,10 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 		// loss could drop the whole file, and with it a commit already reported.
 		// C fsyncs the directory after creating a rollback journal for the same
 		// reason (unixSync's dirsync, os_unix.c).
-		if created {
-			syncDeltaDir(segPath)
+		// So is one created by an earlier commit whose own directory sync
+		// never happened (dirSynced).
+		if carry.dirSyncOwed(f, created) && syncDeltaDir(segPath) == nil && carry != nil {
+			carry.dirSynced = f
 		}
 	}
 	if carry != nil {
@@ -707,24 +771,31 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	return nil
 }
 
-// unpublishSegDeltaBatch takes back a batch whose fsync failed, before the
-// caller's write lock lets a reader in: zeros at off end the log, so the commit
-// reported failed is not served afterwards, as C's WAL frames stay invisible
-// when the sync before walIndexWriteHdr fails (wal.c, sqlite3WalFrames). A
-// crash can still bring the batch back if its bytes reached the disk, as it
-// can C's frames. The second sync is best effort: the first one failed.
-func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) {
+// unpublishSegDeltaBatch takes back a batch whose commit failed after it was
+// written, before the caller's write lock lets a reader in: zeros at off end
+// the log, so the commit reported failed is not served afterwards, as C's WAL
+// frames stay invisible when the sync before walIndexWriteHdr fails (wal.c,
+// sqlite3WalFrames). A crash can still bring the batch back if its bytes
+// reached the disk, as it can C's frames. The commit has failed already, so
+// a failure here is not reported; it reports whether the zeros were written
+// and synced, so a caller under the publication can fence the batch instead.
+func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) bool {
 	var zero [8]byte
-	if _, err := fsio.WriteAt(f, zero[:], off); err == nil {
-		datasyncFile(f)
+	_, err := fsio.WriteAt(f, zero[:], off)
+	if err == nil {
+		err = datasyncUnpublish(f)
 	}
 	if carry != nil {
 		carry.known, carry.lastBatch = false, nil
 	}
+	return err == nil
 }
 
 // datasyncDelta is datasyncFile, as a variable so a test can fail or slow it.
 var datasyncDelta = datasyncFile
+
+// datasyncUnpublish is datasyncFile, as a variable so a test can fail it.
+var datasyncUnpublish = datasyncFile
 
 // syncDeltaDir is syncDir, as a variable so a test can see the call.
 var syncDeltaDir = syncDir
@@ -1486,25 +1557,67 @@ func readFileIfExists(path string) ([]byte, error) {
 // two connections inside one process conflict exactly as two processes do -- which
 // is what a held session per connection requires, since they share a file and not
 // a mutex.
-func withSegmentWriteLock(segPath string, fn func() error) error {
+func withSegmentWriteLock(segPath string, fn func(lf *os.File) error) error {
 	return withSegmentWriteLockWait(segPath, BusyTimeout, fn)
 }
 
 // withSegmentWriteLockWait is withSegmentWriteLock waiting at most wait for the
-// lock -- a connection's own busy_timeout.
-func withSegmentWriteLockWait(segPath string, wait time.Duration, fn func() error) error {
+// lock -- a connection's own busy_timeout. fn gets the lock file it holds.
+func withSegmentWriteLockWait(segPath string, wait time.Duration, fn func(lf *os.File) error) error {
 	f, err := openSegmentLockFile(segPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if err := joinLive(segPath, f, wait); err != nil {
+		return err
+	}
+	defer releaseLock(f, segLiveByte, 1)
 	// BOTH bytes: the state, and the reserved byte a BEGIN IMMEDIATE holds, so a
 	// commit cannot land inside another connection's write transaction.
 	if lerr := acquireLock(f, segStateByte, 2, true, wait); lerr != nil {
 		return segmentLockBusy(lerr, "write")
 	}
 	defer releaseLock(f, segStateByte, 2)
-	return fn()
+	return fn(f)
+}
+
+// withSegmentWriterWait runs fn holding segPath's writer byte, as a commit
+// does, for a replacement that builds its files first: readers read on while
+// it builds and syncs them, and pin runs the swap itself with the pin
+// exclusive too, as C's checkpoint copies and syncs frames while readers read
+// the WAL. A file before segPubVersion, whose readers read no publication, is
+// held under the state byte throughout, as withSegmentWriteLockWait holds it.
+func withSegmentWriterWait(segPath string, wait time.Duration, fn func(lf *os.File, pin func(install func() error) error) error) error {
+	f, err := openSegmentLockFile(segPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := joinLive(segPath, f, wait); err != nil {
+		return err
+	}
+	defer releaseLock(f, segLiveByte, 1)
+	if lerr := acquireLock(f, segReservedByte, 1, true, wait); lerr != nil {
+		return segmentLockBusy(lerr, "write")
+	}
+	defer releaseLock(f, segReservedByte, 1)
+	pin := func(install func() error) error {
+		if lerr := acquireLock(f, segStateByte, 1, true, wait); lerr != nil {
+			return segmentLockBusy(lerr, "write")
+		}
+		defer releaseLock(f, segStateByte, 1)
+		return install()
+	}
+	// Under the writer byte, which a rewrite into another version takes too.
+	if v, _, _, herr := segHead(segPath); herr != nil || v < segPubVersion {
+		if lerr := acquireLock(f, segStateByte, 1, true, wait); lerr != nil {
+			return segmentLockBusy(lerr, "write")
+		}
+		defer releaseLock(f, segStateByte, 1)
+		pin = func(install func() error) error { return install() }
+	}
+	return fn(f, pin)
 }
 
 // The lock file's two bytes, C's SHARED/RESERVED split (os_unix.c's
@@ -1533,22 +1646,57 @@ const (
 //
 // A missing file is not an error: there is nothing to lock and nothing to read
 // half of.
-func withSegmentReadLock(segPath string, fn func() error) error {
+func withSegmentReadLock(segPath string, fn func(lim deltaLimit) error) error {
 	return withSegmentReadLockWait(segPath, BusyTimeout, fn)
 }
 
 // withSegmentReadLockWait is withSegmentReadLock waiting at most wait.
-func withSegmentReadLockWait(segPath string, wait time.Duration, fn func() error) error {
+func withSegmentReadLockWait(segPath string, wait time.Duration, fn func(lim deltaLimit) error) error {
 	f, err := openSegmentLockFile(segPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if lerr := acquireLock(f, segStateByte, 1, false, wait); lerr != nil {
-		return segmentLockBusy(lerr, "read")
+	if err := joinLive(segPath, f, wait); err != nil {
+		return err
 	}
-	defer releaseLock(f, segStateByte, 1)
-	return fn()
+	defer releaseLock(f, segLiveByte, 1)
+	return withSegmentReadLockOn(segPath, f, nil, wait, fn)
+}
+
+// withSegmentReadLockOn is withSegmentReadLockWait through lf, a lock file
+// that already holds its share of the live byte (joinLive).
+//
+// fn gets the publication (segment_publish.go): how far into the delta it may
+// read. A commit appends and syncs without the shared byte, so the delta can
+// hold bytes no commit has published, and only the record says where the
+// committed log ends. When the record does not describe the files fn finds,
+// fn returns errPubRecover, and the files are recovered under the writer byte
+// -- with the shared one given back first, so this waits for no one who waits
+// for it -- and read again. A caller whose own lock file holds the writer byte
+// or the publication byte already passes recover, which recovers through that
+// descriptor (Session.ownRecovery): OFD locks conflict between descriptors, so
+// a recovery on lf would wait for the caller itself.
+func withSegmentReadLockOn(segPath string, lf *os.File, recover func() error, wait time.Duration, fn func(lim deltaLimit) error) error {
+	for attempt := 0; ; attempt++ {
+		if lerr := acquireLock(lf, segStateByte, 1, false, wait); lerr != nil {
+			return segmentLockBusy(lerr, "read")
+		}
+		err := fn(pubLoad(lf))
+		releaseLock(lf, segStateByte, 1)
+		if attempt > 0 || !errors.Is(err, errPubRecover) {
+			return err
+		}
+		var rerr error
+		if recover != nil {
+			rerr = recover()
+		} else {
+			rerr = recoverUnderWriter(segPath, lf, wait)
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
 }
 
 // segmentLockSuffix names the file every lock on a segment database is taken on.
@@ -1577,9 +1725,41 @@ func RemoveDatabaseFiles(path string) {
 // Neither ordering of the rename and the delta removal fixes that -- removing the
 // delta first loses rows if the rename never happens -- so the lock has to outlive
 // both, which means living somewhere neither touches.
+//
+// From segment file version 10 a lock file it creates has its directory entry
+// synced before it is returned. Only a fence must survive a power loss (an
+// ordinary record is rebuilt by the recovery), and storing one syncs the
+// directory too, so a file whose creator died or failed its directory sync is
+// covered there.
 func openSegmentLockFile(segPath string) (*os.File, error) {
-	return os.OpenFile(segPath+segmentLockSuffix, os.O_RDWR|os.O_CREATE, 0o644)
+	lp := segPath + segmentLockSuffix
+	f, err := os.OpenFile(lp, os.O_RDWR, 0o644)
+	if err == nil || !os.IsNotExist(err) {
+		return f, err
+	}
+	f, err = os.OpenFile(lp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	if os.IsExist(err) {
+		return os.OpenFile(lp, os.O_RDWR, 0o644)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if v, _, _, herr := segHead(segPath); herr == nil && v < segPubVersion {
+		return f, nil
+	}
+	if err := syncLockDir(segPath); err != nil {
+		// Never removed: another opener may hold it by now, and a second
+		// inode under the same name would let two writers each take the
+		// exclusive lock. A fence, the one record whose loss matters, syncs
+		// the directory again when it is stored (syncFence).
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
+
+// syncLockDir is syncDirStrict, as a variable so a test can see the call.
+var syncLockDir = syncDirStrict
 
 // SegmentLockBusyFragment names this format's own BUSY source, so a caller
 // that classifies busy outcomes can tell it from the SQLite lock ladder's.

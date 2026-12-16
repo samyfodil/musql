@@ -15,6 +15,7 @@ func seriesDB(t *testing.T) *engine.ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}

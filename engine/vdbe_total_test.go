@@ -256,6 +256,7 @@ func writeShapesStillRouted(t *testing.T, cases []writeShapeCase) []string {
 		if err != nil {
 			t.Fatalf("[%s] create: %v", tc.name, err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		bad := false
 		for _, s := range tc.setup {
 			if err := db.Exec(s); err != nil {

@@ -46,6 +46,7 @@ func TestSegmentWriteThenReadBack(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenWrite: %v", err)
 			}
+			t.Cleanup(func() { nw.Discard() })
 			for _, s := range tc.stmts {
 				if eerr := nw.Exec(s); eerr != nil {
 					nw.Discard()
@@ -93,6 +94,7 @@ func TestSegmentWriteAcrossManyCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	var stmts []string
 
 	for i := 1; i <= 10; i++ {
@@ -142,6 +144,7 @@ func TestSegmentWriteThenCompactKeepsTheAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		`INSERT INTO t VALUES(35,350,'mid')`,
 		`UPDATE t SET k = -1 WHERE id = 30`,
@@ -190,6 +193,7 @@ func TestSegmentWriteThenCompactKeepsTheAnswer(t *testing.T) {
 	if werr != nil {
 		t.Fatalf("OpenWrite after compaction: %v", werr)
 	}
+	t.Cleanup(func() { nw2.Discard() })
 	if eerr := nw2.Exec(`INSERT INTO t VALUES(500,500,'post')`); eerr != nil {
 		t.Fatal(eerr)
 	}
@@ -225,6 +229,7 @@ func TestSegmentWriteIsAtomicPerCommit(t *testing.T) {
 	if werr != nil {
 		t.Fatal(werr)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	if eerr := nw.Exec(`DELETE FROM t`); eerr != nil {
 		t.Fatal(eerr)
 	}
@@ -263,6 +268,7 @@ func TestSegmentDDLGoesThroughAFileRewrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { nw.Discard() })
 			if eerr := nw.Exec(tc.stmt); eerr != nil {
 				nw.Discard()
 				t.Fatalf("%q: %v", tc.stmt, eerr)
@@ -292,6 +298,7 @@ func TestSegmentDDLGoesThroughAFileRewrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { nw.Discard() })
 		if eerr := nw.Exec(`DROP TABLE t`); eerr != nil {
 			t.Fatal(eerr)
 		}
@@ -323,6 +330,7 @@ func TestSegmentWriteDurabilityContractIsNamed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { nw.Discard() })
 			nw.NoSyncOnCommit = noSync
 			for i := 1; i <= 4; i++ {
 				if eerr := nw.Exec(fmt.Sprintf(`UPDATE t SET k = %d WHERE id = %d`, i, i*10)); eerr != nil {
@@ -376,6 +384,7 @@ func TestSegmentCommitAdvancesThePairState(t *testing.T) {
 	if werr != nil {
 		t.Fatal(werr)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	const commits = 3
 	for i := 1; i <= commits; i++ {
 		if eerr := nw.Exec(fmt.Sprintf(`UPDATE t SET k = %d WHERE id = %d`, i, i*10)); eerr != nil {
@@ -408,6 +417,7 @@ func TestSegmentCommitAdvancesThePairState(t *testing.T) {
 	if w2 != nil {
 		t.Fatal(w2)
 	}
+	t.Cleanup(func() { nw2.Discard() })
 	if _, cerr := nw2.Commit(); cerr != nil {
 		t.Fatal(cerr)
 	}

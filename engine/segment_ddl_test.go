@@ -43,6 +43,7 @@ func TestSegmentFromScratch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range script {
 		if eerr := nw.Exec(s); eerr != nil {
 			nw.Discard()
@@ -76,6 +77,7 @@ func TestSegmentFromScratch(t *testing.T) {
 	if oerr != nil {
 		t.Fatal(oerr)
 	}
+	t.Cleanup(func() { odb.Discard() })
 	for _, s := range script {
 		if eerr := odb.Exec(s); eerr != nil {
 			t.Fatalf("oracle %q: %v", s, eerr)
@@ -114,6 +116,7 @@ func TestSegmentDDLAfterRowsKeepsThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT)`,
 		`CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT)`,
@@ -196,6 +199,7 @@ func TestCreateSegmentIsEmptyAndUsable(t *testing.T) {
 	if werr != nil {
 		t.Fatal(werr)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	if eerr := nw.Exec(`CREATE TABLE first(x INTEGER)`); eerr != nil {
 		t.Fatalf("CREATE TABLE on an empty segment database: %v", eerr)
 	}
@@ -228,6 +232,7 @@ func TestSegmentDDLKeepsUntouchedTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE touched(id INTEGER PRIMARY KEY, v TEXT)`,
 		`CREATE TABLE untouched(id INTEGER PRIMARY KEY, v TEXT)`,
@@ -251,6 +256,7 @@ func TestSegmentDDLKeepsUntouchedTables(t *testing.T) {
 	if w2 != nil {
 		t.Fatal(w2)
 	}
+	t.Cleanup(func() { nw2.Discard() })
 	if eerr := nw2.Exec(`UPDATE touched SET v = 'changed' WHERE id = 1`); eerr != nil {
 		t.Fatal(eerr)
 	}

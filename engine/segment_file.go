@@ -64,6 +64,14 @@ import (
 // those columns as a table's segment would, the rows in the index's order over
 // UTF-8 (segBuildValueOrder). A version 8 file's orders are int64 blocks alone.
 //
+// Version 10 keeps version 9's layout and changes how its delta is committed:
+// a commit no longer holds the state byte across its fsync, and a reader
+// replays the delta only as far as the lock file publishes
+// (segment_publish.go). A build before it would read a batch still syncing,
+// so it must not open the file, and the version is what stops it. A file of
+// an earlier version is committed and read as before, and moves to this one
+// at its next rewrite, which holds both bytes exclusive.
+//
 // segFileVersion is the format this build writes, and segFileMinVersion the
 // oldest it reads: a file is readable from every build after the one that
 // wrote it. A change to what a reader sees takes a new version, and the reader
@@ -75,7 +83,7 @@ import (
 // segFileMinVersion drops files people may have; it needs a converter first.
 const (
 	segFileMagic      = "MQSF"
-	segFileVersion    = 9
+	segFileVersion    = 10
 	segFileMinVersion = 4
 	segFileHdrSize    = 24 // version 4's header, and the fields every version starts with
 	segFileHdrSizeV5  = 32 // version 5's: those, and the directory's offset

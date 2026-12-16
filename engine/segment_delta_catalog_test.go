@@ -72,6 +72,7 @@ func TestCatalogRecordKeepsTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	execCommitEach(t, s,
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER)`,
 		`CREATE TABLE log(id INTEGER PRIMARY KEY, what TEXT)`,
@@ -104,6 +105,7 @@ func TestCatalogRecordKeepsTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s2.Discard() })
 	execCommitEach(t, s2, `INSERT INTO t VALUES(4, 40)`)
 	if err := s2.Close(); err != nil {
 		t.Fatal(err)
@@ -139,6 +141,7 @@ func TestCatalogRecordKeepsTheOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	execCommitEach(t, s,
 		`CREATE VIEW a AS SELECT 1`,
 		`CREATE TABLE b(x)`,
@@ -168,6 +171,7 @@ func TestCatalogRecordReachesAnotherSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { a.Discard() })
 	execCommitEach(t, a, `CREATE TABLE t(x)`, `INSERT INTO t VALUES(5)`)
 	b, err := OpenWrite(path)
 	if err != nil {
@@ -214,6 +218,7 @@ func TestCatalogRecordInAnOlderDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	execCommitEach(t, s, `CREATE TABLE t(x)`, `INSERT INTO t VALUES(1)`)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -257,6 +262,7 @@ func TestCatalogRecordTornAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	execCommitEach(t, s, `CREATE TABLE t(x)`, `INSERT INTO t VALUES(1)`, `CREATE VIEW v1 AS SELECT x FROM t`)
 	// Where the log ends, as a replay finds it: before and after the batch
 	// that carries v2.
@@ -305,6 +311,7 @@ func TestCatalogRecordRefusesAStaleWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { a.Discard() })
 	execCommitEach(t, a, `CREATE TABLE t(x)`, `CREATE TABLE log(what)`, `CREATE VIEW v AS SELECT x FROM t`)
 	for _, c := range []struct{ other, stale, check, want string }{
 		{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES('fired'); END`, `INSERT INTO t VALUES(1)`,
@@ -316,6 +323,7 @@ func TestCatalogRecordRefusesAStaleWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { b.Discard() })
 		if err := b.Exec(c.stale); err != nil {
 			t.Fatalf("%s: %v", c.stale, err)
 		}
@@ -333,6 +341,7 @@ func TestCatalogRecordRefusesAStaleWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { again.Discard() })
 		execCommitEach(t, again, c.stale)
 		if err := again.Close(); err != nil {
 			t.Fatal(err)
@@ -355,6 +364,7 @@ func TestCatalogRecordLeavesOtherHandles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	execCommitEach(t, s,
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER)`,
 		`CREATE TABLE u(id INTEGER PRIMARY KEY, y INTEGER)`)

@@ -81,6 +81,7 @@ func TestRowSpillAnswersAsMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { n.Discard() })
 		for _, s := range stmts {
 			err := n.Exec(s)
 			if _, cerr := n.Commit(); cerr != nil {

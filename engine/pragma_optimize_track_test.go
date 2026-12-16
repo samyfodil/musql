@@ -350,6 +350,7 @@ func TestPragmaOptimizeFreshSessionUpToDateStatsIsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	optExec(t, db, `CREATE TABLE t(a)`)
 	optExec(t, db, `CREATE INDEX i ON t(a)`)
 	for i := 0; i < 50; i++ {
@@ -366,6 +367,7 @@ func TestPragmaOptimizeFreshSessionUpToDateStatsIsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	// This session's ONLY statement -- sqlite_stat1 is this session's first
 	// (and only) touch of anything, exactly the shape that exposed the bug.
 	if _, _, err := db2.ExecArgs(`PRAGMA optimize`, nil); err != nil {

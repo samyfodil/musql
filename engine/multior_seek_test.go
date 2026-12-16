@@ -123,6 +123,7 @@ func TestOrSeeksAnswerAsTheScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	check("segments", n.Query)
 	n.Discard()
 
@@ -285,6 +286,7 @@ func TestOrUnionCountAnswersAsTheScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	check("segments", n.Query)
 	n.Discard()
 
@@ -427,6 +429,7 @@ func TestOrSeeksMixedColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	check("segments", n.Query)
 	n.Discard()
 
