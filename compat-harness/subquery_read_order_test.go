@@ -240,6 +240,13 @@ var subqueryReadOrderShapes = []string{
 	`WITH y AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, count(*) OVER (PARTITION BY u.b) FROM t u JOIN (SELECT k, a FROM y) x ON x.a=u.b`,
 	`WITH x AS (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)) SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN x ON x.a=u.b`,
 	`SELECT u.id, x.k, row_number() OVER () FROM (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u) ORDER BY 1) x JOIN t u ON u.b=x.a`,
+	`SELECT x.k, x.a, row_number() OVER () FROM vkn x`,
+	`WITH x AS (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u)) SELECT x.k, x.a, row_number() OVER () FROM x x`,
+	`SELECT o.id, x.k, row_number() OVER () FROM t o LEFT JOIN (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u) ORDER BY k) x ON x.a=o.b`,
+	`SELECT x.k, x.a, row_number() OVER () FROM (SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) x`,
+	`SELECT o.id, x.k, lag(o.id) OVER () FROM t o JOIN (SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) x ON x.a=o.b`,
+	`SELECT o.id, x.k, lag(o.id) OVER () FROM t o LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) x ON x.a=o.b`,
+	`SELECT o.id, x.k, lag(o.id) OVER () FROM t o JOIN (SELECT (SELECT max(c) FROM t WHERE t.a=u.a) k, a FROM u) x ON x.a=o.b`,
 }
 
 // subqueryReadOrderReverseShapes are run under reverse_unordered_selects too,
@@ -277,6 +284,10 @@ var subqueryReadOrderReverseShapes = []string{
 	`WITH y AS (SELECT coalesce(d,'z') k, a FROM u) SELECT u.id, x.k, lag(u.id) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT k, a FROM y) x ON x.a=u.b`,
 	`SELECT u.id, x.k, count(*) OVER (PARTITION BY x.k || '') FROM t u LEFT JOIN (SELECT coalesce(d,'z') k, a FROM u WHERE a IN (SELECT b FROM t)) x ON x.a=u.b`,
 	`SELECT u.id, x.k, row_number() OVER () FROM (SELECT k, a FROM (SELECT coalesce(d,'z') k, a FROM u) ORDER BY 1) x JOIN t u ON u.b=x.a`,
+	`SELECT x.k, x.a, row_number() OVER () FROM (SELECT (SELECT max(c) FROM t WHERE t.a=u.a) k, a FROM u) x`,
+	`SELECT o.id, x.k, x.id, row_number() OVER () FROM t o JOIN (SELECT (SELECT max(c) FROM t WHERE t.a=u.a) k, a, id FROM u) x ON x.a=o.b`,
+	`SELECT o.id, x.k, lag(o.id) OVER () FROM t o JOIN (SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) x ON x.a=o.b`,
+	`SELECT x.k, x.a, row_number() OVER () FROM (SELECT coalesce(d,'z') k, a FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b=u.a)) x`,
 }
 
 // subqueryReadOrderDeclinedPlain are the shapes still declined without the indexes; C SQLite

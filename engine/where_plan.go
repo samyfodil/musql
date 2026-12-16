@@ -1301,7 +1301,9 @@ func wherePlanTermsFromConj(jts []joinedTable, scopes []tableScope, conj []where
 	// which is the reverse of that.
 	for ri := len(raws) - 1; ri >= 0; ri-- {
 		r := raws[ri]
-		if top && whereTermNeedsUnportedRewrite(r.e) {
+		// An ON clause's EXISTS is tagged EP_OuterON or EP_InnerON, which
+		// existsToJoin passes over.
+		if top && r.onItem < 0 && whereTermNeedsUnportedRewrite(r.e) {
 			return nil, false
 		}
 		if !whereTermAnalyzable(r.e) && !whereLikeParamInert(jts, scopes, r.e) && !whereLikeParamBound(scopes, r.e) {

@@ -124,6 +124,8 @@ func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub Se
 	own := SelectStmt{Columns: []SelectColumn{{Star: true}}, From: sub.From}
 	defer func(was bool) { p.r41Counting = was }(p.r41Counting)
 	p.r41Counting = false
+	defer func(was bool) { p.r41PlanOnly = was }(p.r41PlanOnly)
+	p.r41PlanOnly = true
 	plan := func(s *SelectStmt, lim *int64) (flat *SelectStmt, tbl *resolvedTable, key *autoIndexKey, ok bool) {
 		flat = p.r41Flatten(s, true)
 		if flat == s || len(flat.From) != 1 || len(flat.Compound) != 0 || len(flat.GroupBy) != 0 || flat.Distinct ||
@@ -151,7 +153,7 @@ func windowBodyPlanAlike(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, sub Se
 				name: name, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 			}},
 		}}
-		key, _, ok = wherePlanSingleTableIndexOrder(p, c, one, flat)
+		key, ok = wherePlanOneTableOrder(p, c, one, flat)
 		// A WITHOUT ROWID table's rows are in the order of any one walk
 		// (windowSameWalk), and so are those of a body that follows the
 		// plan made of it on its own.
@@ -408,15 +410,32 @@ func windowFollowJoinPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 			return false
 		}
 	}
-	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
-		return false
-	}
 	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
 	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
+	if ej, applies, ok := wherePlanExistsToJoin(p, c, srcs, sub); applies {
+		return ok && windowFollowExistsPlan(p, c, srcs, stmt, sub, ej)
+	}
 	return markWherePlanJoin(p, c, srcs, sub)
+}
+
+// windowFollowExistsPlan follows C's plan of sub, a window query's sub-select
+// whose WHERE holds an EXISTS that existsToJoin (select.c:7326) turns into a
+// join: the sub-select is what sqlite3Select codes the loops of, and so what
+// existsToJoin rewrites. The EXISTS terms are placed by that plan, as for a
+// statement of its own (planExistsJoinTerms).
+func windowFollowExistsPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt, sub *SelectStmt, ej *wherePlanExistsJoin) bool {
+	markWherePlanExistsEligibility(p, c, srcs, sub, ej)
+	if c.existsJoinPlan != ej || ej.distinctGroup {
+		return false
+	}
+	planExistsJoinTerms(p, c, srcs, stmt)
+	if len(srcs) == 1 {
+		return true
+	}
+	return srcs[0].wherePlanOK
 }
 
 // windowFollowSubqueryPlan is windowFollowJoinPlan for a join holding a
@@ -518,6 +537,11 @@ type windowFlatSource struct {
 	last FromItem
 	// direct is whether body is the item's own subquery.
 	direct bool
+	// orderUp is whether body's ORDER BY is the item's own pass-through
+	// body's, naming the columns of the subquery under it: once flattened,
+	// each term is a copy of such a column (substExpr), which reads NULL on
+	// the row a LEFT JOIN extends with NULLs (TK_IF_NULL_ROW).
+	orderUp bool
 }
 
 // in runs fn with the scope body resolves in.
@@ -600,6 +624,14 @@ func (p *ReadOnlyPager) windowFlatSourceOf(item FromItem) (f windowFlatSource, o
 				continue
 			}
 		}
+		flat := false
+		if len(body.From) == 1 && body.From[0].Subquery != nil && len(body.Compound) == 0 {
+			// A body over a subquery it is not a pass-through of: C flattens
+			// that subquery into it first, and reads its table there.
+			if fl := p.r41Flatten(body, false); fl != body {
+				body, flat = fl, true
+			}
+		}
 		if len(body.From) != 1 || len(body.Compound) != 0 || len(body.CTEs) != 0 || body.LimitParam != nil || body.OffsetParam != nil ||
 			cSelectIsAggregate(body) || cHasWindow(body) {
 			return f, false
@@ -616,7 +648,7 @@ func (p *ReadOnlyPager) windowFlatSourceOf(item FromItem) (f windowFlatSource, o
 			cp.OrderBy = order
 			body = &cp
 		}
-		f.body, f.tbl, f.direct, f.last = body, tbl, depth == 0 && item.Subquery != nil, it
+		f.body, f.tbl, f.direct, f.last, f.orderUp = body, tbl, depth == 0 && item.Subquery != nil && !flat, it, order != nil
 		return f, true
 	}
 	return f, false
@@ -987,6 +1019,7 @@ func (p *ReadOnlyPager) windowMovedTerms(stmt *SelectStmt, srcs []joinSource, i 
 	body, tbl := p.windowItemPlainBody(it)
 	if f, ok := p.windowFlatSourceOf(it); body == nil && ok && f.passes != 0 && len(f.body.OrderBy) != 0 {
 		body, tbl = f.body, f.tbl
+		nullRow = nullRow && !f.orderUp
 	}
 	if body == nil || srcs[i].tbl == nil || len(srcs[i].tbl.cols) != len(body.Columns) {
 		return nil, nil, false
@@ -1174,14 +1207,14 @@ func windowFollowScanPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, plan
 	if s.singlePlanOK || s.wherePlanOK || s.tbl == nil || s.derived != nil || s.cteItem != nil || s.vtabItem != nil {
 		return false
 	}
-	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
-		return false
-	}
 	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
 	}
 	sub.Limit, sub.limitUnfixed = stmt.winSubLimit, stmt.winSubLimitUnfixed
+	if ej, applies, ok := wherePlanExistsToJoin(p, c, srcs, sub); applies {
+		return ok && windowFollowExistsPlan(p, c, srcs, stmt, sub, ej)
+	}
 	markWherePlanIndexEligibility(p, c, srcs, sub)
 	return s.singlePlanOK
 }
