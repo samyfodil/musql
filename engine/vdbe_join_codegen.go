@@ -1823,7 +1823,9 @@ func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, lim
 			name: name, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 		}},
 	}}
-	_, _, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
+	// As the body's compile plans it: as the join existsToJoin makes of it
+	// where that rewrites its WHERE.
+	_, ok := wherePlanOneTableOrder(p, c, srcs, stmt)
 	return ok, ok
 }
 
