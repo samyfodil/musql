@@ -1709,6 +1709,14 @@ func (p *ReadOnlyPager) derivedOrderAlone(c *compiler, stmt *SelectStmt) bool {
 	if stmt == nil || len(stmt.From) != 1 || stmt.LimitParam != nil || stmt.OffsetParam != nil {
 		return false
 	}
+	if stmt.From[0].Subquery != nil && len(stmt.Compound) == 0 {
+		// The body's own sqlite3Select flattens its subquery into it first,
+		// as its compile here does.
+		stmt = p.r41Flatten(stmt, false)
+		if len(stmt.From) != 1 || stmt.LimitParam != nil || stmt.OffsetParam != nil {
+			return false
+		}
+	}
 	ok, _ := p.derivedPlainScanOrder(c, stmt, true)
 	return ok
 }
@@ -1805,10 +1813,14 @@ func (p *ReadOnlyPager) derivedPlainScanOrder(c *compiler, stmt *SelectStmt, lim
 	if terr != nil {
 		return false, false
 	}
+	name := it.Alias
+	if name == "" {
+		name = it.Table
+	}
 	srcs := []joinSource{{
 		tbl: tbl,
 		scope: compileScope{tableScope: tableScope{
-			name: it.Table, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
+			name: name, tableName: it.Table, cols: tbl.cols, colIndex: buildColIndex(tbl.cols),
 		}},
 	}}
 	_, _, ok := wherePlanSingleTableIndexOrder(p, c, srcs, stmt)
