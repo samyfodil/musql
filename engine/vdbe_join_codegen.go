@@ -3588,6 +3588,9 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 				ds = &derivedSource{prog: s.cteItem.queue, tbl: s.tbl, dbIdx: s.dbIdx, cteOnce: !s.cteItem.queue.Correlated}
 				if i == streamDerived {
 					ds.stream = streamIfYielding
+					// A deterministic recursion gives the same rows read
+					// ahead, a batch a resume, as a steady subquery does.
+					ds.batch = s.cteItem.binding != nil && !c.pager.cVolatile(s.cteItem.binding.core)
 					if s.cteCoroutine {
 						// A co-routine in C whatever reads it: its rows are made
 						// as the outer loop asks, so a loop that leaves early
