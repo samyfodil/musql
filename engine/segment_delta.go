@@ -438,6 +438,14 @@ type SegDeltaAppendState struct {
 	// handle stops another process renaming or deleting the file.
 	f  *os.File
 	fi os.FileInfo
+	// dirSynced is the descriptor through which the delta's directory entry
+	// was made durable. A durable commit through any other descriptor syncs
+	// the directory first, whoever created the file: a commit that created it
+	// may have failed or died before its directory sync, or run under
+	// synchronous=OFF. C does the same through UNIXFILE_DIRSYNC (os_unix.c),
+	// on the first sync through a file it opened to create. Holding the
+	// descriptor keeps its file's identity from being reused meanwhile.
+	dirSynced *os.File
 	// lockF is the lock file held open for the change word (segment_change.go):
 	// two stores a commit, which an open and a close each would have doubled
 	// the cost of. Never renamed, so nothing to re-verify; not kept on Windows,
@@ -471,6 +479,24 @@ func (c *SegDeltaAppendState) release() {
 		c.lockF.Close()
 	}
 	*c = SegDeltaAppendState{}
+}
+
+// handTo releases c, moving its held delta into next, which holds none:
+// a reopen keeps the descriptor, and so does not sync the directory again.
+// An append drops it when its file is no longer linked, as it does its own.
+func (c *SegDeltaAppendState) handTo(next *SegDeltaAppendState) {
+	if c.f != nil && next.f == nil {
+		next.f, next.fi, next.dirSynced = c.f, c.fi, c.dirSynced
+		c.f = nil
+	}
+	c.release()
+}
+
+// dirSyncOwed reports whether a durable commit through f, which created the
+// delta when created, syncs its directory first (dirSynced). Where a
+// directory has no sync, only a creation asks for one, as before.
+func (c *SegDeltaAppendState) dirSyncOwed(f *os.File, created bool) bool {
+	return created || dirSyncs && (c == nil || c.dirSynced != f)
 }
 
 // appendSegmentDeltaAt is AppendSegmentDelta carrying the append point forward.
@@ -715,8 +741,10 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 		// loss could drop the whole file, and with it a commit already reported.
 		// C fsyncs the directory after creating a rollback journal for the same
 		// reason (unixSync's dirsync, os_unix.c).
-		if created {
-			syncDeltaDir(segPath)
+		// So is one created by an earlier commit whose own directory sync
+		// never happened (dirSynced).
+		if carry.dirSyncOwed(f, created) && syncDeltaDir(segPath) == nil && carry != nil {
+			carry.dirSynced = f
 		}
 	}
 	if carry != nil {

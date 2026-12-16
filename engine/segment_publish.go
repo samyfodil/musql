@@ -1017,12 +1017,13 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 			return unpublish(err)
 		}
 		// The delta's name is how a reader after a power loss finds the batch:
-		// one this commit created, or renamed over a stale one, has its
-		// directory entry synced (writeDeltaTail) before it is published.
-		if created {
+		// its directory entry is synced before the first batch published
+		// through this descriptor, whoever created the file (dirSynced).
+		if carry.dirSyncOwed(f, created) {
 			if err := syncDeltaDir(segPath); err != nil {
 				return unpublish(err)
 			}
+			carry.dirSynced = f
 		}
 	}
 	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}

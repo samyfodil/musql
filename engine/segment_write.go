@@ -2578,7 +2578,7 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	n.endCtr, n.endPages = fresh.endCtr, fresh.endPages
 	n.loadedCtr, n.loadedPages = fresh.loadedCtr, fresh.loadedPages
 	n.tableIndex, n.ipkOf = fresh.tableIndex, fresh.ipkOf
-	n.appendAt.release()
+	n.appendAt.handTo(&fresh.appendAt)
 	n.appendAt = fresh.appendAt
 	n.catalogAtLastWrite = fresh.catalogAtLastWrite
 	n.committed = fresh.committed

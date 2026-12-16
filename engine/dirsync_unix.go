@@ -23,3 +23,6 @@ func syncDirStrict(path string) error {
 	}
 	return nil
 }
+
+// dirSyncs says a directory's entries are made durable by syncing it.
+const dirSyncs = true
