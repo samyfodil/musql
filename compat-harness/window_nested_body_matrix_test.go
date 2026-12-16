@@ -13,8 +13,8 @@ import (
 // the engine declines where C answers, and windowNestedBodyOrderOnly how many
 // it answers with C's rows in another order. Both may only go down.
 const (
-	windowNestedBodyDeclines  = 483
-	windowNestedBodyOrderOnly = 125
+	windowNestedBodyDeclines  = 0
+	windowNestedBodyOrderOnly = 0
 )
 
 // TestWindowNestedBodyMatrix holds windows over a join to a body that is not
