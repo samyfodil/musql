@@ -203,9 +203,17 @@ func readPubAs(f *os.File, held bool) (pubRecord, bool) {
 	return best, ok
 }
 
+// writePubHookForTest, when set, can fail a store before it is written.
+var writePubHookForTest func(r pubRecord) error
+
 // writePub stores r over the older slot. The caller holds the publication
 // byte exclusive and the writer byte, so nothing else stores meanwhile.
 func writePub(f *os.File, r pubRecord) error {
+	if writePubHookForTest != nil {
+		if err := writePubHookForTest(r); err != nil {
+			return err
+		}
+	}
 	cur, ok := readPubAs(f, true)
 	r.seq = 1
 	if ok {
@@ -577,18 +585,43 @@ func clearFence(segPath string, lf *os.File, r pubRecord) error {
 	}
 	taken := r
 	taken.fenced, taken.fence = false, 0
+	// The fence goes back whenever a store or the sync fails: the disk, or
+	// the one slot already stored, may hold it still.
+	restore := func() {
+		if pubStore(lf, r, BusyTimeout) == nil {
+			syncLockFile(lf)
+		}
+	}
 	for range 2 {
 		if err := pubStore(lf, taken, BusyTimeout); err != nil {
+			restore()
 			return err
 		}
 	}
 	if err := syncLockFile(lf); err != nil {
-		if pubStore(lf, r, BusyTimeout) == nil {
-			syncLockFile(lf)
-		}
+		restore()
 		return err
 	}
 	return nil
+}
+
+// ofFileStamp is fsstamp.OfFile, a variable so a test can take the path a
+// platform without descriptor stamps (the BSDs) takes.
+var ofFileStamp = fsstamp.OfFile
+
+// heldStillLinked reports whether f, the delta held open, is still the file
+// the path names: by its link count where the platform stamps a descriptor,
+// else by comparing it with a stat of the path.
+func heldStillLinked(f *os.File, path string) bool {
+	if _, _, linked, ok := ofFileStamp(f.Fd()); ok {
+		return linked
+	}
+	pi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && os.SameFile(pi, fi)
 }
 
 // syncLockFile makes the lock file's record durable; a variable so a test can
@@ -899,7 +932,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	// The held descriptor answers while its file is still linked.
 	f := carry.f
 	if f != nil {
-		if _, _, linked, ok := fsstamp.OfFile(f.Fd()); !ok || !linked {
+		if !heldStillLinked(f, path) {
 			f.Close()
 			carry.f, carry.fi, f = nil, nil, nil
 		}
@@ -1035,11 +1068,11 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		// The delta's name is how a reader after a power loss finds the batch:
 		// its directory entry is synced before the first batch published
 		// through this descriptor, whoever created the file (dirSynced).
-		if carry.dirSyncOwed(f, created) {
+		if carry.dirSyncOwed(path, f, created) {
 			if err := syncDeltaDir(segPath); err != nil {
 				return unpublish(err)
 			}
-			carry.dirSynced = f
+			carry.dirSyncDone(path, f)
 		}
 	}
 	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}

@@ -493,10 +493,84 @@ func (c *SegDeltaAppendState) handTo(next *SegDeltaAppendState) {
 }
 
 // dirSyncOwed reports whether a durable commit through f, which created the
-// delta when created, syncs its directory first (dirSynced). Where a
+// delta when created, syncs its directory first (dirSynced, and the entry
+// another descriptor of the same file made durable: syncedDeltas). Where a
 // directory has no sync, only a creation asks for one, as before.
-func (c *SegDeltaAppendState) dirSyncOwed(f *os.File, created bool) bool {
-	return created || dirSyncs && (c == nil || c.dirSynced != f)
+func (c *SegDeltaAppendState) dirSyncOwed(path string, f *os.File, created bool) bool {
+	return created || dirSyncs && (c == nil || c.dirSynced != f) && !deltaDirSynced(path, f)
+}
+
+// dirSyncDone records that f's file has its directory entry durable.
+func (c *SegDeltaAppendState) dirSyncDone(path string, f *os.File) {
+	if c != nil {
+		c.dirSynced = f
+	}
+	markDeltaDirSynced(path, f)
+}
+
+// syncedDeltas holds, per path, a descriptor of the delta whose directory
+// entry a commit made durable, so a later descriptor for the same file (an
+// ATTACHed database's session, closed at every COMMIT) does not owe the sync
+// again. The inode is the identity, never the path, and holding the
+// descriptor keeps it from being reused; a replacement is another inode and
+// owes its own sync. Bounded, evicting arbitrarily; only where a directory
+// syncs, which is where nothing forbids an open file being renamed.
+var syncedDeltas struct {
+	sync.Mutex
+	m map[string]*os.File
+}
+
+const syncedDeltasMax = 64
+
+func deltaDirSynced(path string, f *os.File) bool {
+	if !dirSyncs {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	syncedDeltas.Lock()
+	h := syncedDeltas.m[path]
+	syncedDeltas.Unlock()
+	if h == nil {
+		return false
+	}
+	hi, err := h.Stat()
+	return err == nil && os.SameFile(fi, hi)
+}
+
+func markDeltaDirSynced(path string, f *os.File) {
+	if !dirSyncs {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return
+	}
+	h, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	if hi, err := h.Stat(); err != nil || !os.SameFile(fi, hi) {
+		h.Close()
+		return
+	}
+	syncedDeltas.Lock()
+	defer syncedDeltas.Unlock()
+	if syncedDeltas.m == nil {
+		syncedDeltas.m = map[string]*os.File{}
+	}
+	if old := syncedDeltas.m[path]; old != nil {
+		old.Close()
+	} else if len(syncedDeltas.m) >= syncedDeltasMax {
+		for k, v := range syncedDeltas.m {
+			v.Close()
+			delete(syncedDeltas.m, k)
+			break
+		}
+	}
+	syncedDeltas.m[path] = h
 }
 
 // appendSegmentDeltaAt is AppendSegmentDelta carrying the append point forward.
@@ -743,8 +817,8 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 		// reason (unixSync's dirsync, os_unix.c).
 		// So is one created by an earlier commit whose own directory sync
 		// never happened (dirSynced).
-		if carry.dirSyncOwed(f, created) && syncDeltaDir(segPath) == nil && carry != nil {
-			carry.dirSynced = f
+		if carry.dirSyncOwed(path, f, created) && syncDeltaDir(segPath) == nil {
+			carry.dirSyncDone(path, f)
 		}
 	}
 	if carry != nil {
@@ -1707,9 +1781,36 @@ func RemoveDatabaseFiles(path string) {
 // Neither ordering of the rename and the delta removal fixes that -- removing the
 // delta first loses rows if the rename never happens -- so the lock has to outlive
 // both, which means living somewhere neither touches.
+//
+// From segment file version 10 a lock file it creates has its directory entry
+// synced before it is returned: a fence or a record stored in a lock file a
+// power loss then drops would be lost with it.
 func openSegmentLockFile(segPath string) (*os.File, error) {
-	return os.OpenFile(segPath+segmentLockSuffix, os.O_RDWR|os.O_CREATE, 0o644)
+	lp := segPath + segmentLockSuffix
+	f, err := os.OpenFile(lp, os.O_RDWR, 0o644)
+	if err == nil || !os.IsNotExist(err) {
+		return f, err
+	}
+	f, err = os.OpenFile(lp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	if os.IsExist(err) {
+		return os.OpenFile(lp, os.O_RDWR, 0o644)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if v, _, _, herr := segHead(segPath); herr == nil && v < segPubVersion {
+		return f, nil
+	}
+	if err := syncLockDir(segPath); err != nil {
+		f.Close()
+		os.Remove(lp) // so the retry creates, and syncs, it again
+		return nil, err
+	}
+	return f, nil
 }
+
+// syncLockDir is syncDirStrict, as a variable so a test can see the call.
+var syncLockDir = syncDirStrict
 
 // SegmentLockBusyFragment names this format's own BUSY source, so a caller
 // that classifies busy outcomes can tell it from the SQLite lock ladder's.
