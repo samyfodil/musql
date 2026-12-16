@@ -156,6 +156,8 @@ func (db *DB) attachedWriteSessionFor(q string, forWrite bool) (*DB, error) {
 	// later ATTACH starts at "delete". This session is opened lazily, so
 	// the mode comes off the binding (attachedDB.journalMode).
 	w.SetJournalMode(ad.journalMode)
+	sess.appendAt.dirSynced = ad.dirKeep
+	sess.keepDirSynced = true
 	ad.wdb = w
 	ad.wsess = sess
 	return w, nil
@@ -186,7 +188,14 @@ func (ad *attachedDB) closeWrite() error {
 	}
 	sess := ad.wsess
 	ad.wdb, ad.wsess = nil, nil
-	return sess.Close()
+	err := sess.Close()
+	if sess.dirKept != nil {
+		if ad.dirKeep != nil {
+			ad.dirKeep.Close()
+		}
+		ad.dirKeep, sess.dirKept = sess.dirKept, nil
+	}
+	return err
 }
 
 // discardWrite throws this attachment's write session away WITHOUT committing.

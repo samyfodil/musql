@@ -81,6 +81,11 @@ type Session struct {
 	// appendAt is where this session's last batch ended, carried so a commit does
 	// not re-read the whole delta to find its own tail. See SegDeltaAppendState.
 	appendAt SegDeltaAppendState
+	// dirKept is a descriptor of the delta whose directory entry the session
+	// made durable, set by Close for an ATTACHed database's owner to carry to
+	// its next write session (attachedDB.dirKeep).
+	dirKept       *os.File
+	keepDirSynced bool
 
 	// commitLock is the lock file held open for this session's autocommit
 	// commits (withCommitLock), and commitLockFI what it was when opened. Its
@@ -1296,6 +1301,7 @@ func (n *Session) Close() error {
 	n.EndWriteTxn()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
+	n.holdDirSynced()
 	n.appendAt.release()
 	n.releaseCommitLock()
 	n.releaseLive()
@@ -3068,4 +3074,21 @@ func (n *Session) releaseCommitLock() {
 		n.commitLock.Close()
 		n.commitLock, n.commitLockFI = nil, nil
 	}
+}
+
+// holdDirSynced opens the delta again as dirKept when a commit made its
+// directory entry durable through the held descriptor.
+func (n *Session) holdDirSynced() {
+	if !dirSyncs || !n.keepDirSynced || n.appendAt.dirSynced == nil {
+		return
+	}
+	h, err := os.Open(segDeltaPath(n.segPath))
+	if err != nil {
+		return
+	}
+	if !sameOpenFile(h, n.appendAt.dirSynced) {
+		h.Close()
+		return
+	}
+	n.dirKept = h
 }

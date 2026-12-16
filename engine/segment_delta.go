@@ -493,84 +493,28 @@ func (c *SegDeltaAppendState) handTo(next *SegDeltaAppendState) {
 }
 
 // dirSyncOwed reports whether a durable commit through f, which created the
-// delta when created, syncs its directory first (dirSynced, and the entry
-// another descriptor of the same file made durable: syncedDeltas). Where a
-// directory has no sync, only a creation asks for one, as before.
-func (c *SegDeltaAppendState) dirSyncOwed(path string, f *os.File, created bool) bool {
-	return created || dirSyncs && (c == nil || c.dirSynced != f) && !deltaDirSynced(path, f)
+// delta when created, syncs its directory first (dirSynced, which may be a
+// descriptor of the same file an earlier session held). Where a directory has
+// no sync, only a creation asks for one, as before.
+func (c *SegDeltaAppendState) dirSyncOwed(f *os.File, created bool) bool {
+	return created || dirSyncs && (c == nil || !sameOpenFile(c.dirSynced, f))
 }
 
-// dirSyncDone records that f's file has its directory entry durable.
-func (c *SegDeltaAppendState) dirSyncDone(path string, f *os.File) {
-	if c != nil {
-		c.dirSynced = f
-	}
-	markDeltaDirSynced(path, f)
-}
-
-// syncedDeltas holds, per path, a descriptor of the delta whose directory
-// entry a commit made durable, so a later descriptor for the same file (an
-// ATTACHed database's session, closed at every COMMIT) does not owe the sync
-// again. The inode is the identity, never the path, and holding the
-// descriptor keeps it from being reused; a replacement is another inode and
-// owes its own sync. Bounded, evicting arbitrarily; only where a directory
-// syncs, which is where nothing forbids an open file being renamed.
-var syncedDeltas struct {
-	sync.Mutex
-	m map[string]*os.File
-}
-
-const syncedDeltasMax = 64
-
-func deltaDirSynced(path string, f *os.File) bool {
-	if !dirSyncs {
+// sameOpenFile reports whether a and b are descriptors of one file. A held
+// descriptor keeps its inode from being reused, so the identity is sound.
+func sameOpenFile(a, b *os.File) bool {
+	if a == nil || b == nil {
 		return false
 	}
-	fi, err := f.Stat()
+	if a == b {
+		return true
+	}
+	ai, err := a.Stat()
 	if err != nil {
 		return false
 	}
-	syncedDeltas.Lock()
-	h := syncedDeltas.m[path]
-	syncedDeltas.Unlock()
-	if h == nil {
-		return false
-	}
-	hi, err := h.Stat()
-	return err == nil && os.SameFile(fi, hi)
-}
-
-func markDeltaDirSynced(path string, f *os.File) {
-	if !dirSyncs {
-		return
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		return
-	}
-	h, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	if hi, err := h.Stat(); err != nil || !os.SameFile(fi, hi) {
-		h.Close()
-		return
-	}
-	syncedDeltas.Lock()
-	defer syncedDeltas.Unlock()
-	if syncedDeltas.m == nil {
-		syncedDeltas.m = map[string]*os.File{}
-	}
-	if old := syncedDeltas.m[path]; old != nil {
-		old.Close()
-	} else if len(syncedDeltas.m) >= syncedDeltasMax {
-		for k, v := range syncedDeltas.m {
-			v.Close()
-			delete(syncedDeltas.m, k)
-			break
-		}
-	}
-	syncedDeltas.m[path] = h
+	bi, err := b.Stat()
+	return err == nil && os.SameFile(ai, bi)
 }
 
 // appendSegmentDeltaAt is AppendSegmentDelta carrying the append point forward.
@@ -817,8 +761,8 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 		// reason (unixSync's dirsync, os_unix.c).
 		// So is one created by an earlier commit whose own directory sync
 		// never happened (dirSynced).
-		if carry.dirSyncOwed(path, f, created) && syncDeltaDir(segPath) == nil {
-			carry.dirSyncDone(path, f)
+		if carry.dirSyncOwed(f, created) && syncDeltaDir(segPath) == nil && carry != nil {
+			carry.dirSynced = f
 		}
 	}
 	if carry != nil {

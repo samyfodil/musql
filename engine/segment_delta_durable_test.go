@@ -113,11 +113,10 @@ func TestSegmentDeltaCreateSyncsDirectory(t *testing.T) {
 	}
 }
 
-// Two connections committing in turn sync the directory once for the delta
-// they share, not once a commit nor once a descriptor: the reopen that
-// catches a connection up keeps its descriptor, and the entry of an inode
-// already made durable is not synced again.
-func TestInterleavedWritersSyncTheDirectoryOnce(t *testing.T) {
+// Two connections committing in turn each sync the directory once, through
+// the descriptor each holds, not once a commit: the reopen that catches a
+// connection up with the other's commit keeps its descriptor.
+func TestInterleavedWritersSyncTheDirectoryOnceEach(t *testing.T) {
 	if !dirSyncs {
 		t.Skip("no directory sync on this platform")
 	}
@@ -146,8 +145,8 @@ func TestInterleavedWritersSyncTheDirectoryOnce(t *testing.T) {
 			}
 		}
 	})
-	if n != 1 {
-		t.Errorf("six commits by two connections synced the directory %d times, want 1", n)
+	if n != 2 {
+		t.Errorf("six commits by two connections synced the directory %d times, want 2", n)
 	}
 }
 

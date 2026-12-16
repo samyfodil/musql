@@ -12,8 +12,8 @@ import (
 
 // Where a descriptor has no stamp (the BSDs), the held delta is kept by
 // comparing it with a stat of its path, so interleaved connections still sync
-// the directory once rather than at every commit.
-func TestWithoutDescriptorStampsInterleavedWritersSyncTheDirectoryOnce(t *testing.T) {
+// the directory once each rather than at every commit.
+func TestWithoutDescriptorStampsInterleavedWritersSyncTheDirectoryOnceEach(t *testing.T) {
 	if !dirSyncs {
 		t.Skip("no directory sync on this platform")
 	}
@@ -44,8 +44,8 @@ func TestWithoutDescriptorStampsInterleavedWritersSyncTheDirectoryOnce(t *testin
 			}
 		}
 	})
-	if n != 1 {
-		t.Errorf("six commits by two connections synced the directory %d times, want 1", n)
+	if n != 2 {
+		t.Errorf("six commits by two connections synced the directory %d times, want 2", n)
 	}
 }
 
@@ -82,34 +82,6 @@ func TestAttachedCommitsDoNotSyncTheDirectoryEachTime(t *testing.T) {
 	})
 	if n != 0 {
 		t.Errorf("six COMMITs into an attached db synced the directory %d times, want 0", n)
-	}
-}
-
-// The record of a made-durable entry is the inode's: a delta replaced by
-// another file owes its own sync.
-func TestAReplacedDeltaOwesItsOwnDirectorySync(t *testing.T) {
-	if !dirSyncs {
-		t.Skip("no directory sync on this platform")
-	}
-	path := fsyncTestDB(t)
-	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
-	execDB(t, path, `INSERT INTO t VALUES(3, 'c')`)
-	if n := dirSyncsOn(t, func() { execDB(t, path, `INSERT INTO t VALUES(4, 'd')`) }); n != 0 {
-		t.Fatalf("a commit through a delta already synced synced the directory %d times", n)
-	}
-	dp := segDeltaPath(path)
-	b, err := os.ReadFile(dp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(dp); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dp, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if n := dirSyncsOn(t, func() { execDB(t, path, `INSERT INTO t VALUES(5, 'e')`) }); n != 1 {
-		t.Errorf("a commit through a replaced delta synced the directory %d times, want 1", n)
 	}
 }
 
