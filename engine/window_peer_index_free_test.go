@@ -12,7 +12,9 @@ import "testing"
 // sub-select C builds is followed (TestWindowSubSelectPlan): C flattens it
 // and plans what is left, which an index can cover where it could not cover
 // the subquery (t's index on b gives C "1 2 3 7 8" for "lag(z) OVER ()" over
-// "SELECT b z, c FROM t", the scan "9 8 1 7 2").
+// "SELECT b z, c FROM t", the scan "9 8 1 7 2"), and so is one whose result
+// list holds a scalar subquery over an indexed table, which C copies into the
+// sub-select as it flattens.
 func TestWindowPeerOrderIndexFree(t *testing.T) {
 	setup := []string{
 		`CREATE TABLE g(k INTEGER PRIMARY KEY, a INT, b REAL GENERATED ALWAYS AS (a) VIRTUAL, p INT)`,
@@ -47,8 +49,8 @@ func TestWindowPeerOrderIndexFree(t *testing.T) {
 		{`SELECT lag(z) OVER (ORDER BY c), c FROM (SELECT b z, c FROM t)`, `|x 9|x 1|x 3|y 8|y 2|z`},
 		{`SELECT lag(z) OVER (PARTITION BY c) FROM (SELECT b z, c FROM t)`, ` 9 1  8 `},
 		{`SELECT lag(z) OVER () FROM (SELECT b z, c FROM t)`, ` 1 2 3 7 8`},
+		{`SELECT quote(lag(z) OVER ()) FROM (SELECT k, (SELECT max(b) FROM h WHERE h.k <= g.k) z FROM g ORDER BY p DESC)`, `NULL 4 3 3 3 1`},
 	}, []string{
-		`SELECT quote(lag(z) OVER ()) FROM (SELECT k, (SELECT max(b) FROM h WHERE h.k <= g.k) z FROM g ORDER BY p DESC)`,
 		`SELECT quote(lag(z) OVER ()) FROM (SELECT k, b z FROM g UNION ALL SELECT k, a FROM h)`,
 	})
 }

@@ -314,6 +314,14 @@ func existsRebind(e Expr, f func(ColumnExpr) (ColumnExpr, bool)) (Expr, bool) {
 // rewritten items dropped, as the rows they add are not observable (see the
 // file comment). It answers what wherePlanMultiTableOrder does for the rest.
 func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *wherePlanExistsJoin) (keys []*autoIndexKey, levels []int, nRow logEst, ok bool) {
+	return wherePlanExistsOrderWith(p, c, stmt, ej, nil, nil)
+}
+
+// wherePlanExistsOrderWith is wherePlanExistsOrder with the subqueries in der
+// admitted as items (wherePlanMultiTableOrderWith), and auto, when non-nil,
+// told per original source whether its level is an automatic index.
+func wherePlanExistsOrderWith(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *wherePlanExistsJoin,
+	der map[int]wherePlanDerivedItem, auto *[]bool) (keys []*autoIndexKey, levels []int, nRow logEst, ok bool) {
 	// OUTER JOIN STRENGTH REDUCTION (select.c:7740) runs BEFORE existsToJoin
 	// (:7912), so it sees the EXISTS, not the terms that replace it: reduce
 	// against the original WHERE here, and refuse an outer join left over, which
@@ -323,11 +331,19 @@ func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *w
 	for i := range orig {
 		jts[i] = joinedTable{tbl: orig[i].tbl}
 	}
-	reduced := wherePlanOuterJoinsReduced(jts, tableScopesOf(orig), orig, stmt.Where)
+	scopes := tableScopesOf(orig)
+	reduced := wherePlanOuterJoinsReduced(jts, scopes, orig, stmt.Where)
 	where := ej.base
+	outer := false
 	for i := range orig {
-		if orig[i].rightOuter || orig[i].left && !reduced[i] {
+		if orig[i].rightOuter {
 			return nil, nil, 0, false
+		}
+		if orig[i].left && !reduced[i] {
+			// It stays an outer join, its ON its own (EP_OuterON), which
+			// existsToJoin does not walk.
+			outer = true
+			continue
 		}
 		ej.srcs[i].left = false
 		// Every ON is now an inner join's: already in C's WHERE, ahead of
@@ -337,21 +353,41 @@ func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *w
 			ej.srcs[i].on = nil
 		}
 	}
+	named := tableScopesOf(ej.srcs)
 	for _, sw := range ej.subs {
+		if outer {
+			// The planner reduces outer joins against the WHERE it is given,
+			// and C did before these terms were in it: one naming a table an
+			// outer join leaves nullable would reduce that join here alone.
+			// Naming none, they also drive no loop an outer ON does, so
+			// where.c's order of the two does not choose between them.
+			refs := map[int]bool{}
+			collectTableRefs(sw, named, refs)
+			for r := range refs {
+				if r < len(orig) && orig[r].left && !reduced[r] {
+					return nil, nil, 0, false
+				}
+			}
+		}
 		// "p->pWhere = sqlite3PExpr(pParse, TK_AND, p->pWhere, pSubWhere)"
 		where = whereAndOf(where, sw)
 	}
 	ej.stmt.Where = where
-	if !wherePlanMultiTableSources(p, c, ej.srcs, ej.stmt) {
+	if !wherePlanMultiTableSourcesWith(p, c, ej.srcs, ej.stmt, der) {
 		return nil, nil, 0, false
 	}
-	order, all, nRow, ok := wherePlanMultiTableOrder(p, c, ej.srcs, ej.stmt)
+	var levelAuto []bool
+	var lp *[]bool
+	if auto != nil {
+		lp = &levelAuto
+	}
+	order, all, nRow, ok := wherePlanMultiTableOrderWith(p, c, ej.srcs, ej.stmt, der, lp)
 	var g *SelectStmt
-	if !ok {
+	if !ok && der == nil {
 		g = distinctGroupStmt(p, ej.srcs, ej.stmt)
 	}
 	if g != nil {
-		order, all, nRow, ok = wherePlanMultiTableOrder(p, c, ej.srcs, g)
+		order, all, nRow, ok = wherePlanMultiTableOrderWith(p, c, ej.srcs, g, der, lp)
 		ej.distinctGroup, ej.distinctNear = ok, g.distinctNearAlike
 	}
 	if !ok {
@@ -367,12 +403,39 @@ func wherePlanExistsOrder(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, ej *w
 	}
 	ej.order, ej.keys = order, all
 	keys, levels = make([]*autoIndexKey, ej.nOrig), make([]int, ej.nOrig)
+	if auto != nil {
+		if len(levelAuto) != len(order) {
+			return nil, nil, 0, false
+		}
+		*auto = make([]bool, ej.nOrig)
+	}
 	next := 0
 	for level, iTab := range order {
 		if iTab < ej.nOrig {
 			keys[iTab], levels[iTab] = all[level], next
+			if auto != nil {
+				(*auto)[iTab] = levelAuto[level]
+			}
 			next++
 		}
 	}
 	return keys, levels, nRow, true
+}
+
+// wherePlanOneTableOrder is wherePlanSingleTableIndexOrder for a select of one
+// table, planned as its own compile plans it: as the join existsToJoin makes
+// of it where that rewrites its WHERE (markWherePlanExistsEligibility).
+func wherePlanOneTableOrder(p *ReadOnlyPager, c *compiler, one []joinSource, stmt *SelectStmt) (*autoIndexKey, bool) {
+	if ej, applies, ok := wherePlanExistsToJoin(p, c, one, stmt); applies {
+		if !ok {
+			return nil, false
+		}
+		keys, _, _, ok := wherePlanExistsOrder(p, c, stmt, ej)
+		if !ok || ej.distinctGroup {
+			return nil, false
+		}
+		return keys[0], true
+	}
+	key, _, ok := wherePlanSingleTableIndexOrder(p, c, one, stmt)
+	return key, ok
 }
