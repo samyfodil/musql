@@ -1068,3 +1068,62 @@ func TestARetryOfAFencedCommitSurvivesPowerLoss(t *testing.T) {
 		t.Errorf("ids %q, want 1,2,3: the acknowledged retry", got)
 	}
 }
+
+// A connection under PRAGMA locking_mode=exclusive commits its own BEGIN
+// IMMEDIATE transaction, at both file versions, and still keeps another
+// connection's commit out after it.
+func TestLockingModeExclusiveThenBeginImmediateCommits(t *testing.T) {
+	for _, tc := range []struct{ name, insert, other string }{
+		{"v10", `INSERT INTO t VALUES(2, 'b')`, `INSERT INTO t VALUES(3, 'c')`},
+		{"v9", `INSERT INTO kinds(id) VALUES (100)`, `INSERT INTO kinds(id) VALUES (101)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := fsyncTestDB(t)
+			if tc.name == "v9" {
+				path = copyFormatFixture(t, "v9")
+			}
+			s, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Discard()
+			for _, q := range []string{`PRAGMA busy_timeout=200`, `PRAGMA locking_mode=exclusive`} {
+				if err := s.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			if tc.name == "v9" {
+				kindsCount(t, s)
+			} else {
+				fsyncIDs(t, s)
+			}
+			if s.segLockFile == nil {
+				t.Fatal("locking_mode=exclusive took no lock")
+			}
+			if err := s.BeginWriteTxn(false); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Exec(tc.insert); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Commit(); err != nil {
+				t.Fatalf("its own commit: %v", err)
+			}
+			o, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer o.Discard()
+			if err := o.Exec(`PRAGMA busy_timeout=50`); err != nil {
+				t.Fatal(err)
+			}
+			oerr := o.Exec(tc.other)
+			if oerr == nil {
+				_, oerr = o.Commit()
+			}
+			if !errors.Is(oerr, ErrBusy) {
+				t.Errorf("another connection's commit beside the held lock: %v, want BUSY", oerr)
+			}
+		})
+	}
+}

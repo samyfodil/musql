@@ -670,25 +670,8 @@ func (n *Session) commitUnderLock(commit func() error) error {
 			n.commitF, n.commitPinned = n.lockFile, true
 			err = commit()
 		}
-	} else if n.txnLock && n.pubFile {
-		// The writer byte is ours already, and under the publication a commit
-		// holds readers off for nothing but a replacement's install.
-		n.commitF, n.commitPinned = n.lockFile, n.txnExclusive
-		err = commit()
 	} else if n.txnLock {
-		// A BEGIN IMMEDIATE's commit: the reserved byte is ours already, so only
-		// the state byte is taken -- on OUR descriptor, which a second one would
-		// block against -- and handed back after, unless EXCLUSIVE keeps it.
-		wasExcl := n.txnExclusive
-		n.txnExclusive = true
-		if err = n.applyLocks(); err == nil {
-			n.commitF, n.commitPinned = n.lockFile, true
-			err = commit()
-		} else {
-			err = segmentLockBusy(err, "write")
-		}
-		n.txnExclusive = wasExcl
-		n.applyLocks()
+		err = n.yieldLockingModeLock(func() error { return n.txnCommit(commit) })
 	} else if n.DB != nil && n.segLockFile != nil && n.pubFile {
 		err = n.withLockingModeCommit(commit)
 	} else if n.DB != nil && n.segLockFile != nil {
@@ -697,6 +680,55 @@ func (n *Session) commitUnderLock(commit func() error) error {
 		err = n.withCommitLock(commit)
 	}
 	n.commitF, n.commitPinned = nil, false
+	return err
+}
+
+// txnCommit runs commit for a write transaction (BeginWriteTxn), whose writer
+// byte is this session's already.
+func (n *Session) txnCommit(commit func() error) error {
+	if n.pubFile {
+		// Under the publication a commit holds readers off for nothing but a
+		// replacement's install.
+		n.commitF, n.commitPinned = n.lockFile, n.txnExclusive
+		return commit()
+	}
+	// Only the state byte is taken -- on OUR descriptor, which a second one
+	// would block against -- and handed back after, unless EXCLUSIVE keeps it.
+	wasExcl := n.txnExclusive
+	n.txnExclusive = true
+	err := n.applyLocks()
+	if err == nil {
+		n.commitF, n.commitPinned = n.lockFile, true
+		err = commit()
+	} else {
+		err = segmentLockBusy(err, "write")
+	}
+	n.txnExclusive = wasExcl
+	n.applyLocks()
+	return err
+}
+
+// yieldLockingModeLock runs fn, a write transaction's commit on the session's
+// own lock file, with the engine-direct locking-mode lock (holdLockingModeLock)
+// given back: OFD locks conflict between descriptors, so that lock's SHARED
+// would refuse the commit its own connection makes. Nothing else commits
+// meanwhile, since the transaction holds the writer byte, and the lock is
+// retaken before that is released.
+func (n *Session) yieldLockingModeLock(fn func() error) error {
+	if n.DB == nil || n.segLockFile == nil {
+		return fn()
+	}
+	f := n.segLockFile
+	releaseLock(f, segPubByte, 1)
+	releaseLock(f, segStateByte, 1)
+	err := fn()
+	lerr := acquireLock(f, segStateByte, 1, false, n.busyTimeout())
+	if lerr == nil && n.pubFile {
+		lerr = lockPubShared(f, n.busyTimeout())
+	}
+	if lerr != nil && err == nil {
+		err = segmentLockBusy(lerr, "read")
+	}
 	return err
 }
 
