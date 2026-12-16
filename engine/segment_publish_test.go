@@ -681,3 +681,41 @@ func TestReadersNeverFailABusyTimeoutZeroCommit(t *testing.T) {
 		})
 	}
 }
+
+// A writer that died between its write and its publication, with another
+// connection live: a replacement that stops before installing anything
+// publishes no end, and the recovery after it replays the whole log -- which
+// stops at the zeros the replacement wrote past the published end, so the dead
+// writer's batch is not served while a connection is live.
+func TestStoppedReplacementNeverServesADeadWritersBatch(t *testing.T) {
+	path := fsyncTestDB(t)
+	held, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Discard()
+	unpublishedBatch(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	stop := errors.New("stopped")
+	if err := withSegmentWriteLock(path, func(lf *os.File) error {
+		return pubReplace(path, lf, func() error { return stop })
+	}); !errors.Is(err, stop) {
+		t.Fatalf("replacement: %v", err)
+	}
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1" {
+		t.Errorf("with a connection live, ids %q after a stopped replacement, want 1", got)
+	}
+	if err := r.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fsyncIDs(t, r); got != "1,3" {
+		t.Errorf("after a commit, ids %q, want 1,3", got)
+	}
+}

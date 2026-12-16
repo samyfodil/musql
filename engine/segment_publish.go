@@ -47,10 +47,10 @@ import (
 // state byte across a commit's fsync, and readers replay the whole log.
 const segPubVersion = 10
 
-const (
 // The lock file's bytes under the publication: 0 the pin (shared while a
 // reader reads the files, exclusive to replace them), 1 the writer byte (a
 // commit's append to its publication, a BEGIN IMMEDIATE to its end), and:
+const (
 	// segPubByte is held shared by a locking_mode=exclusive connection, as C's
 	// SHARED, and exclusive for a moment by a writer checking for one and
 	// storing the record. Readers never take it.
@@ -76,11 +76,11 @@ const (
 // how far into the delta a reader may replay (end, where the chain's checksum
 // is cksum and the pair is at endCtr/endPages). end 0 is the segment file
 // alone; end -1 is a replacement in progress, which a reader recovers from.
-type pubRecord struct {
 // gen changes whenever the files are replaced. fenced is stored by a commit
 // that failed after its write and could not zero its batch: the lifetime-end
 // recovery extends no fenced record, and the next commit, writing over that
 // batch, stores an unfenced one.
+type pubRecord struct {
 	seq, gen           uint64
 	end                int64
 	cksum              uint64
@@ -549,27 +549,33 @@ func pubReplace(segPath string, lf *os.File, install func() error) error {
 // pubReplaceBegin publishes a new generation as unknown, for a replacement
 // about to begin, and returns it.
 //
-// A fenced record's batch is zeroed first, or the replacement does not begin:
-// should it stop before installing anything, the recovery after it has no
-// publication to stop at and replays the whole log, and only the zeros keep
-// that failed commit out of it.
+// What lies past the published end is zeroed first, or the replacement does
+// not begin: under the writer byte nothing there is published -- a failed
+// commit's batch, fenced or not, or a dead writer's -- and should the
+// replacement stop before installing anything, the recovery after it has no
+// publication to stop at and replays the whole log while connections are
+// live. The zeros end it at the published end.
 func pubReplaceBegin(segPath string, lf *os.File) (uint64, error) {
 	cur, ok := readPub(lf)
 	gen := rand.Uint64()
 	if ok {
 		gen = cur.gen + 1
 	}
-	if ok && cur.fenced && cur.end >= 0 {
-		if err := zeroFencedBatch(segDeltaPath(segPath), cur); err != nil {
+	if ok && cur.end >= 0 {
+		if err := zeroPastPublished(segPath, cur); err != nil {
 			return 0, err
 		}
 	}
 	return gen, pubStore(lf, pubRecord{gen: gen, end: -1}, BusyTimeout)
 }
 
-// zeroFencedBatch zeroes and syncs the first word of the batch past r, the
-// one a fenced r keeps unserved.
-func zeroFencedBatch(dpath string, r pubRecord) error {
+// zeroPastPublished zeroes and syncs the first word past r's end, when r
+// describes the files and a batch begins there.
+func zeroPastPublished(segPath string, r pubRecord) error {
+	if _, ctr, pages, err := segHead(segPath); err != nil || ctr != r.baseCtr || pages != r.basePages {
+		return nil // no publication of this file: the recovery has no end to keep
+	}
+	dpath := segDeltaPath(segPath)
 	f, err := os.OpenFile(dpath, os.O_RDWR, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -590,9 +596,16 @@ func zeroFencedBatch(dpath string, r pubRecord) error {
 	at := r.end
 	if at == 0 {
 		at = segDeltaHdrSize
+	} else if !pubEndsAt(dpath, r) {
+		return nil
 	}
-	var zero [8]byte
-	if _, err := fsio.WriteAt(f, zero[:], at); err != nil {
+	var word [8]byte
+	fsio.ReadAt(f, word[:], at) // a short read is the log's end: zeros
+	if word == [8]byte{} {
+		return nil
+	}
+	clear(word[:])
+	if _, err := fsio.WriteAt(f, word[:], at); err != nil {
 		return err
 	}
 	return datasyncDelta(f)
