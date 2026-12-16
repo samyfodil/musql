@@ -37,6 +37,9 @@ func TestWindowSubSelectPlan(t *testing.T) {
 		wantGpD  = `NULL|1 4|2 2.5|3 NULL|4 3|5 2|6`
 		wantPart = `NULL|1 1|1 NULL|3 3|3 4|3 NULL|4`
 		wantOrdP = `NULL|6 4|3 3|4 NULL|5 2.5|1 1|2`
+		// C walks gp backwards for the view under two pass-throughs, each
+		// flattened in turn into the sub-select.
+		wantGpOrd = `NULL|6 4|5 2.5|4 NULL|3 3|2 2|1`
 	)
 	always := []intRealCase{
 		{`SELECT quote(lag(y/2) OVER ()), quote(lag(z) OVER ()) FROM (SELECT k, y, x z FROM v ORDER BY k+10)`, `NULL|NULL 0.5|1 1.0|2 1.5|3 0|NULL 1.25|2.5`},
@@ -63,7 +66,7 @@ func TestWindowSubSelectPlan(t *testing.T) {
 		answers     []intRealCase
 		declines    []string
 	}{
-		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byPDesc, wantGpD}}, []string{orderP}},
+		{"gp", `CREATE INDEX gp ON g(p)`, []intRealCase{{byPDesc, wantGpD}, {orderP, wantGpOrd}}, nil},
 		{"ga", `CREATE INDEX ga ON g(a)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},
 		{"gka", `CREATE INDEX gka ON g(k,a)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},
 		{"gb", `CREATE INDEX gb ON g(b)`, []intRealCase{{byPDesc, wantDesc}, {orderP, wantOrdP}}, nil},

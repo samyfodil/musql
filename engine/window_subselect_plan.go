@@ -455,9 +455,6 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 			return false
 		}
 	}
-	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
-		return false
-	}
 	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
@@ -1004,6 +1001,42 @@ func (s *joinSource) restoreOrder() {
 		s.flatSourced = o.flatSourced
 		s.orderMoved = nil
 	}
+}
+
+// windowRestoreOrderHidden is restoreOrder for s, a body windowMoveBodyOrder
+// ran without its ORDER BY handing out hidden columns: the body is compiled
+// again with order, still handing them out, where its plan then walks the
+// index walk, which C walks for the sub-select's ORDER BY.
+func (p *ReadOnlyPager) windowRestoreOrderHidden(c *compiler, s *joinSource, f *windowFlatSource, order []OrderTerm, walk *autoIndexKey) bool {
+	if s.orderMoved == nil || s.derived == nil || s.derivedBody == nil || f == nil || len(order) == 0 || walk == nil {
+		return false
+	}
+	ordered := *s.derivedBody
+	ordered.OrderBy = order
+	same := false
+	f.in(func() {
+		defer p.holdReverse()()
+		tmp := &compiler{pager: p, outer: c.outer, rowOuter: c.rowOuter, nQueryLoop: c.nQueryLoop, nQueryLoopKnown: c.nQueryLoopKnown}
+		one, err := resolveJoinSources(p, tmp, ordered.From)
+		if err != nil || len(one) != 1 {
+			return
+		}
+		key, planned := wherePlanOneTableOrder(p, tmp, one, &ordered)
+		same = planned && key != nil && key.root == walk.root && key.index == walk.index && autoIndexKeysEqual(key, walk)
+	})
+	if !same {
+		return false
+	}
+	prog, err := p.windowFlatCompile(c, f, &ordered, true)
+	if err != nil || !slices.Equal(prog.ColNames, s.derived.ColNames) || prog.Correlated != s.derived.Correlated {
+		return false
+	}
+	f.in(func() {
+		s.derivedOrderProvable, s.derivedOrderNeedsOuterSafety = p.derivedSubqueryScanOrderProvable(c, &ordered)
+		s.derivedOrderAlone = p.derivedOrderAlone(c, &ordered)
+	})
+	s.derived, s.derivedBody, s.orderMoved = prog, &ordered, nil
+	return true
 }
 
 // windowMovedTerms is the ORDER BY of item i's body as the sub-select sorts

@@ -1307,7 +1307,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 				if !ok {
 					return false
 				}
-				taken, _ := follow(sub, d)
+				// existsToJoin rewrites the sub-select, whose loops
+				// sqlite3Select codes (windowFlatOrder).
+				var auto []bool
+				order, keys, planNRow, ok := windowFlatOrder(p, c, srcs, sub, d, &auto)
+				if !ok || len(auto) != len(order) {
+					return false
+				}
+				taken, _ := install(sub, order, keys, auto, planNRow)
 				if taken {
 					subAuto, subOrder = make([]bool, len(srcs)), sub.OrderBy
 					for i := range srcs {
@@ -1354,6 +1361,10 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 	// an index: its rows tied on those terms come in that index's order,
 	// where C's loop hands them over in its own.
 	walkSorted := -1
+	// sortedWalk is the index walked whole by walkSorted's own plan, nil for
+	// another: where C's level walks that index whole too, the rows come in
+	// its order on both sides.
+	var sortedWalk *autoIndexKey
 	// orderedWalk is the moved body run without its ORDER BY whose ORDER BY
 	// walks an index whole: where C walks that index for the sub-select's,
 	// the body runs with it again (restoreOrder).
@@ -1386,6 +1397,9 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 						}
 					case !planned || key != nil:
 						walkSorted = i
+						if planned && wholeIndexWalk(key) && f.passes == 0 {
+							sortedWalk = key
+						}
 					}
 				}
 			})
@@ -1507,6 +1521,13 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		// it, the matching rows by rowid, as the kept body's scan does; its
 		// record is what a MEM_IntReal would not come out of unchanged.
 		plain := !slices.ContainsFunc(psrcs[iTab].tbl.cols, func(ci columnInfo) bool { return ci.readsIntRealAsReal(false) })
+		if iTab == walkSorted && sortedWalk != nil && sameIndexWalk(auto[level], keys[level], sortedWalk) {
+			kk := *keys[level]
+			kk.cols, kk.colls, kk.desc, kk.root, kk.index = nil, nil, nil, 0, ""
+			keys[level] = &kk
+			srcs[iTab].cFlatPlain = plain
+			continue
+		}
 		if iTab == walkSorted {
 			if reordered != nil {
 				*reordered = true
@@ -1613,10 +1634,12 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 		}
 	}
 	if restore >= 0 && len(srcs[restore].hiddenCols) != 0 {
-		// The body run with its ORDER BY hands out none of them.
-		return fail()
-	}
-	if restore >= 0 {
+		// The body as compiled with its ORDER BY hands out none of them: it
+		// is compiled again with both.
+		if !p.windowRestoreOrderHidden(c, &srcs[restore], flats[restore], bodies[restore].OrderBy, orderedWalk[restore]) {
+			return fail()
+		}
+	} else if restore >= 0 {
 		srcs[restore].restoreOrder()
 	}
 	return order, keys, auto, planNRow, true
