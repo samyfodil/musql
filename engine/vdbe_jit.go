@@ -120,6 +120,9 @@ type vmJIT struct {
 	// running instructions that touch none and jump nowhere.
 	safeExit []int32
 
+	// stops is, per pc, the stop serviceCall may run there (serviceStop).
+	stops []serviceStopAt
+
 	// idxSpecs is, per cursor number, the index seek native code makes
 	// (lowerIdxSeeks), and idxs the index idxFor last worked out for it.
 	idxSpecs []*idxSeekSpec
@@ -663,6 +666,10 @@ func compileVMJIT(prog *Program, p *ReadOnlyPager) *vmJIT {
 		if q := cursorFreeRun(prog.Insns, entry, pc+1); q < len(prog.Insns) && entry[q] {
 			jx.safeExit[pc] = int32(q)
 		}
+	}
+	jx.stops = make([]serviceStopAt, len(prog.Insns))
+	for pc := range prog.Insns {
+		jx.stops[pc] = jx.findServiceStop(prog.Insns, pc)
 	}
 	if slices.ContainsFunc(vp, func(in jit.VInsn) bool { return in.Op == jit.VOpen || in.Op == jit.VClose }) {
 		jx.reopen = reopen
@@ -2969,67 +2976,153 @@ func (jx *vmJIT) enter(m *vdbe, pc int, rows *[][]Value) (next, n int) {
 }
 
 // serviceCall runs the instruction native code entered at pc stopped at -- a
-// scalar function, or a comparison or DISTINCT test it has no form for
-// (servicedStop) -- when native code goes on wherever that leads, keeping its
-// cursors, and points args there: what the VDBE would run between the two
-// entries, without leaving this one. An entry it may go on at must need no
-// cursor this one has not handed over and gather what this one gathers, as
-// args were set for this one. The run's gathered rows go on gathering. One
+// scalar function, or a comparison, DISTINCT test or queue operation it has
+// no form for (servicedStop) -- when native code goes on wherever that leads,
+// keeping its cursors, and points args there: what the VDBE would run between
+// the two entries, without leaving this one. An entry it may go on at must
+// need no cursor this one has not handed over and gather what this one
+// gathers, as args were set for this one. The run's gathered rows go on
+// gathering. A stop that leads straight to another (a recursive step's loads
+// of the current row) is run the same way, as the VDBE would run it next. One
 // way out it may not go on at is the stop's next instruction: there it reports
 // false with args pointing at it, which the VDBE runs on from. It reports
 // false, with args as native code left them, for any other stop.
 func (jx *vmJIT) serviceCall(m *vdbe, pc int, args *jit.ProgArgs) bool {
-	exit := int(args.PC)
-	if exit < 0 || exit+1 >= jx.n || args.Yield > 0 && args.RowsBuf == nil {
+	if args.Yield > 0 && args.RowsBuf == nil {
 		return false
 	}
 	insns := unsafe.Slice(jx.insns, jx.n)
-	op := &insns[exit]
-	next, jump, ok := exit+1, -1, false
-	if op.Op == OpFunction {
-		f, isName := op.P4.(string)
-		ok = isName && f != "rtreecheck" && f != "vec1_config" && jx.safeExit[exit] == int32(exit+1)
-	} else {
-		next, jump, ok = servicedStop(insns, exit)
+	for range jx.n {
+		ran, native := jx.serviceOne(m, pc, args, insns)
+		if !ran {
+			return false
+		}
+		if native {
+			return true
+		}
 	}
-	if !ok || !m.jResumable(jx, pc, next) && (jump < 0 || !m.jResumable(jx, pc, jump)) {
-		return false
+	return false
+}
+
+// serviceStopAt is a stop serviceCall may run: where the run goes on after
+// it, and its other way out or -1. call marks a scalar call.
+type serviceStopAt struct {
+	next, jump int32
+	ok, call   bool
+}
+
+// findServiceStop is servicedStop for serviceCall, which runs a scalar call
+// too.
+func (jx *vmJIT) findServiceStop(insns []Instruction, at int) serviceStopAt {
+	if at+1 >= len(insns) {
+		return serviceStopAt{}
+	}
+	if op := &insns[at]; op.Op == OpFunction {
+		f, isName := op.P4.(string)
+		return serviceStopAt{next: int32(at + 1), jump: -1, call: true,
+			ok: isName && f != "rtreecheck" && f != "vec1_config" && jx.safeExit[at] == int32(at+1)}
+	}
+	next, jump, ok := servicedStop(insns, at)
+	return serviceStopAt{next: int32(next), jump: int32(jump), ok: ok}
+}
+
+// serviceStop is the stop serviceCall may run at at (findServiceStop).
+func (jx *vmJIT) serviceStop(at int) (next, jump int, ok bool) {
+	if at < 0 || at >= len(jx.stops) {
+		return 0, 0, false
+	}
+	s := &jx.stops[at]
+	return int(s.next), int(s.jump), s.ok
+}
+
+// goesOn reports whether serviceCall's run may go on at q: natively (native),
+// or by running the stop there too.
+func (jx *vmJIT) goesOn(m *vdbe, pc, q int) (ok, native bool) {
+	if q < 0 || q >= len(jx.stops) {
+		return false, false
+	}
+	if m.jResumable(jx, pc, q) {
+		return true, true
+	}
+	s := &jx.stops[q]
+	return s.ok && !s.call, false
+}
+
+// serviceOne runs the stop args points at, for serviceCall, and points args
+// at where the run goes on, reporting whether that is native code. It
+// reports ran false, args unchanged, when it may not run it.
+func (jx *vmJIT) serviceOne(m *vdbe, pc int, args *jit.ProgArgs, insns []Instruction) (ran, native bool) {
+	exit := int(args.PC)
+	next, jump, ok := jx.serviceStop(exit)
+	if !ok {
+		return false, false
+	}
+	nextOK, nextNative := jx.goesOn(m, pc, next)
+	if !nextOK {
+		if jumpOK, _ := jx.goesOn(m, pc, jump); !jumpOK {
+			return false, false
+		}
 	}
 	if m.intr != nil && m.intr.Load() {
-		return false
+		return false, false
 	}
+	taken := false
+	op := &insns[exit]
 	switch op.Op {
 	case OpFunction:
 		if err := m.opFunction(op); err != nil {
 			m.jitErr = err
-			return false
+			return false, false
 		}
 	case OpMakeRecord:
 		d := m.distinctSets[insns[exit+1].P1]
 		if d == nil {
-			return false
+			return false, false
 		}
-		if m.distinctRecord(d, op) {
-			next = jump
-		}
+		taken = m.distinctRecord(d, op)
 	case OpDistinct:
 		d := m.distinctSets[op.P1]
 		if d == nil || op.P3 < 0 || op.P3 >= len(m.recRegs) {
-			return false
+			return false, false
 		}
-		if d.checkAndAdd(m.recRegs[op.P3]) {
-			next = jump
+		taken = d.checkAndAdd(m.recRegs[op.P3])
+	case OpRecQueuePush:
+		if err := m.recQueuePush(op); err != nil {
+			m.jitErr = err
+			return false, false
 		}
+	case OpRecQueueCheck:
+		if m.recq == nil {
+			return false, false
+		}
+		if err := m.recQueueCaps(m.recq); err != nil {
+			m.jitErr = err
+			return false, false
+		}
+	case OpRecSelfColumn:
+		if err := m.recSelfColumn(op); err != nil {
+			m.jitErr = err
+			return false, false
+		}
+	case OpRecQueuePop:
+		popped, err := m.recQueuePop(op)
+		if err != nil {
+			m.jitErr = err
+			return false, false
+		}
+		taken = !popped
 	default:
-		if taken, _ := m.compareOp(op); taken {
-			next = jump
-		}
+		taken, _ = m.compareOp(op)
+	}
+	if taken {
+		next = jump
+		nextNative = m.jResumable(jx, pc, next)
 	}
 	if vmJITCountSyncs {
 		vmJITCallsServiced.Add(1)
 	}
 	args.PC, args.TextPtr = int64(next), 0
-	return m.jResumable(jx, pc, next)
+	return true, nextNative
 }
 
 // collatedCompare reports whether in compares under a collating sequence
@@ -3114,8 +3207,10 @@ func (jx *vmJIT) resumable(m *vdbe, pc, q int) bool {
 
 // servicedStop reports whether the instruction at pc, which native code
 // exits at, is one an entry runs itself besides a scalar call: a comparison
-// native code has no form for, or a DISTINCT test with or without the
-// OpMakeRecord of its key. They read and write registers only. next is where
+// native code has no form for, a DISTINCT test with or without the
+// OpMakeRecord of its key, or a recursive CTE's queue operation, so a step
+// inlined into its queue program (recInlinePeephole) runs round the queue
+// without leaving. They read and write registers, and the queue, only. next is where
 // the run goes on, and jump its other way out, or -1.
 func servicedStop(insns []Instruction, pc int) (next, jump int, ok bool) {
 	switch in := &insns[pc]; in.Op {
@@ -3134,6 +3229,10 @@ func servicedStop(insns []Instruction, pc int) (next, jump int, ok bool) {
 		if in.P4 == nil {
 			return pc + 1, in.P2, true
 		}
+	case OpRecQueuePush, OpRecQueueCheck, OpRecSelfColumn:
+		return pc + 1, -1, true
+	case OpRecQueuePop:
+		return pc + 1, in.P2, true
 	}
 	return 0, 0, false
 }

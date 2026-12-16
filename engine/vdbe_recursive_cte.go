@@ -657,6 +657,31 @@ func (m *vdbe) recQueuePop(op *Instruction) (bool, error) {
 	return true, nil
 }
 
+// recQueuePush is OpRecQueuePush: registers P1..P1+P2-1 onto the queue.
+func (m *vdbe) recQueuePush(op *Instruction) error {
+	q := m.recq
+	if q == nil || op.P2 != q.spec.nCol {
+		return fmt.Errorf("engine: internal: recursive CTE row push with no queue or %d values", op.P2)
+	}
+	row := m.regs[op.P1 : op.P1+op.P2 : op.P1+op.P2]
+	if len(q.spec.orderKeys) > 0 {
+		row = slices.Clone(row)
+	}
+	q.push(row)
+	return nil
+}
+
+// recSelfColumn is OpRecSelfColumn: column P2 of the current row into P3.
+func (m *vdbe) recSelfColumn(op *Instruction) error {
+	cur := m.recCur
+	if cur == nil || op.P4 != any(cur.spec) || op.P2 >= len(cur.row) {
+		return fmt.Errorf("engine: internal: recursive CTE self column %d with no current row", op.P2)
+	}
+	m.regs[op.P3] = cur.row[op.P2]
+	m.regs[op.P3].Subtype = 0
+	return nil
+}
+
 // recQueueOffset is OpRecQueueOffset: OP_IfPos on the OFFSET counter
 // (select.c:883-887). A counter that is still positive is decremented and the
 // row is skipped -- not output -- while its expansion still runs.
@@ -749,7 +774,18 @@ type recQueueDisk struct {
 	nfile  int64   // blocks the file is long
 	n      int     // rows not yet popped
 	err    error
-	rec    []byte // one record being encoded, reused
+	rec    []byte  // one record being encoded, reused
+	row    []Value // the last row popped with no TEXT or BLOB, reused
+}
+
+// rowHasPayload reports whether row holds a TEXT or a BLOB.
+func rowHasPayload(row []Value) bool {
+	for i := range row {
+		if row[i].Typ == Text || row[i].Typ == Blob {
+			return true
+		}
+	}
+	return false
 }
 
 func newRecQueueDisk() *recQueueDisk {
@@ -804,11 +840,19 @@ func (d *recQueueDisk) pop() ([]Value, bool) {
 	}
 	for {
 		if l, k := binary.Uvarint(d.rbuf[d.rpos:]); k > 0 && d.rpos+k+int(l) <= len(d.rbuf) {
-			// decodeRecord's TEXT and BLOB values point into the bytes it is
-			// given, and rbuf is overwritten by the next refill: the row gets
-			// its own copy, one allocation that owns all of its payload.
-			rec := append([]byte(nil), d.rbuf[d.rpos+k:d.rpos+k+int(l)]...)
-			row, err := decodeRecord(rec)
+			rec := d.rbuf[d.rpos+k : d.rpos+k+int(l)]
+			// A row of numbers and NULLs is decoded into the one buffer, as
+			// the FIFO's slab holds a popped row only until the next pop.
+			row, err := decodeRecordInto(rec, d.row)
+			if err == nil && rowHasPayload(row) {
+				// decodeRecord's TEXT and BLOB values point into the bytes it
+				// is given, and rbuf is overwritten by the next refill: the
+				// row gets its own copy, one allocation that owns all of its
+				// payload.
+				row, err = decodeRecord(append([]byte(nil), rec...))
+			} else if err == nil {
+				d.row = row
+			}
 			if err != nil {
 				d.err = err
 				return nil, false
