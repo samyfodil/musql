@@ -35,10 +35,17 @@ import (
 //     replacement zeroes what lies past the published end before it publishes
 //     "unknown" (end -1), which the recovery after it replays whole. A
 //     replacement whose rename landed is the state, whatever fails after it.
-//  4. Readers never fail a commit nor make it wait beyond a brief hold: they
-//     read the record without a lock, twice until both reads agree (C's
-//     walIndexTryHdr). Only the writer byte and a locking_mode=exclusive SHARED
-//     holder make a commit wait its busy timeout, and both before it writes.
+//  4. Readers never fail a commit that appends nor make it wait beyond a brief
+//     hold: they read the record without a lock, twice until both reads agree
+//     (C's walIndexTryHdr). Only the writer byte and a locking_mode=exclusive
+//     SHARED holder make such a commit wait its busy timeout, and both before
+//     it writes. A commit that rewrites the file (DDL, a bulk load past the
+//     compaction threshold, max_size) renames under the pin, which a reader
+//     holds while it reads the files: a session's open or refresh for that
+//     read, CommitState for its caller's fn, PinCommittedFiles for its opens
+//     (on Windows, its copies). The rewrite waits for the pin up to the larger
+//     of its busy timeout and BusyTimeout, and past that fails with BUSY
+//     before it renames.
 //  5. Nothing a commit waits for after its fsync can be held for long: its
 //     store's only rivals are kept out by the writer and commit bytes.
 //  6. A delta naming another file is discarded only when provably older (its

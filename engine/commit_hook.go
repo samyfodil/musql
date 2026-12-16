@@ -18,7 +18,10 @@ var commitHook func(CommitInfo)
 
 // CommitState calls fn with path's committed state, holding the shared lock so
 // the files are not replaced until fn returns. A commit may still append and
-// sync meanwhile: what it adds is not in the state until it is published.
+// sync meanwhile: what it adds is not in the state until it is published. A
+// commit that rewrites the file waits for fn, up to the larger of its busy
+// timeout and BusyTimeout, and fails with BUSY past it (segment_publish.go,
+// invariant 4), so a long fn can fail one.
 func CommitState(path string, fn func(CommitInfo) error) error {
 	return withSegmentReadLock(path, func(lim deltaLimit) error {
 		info, err := commitStateUnlocked(path, lim)
