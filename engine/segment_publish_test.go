@@ -315,8 +315,8 @@ func TestReadersDoNotWaitForACompactionsSyncs(t *testing.T) {
 		<-c.release
 	}
 	syncSegFile = func(p string) error { hold("file"); return fsyncSegFile(p) }
-	syncDir = func(p string) error { hold("dir"); return fsyncDirBestEffort(p) }
-	defer func() { syncSegFile, syncDir = fsyncSegFile, fsyncDirBestEffort }()
+	syncDir = func(p string) error { hold("dir"); return syncDirStrict(p) }
+	defer func() { syncSegFile, syncDir = fsyncSegFile, syncDirStrict }()
 	done := make(chan error, 1)
 	go func() {
 		_, err := CompactSegmentFile(path)
@@ -528,13 +528,13 @@ func TestCommitNeverWritesIntoAnotherFilesDelta(t *testing.T) {
 				t.Errorf("link: %v", err)
 			}
 		}
-		return fsyncDirBestEffort(p)
+		return syncDirStrict(p)
 	}
-	defer func() { syncDir = fsyncDirBestEffort }()
+	defer func() { syncDir = syncDirStrict }()
 	if did, err := CompactSegmentFile(path); err != nil || !did {
 		t.Fatalf("compact: %v %v", did, err)
 	}
-	syncDir = fsyncDirBestEffort
+	syncDir = syncDirStrict
 	if err := os.Rename(aside, dpath); err != nil {
 		t.Fatal(err)
 	}
@@ -1123,6 +1123,66 @@ func TestLockingModeExclusiveThenBeginImmediateCommits(t *testing.T) {
 			}
 			if !errors.Is(oerr, ErrBusy) {
 				t.Errorf("another connection's commit beside the held lock: %v, want BUSY", oerr)
+			}
+		})
+	}
+}
+
+// A commit whose delta's name is not yet durable -- a delta it creates, or a
+// fresh one it renames over a stale one -- and a rewrite, whose file's name
+// is not, report a directory sync that fails rather than acknowledge what a
+// power loss can take back. The appends publish nothing; the rewrite's file
+// is in place.
+func TestDirectorySyncFailureFailsTheCommit(t *testing.T) {
+	eio := errors.New("injected EIO")
+	for _, tc := range []struct{ name, sql, want string }{
+		{"created", `INSERT INTO t VALUES(3, 'c')`, "1,2"},
+		{"stale", `INSERT INTO t VALUES(3, 'c')`, "1,2"},
+		{"rewrite", `CREATE TABLE u(x)`, "1,2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := fsyncTestDB(t)
+			execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+			dpath := segDeltaPath(path)
+			stale, err := os.ReadFile(dpath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if did, err := CompactSegmentFile(path); err != nil || !did {
+				t.Fatalf("compact: %v %v", did, err)
+			}
+			switch tc.name {
+			case "created":
+				if err := os.Remove(dpath); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			case "stale":
+				if err := os.WriteFile(dpath, stale, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncDeltaDir = func(string) error { return eio }
+			syncDir = func(string) error { return eio }
+			err = w.Exec(tc.sql)
+			if err == nil {
+				_, err = w.Commit()
+			}
+			syncDeltaDir, syncDir = syncDirStrict, syncDirStrict
+			w.Discard()
+			if !errors.Is(err, eio) {
+				t.Fatalf("commit with its directory sync failing: %v, want the sync's error", err)
+			}
+			r, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Discard()
+			if got := fsyncIDs(t, r); got != tc.want {
+				t.Errorf("ids %q, want %s", got, tc.want)
 			}
 		})
 	}

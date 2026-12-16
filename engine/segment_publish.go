@@ -33,7 +33,8 @@ import (
 //     it writes: no lock file a power loss leaves fences it, and a stale copy
 //     of one only when its batch is byte for byte the fenced one. A
 //     replacement zeroes what lies past the published end before it publishes
-//     "unknown" (end -1), which the recovery after it replays whole.
+//     "unknown" (end -1), which the recovery after it replays whole. A
+//     replacement whose rename landed is the state, whatever fails after it.
 //  4. Readers never fail a commit nor make it wait beyond a brief hold: they
 //     read the record without a lock, twice until both reads agree (C's
 //     walIndexTryHdr). Only the writer byte and a locking_mode=exclusive SHARED
@@ -1008,8 +1009,13 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		if err != nil {
 			return unpublish(err)
 		}
+		// The delta's name is how a reader after a power loss finds the batch:
+		// one this commit created, or renamed over a stale one, has its
+		// directory entry synced (writeDeltaTail) before it is published.
 		if created {
-			syncDeltaDir(segPath)
+			if err := syncDeltaDir(segPath); err != nil {
+				return unpublish(err)
+			}
 		}
 	}
 	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}

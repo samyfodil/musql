@@ -187,7 +187,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 		}
 		renamed = true
 		if !db.inMemory {
-			syncDir(n.segPath)
+			return syncDir(n.segPath)
 		}
 		return nil
 	}); rerr != nil {

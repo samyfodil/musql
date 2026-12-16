@@ -155,10 +155,12 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 	}); rerr != nil {
 		return false, rerr
 	}
-	syncDir(segPath)
 	// Only now: before the rename is durable the delta is the only record of
 	// these rows. Left behind, it is harmless (above) and the next commit or
 	// rewrite replaces it.
+	if syncDir(segPath) != nil {
+		return true, nil
+	}
 	fsio.Remove(deltaPath)
 	syncDir(segPath)
 	// Already durable: a tail that fails to write leaves no delta, as before.
@@ -326,9 +328,10 @@ func fsyncSegFile(path string) error {
 }
 
 // syncDir fsyncs the directory containing path so a create or rename of its
-// entry is itself durable. Best-effort: some filesystems and platforms do not
-// permit fsync on a directory handle. A variable, so a test can hold it.
-var syncDir = fsyncDirBestEffort
+// entry is itself durable (syncDirStrict): a caller that must not go on
+// without the entry durable checks its error. A variable, so a test can hold
+// or fail it.
+var syncDir = syncDirStrict
 
 func fsyncDirBestEffort(path string) error {
 	d, err := os.Open(filepath.Dir(path))
