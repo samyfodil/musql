@@ -958,3 +958,113 @@ func TestInstallThatFailsItsRenameKeepsTheDelta(t *testing.T) {
 		t.Errorf("after an install that failed, ids %q, want 1,2", got)
 	}
 }
+
+// pubSlots is the lock file's two record slots as they stand.
+func pubSlots(t *testing.T, f *os.File) []byte {
+	t.Helper()
+	b := make([]byte, 2*pubSlotSize)
+	if n, err := fsio.ReadAt(f, b, pubSlotOff); n < len(b) {
+		t.Fatalf("read the record slots: %d bytes, %v", n, err)
+	}
+	return b
+}
+
+// restorePubSlots puts the lock file's record slots back to b, as a power
+// loss leaves a lock file whose later stores never reached the disk.
+func restorePubSlots(t *testing.T, path string, b []byte) {
+	t.Helper()
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	if _, err := fsio.WriteAt(lf, b, pubSlotOff); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fencedCommit runs sql in a commit whose fsync fails and whose batch cannot
+// be zeroed after, so it is fenced, and returns the record slots it left and
+// the fence.
+func fencedCommit(t *testing.T, path, sql string) ([]byte, uint64) {
+	t.Helper()
+	eio := errors.New("injected EIO")
+	datasyncDelta = func(*os.File) error { return eio }
+	datasyncUnpublish = func(*os.File) error { return eio }
+	w, err := OpenWrite(path)
+	if err == nil {
+		if err = w.Exec(sql); err == nil {
+			_, err = w.Commit()
+		}
+	}
+	datasyncDelta, datasyncUnpublish = datasyncFile, datasyncFile
+	if w != nil {
+		w.Discard()
+	}
+	if !errors.Is(err, eio) {
+		t.Fatalf("commit with its syncs failing: %v, want the sync's error", err)
+	}
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	r, ok := readPub(lf)
+	if !ok || !r.fenced || r.fence == 0 {
+		t.Fatalf("after the failed commit, record %+v, want it fenced naming its batch", r)
+	}
+	return pubSlots(t, lf), r.fence
+}
+
+// A fence names the batch it fences: a lock file left at a fenced record --
+// by a power loss, its later stores never synced, or by a stale copy -- does
+// not stop the recovery at a different batch acknowledged in its place.
+func TestAFenceStopsOnlyAtItsOwnBatch(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	slots, _ := fencedCommit(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	execDB(t, path, `INSERT INTO t VALUES(4, 'd')`)
+	restorePubSlots(t, path, slots)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2,4" {
+		t.Errorf("ids %q, want 1,2,4: the acknowledged commit past the fence", got)
+	}
+}
+
+// A commit retried after it was fenced writes the very batch the fence names.
+// It takes the fence back, the lock file synced, before it writes, so the
+// lock file a power loss leaves -- as of its last sync -- does not fence the
+// acknowledged retry.
+func TestARetryOfAFencedCommitSurvivesPowerLoss(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	disk, fence := fencedCommit(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	syncLockFile = func(f *os.File) error {
+		disk = pubSlots(t, f)
+		return fsyncFile(f, false)
+	}
+	defer func() { syncLockFile = func(f *os.File) error { return fsyncFile(f, false) } }()
+	execDB(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	lf.Close()
+	if cur.cksum != fence {
+		t.Fatalf("the retry's batch ends with %x, the fenced one with %x: not the same batch", cur.cksum, fence)
+	}
+	restorePubSlots(t, path, disk)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2,3" {
+		t.Errorf("ids %q, want 1,2,3: the acknowledged retry", got)
+	}
+}

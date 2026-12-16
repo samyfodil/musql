@@ -27,7 +27,11 @@ import (
 //     zeroes or overwrites a delta at or before a published end of its file.
 //  2. Nothing past the published end is served while the lifetime (segLiveByte)
 //     is live; the lifetime-end recovery serves it, synced first, never fenced.
-//  3. A failed commit's batch is never served: zeroed, or its record fenced. A
+//  3. A failed commit's batch is never served: zeroed, or its record fenced,
+//     naming the batch by the checksum it ends with. The next commit zeroes
+//     that batch and stores its record unfenced, the lock file synced, before
+//     it writes: no lock file a power loss leaves fences it, and a stale copy
+//     of one only when its batch is byte for byte the fenced one. A
 //     replacement zeroes what lies past the published end before it publishes
 //     "unknown" (end -1), which the recovery after it replays whole.
 //  4. Readers never fail a commit nor make it wait beyond a brief hold: they
@@ -70,7 +74,7 @@ const (
 const (
 	pubMagic    = "MQPB"
 	pubSlotOff  = changeWordOff + 64
-	pubSlotSize = 64
+	pubSlotSize = 72
 )
 
 // pubRecord is a published state: the segment file it pairs with (base), and
@@ -78,9 +82,11 @@ const (
 // is cksum and the pair is at endCtr/endPages). end 0 is the segment file
 // alone; end -1 is a replacement in progress, which a reader recovers from.
 // gen changes whenever the files are replaced. fenced is stored by a commit
-// that failed after its write and could not zero its batch: the lifetime-end
-// recovery extends no fenced record, and the next commit, writing over that
-// batch, stores an unfenced one.
+// that failed after its write and could not zero its batch, and fence is the
+// checksum that batch ends with (0 when its write failed before it was
+// whole): the lifetime-end recovery does not extend a fenced record past that
+// batch, and the next commit takes the fence back before it writes over it
+// (clearFence).
 type pubRecord struct {
 	seq, gen           uint64
 	end                int64
@@ -88,6 +94,7 @@ type pubRecord struct {
 	endCtr, endPages   uint32
 	baseCtr, basePages uint32
 	fenced             bool
+	fence              uint64
 }
 
 // pubBufs holds the buffers a record is read and written through, which
@@ -98,7 +105,7 @@ var pubBufs = sync.Pool{New: func() any { return new([4 * pubSlotSize]byte) }}
 func (r *pubRecord) encode(b []byte) {
 	copy(b, pubMagic)
 	clear(b[4:8])
-	clear(b[56:60])
+	clear(b[64:68])
 	if r.fenced {
 		b[4] = 1
 	}
@@ -110,12 +117,13 @@ func (r *pubRecord) encode(b []byte) {
 	binary.LittleEndian.PutUint32(b[44:], r.endPages)
 	binary.LittleEndian.PutUint32(b[48:], r.baseCtr)
 	binary.LittleEndian.PutUint32(b[52:], r.basePages)
-	binary.LittleEndian.PutUint32(b[60:], crc32.Checksum(b[:60], crc32.MakeTable(crc32.Castagnoli)))
+	binary.LittleEndian.PutUint64(b[56:], r.fence)
+	binary.LittleEndian.PutUint32(b[68:], crc32.Checksum(b[:68], crc32.MakeTable(crc32.Castagnoli)))
 }
 
 func decodePub(b []byte) (pubRecord, bool) {
 	if len(b) < pubSlotSize || string(b[:4]) != pubMagic ||
-		binary.LittleEndian.Uint32(b[60:]) != crc32.Checksum(b[:60], crc32.MakeTable(crc32.Castagnoli)) {
+		binary.LittleEndian.Uint32(b[68:]) != crc32.Checksum(b[:68], crc32.MakeTable(crc32.Castagnoli)) {
 		return pubRecord{}, false
 	}
 	r := pubRecord{
@@ -128,6 +136,7 @@ func decodePub(b []byte) (pubRecord, bool) {
 		baseCtr:   binary.LittleEndian.Uint32(b[48:]),
 		basePages: binary.LittleEndian.Uint32(b[52:]),
 		fenced:    b[4]&1 != 0,
+		fence:     binary.LittleEndian.Uint64(b[56:]),
 	}
 	if r.seq == 0 || r.end < -1 {
 		return pubRecord{}, false
@@ -422,7 +431,7 @@ func pubRecover(segPath string, lf *os.File, extend bool, wait time.Duration, sh
 	if valid && cur.end == 0 {
 		valid = cur.endCtr == baseCtr && cur.endPages == basePages
 	}
-	if valid && (!extend || cur.fenced || !pubMorePast(dpath, cur)) {
+	if valid && (!extend || !pubMorePast(dpath, cur) || cur.fenced && pubFencedPast(dpath, cur)) {
 		return nil
 	}
 	m, data, err := mapSegDelta(dpath)
@@ -509,6 +518,62 @@ func pubMorePast(dpath string, r pubRecord) bool {
 	n, _ := fsio.ReadAt(f, b[:], at)
 	return n > 0 && binary.LittleEndian.Uint64(b[:]) != 0
 }
+
+// pubFencedPast reports whether the batch past fenced record r is the one it
+// fences: it ends with r.fence, or r names none. Any other batch there was
+// written after the fence was taken back, by a commit whose unfenced record a
+// power loss or a stale copy of the lock file lost.
+func pubFencedPast(dpath string, r pubRecord) bool {
+	if r.fence == 0 {
+		return true
+	}
+	f, err := os.Open(dpath)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	var v [4]byte
+	if n, _ := fsio.ReadAt(f, v[:], 4); n < 4 {
+		return true
+	}
+	at := max(r.end, segDeltaHdrSize)
+	width := segDeltaLenWidth(binary.LittleEndian.Uint32(v[:]))
+	var b [8]byte
+	if n, _ := fsio.ReadAt(f, b[:width], at); int64(n) < width {
+		return true
+	}
+	n := int64(binary.LittleEndian.Uint64(b[:]))
+	if n < 0 {
+		return true
+	}
+	if k, _ := fsio.ReadAt(f, b[:], at+width+n+8); k < 8 {
+		return true
+	}
+	return binary.LittleEndian.Uint64(b[:]) == r.fence
+}
+
+// clearFence takes back the fence of r, the publication a commit is about to
+// write past: the fenced batch is zeroed and synced, and r stored unfenced in
+// both slots with the lock file synced. Otherwise a power loss could leave
+// the lock file at the fenced record -- it is never synced on a commit's
+// path -- and the recovery would stop at the batch acknowledged there, when
+// it is the fenced one again (an identical retry).
+func clearFence(segPath string, lf *os.File, r pubRecord) error {
+	if err := zeroPastPublished(segPath, r); err != nil {
+		return err
+	}
+	r.fenced, r.fence = false, 0
+	for range 2 {
+		if err := pubStore(lf, r, BusyTimeout); err != nil {
+			return err
+		}
+	}
+	return syncLockFile(lf)
+}
+
+// syncLockFile makes the lock file's record durable; a variable so a test can
+// see what a power loss would leave.
+var syncLockFile = func(f *os.File) error { return fsyncFile(f, false) }
 
 // syncDeltaPath fsyncs the delta at dpath through datasyncDelta.
 func syncDeltaPath(dpath string) error {
@@ -804,6 +869,13 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		carry.known = false
 		return err
 	}
+	if r.fenced {
+		carry.known = false
+		if err := clearFence(segPath, lf, r); err != nil {
+			return err
+		}
+		r.fenced, r.fence = false, 0
+	}
 	// The held descriptor answers while its file is still linked.
 	f := carry.f
 	if f != nil {
@@ -901,10 +973,12 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	// From the first byte written, a failure leaves the batch unpublished, so
 	// never served by an open connection; zeroed too, so a recovery after the
 	// last connection closes does not serve it either.
+	var end int64
+	var cksum uint64
 	unpublish := func(err error) error {
 		if !unpublishSegDeltaBatch(f, off, carry) {
 			fenced := r
-			fenced.fenced = true
+			fenced.fenced, fenced.fence = true, cksum
 			pubStore(lf, fenced, BusyTimeout)
 		}
 		return err

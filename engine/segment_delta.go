@@ -737,7 +737,7 @@ func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) b
 	var zero [8]byte
 	_, err := fsio.WriteAt(f, zero[:], off)
 	if err == nil {
-		err = datasyncFile(f)
+		err = datasyncUnpublish(f)
 	}
 	if carry != nil {
 		carry.known, carry.lastBatch = false, nil
@@ -747,6 +747,9 @@ func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) b
 
 // datasyncDelta is datasyncFile, as a variable so a test can fail or slow it.
 var datasyncDelta = datasyncFile
+
+// datasyncUnpublish is datasyncFile, as a variable so a test can fail it.
+var datasyncUnpublish = datasyncFile
 
 // syncDeltaDir is syncDir, as a variable so a test can see the call.
 var syncDeltaDir = syncDir
