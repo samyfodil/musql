@@ -1069,6 +1069,108 @@ func TestARetryOfAFencedCommitSurvivesPowerLoss(t *testing.T) {
 	}
 }
 
+// A retry of a fenced commit whose taking back of the fence could not sync
+// the lock file: the disk may still fence the batch the retry writes again,
+// so the fence stays for the commit after, which takes it back synced before
+// it writes. The lock file a power loss leaves -- as of its last sync --
+// does not fence the acknowledged retry.
+func TestARetryAfterAFailedFenceSyncSurvivesPowerLoss(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	disk, fence := fencedCommit(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	eio := errors.New("injected EIO")
+	syncLockFile = func(*os.File) error { return eio }
+	defer func() { syncLockFile = func(f *os.File) error { return fsyncFile(f, false) } }()
+	w, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = w.Exec(`INSERT INTO t VALUES(3, 'c')`)
+	if err == nil {
+		_, err = w.Commit()
+	}
+	w.Discard()
+	if !errors.Is(err, eio) {
+		t.Fatalf("commit with the lock file's sync failing: %v, want the sync's error", err)
+	}
+	syncLockFile = func(f *os.File) error {
+		disk = pubSlots(t, f)
+		return fsyncFile(f, false)
+	}
+	execDB(t, path, `INSERT INTO t VALUES(3, 'c')`)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := readPub(lf)
+	lf.Close()
+	if cur.cksum != fence {
+		t.Fatalf("the retry's batch ends with %x, the fenced one with %x: not the same batch", cur.cksum, fence)
+	}
+	restorePubSlots(t, path, disk)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2,3" {
+		t.Errorf("ids %q, want 1,2,3: the acknowledged retry", got)
+	}
+}
+
+// A fence is synced: a power loss that keeps a failed commit's batch, and
+// loses the zeros that could not be synced over it, leaves the lock file
+// fencing that batch, not at the record before it, which the recovery after
+// the last connection would extend over the batch.
+func TestAFailedCommitsFenceSurvivesPowerLoss(t *testing.T) {
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	lf, err := openSegmentLockFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := pubSlots(t, lf)
+	lf.Close()
+	syncLockFile = func(f *os.File) error {
+		disk = pubSlots(t, f)
+		return fsyncFile(f, false)
+	}
+	defer func() { syncLockFile = func(f *os.File) error { return fsyncFile(f, false) } }()
+	dpath := segDeltaPath(path)
+	var batch []byte
+	eio := errors.New("injected EIO")
+	datasyncDelta = func(*os.File) error {
+		batch, _ = os.ReadFile(dpath)
+		return eio
+	}
+	datasyncUnpublish = func(*os.File) error { return eio }
+	w, err := OpenWrite(path)
+	if err == nil {
+		if err = w.Exec(`INSERT INTO t VALUES(3, 'c')`); err == nil {
+			_, err = w.Commit()
+		}
+	}
+	datasyncDelta, datasyncUnpublish = datasyncFile, datasyncFile
+	if w != nil {
+		w.Discard()
+	}
+	if !errors.Is(err, eio) || batch == nil {
+		t.Fatalf("commit with its syncs failing: %v, want the sync's error", err)
+	}
+	if err := os.WriteFile(dpath, batch, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restorePubSlots(t, path, disk)
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2" {
+		t.Errorf("ids %q, want 1,2: the failed commit was served", got)
+	}
+}
+
 // A connection under PRAGMA locking_mode=exclusive commits its own BEGIN
 // IMMEDIATE transaction, at both file versions, and still keeps another
 // connection's commit out after it.

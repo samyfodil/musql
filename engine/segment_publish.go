@@ -27,11 +27,12 @@ import (
 //     zeroes or overwrites a delta at or before a published end of its file.
 //  2. Nothing past the published end is served while the lifetime (segLiveByte)
 //     is live; the lifetime-end recovery serves it, synced first, never fenced.
-//  3. A failed commit's batch is never served: zeroed, or its record fenced,
-//     naming the batch by the checksum it ends with. The next commit zeroes
-//     that batch and stores its record unfenced, the lock file synced, before
-//     it writes: no lock file a power loss leaves fences it, and a stale copy
-//     of one only when its batch is byte for byte the fenced one. A
+//  3. A failed commit's batch is never served: zeroed, or its record fenced
+//     and synced, naming the batch by the checksum it ends with. The next
+//     commit zeroes that batch and stores its record unfenced, the lock file
+//     synced, before it writes: no lock file a power loss leaves fences it,
+//     and a stale copy of one only when its batch is byte for byte the fenced
+//     one; a sync that fails stores the fence back for the commit after. A
 //     replacement zeroes what lies past the published end before it publishes
 //     "unknown" (end -1), which the recovery after it replays whole. A
 //     replacement whose rename landed is the state, whatever fails after it.
@@ -563,20 +564,31 @@ func pubFencedPast(dpath string, r pubRecord) bool {
 // clearFence takes back the fence of r, the publication a commit is about to
 // write past: the fenced batch is zeroed and synced, and r stored unfenced in
 // both slots with the lock file synced. Otherwise a power loss could leave
-// the lock file at the fenced record -- it is never synced on a commit's
-// path -- and the recovery would stop at the batch acknowledged there, when
-// it is the fenced one again (an identical retry).
+// the lock file at the fenced record -- a commit's store is never synced --
+// and the recovery would stop at the batch acknowledged there, when it is
+// the fenced one again (an identical retry).
+//
+// When the sync fails, the disk may hold the fence still, so it is stored
+// back: the next commit then finds it and takes it back again, synced,
+// rather than writing past a fence only the page cache has lost.
 func clearFence(segPath string, lf *os.File, r pubRecord) error {
 	if err := zeroPastPublished(segPath, r); err != nil {
 		return err
 	}
-	r.fenced, r.fence = false, 0
+	taken := r
+	taken.fenced, taken.fence = false, 0
 	for range 2 {
-		if err := pubStore(lf, r, BusyTimeout); err != nil {
+		if err := pubStore(lf, taken, BusyTimeout); err != nil {
 			return err
 		}
 	}
-	return syncLockFile(lf)
+	if err := syncLockFile(lf); err != nil {
+		if pubStore(lf, r, BusyTimeout) == nil {
+			syncLockFile(lf)
+		}
+		return err
+	}
+	return nil
 }
 
 // syncLockFile makes the lock file's record durable; a variable so a test can
@@ -985,9 +997,13 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	var cksum uint64
 	unpublish := func(err error) error {
 		if !unpublishSegDeltaBatch(f, off, carry) {
+			// Synced, or a power loss could leave the record before it beside
+			// the batch's bytes, which the lifetime-end recovery serves.
 			fenced := r
 			fenced.fenced, fenced.fence = true, cksum
-			pubStore(lf, fenced, BusyTimeout)
+			if pubStore(lf, fenced, BusyTimeout) == nil {
+				syncLockFile(lf)
+			}
 		}
 		return err
 	}
