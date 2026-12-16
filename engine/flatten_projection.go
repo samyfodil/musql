@@ -367,8 +367,7 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 			continue
 		}
 		mark := len(p.r41Counted)
-		out, ok := p.windowFlattenScanItem(stmt, i, body, plain)
-		if ok {
+		if out, ok := p.windowFlattenScanItem(stmt, i, body, plain); ok {
 			stmt = out
 		} else {
 			p.r41Uncount(mark)
@@ -380,7 +379,8 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 // windowFlattenScanItem takes item i of stmt, whose body is plain, into
 // stmt where it reads one table. A body of a rowid table that computes an
 // expression is left alone where some index holds an expression. A subquery of a subquery is
-// taken into that one first, which leaves the statement C ends with.
+// taken into that one first, which leaves the statement C ends with; a view or
+// CTE on either side is taken from the top, one level at a time.
 func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *SelectStmt, plain func(*SelectStmt) bool) (*SelectStmt, bool) {
 	if _, _, _, nested := p.cSubqueryBody(body.From[0]); stmt.From[i].Subquery != nil && nested {
 		if in := p.r41Flatten(body, true); in != body && plain(in) {
