@@ -455,8 +455,9 @@ type SegDeltaAppendState struct {
 	pub pubRecord
 	// pubCheck says the append is a session's commit, which reads the
 	// publication with the byte exclusive before it writes, and waits at most
-	// pubWait, the session's busy timeout, for any lock on its way: zero waits
-	// for none.
+	// pubWait, the session's busy timeout, for a locking_mode=exclusive
+	// holder of it: zero tries once. Every other lock on its way is held by
+	// others only for a moment, and waited for (appendPublished).
 	pubCheck bool
 	pubWait  time.Duration
 }
@@ -1632,10 +1633,7 @@ func withSegmentReadLockOn(segPath string, lf *os.File, recover func() error, wa
 		if lerr := acquireLock(lf, segStateByte, 1, false, wait); lerr != nil {
 			return segmentLockBusy(lerr, "read")
 		}
-		lim, err := pubLoad(lf, wait)
-		if err == nil {
-			err = fn(lim)
-		}
+		err := fn(pubLoad(lf))
 		releaseLock(lf, segStateByte, 1)
 		if attempt > 0 || !errors.Is(err, errPubRecover) {
 			return err

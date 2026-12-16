@@ -2,18 +2,24 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// A publication that fails after the batch's fsync -- another connection holds
-// the publication byte past the committer's busy timeout -- fails the commit
-// within the session's own busy timeout, and leaves a batch no one is ever
-// served: not by the connections still open, and not by the recovery once the
-// last of them closes.
+// A publication that fails after the batch's fsync fails the commit and leaves
+// a batch no one is ever served: not by the connections still open, and not by
+// the recovery once the last of them closes. No connection can hold the
+// publication byte there (a locking-mode holder waits for the commit byte), so
+// a raw lock stands in, held past BusyTimeout: the store waits that long
+// whatever the session's busy timeout, since nothing it can meet is a long hold.
 func TestFailedPublishAfterSyncIsNeverServed(t *testing.T) {
+	defer func(d time.Duration) { BusyTimeout = d }(BusyTimeout)
+	BusyTimeout = 300 * time.Millisecond
 	path := fsyncTestDB(t)
 	w, err := OpenWrite(path)
 	if err != nil {
@@ -44,7 +50,7 @@ func TestFailedPublishAfterSyncIsNeverServed(t *testing.T) {
 		t.Fatal("commit succeeded with its publication held off")
 	}
 	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("publication waited %v, want the session's busy timeout (100ms)", took)
+		t.Errorf("publication waited %v, want BusyTimeout (300ms)", took)
 	}
 	releaseLock(lf, segPubByte, 1)
 	if _, err := held.RefreshIfStale(); err != nil {
@@ -614,5 +620,64 @@ func TestStoppedReplacementNeverServesAFencedBatch(t *testing.T) {
 	defer r.Discard()
 	if got := fsyncIDs(t, r); got != "1" {
 		t.Errorf("ids %q, want 1", got)
+	}
+}
+
+// Readers never fail a commit: under PRAGMA busy_timeout=0, connections that
+// only load the publication, as every read and refresh does, take no lock a
+// commit waits for, so no commit beside them fails, before its fsync or after.
+func TestReadersNeverFailABusyTimeoutZeroCommit(t *testing.T) {
+	for _, readers := range []int{1, 4} {
+		t.Run(fmt.Sprint(readers), func(t *testing.T) {
+			path := fsyncTestDB(t)
+			w, err := OpenWrite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { w.Discard() }()
+			if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
+				t.Fatal(err)
+			}
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			for range readers {
+				lf, err := openSegmentLockFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer lf.Close()
+					for !stop.Load() {
+						pubLoad(lf)
+					}
+				}()
+			}
+			fails := 0
+			var first error
+			for i := range 300 {
+				if err := w.Exec(fmt.Sprintf(`INSERT INTO t VALUES(%d, 'x')`, 100+i)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.Commit(); err != nil {
+					if fails++; first == nil {
+						first = err
+					}
+					w.Discard()
+					if w, err = OpenWrite(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			stop.Store(true)
+			wg.Wait()
+			if fails > 0 {
+				t.Errorf("%d of 300 commits failed beside readers; first: %v", fails, first)
+			}
+		})
 	}
 }

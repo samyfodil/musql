@@ -2376,7 +2376,7 @@ func (n *Session) RefreshIfStale() (bool, error) {
 		// the files when it is published. The segment file's stamp still
 		// catches a file replaced by something else.
 		if n.live != nil && now[0] == n.seenStat[0] {
-			if lim, err := pubLoad(n.live, n.busyTimeout()); err == nil && n.viewIs(lim) {
+			if n.viewIs(pubLoad(n.live)) {
 				n.seenStat = now
 				n.noteChangeSeen(word, wordOK)
 				return false, nil
@@ -3000,12 +3000,11 @@ func (n *Session) pubMoved(excl bool) (bool, error) {
 		defer f.Close()
 		lf = f
 	}
-	if err := acquireLock(lf, segPubByte, 1, excl, n.busyTimeout()); err != nil {
-		return false, segmentLockBusy(err, "write")
+	lim, err := pubLoadAs(lf, excl, n.busyTimeout())
+	if err != nil {
+		return false, err
 	}
-	r, ok := readPub(lf)
-	releaseLock(lf, segPubByte, 1)
-	return !n.viewIs(deltaLimit{rec: r, ok: ok}), nil
+	return !n.viewIs(lim), nil
 }
 
 // releaseLive gives back the session's share of the publication's lifetime.

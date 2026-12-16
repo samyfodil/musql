@@ -16,54 +16,31 @@ import (
 	"github.com/samyfodil/musql/internal/fsstamp"
 )
 
-// THE PUBLICATION: what C's wal-index header is to its WAL.
+// THE PUBLICATION, from segment file version 10: what C's wal-index header is
+// to its WAL. A commit appends its batch to the delta, syncs it, and only then
+// stores the new end in a two-slot record in the lock file (seq and checksum
+// per slot); readers replay the delta only to that end. Invariants, which
+// every change here is checked against:
 //
-// A commit appends its batch to the delta and fsyncs it. Up to segment file
-// version 9 it held the state byte exclusive across both, so a reader waited
-// for the fsync -- seconds on a loaded disk. From version 10 (segPubVersion) a
-// reader never waits for a commit: it replays the delta only up to the end the
-// lock file publishes, and a commit moves that end only after its fsync
-// returns, as sqlite3WalFrames syncs before walIndexWriteHdr. A failed fsync
-// publishes nothing, so its batch is never served; the next writer starts at
-// the published end and overwrites it, as C's next transaction overwrites
-// frames past mxFrame.
-//
-// The lock file's bytes under this protocol:
-//
-//	0  the PIN: a reader holds it shared while it reads the files; replacing
-//	   them (rewrite, compaction, install, VACUUM) takes it exclusive.
-//	1  the WRITER lock: exclusive from a commit's append to its publication,
-//	   and from a BEGIN IMMEDIATE to its end. Readers never take it.
-//	2  the PUBLICATION lock: shared for a moment while a reader loads the
-//	   record, exclusive for a moment while a writer stores it. Never held
-//	   across an fsync.
-//	3  LIVE: every session holds it shared for its lifetime. Whoever takes it
-//	   exclusive is alone with the files, the publication's lifetime has ended,
-//	   and it recovers as walIndexRecover does after C's first connection takes
-//	   the DMS lock: checksum-valid batches past the last publication are
-//	   served, once synced. While anyone holds it, a writer that died between
-//	   its write and its publication changes nothing.
-//	4  the COMMIT lock: exclusive from just before a commit checks the
-//	   publication to just after it stores its own. A connection taking the
-//	   publication byte shared for locking_mode=exclusive takes this one
-//	   shared first, so it waits for a commit already past its check rather
-//	   than failing that commit's publication after its batch is on disk, as
-//	   C grants no SHARED inside a writer's EXCLUSIVE.
-//
-// The record is stored in two slots, alternately, each with a sequence number
-// and a checksum: a store torn by a crash leaves the other slot, the last
-// publication before it, which is the newest commit that can have returned.
-// A record that does not describe the files -- another segment file, a delta
-// that does not end where it says -- is never used; the reader takes the
-// writer lock and recovers instead (walIndexReadHdr's fallback).
-//
-// The generation changes whenever the files are replaced, so a session's
-// view of an earlier generation is never caught up from a later one.
-//
-// A writer whose commit fails after its write zeroes the batch's first word.
-// Should that write fail too, it stores the record again FENCED: the
-// lifetime-end recovery extends no publication that is, so the batch is never
-// served, and the next commit, which writes over it, stores an unfenced one.
+//  1. An acknowledged commit is never discarded: nothing truncates, replaces,
+//     zeroes or overwrites a delta at or before a published end of its file.
+//  2. Nothing past the published end is served while the lifetime (segLiveByte)
+//     is live; the lifetime-end recovery serves it, synced first, never fenced.
+//  3. A failed commit's batch is never served: zeroed, or its record fenced. A
+//     replacement zeroes what lies past the published end before it publishes
+//     "unknown" (end -1), which the recovery after it replays whole.
+//  4. Readers never fail a commit nor make it wait beyond a brief hold: they
+//     read the record without a lock, twice until both reads agree (C's
+//     walIndexTryHdr). Only the writer byte and a locking_mode=exclusive SHARED
+//     holder make a commit wait its busy timeout, and both before it writes.
+//  5. Nothing a commit waits for after its fsync can be held for long: its
+//     store's only rivals are kept out by the writer and commit bytes.
+//  6. A delta naming another file is discarded only when provably older (its
+//     header's counter below the file's: every replacement gives its file a
+//     counter past the log it absorbs); any other is errDeltaNotForThisFile.
+//  7. No write lands in place in a delta another connection may have mapped.
+//  8. A record is used only when it describes the files; otherwise the reader
+//     recovers under the writer byte. No view is caught up across generations.
 
 // segPubVersion is the first segment file version under this protocol. A file
 // before it is written as before: every build that can open it holds the
@@ -71,8 +48,21 @@ import (
 const segPubVersion = 10
 
 const (
-	segPubByte    = 2
-	segLiveByte   = 3
+// The lock file's bytes under the publication: 0 the pin (shared while a
+// reader reads the files, exclusive to replace them), 1 the writer byte (a
+// commit's append to its publication, a BEGIN IMMEDIATE to its end), and:
+	// segPubByte is held shared by a locking_mode=exclusive connection, as C's
+	// SHARED, and exclusive for a moment by a writer checking for one and
+	// storing the record. Readers never take it.
+	segPubByte = 2
+	// segLiveByte is held shared by every session for its lifetime; whoever
+	// takes it exclusive is alone, and recovers as walIndexRecover does after
+	// C's DMS lock.
+	segLiveByte = 3
+	// segCommitByte is exclusive from a commit's check of the publication to
+	// its store; a locking-mode holder takes it shared before the publication
+	// byte, so it waits for a commit past its check rather than failing it
+	// after its sync, as C grants no SHARED inside a writer's EXCLUSIVE.
 	segCommitByte = 4
 )
 
@@ -87,6 +77,10 @@ const (
 // is cksum and the pair is at endCtr/endPages). end 0 is the segment file
 // alone; end -1 is a replacement in progress, which a reader recovers from.
 type pubRecord struct {
+// gen changes whenever the files are replaced. fenced is stored by a commit
+// that failed after its write and could not zero its batch: the lifetime-end
+// recovery extends no fenced record, and the next commit, writing over that
+// batch, stores an unfenced one.
 	seq, gen           uint64
 	end                int64
 	cksum              uint64
@@ -97,8 +91,8 @@ type pubRecord struct {
 
 // pubBufs holds the buffers a record is read and written through, which
 // escape to the file calls: a commit reads and stores the record several
-// times.
-var pubBufs = sync.Pool{New: func() any { return new([2 * pubSlotSize]byte) }}
+// times. A read takes two copies of both slots.
+var pubBufs = sync.Pool{New: func() any { return new([4 * pubSlotSize]byte) }}
 
 func (r *pubRecord) encode(b []byte) {
 	copy(b, pubMagic)
@@ -140,15 +134,50 @@ func decodePub(b []byte) (pubRecord, bool) {
 	return r, true
 }
 
-// readPub is the newest slot that decodes.
+// readPub is the newest slot that decodes. It takes no lock: both slots are
+// read twice until the two reads agree, as walIndexTryHdr compares its two
+// header copies, so a read that overlaps a store is taken again. A store torn
+// by a crash, or one stalled across both reads, fails its checksum and leaves
+// the other slot: the publication before that store.
 func readPub(f *os.File) (pubRecord, bool) {
-	b := pubBufs.Get().(*[2 * pubSlotSize]byte)
+	return readPubAs(f, false)
+}
+
+// readPubAs is readPub, reading once when held: the caller holds the
+// publication byte exclusive, so no store overlaps the read.
+func readPubAs(f *os.File, held bool) (pubRecord, bool) {
+	b := pubBufs.Get().(*[4 * pubSlotSize]byte)
 	defer pubBufs.Put(b)
-	n, _ := fsio.ReadAt(f, b[:], pubSlotOff)
+	one, two := b[:2*pubSlotSize], b[2*pubSlotSize:]
+	var n int
+	var start time.Time
+	for i := 0; ; i++ {
+		n, _ = fsio.ReadAt(f, one, pubSlotOff)
+		if held {
+			break
+		}
+		m, _ := fsio.ReadAt(f, two, pubSlotOff)
+		if n == m && string(one[:n]) == string(two[:m]) {
+			break
+		}
+		// A store is a single write of one slot, under the writer byte, so
+		// reads disagree only for a moment; a file that never reads the same
+		// twice is answered from the last read after BusyTimeout.
+		if i < 16 {
+			runtime.Gosched()
+			continue
+		}
+		if start.IsZero() {
+			start = time.Now()
+		} else if time.Since(start) > BusyTimeout {
+			break
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
 	var best pubRecord
 	ok := false
 	for i := 0; (i+1)*pubSlotSize <= n; i++ {
-		if r, rok := decodePub(b[i*pubSlotSize:]); rok && (!ok || r.seq > best.seq) {
+		if r, rok := decodePub(one[i*pubSlotSize:]); rok && (!ok || r.seq > best.seq) {
 			best, ok = r, true
 		}
 	}
@@ -158,12 +187,12 @@ func readPub(f *os.File) (pubRecord, bool) {
 // writePub stores r over the older slot. The caller holds the publication
 // byte exclusive and the writer byte, so nothing else stores meanwhile.
 func writePub(f *os.File, r pubRecord) error {
-	cur, ok := readPub(f)
+	cur, ok := readPubAs(f, true)
 	r.seq = 1
 	if ok {
 		r.seq = cur.seq + 1
 	}
-	b := pubBufs.Get().(*[2 * pubSlotSize]byte)
+	b := pubBufs.Get().(*[4 * pubSlotSize]byte)
 	defer pubBufs.Put(b)
 	r.encode(b[:pubSlotSize])
 	_, err := fsio.WriteAt(f, b[:pubSlotSize], pubSlotOff+int64(r.seq%2)*pubSlotSize)
@@ -209,20 +238,24 @@ func lockPubShared(lf *os.File, wait time.Duration) error {
 	return acquireLock(lf, segPubByte, 1, false, wait)
 }
 
-// pubLoad reads the record, holding the publication byte only for the read.
-func pubLoad(lf *os.File, wait time.Duration) (deltaLimit, error) {
-	return pubLoadAs(lf, false, wait)
+// pubLoad reads the record. It takes no lock (readPub), so a reader never
+// holds anything a commit waits for.
+func pubLoad(lf *os.File) deltaLimit {
+	r, ok := readPub(lf)
+	return deltaLimit{rec: r, ok: ok}
 }
 
-// pubLoadAs is pubLoad holding the byte exclusive when excl.
+// pubLoadAs is pubLoad holding the publication byte exclusive when excl: a
+// writer's check, before it writes, that no connection holds it shared for
+// locking_mode=exclusive. wait bounds the wait for such a holder.
 func pubLoadAs(lf *os.File, excl bool, wait time.Duration) (deltaLimit, error) {
-	if err := acquireLock(lf, segPubByte, 1, excl, wait); err != nil {
-		if excl {
-			return deltaLimit{}, segmentLockBusy(err, "write")
-		}
-		return deltaLimit{}, segmentLockBusy(err, "read")
+	if !excl {
+		return pubLoad(lf), nil
 	}
-	r, ok := readPub(lf)
+	if err := acquireLock(lf, segPubByte, 1, true, wait); err != nil {
+		return deltaLimit{}, segmentLockBusy(err, "write")
+	}
+	r, ok := readPubAs(lf, true)
 	releaseLock(lf, segPubByte, 1)
 	return deltaLimit{rec: r, ok: ok}, nil
 }
@@ -631,7 +664,7 @@ func pubLimitOf(segPath string) (deltaLimit, error) {
 		return deltaLimit{}, err
 	}
 	defer lf.Close()
-	return pubLoad(lf, BusyTimeout)
+	return pubLoad(lf), nil
 }
 
 // viewIs reports whether lim publishes exactly the state this session's rows
@@ -674,14 +707,18 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 	var r pubRecord
 	// A session's commit reads the record with the byte exclusive: a
 	// connection holding it for locking_mode=exclusive refuses the commit
-	// here, before anything is written, as C's SHARED lock refuses a writer's
-	// EXCLUSIVE. Under the commit lock, which keeps a new such holder out
-	// until the commit is published (lockPubShared).
+	// here, before anything is written, after the session's busy timeout, as
+	// C's SHARED lock refuses a writer's EXCLUSIVE. Under the commit lock,
+	// which keeps a new such holder out until the commit is published
+	// (lockPubShared), so the store below has no rival to wait for. The commit
+	// byte itself is held by others only for a moment, never across a sync
+	// (lockPubShared, a commit's own check and store), so it is waited for
+	// whatever the session's timeout.
 	excl, wait := carry.pubCheck, BusyTimeout
 	if excl {
 		wait = carry.pubWait
 	}
-	if err := acquireLock(lf, segCommitByte, 1, true, wait); err != nil {
+	if err := acquireLock(lf, segCommitByte, 1, true, BusyTimeout); err != nil {
 		return segmentLockBusy(err, "write")
 	}
 	defer releaseLock(lf, segCommitByte, 1)
@@ -790,7 +827,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		if !unpublishSegDeltaBatch(f, off, carry) {
 			fenced := r
 			fenced.fenced = true
-			pubStore(lf, fenced, wait)
+			pubStore(lf, fenced, BusyTimeout)
 		}
 		return err
 	}
@@ -824,7 +861,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		}
 	}
 	np := pubRecord{gen: r.gen, end: end, cksum: cksum, endCtr: endCtr, endPages: endPages, baseCtr: baseCtr, basePages: basePages}
-	if err := pubStore(lf, np, wait); err != nil {
+	if err := pubStore(lf, np, BusyTimeout); err != nil {
 		return unpublish(err)
 	}
 	carry.offset, carry.cksum, carry.version, carry.known = end, cksum, version, true
