@@ -18,6 +18,7 @@ func TestAggIdenticalInputsEvaluateOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(g INTEGER, a INTEGER, b TEXT)`,
 		`INSERT INTO t VALUES(1,1,'2'),(1,2,'3'),(1,3,NULL),(2,4,'1.5'),(2,1,'10')`,

@@ -17,6 +17,7 @@ func TestIndexInfoOfAWithoutRowidAutoIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE wr(a TEXT, b INT, c, PRIMARY KEY(a,b)) WITHOUT ROWID`,
 		// UNIQUE has schema row, PK does not.

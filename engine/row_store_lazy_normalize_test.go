@@ -12,6 +12,7 @@ func TestWriteScanNormalizesEachRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { sess.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, k INTEGER, v)`,
 		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1000) INSERT INTO t SELECT x, x, x % 10, NULL FROM c`,

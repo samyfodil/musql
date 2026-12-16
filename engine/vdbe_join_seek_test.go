@@ -20,6 +20,7 @@ func buildJoinSeekTestDB(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	must := func(s string) {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

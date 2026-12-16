@@ -15,6 +15,7 @@ func fkParentUpdateDB(t testing.TB, action string, kids int) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`PRAGMA foreign_keys=ON`,
 		`CREATE TABLE product(id INTEGER PRIMARY KEY, stock INT)`,

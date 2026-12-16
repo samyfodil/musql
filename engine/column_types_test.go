@@ -53,6 +53,7 @@ func TestCensusColumnTypesCountsWhatIsStored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(a, b, c)`,
 		`INSERT INTO t VALUES(1, 'x', NULL)`,

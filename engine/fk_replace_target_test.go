@@ -51,6 +51,7 @@ func TestReplaceStillRaisesAnUnresolvableForeignKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`PRAGMA foreign_keys=ON`,
 			`CREATE TABLE ch(a REFERENCES nosuchparent(x))`,

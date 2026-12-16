@@ -19,6 +19,7 @@ func seamDB(t *testing.T, stmts ...string) (*Session, string) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range stmts {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("Exec(%s): %v", s, err)

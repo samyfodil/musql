@@ -142,6 +142,7 @@ func aggItemCollFixture(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t2(a TEXT COLLATE NOCASE, b TEXT COLLATE BINARY, n INTEGER)`,
 		`INSERT INTO t2 VALUES('aBc','DeF',1)`,

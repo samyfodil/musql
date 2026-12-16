@@ -52,6 +52,7 @@ func TestSegJoinTextBoundsMatchLoop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		segJoinBytesPasses.Store(0)
 		for _, q := range queries {
 			want := fmt.Sprint(p.plain(q))

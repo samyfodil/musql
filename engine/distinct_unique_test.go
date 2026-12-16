@@ -38,6 +38,7 @@ func TestDistinctUniqueMatchesSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	defer func() { db.Close() }()
 	for _, q := range []string{
 		`CREATE TABLE r (k INTEGER PRIMARY KEY, a INT, b REAL)`,

@@ -41,6 +41,7 @@ func newEmptyPager(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	p, err := db.SnapshotPager()
 	if err != nil {
 		t.Fatalf("SnapshotPager: %v", err)
@@ -178,6 +179,7 @@ func TestCreateVirtualTablePersistAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec("CREATE VIRTUAL TABLE ser USING fts4(x)"); err != nil {
 		t.Fatalf("CREATE VIRTUAL TABLE: %v", err)
 	}
@@ -261,6 +263,7 @@ func TestVirtualTableRecoversAcrossOpenWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec("CREATE VIRTUAL TABLE ser USING fts4(x)"); err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +274,7 @@ func TestVirtualTableRecoversAcrossOpenWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite (recovery over a vtab schema row): %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	// A subsequent write must succeed despite the vtab row being present.
 	if err := db2.Exec("CREATE TABLE t(a)"); err != nil {
 		t.Fatalf("CREATE TABLE after vtab recovery: %v", err)

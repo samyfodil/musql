@@ -351,6 +351,7 @@ func maskScanDB(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	stmts := []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, r REAL, s TEXT, b BLOB)`,
 		`INSERT INTO t(id,a,r,s,b) VALUES(1, 10, 2, 'hello', x'00ff10')`,
@@ -633,6 +634,7 @@ func TestGeneratedColumnsAreNeverMasked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE g(a INTEGER, b INTEGER, v INTEGER AS (a+b) VIRTUAL, s INTEGER AS (a*b) STORED)`,
 		`INSERT INTO g(a,b) VALUES(2,3)`,
@@ -687,6 +689,7 @@ func TestWithoutRowidScanUnaffected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE w(a TEXT, b INTEGER, c TEXT, PRIMARY KEY(b)) WITHOUT ROWID`,
 		`INSERT INTO w VALUES('x', 2, 'p')`,

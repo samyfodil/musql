@@ -14,6 +14,7 @@ func TestResolveAttachURIPathVFSParameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 
 	unknownErr := db.Exec(`ATTACH 'file:` + filepath.Join(dir, "a.musq") + `?vfs=tvfs2' AS a`)
 	if unknownErr == nil {

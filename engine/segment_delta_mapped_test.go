@@ -21,6 +21,7 @@ func TestSecondConnectionMapsTheDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, s := range []string{`CREATE TABLE t(a, b)`, `BEGIN`,
 		`WITH d(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM d WHERE x < 20000) INSERT INTO t SELECT x, randomblob(10000) FROM d`,
 		`COMMIT`} {

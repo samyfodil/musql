@@ -53,6 +53,7 @@ func r30Build(t *testing.T, name string, idx []string) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	stmts := append([]string{
 		"CREATE TABLE t1(x,y)",
 		"CREATE TABLE t2(k,v,w)",

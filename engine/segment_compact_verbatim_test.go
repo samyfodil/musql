@@ -18,6 +18,7 @@ func TestCompactionCarriesUntouchedSegmentsVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { sess.Discard() })
 	model := map[int64]int64{}
 	for _, s := range []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)`,
@@ -64,6 +65,7 @@ func TestCompactionCarriesUntouchedSegmentsVerbatim(t *testing.T) {
 		if oerr != nil {
 			t.Fatal(oerr)
 		}
+		t.Cleanup(func() { s.Discard() })
 		for _, q := range stmts {
 			if e := s.Exec(q); e != nil {
 				t.Fatalf("%s: %v", q, e)

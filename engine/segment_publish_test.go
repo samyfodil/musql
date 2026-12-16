@@ -28,6 +28,7 @@ func TestFailedPublishAfterSyncIsNeverServed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	if err := w.Exec(`PRAGMA busy_timeout=100`); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +36,7 @@ func TestFailedPublishAfterSyncIsNeverServed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { held.Discard() })
 	inSync, release := blockDeltaSync(t, datasyncFile)
 	done := startCommit(w, `INSERT INTO t VALUES(2, 'b')`)
 	waitSync(t, inSync, done)
@@ -165,6 +167,7 @@ func TestCommitAfterPromotionToThePublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { b.Discard() })
 			if !tc.tail {
 				b.maxSize = 1 << 40 // as PRAGMA max_size: no written-ahead tail
 			}
@@ -191,6 +194,7 @@ func TestCommitAfterPromotionToThePublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { c.Discard() })
 			if n := kindsCount(t, c); n != 1 {
 				t.Errorf("a new connection after a's commit sees %d rows, want 1", n)
 			}
@@ -269,6 +273,7 @@ func TestFencedPublicationIsNeverExtended(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { r.Discard() })
 	if got := fsyncIDs(t, r); got != "1" {
 		t.Errorf("after the last connection closed, ids %q, want 1", got)
 	}
@@ -403,6 +408,7 @@ func TestLockingModeReaderRecoversAStaleRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("another connection opening beside the locking-mode reader: %v", err)
 	}
+	t.Cleanup(func() { b.Discard() })
 	b.Discard()
 }
 
@@ -637,6 +643,7 @@ func TestReadersNeverFailABusyTimeoutZeroCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { w.Discard() })
 			defer func() { w.Discard() }()
 			if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
 				t.Fatal(err)
@@ -844,6 +851,7 @@ func TestStaleDeltaHeldOpenStillTakesCommits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { w.Discard() })
 			if err := w.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
 				t.Fatal(err)
 			}
@@ -878,6 +886,7 @@ func TestReadersNeverFailABusyTimeoutZeroRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	defer func() { w.Discard() }()
 	if err := w.Exec(`PRAGMA busy_timeout=0`); err != nil {
 		t.Fatal(err)
@@ -1085,6 +1094,7 @@ func TestARetryAfterAFailedFenceSyncSurvivesPowerLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	err = w.Exec(`INSERT INTO t VALUES(3, 'c')`)
 	if err == nil {
 		_, err = w.Commit()
@@ -1267,6 +1277,7 @@ func TestDirectorySyncFailureFailsTheCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { w.Discard() })
 			syncDeltaDir = func(string) error { return eio }
 			syncDir = func(string) error { return eio }
 			err = w.Exec(tc.sql)

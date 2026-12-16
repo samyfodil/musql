@@ -110,6 +110,7 @@ func TestFailedCommitFsyncLeavesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { r.Discard() })
 	if n := count(r); n != 2 {
 		t.Errorf("a new reader counts %d rows after the failed commit, want 2", n)
 	}
@@ -512,6 +513,7 @@ func unpublishedBatch(t *testing.T, path, sql string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	w.NoSyncOnCommit = true
 	if err := w.Exec(sql); err != nil {
 		t.Fatal(err)
@@ -539,11 +541,13 @@ func TestUnpublishedBatchServedOnlyOnceTheLifetimeEnds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { held.Discard() })
 		unpublishedBatch(t, path, `INSERT INTO t VALUES(2, 'b')`)
 		r, err := OpenWrite(path)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { r.Discard() })
 		if got := fsyncIDs(t, r); got != "1" {
 			t.Errorf("with a connection open, ids %q, want 1", got)
 		}
@@ -572,6 +576,7 @@ func TestUnpublishedBatchServedOnlyOnceTheLifetimeEnds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { held.Discard() })
 		unpublishedBatch(t, path, `INSERT INTO t VALUES(2, printf('%.4000c', 'b'))`)
 		if err := held.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
 			t.Fatal(err)
@@ -643,6 +648,7 @@ func TestCommitCrashHelper(t *testing.T) {
 		fmt.Println("ERROR", err)
 		os.Exit(1)
 	}
+	t.Cleanup(func() { w.Discard() })
 	CommitSyncHookForTest = func() {
 		fmt.Println("SYNCING")
 		time.Sleep(time.Hour) // until killed
@@ -713,6 +719,7 @@ func TestCrashBetweenWriteAndFsync(t *testing.T) {
 			if err != nil {
 				t.Fatalf("opening during another process's fsync: %v", err)
 			}
+			t.Cleanup(func() { r.Discard() })
 			if got := fsyncIDs(t, r); got != "1" {
 				t.Errorf("during another process's fsync, ids %q, want 1", got)
 			}
@@ -826,6 +833,7 @@ func TestLockingModeCommitNotVisibleBeforeFsync(t *testing.T) {
 		<-done
 		t.Fatalf("opening during the fsync: %v", err)
 	}
+	t.Cleanup(func() { r.Discard() })
 	got := fsyncIDs(t, r)
 	r.Discard()
 	close(release)

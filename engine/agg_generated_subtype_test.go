@@ -14,6 +14,7 @@ func TestGeneratedColumnRowCanCarrySubtype(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE TABLE tg(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, g AS (json_array(v)))`); err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,7 @@ func TestR30IndexChainIsReverseCreationOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t(a, b, o)",
 		"CREATE INDEX first_made ON t(a)",

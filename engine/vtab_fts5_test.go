@@ -16,6 +16,7 @@ func newFts5DB(t *testing.T) *engine.Session {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	return db
 }
 

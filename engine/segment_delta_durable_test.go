@@ -186,6 +186,7 @@ func failCommit(t *testing.T, path, sql string, fail func(error) func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	restore := fail(eio)
 	err = w.Exec(sql)
 	if err == nil {
@@ -235,6 +236,7 @@ func TestDeltaCreatedUnsyncedIsDirSyncedByTheFirstDurableCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.Discard() })
 	w.NoSyncOnCommit = true
 	if err := w.Exec(`INSERT INTO t VALUES(3, 'c')`); err != nil {
 		t.Fatal(err)

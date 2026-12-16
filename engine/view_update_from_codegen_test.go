@@ -414,6 +414,7 @@ func TestViewUpdateFromBodyWritesReachTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE b(k,v)`,
 		`CREATE VIEW v1 AS SELECT k,v FROM b`,
@@ -434,6 +435,7 @@ func TestViewUpdateFromBodyWritesReachTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	const stmt = `UPDATE v1 SET v=m.nv FROM m WHERE m.k=v1.k`
 	_, cerr := db2.compileWrite(stmt)
 	if cerr != nil {

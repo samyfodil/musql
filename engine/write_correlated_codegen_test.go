@@ -62,6 +62,7 @@ func compileWriteShape(t *testing.T, tc conflictShapeCase) (*Session, *Program, 
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range tc.setup {
 		if err := db.Exec(s); err != nil {
 			db.Discard()
@@ -328,6 +329,7 @@ func TestWriteCorrelatedAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		bad := false
 		for _, s := range append(append([]string(nil), tc.setup...), tc.stmts...) {
 			if err := db.Exec(s); err != nil {

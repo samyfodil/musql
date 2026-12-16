@@ -15,6 +15,7 @@ func TestCrossDatabaseWriteRoutesToTheAttachedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	aux := filepath.Join(dir, "aux.musq")
 	for _, s := range []string{
 		`CREATE TABLE t(a)`,
@@ -277,6 +278,7 @@ func TestAttachedPragmaRoutesToTheNamedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE m1(a)`,
 		`ATTACH '` + auxPath + `' AS aux`,
@@ -849,6 +851,7 @@ func TestAttachedOriginatingTriggerStaysDeclinedOutsideItsNarrowShape(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		aux := filepath.Join(d, "aux.musq")
 		for _, s := range []string{
 			`ATTACH '` + aux + `' AS aux`,

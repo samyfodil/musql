@@ -22,6 +22,7 @@ func TestVMJITSubqueryValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	defer func() { db.Close() }()
 	for _, q := range []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, r REAL, s TEXT)`,

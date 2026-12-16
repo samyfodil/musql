@@ -43,6 +43,7 @@ func TestNonASCIIKeywordSpellingIsNotAKeyword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec("CREATE TABLE t(a INTEGER)"); err != nil {
 		t.Fatal(err)
 	}

@@ -13,6 +13,7 @@ func TestFts3OptimizeMidTransactionUntainted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE ft USING fts3(x)`,
 		`INSERT INTO ft VALUES('a one'), ('b one'), ('c one')`,
@@ -69,6 +70,7 @@ func TestFts3OptimizeMidTransactionTainted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE ft USING fts3(x)`,
 		`BEGIN`,

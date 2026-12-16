@@ -54,6 +54,7 @@ func TestInstallSegmentFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	run(s, `CREATE TABLE u(b TEXT)`, `INSERT INTO u VALUES('x')`)
 	s.Close()
 	if _, err := CompactSegmentFile(src); err != nil {

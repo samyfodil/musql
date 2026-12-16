@@ -41,6 +41,7 @@ func openWindowFixture(t *testing.T, setup []string) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range setup {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

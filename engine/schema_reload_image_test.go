@@ -15,6 +15,7 @@ func TestReloadFromImageKeepsThisSessionsInsertsOverAnExistingFile(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(a, b)`,
 		`INSERT INTO t VALUES(1, 'one')`,

@@ -16,6 +16,7 @@ func buildDB(t testing.TB, path string, stmts ...string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, s := range stmts {
 		if err := n.Exec(s); err != nil {
 			n.Discard()
@@ -34,6 +35,7 @@ func execDB(t testing.TB, path string, stmts ...string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, s := range stmts {
 		if err := n.Exec(s); err != nil {
 			n.Discard()
@@ -95,6 +97,7 @@ func allTablesOf(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	_, rows, err := n.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`, nil)
 	n.Discard()
 	if err != nil {

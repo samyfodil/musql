@@ -27,6 +27,7 @@ func testVDBETopNOnce(t *testing.T, nRows, keyCard int, seed int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if _, _, err := db.ExecArgs("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, k2 INTEGER)", nil); err != nil {
 		t.Fatal(err)
 	}

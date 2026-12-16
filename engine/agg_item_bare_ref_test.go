@@ -18,6 +18,7 @@ func bareRefFixture(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(k, v, s)`,
 		`INSERT INTO t VALUES(1,10,'a'),(1,11,'b'),(2,12,'c')`,

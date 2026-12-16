@@ -209,6 +209,7 @@ func TestAttachExclusiveLockingModeHoldsAuxLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seedSess.Discard() })
 	seed := seedSess
 	if err := lockingExec(seed, `ATTACH '`+auxPath+`' AS aux`); err != nil {
 		t.Fatalf("seed ATTACH: %v", err)
@@ -227,6 +228,7 @@ func TestAttachExclusiveLockingModeHoldsAuxLock(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		t.Cleanup(func() { w.Discard() })
 		if err := lockingExec(w, `INSERT INTO t VALUES(1)`); err != nil {
 			w.Discard()
 			return err
@@ -288,6 +290,7 @@ func TestAttachExclusiveLockingModeBusyConflictUndoesAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seedSess.Discard() })
 	seed := seedSess
 	if err := lockingExec(seed, `ATTACH '`+auxPath+`' AS aux`); err != nil {
 		t.Fatalf("seed ATTACH: %v", err)
@@ -399,6 +402,7 @@ func TestAttachExclusiveLockingModeAliasingDetachDoesNotSelfConflict(t *testing.
 		if werr != nil {
 			return werr
 		}
+		t.Cleanup(func() { w.Discard() })
 		if werr := lockingExec(w, `CREATE TABLE t(x)`); werr != nil {
 			w.Discard()
 			return werr
@@ -433,6 +437,7 @@ func TestAttachExclusiveLockingModeAliasingRealWriteStillConflicts(t *testing.T)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seedSess.Discard() })
 	seed := seedSess
 	if err := lockingExec(seed, `ATTACH '`+sharedPath+`' AS a1`); err != nil {
 		t.Fatalf("seed ATTACH: %v", err)
@@ -492,6 +497,7 @@ func TestAttachExclusiveLockingModeAliasingWriteRefusedEvenWithoutExplicitDetach
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seedSess.Discard() })
 	seed := seedSess
 	if err := lockingExec(seed, `ATTACH '`+sharedPath+`' AS a1`); err != nil {
 		t.Fatalf("seed ATTACH: %v", err)
@@ -507,6 +513,7 @@ func TestAttachExclusiveLockingModeAliasingWriteRefusedEvenWithoutExplicitDetach
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { dbSess.Discard() })
 	db := dbSess
 	if got, err := lockingModeOf(t, db, `PRAGMA locking_mode = exclusive`); err != nil || got != "exclusive" {
 		t.Fatalf("locking_mode=exclusive: %q, %v", got, err)
@@ -549,6 +556,7 @@ func TestAttachExclusiveLockingModeAliasingPureReadNotConflicted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seedSess.Discard() })
 	seed := seedSess
 	if err := lockingExec(seed, `ATTACH '`+sharedPath+`' AS a1`); err != nil {
 		t.Fatalf("seed ATTACH: %v", err)
@@ -564,6 +572,7 @@ func TestAttachExclusiveLockingModeAliasingPureReadNotConflicted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { dbSess.Discard() })
 	db := dbSess
 	if got, err := lockingModeOf(t, db, `PRAGMA locking_mode = exclusive`); err != nil || got != "exclusive" {
 		t.Fatalf("locking_mode=exclusive: %q, %v", got, err)

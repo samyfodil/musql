@@ -17,6 +17,7 @@ func TestRewriteKeepsEachTablesRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	for _, s := range []string{`CREATE TABLE a(x)`, `CREATE TABLE b(x)`, `DROP TABLE a`,
 		`CREATE TABLE c(y)`, `INSERT INTO c VALUES (1)`} {
 		if err := n.Exec(s); err != nil {

@@ -42,6 +42,7 @@ func TestSeriesInSubqueryReadingEnclosingRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { n.Discard() })
 		_, rows, err := n.Query(tc.q, nil)
 		n.Discard()
 		if err != nil {

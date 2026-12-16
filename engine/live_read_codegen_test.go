@@ -276,6 +276,7 @@ func TestLiveReadRunsAtFireTime(t *testing.T) {
 		if err != nil {
 			t.Fatalf("[%s] create: %v", tc.name, err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range tc.setup {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("[%s] setup %q: %v", tc.name, s, err)
@@ -366,6 +367,7 @@ func TestLiveReadDeclinesWhatItCannotReLower(t *testing.T) {
 		if err != nil {
 			t.Fatalf("[%s] create: %v", tc.name, err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		bad := false
 		for _, s := range tc.setup {
 			if err := db.Exec(s); err != nil {
