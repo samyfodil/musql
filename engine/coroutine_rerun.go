@@ -1307,7 +1307,14 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 				if !ok {
 					return false
 				}
-				taken, _ := follow(sub, d)
+				// existsToJoin rewrites the sub-select, whose loops
+				// sqlite3Select codes (windowFlatOrder).
+				var auto []bool
+				order, keys, planNRow, ok := windowFlatOrder(p, c, srcs, sub, d, &auto)
+				if !ok || len(auto) != len(order) {
+					return false
+				}
+				taken, _ := install(sub, order, keys, auto, planNRow)
 				if taken {
 					subAuto, subOrder = make([]bool, len(srcs)), sub.OrderBy
 					for i := range srcs {

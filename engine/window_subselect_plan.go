@@ -455,9 +455,6 @@ func windowFollowSubqueryPlan(c *compiler, stmt *SelectStmt, srcs []joinSource, 
 			return false
 		}
 	}
-	if _, applies, _ := wherePlanExistsToJoin(p, c, srcs, stmt); applies {
-		return false
-	}
 	sub, ok := windowSubSelectStmt(p, stmt, plan.calls, plan.levelHeads[len(plan.levelHeads)-1])
 	if !ok {
 		return false
