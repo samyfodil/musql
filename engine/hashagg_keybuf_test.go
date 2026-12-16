@@ -56,6 +56,7 @@ func TestGroupByHashKeyMatchesSortedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	// No declared column type: the key column keeps each row's own storage
 	// class, so one column really does carry all five of them at once.
 	if err := db.Exec(`CREATE TABLE g(id INTEGER PRIMARY KEY, k, v INTEGER)`); err != nil {

@@ -17,6 +17,7 @@ func r30AttachDB(t *testing.T, path, schemaName string, stmts []string) *ReadOnl
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range stmts {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

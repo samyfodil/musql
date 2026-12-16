@@ -22,6 +22,7 @@ func TestOrderByMatchesReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, `CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c)`)
 	rng := rand.New(rand.NewSource(634))
 	const n = 3000

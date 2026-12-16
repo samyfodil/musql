@@ -24,6 +24,7 @@ func TestPragmaTuningDBAttachedPageSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { auxSess.Discard() })
 	if err := auxSess.Exec(`PRAGMA page_size = 8192`); err != nil {
 		t.Fatal(err)
 	}

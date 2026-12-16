@@ -16,6 +16,7 @@ func memdbTestDB(t *testing.T) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	return db
 }
 

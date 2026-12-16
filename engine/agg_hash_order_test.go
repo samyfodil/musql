@@ -21,6 +21,7 @@ func TestGroupByOrderKeyUsesHashDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	db.Exec(`CREATE TABLE t(k INTEGER, j INTEGER, v INTEGER)`)
 	for i := 0; i < 60; i++ {
 		db.Exec(fmt.Sprintf(`INSERT INTO t VALUES(%d,%d,%d)`, i%5, i%3, i))
@@ -96,6 +97,7 @@ func TestGroupByOrderKeyAnswersIdentically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	db.Exec(`CREATE TABLE t(k INTEGER, j INTEGER, v INTEGER)`)
 	for i := 0; i < 400; i++ {
 		n := fmt.Sprintf("%d", (i*7)%11)

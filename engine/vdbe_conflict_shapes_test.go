@@ -286,6 +286,7 @@ func TestOrAbortReportsTheSameTextAsPlainAbort(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create: %v", err)
 			}
+			t.Cleanup(func() { db.Discard() })
 			for _, s := range append(append([]string{}, tc.setup...), tc.rows...) {
 				if err := db.Exec(s); err != nil {
 					t.Fatalf("setup %q: %v", s, err)

@@ -1,5 +1,7 @@
 package engine
 
+import "os"
+
 // CommitInfo is a database's committed state: the segment file at Path plus
 // the first DeltaEnd bytes of its delta. Those bytes are never rewritten while
 // the segment file stands, and the segment file is only replaced by rename, so
@@ -15,10 +17,14 @@ type CommitInfo struct {
 var commitHook func(CommitInfo)
 
 // CommitState calls fn with path's committed state, holding the shared lock so
-// no commit lands until fn returns.
+// the files are not replaced until fn returns. A commit may still append and
+// sync meanwhile: what it adds is not in the state until it is published. A
+// commit that rewrites the file waits for fn, up to the larger of its busy
+// timeout and BusyTimeout, and fails with BUSY past it (segment_publish.go,
+// invariant 4), so a long fn can fail one.
 func CommitState(path string, fn func(CommitInfo) error) error {
-	return withSegmentReadLock(path, func() error {
-		info, err := commitStateUnlocked(path)
+	return withSegmentReadLock(path, func(lim deltaLimit) error {
+		info, err := commitStateUnlocked(path, lim)
 		if err != nil {
 			return err
 		}
@@ -26,13 +32,12 @@ func CommitState(path string, fn func(CommitInfo) error) error {
 	})
 }
 
-func commitStateUnlocked(path string) (CommitInfo, error) {
+func commitStateUnlocked(path string, lim deltaLimit) (CommitInfo, error) {
 	f, err := OpenSegmentFile(path)
 	if err != nil {
 		return CommitInfo{}, err
 	}
-	baseCtr, basePages := f.srcChangeCounter, f.srcPageCount
-	f.Close()
+	defer f.Close()
 	m, data, err := mapSegDelta(segDeltaPath(path))
 	if err != nil {
 		return CommitInfo{}, err
@@ -40,15 +45,14 @@ func commitStateUnlocked(path string) (CommitInfo, error) {
 	if m != nil {
 		defer m.Close()
 	}
-	info := CommitInfo{Path: path, Counter: baseCtr}
-	if len(data) < segDeltaHdrSize {
-		return info, nil // absent, or too short to hold a batch: the file stands alone
-	}
-	st, err := replaySegDelta(data, baseCtr, basePages, nil)
+	info := CommitInfo{Path: path, Counter: f.srcChangeCounter}
+	st, err := replayPublished(f, data, lim, nil)
 	if err != nil {
 		return CommitInfo{}, err
 	}
-	info.Counter, info.DeltaEnd = st.endCtr, st.bytes
+	if st.version != 0 {
+		info.Counter, info.DeltaEnd = st.endCtr, st.bytes
+	}
 	return info, nil
 }
 
@@ -57,12 +61,33 @@ func commitStateUnlocked(path string) (CommitInfo, error) {
 // files at its next statement. fn must leave a committed state; path need not
 // exist yet.
 func ReplaceState(path string, fn func() error) error {
-	return withSegmentWriteLock(path, func() error {
+	return withSegmentWriteLock(path, func(lf *os.File) error {
 		done, err := segChangeBegin(path)
 		if err != nil {
 			return err
 		}
 		defer done()
-		return fn()
+		return pubReplace(path, lf, fn)
+	})
+}
+
+// ReplaceStateFrom is ReplaceState for an existing database, telling fn the
+// committed state it replaces. No commit is in flight under the lock.
+func ReplaceStateFrom(path string, fn func(CommitInfo) error) error {
+	return withSegmentWriteLock(path, func(lf *os.File) error {
+		done, err := segChangeBegin(path)
+		if err != nil {
+			return err
+		}
+		defer done()
+		var info CommitInfo
+		if err := heldPub(path, lf, func(lim deltaLimit) error {
+			var serr error
+			info, serr = commitStateUnlocked(path, lim)
+			return serr
+		}); err != nil {
+			return err
+		}
+		return pubReplace(path, lf, func() error { return fn(info) })
 	})
 }

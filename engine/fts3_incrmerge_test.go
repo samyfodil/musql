@@ -80,6 +80,7 @@ func TestFts3IncrmergeMovesData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('alpha')`,
@@ -136,6 +137,7 @@ func TestFts3IncrmergeEmptyResultOrphansMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a, order=DESC)`,
 		`INSERT INTO t(a) VALUES(0)`,
@@ -194,6 +196,7 @@ func TestFts3IncrmergeCascades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('m1')`,
@@ -236,6 +239,7 @@ func TestFts3IncrmergeNoOpStillCreatesStatTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts3(a)`,
 		`INSERT INTO t(a) VALUES('solo')`,
@@ -274,6 +278,7 @@ func TestFts3IncrmergeDeclinesResumeHint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('x')`,
@@ -306,6 +311,7 @@ func TestFts3IncrmergeCorrupt4NonCanonicalIdx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts3(a, b)`,
 		`INSERT INTO t_segdir VALUES(0,2,1111,0,0,X'00')`,
@@ -360,6 +366,7 @@ func TestFts3IncrmergeNonCanonicalIdxRealContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`INSERT INTO t(a) VALUES('alpha')`,
@@ -410,6 +417,7 @@ func TestFts3IncrmergeDeclinesMultiLeafSpill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE VIRTUAL TABLE t USING fts4(a)`); err != nil {
 		t.Fatal(err)
 	}
@@ -452,6 +460,7 @@ func TestFts3IncrmergeDeclinesPromotion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		// Placeholder segment at level 2 to trigger promotion.
@@ -484,6 +493,7 @@ func TestFts3IncrmergeDeclinesAmbiguousLevelTie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a, prefix="1,1")`,
 		`INSERT INTO t(a) VALUES('cat')`,

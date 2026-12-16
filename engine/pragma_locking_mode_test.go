@@ -317,6 +317,7 @@ func TestPragmaLockingModeHoldsTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { seed.Discard() })
 	if err := lockingExec(seed, `CREATE TABLE t(x)`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
@@ -331,6 +332,7 @@ func TestPragmaLockingModeHoldsTheLock(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		t.Cleanup(func() { w.Discard() })
 		if err := lockingExec(w, `INSERT INTO t VALUES(1)`); err != nil {
 			w.Discard()
 			return err
@@ -348,6 +350,7 @@ func TestPragmaLockingModeHoldsTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { a.Discard() })
 	if got, err := lockingModeOf(t, a, `PRAGMA locking_mode=exclusive`); err != nil || got != "exclusive" {
 		a.Discard()
 		t.Fatalf("locking_mode=exclusive = %q, %v", got, err)
@@ -385,6 +388,7 @@ func lockingTestDB(t *testing.T) *Session {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := lockingExec(db, `CREATE TABLE t(x)`); err != nil {
 		db.Discard()
 		t.Fatalf("CREATE TABLE: %v", err)

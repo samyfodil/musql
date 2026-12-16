@@ -13,6 +13,7 @@ func TestAttachSegmentDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw2.Discard() })
 	if err := nw2.Exec(`CREATE TABLE b(x)`); err != nil {
 		t.Fatal(err)
 	}

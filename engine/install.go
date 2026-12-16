@@ -26,20 +26,25 @@ var ErrStateMoved = errors.New("engine: the database changed since its state was
 // as a commit after path's last: src's change counter is raised past path's,
 // so every session reloads. counter is path's state as the caller read it
 // (CommitState); a commit since is ErrStateMoved. src must have no delta.
-// path's delta goes first, so a crash midway leaves an older state, and
-// calling it again finishes the install.
+// src is renamed in first and path's delta removed after: the delta names
+// a file older than src, so it is never replayed beside it (staleDelta), and
+// an install that stops before its rename leaves path as it was.
 func InstallSegmentFile(path, src string, counter uint32) error {
 	if fi, err := os.Stat(segDeltaPath(src)); err == nil && fi.Size() > 0 {
 		return fmt.Errorf("engine: %s has a delta; compact it before installing it", src)
 	}
-	return withSegmentWriteLock(path, func() error {
+	return withSegmentWriteLock(path, func(lf *os.File) error {
 		done, err := segChangeBegin(path)
 		if err != nil {
 			return err
 		}
 		defer done()
-		cur, err := commitStateUnlocked(path)
-		if err != nil {
+		var cur CommitInfo
+		if err := heldPub(path, lf, func(lim deltaLimit) error {
+			var serr error
+			cur, serr = commitStateUnlocked(path, lim)
+			return serr
+		}); err != nil {
 			return err
 		}
 		if cur.Counter != counter {
@@ -54,14 +59,18 @@ func InstallSegmentFile(path, src string, counter uint32) error {
 				return err
 			}
 		}
-		if err := fsio.Remove(segDeltaPath(path)); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		syncDir(path)
-		if err := fsio.Rename(src, path); err != nil { // see fsio.Rename
-			return err
-		}
-		return syncDir(path)
+		return pubReplace(path, lf, func() error {
+			if err := fsio.Rename(src, path); err != nil { // see fsio.Rename
+				return err
+			}
+			if err := syncDir(path); err != nil {
+				return err
+			}
+			// Left behind, it is stale and the next commit replaces it.
+			fsio.Remove(segDeltaPath(path))
+			syncDir(path)
+			return nil
+		})
 	})
 }
 
@@ -95,8 +104,8 @@ var openFilesStopRenames = runtime.GOOS == "windows"
 // copied into dir instead.
 func PinCommittedFiles(path, dir string) (*PinnedFiles, error) {
 	p := &PinnedFiles{}
-	err := withSegmentReadLock(path, func() error {
-		info, err := commitStateUnlocked(path)
+	err := withSegmentReadLock(path, func(lim deltaLimit) error {
+		info, err := commitStateUnlocked(path, lim)
 		if err != nil {
 			return err
 		}

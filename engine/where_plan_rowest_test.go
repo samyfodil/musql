@@ -17,6 +17,7 @@ func r39Build(t *testing.T, extraDDL ...string) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	stmts := append([]string{"CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)"}, extraDDL...)
 	for _, s := range stmts {
 		if err := db.Exec(s); err != nil {

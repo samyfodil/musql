@@ -36,6 +36,7 @@ func TestRefreshKeepsConnectionPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { b.Discard() })
 	if e := b.Exec(`INSERT INTO p VALUES(2)`); e != nil {
 		t.Fatal(e)
 	}

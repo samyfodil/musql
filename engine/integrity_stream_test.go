@@ -81,6 +81,7 @@ func execAll(t *testing.T, path string, stmts ...string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range stmts {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("%s: %v", s, err)

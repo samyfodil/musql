@@ -28,6 +28,7 @@ func TestCatalogFingerprintSeesEveryObject(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { n.Discard() })
 			for _, s := range []string{`CREATE TABLE t(a)`, `CREATE VIRTUAL TABLE ft USING fts5(x)`} {
 				if err := n.Exec(s); err != nil {
 					t.Fatal(err)

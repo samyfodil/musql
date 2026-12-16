@@ -137,7 +137,7 @@ func TestCarriedAppendPointRejectsAnotherWritersBatch(t *testing.T) {
 		rowid int64
 	}{{&mine, 901}, {&other, 902}, {&mine, 903}} {
 		ctr++
-		if err := appendSegmentDeltaAt(segPath, baseCtr, basePages, put(step.rowid), ctr, basePages, step.carry, syncNone); err != nil {
+		if err := appendSegmentDeltaAt(segPath, baseCtr, basePages, put(step.rowid), ctr, basePages, step.carry, syncNone, true); err != nil {
 			t.Fatal(err)
 		}
 	}

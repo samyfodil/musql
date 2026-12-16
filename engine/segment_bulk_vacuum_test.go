@@ -17,6 +17,7 @@ func TestBulkLoadAndVerbatimVacuumKeepEveryRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	const rows = 60000
 	for _, q := range []string{
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, s TEXT)`,

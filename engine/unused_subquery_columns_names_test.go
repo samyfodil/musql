@@ -15,6 +15,7 @@ func TestPlainDerivedColsMatchTheCompile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, q := range []string{
 		`CREATE TABLE t(Alpha INTEGER PRIMARY KEY, beta TEXT, "Gam Ma" REAL, d)`,
 		`CREATE TABLE u(x, y)`,

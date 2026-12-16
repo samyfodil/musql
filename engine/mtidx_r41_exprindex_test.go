@@ -13,6 +13,7 @@ func TestR41WherePlanIndexListPureExprIndexMultiTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t1(a INT, b INT, c INT)",
 		"CREATE INDEX t1x ON t1(a+0, c)", // pure expression index: a+0, plain c
@@ -98,6 +99,7 @@ func TestR41CoveringFallbackStaysSingleTableOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t1(a INT, m INT)",
 		"CREATE INDEX t1x ON t1(a+0, m)", // pure expression index; its SECOND key column plainly covers t1's own "m"

@@ -30,7 +30,7 @@ func appendFixtureBatch(t *testing.T, segPath string, recs []SegDeltaRecord) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appendSegmentDeltaAt(segPath, baseCtr, basePages, recs, baseCtr+1, basePages, nil, syncFull); err != nil {
+	if err := appendSegmentDeltaAt(segPath, baseCtr, basePages, recs, baseCtr+1, basePages, nil, syncFull, true); err != nil {
 		t.Fatal(err)
 	}
 }

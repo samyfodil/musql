@@ -54,6 +54,7 @@ func TestInstallSegmentFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Discard() })
 	run(s, `CREATE TABLE u(b TEXT)`, `INSERT INTO u VALUES('x')`)
 	s.Close()
 	if _, err := CompactSegmentFile(src); err != nil {
@@ -274,6 +275,11 @@ func TestCommitStateRefusesABadDelta(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "d.musq")
 	buildDB(t, path, `CREATE TABLE t(a)`)
+	// Without the lock file nothing is published, so the delta is the log a
+	// recovery reads; with it, a delta past the publication is not read at all.
+	if err := os.Remove(path + segmentLockSuffix); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(segDeltaPath(path), append([]byte(segDeltaMagic), make([]byte, 60)...), 0o644); err != nil {
 		t.Fatal(err)
 	}

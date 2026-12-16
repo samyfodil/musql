@@ -81,6 +81,11 @@ type Session struct {
 	// appendAt is where this session's last batch ended, carried so a commit does
 	// not re-read the whole delta to find its own tail. See SegDeltaAppendState.
 	appendAt SegDeltaAppendState
+	// dirKept is a descriptor of the delta whose directory entry the session
+	// made durable, set by Close for an ATTACHed database's owner to carry to
+	// its next write session (attachedDB.dirKeep).
+	dirKept       *os.File
+	keepDirSynced bool
 
 	// commitLock is the lock file held open for this session's autocommit
 	// commits (withCommitLock), and commitLockFI what it was when opened. Its
@@ -132,6 +137,22 @@ type Session struct {
 	// filesystem's timestamp granularity, the mtime (segment_delta_tail.go).
 	// 0 when unknown, which makes every stamp distrusted.
 	deltaEnd int64
+
+	// pubFile is "the file this session reads is at segPubVersion or later":
+	// its commits publish (segment_publish.go), and viewPub is the publication
+	// its rows are at. live is the lock file holding the session's share of the
+	// publication's lifetime (joinLive), and commitF the one holding the writer
+	// byte while a commit runs; commitPinned says it holds the state byte
+	// exclusive too.
+	pubFile      bool
+	viewPub      pubRecord
+	live         *os.File
+	commitF      *os.File
+	commitPinned bool
+	// pubShared says lockFile holds the publication byte shared, for
+	// locking_mode=exclusive (applyLocks), so it is not taken again: taking it
+	// waits for a commit in flight, which may be waiting for this hold.
+	pubShared bool
 
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
@@ -207,13 +228,41 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 	var appendAt SegDeltaAppendState
 	var change *changeWord
 	changeable, caught := false, false
+	var pubFile bool
+	var viewPub pubRecord
+	// The session's share of the publication's lifetime: a rebuilt one keeps
+	// its own, a new one joins (joinLive), recovering the files if it is the
+	// only connection.
+	var live *os.File
+	if prev != nil {
+		live = prev.live
+	}
+	ownLive := live == nil
+	if ownLive {
+		lf, err := openSegmentLockFile(segPath)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := joinLive(segPath, lf, wait); err != nil {
+			lf.Close()
+			return nil, false, err
+		}
+		live = lf
+	}
 	fail := func(err error) (*Session, bool, error) {
 		if caught {
 			prev.poisoned = true
 		}
+		if ownLive {
+			live.Close()
+		}
 		return nil, false, err
 	}
-	if lerr := withSegmentReadLockWait(segPath, wait, func() error {
+	var recover func() error
+	if prev != nil {
+		recover = prev.ownRecovery(wait)
+	}
+	if lerr := withSegmentReadLockOn(segPath, live, recover, wait, func(lim deltaLimit) error {
 		// The pair's stamp, taken under the same lock as the read and before it,
 		// so it describes no newer a file than the rows: the first statement's
 		// freshness check (RefreshIfStale) then answers from it, where a zero
@@ -224,13 +273,16 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		var f *SegmentFile
 		var st *segDeltaState
 		if prev != nil {
-			f, st, caught = prev.caughtUp(segPath, before)
+			f, st, caught = prev.caughtUp(segPath, before, lim)
 		}
 		if !caught {
 			var rerr error
-			if f, st, rerr = readSegmentPairUnlocked(segPath); rerr != nil {
+			if f, st, rerr = readSegmentPairUnlocked(segPath, lim); rerr != nil {
 				return rerr
 			}
+		}
+		if pubFile = f.version >= segPubVersion; pubFile {
+			viewPub = lim.rec
 		}
 		// The change word, mapped under the same lock: trusted only on a file
 		// this format wrote, since an older build may write an older file
@@ -308,6 +360,9 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		appendAt:   appendAt,
 		change:     change,
 		changeable: changeable,
+		pubFile:    pubFile,
+		viewPub:    viewPub,
+		live:       live,
 
 		tableIndex: tableIndex, ipkOf: ipkOf,
 		committed: committed,
@@ -592,6 +647,24 @@ func (n *Session) Commit() (bool, error) {
 		}
 		return cerr
 	}
+	err := n.commitUnderLock(commit)
+	if errors.Is(err, errPromotedToPub) {
+		// Nothing was written: commit again, under the publication's locks.
+		err = n.commitUnderLock(commit)
+	}
+	if !n.InTransaction() {
+		n.EndWriteTxn() // the transaction a BEGIN IMMEDIATE opened is over
+	}
+	return wrote, err
+}
+
+// errPromotedToPub says a commit found its file rewritten into the
+// publication's version since the session opened it (promotedToPub), before
+// writing anything. Commit runs it again under that protocol's locks.
+var errPromotedToPub = errors.New("engine: segment file now under the publication")
+
+// commitUnderLock runs commit under the lock this session's commit takes.
+func (n *Session) commitUnderLock(commit func() error) error {
 	var err error
 	if n.modeHeld {
 		// A WRITE under the held lock escalates it to EXCLUSIVE and KEEPS it, which
@@ -599,30 +672,139 @@ func (n *Session) Commit() (bool, error) {
 		// what a transaction took): after this, another connection can neither
 		// write nor read.
 		if err = n.HoldLockingMode(true); err == nil {
+			n.commitF, n.commitPinned = n.lockFile, true
 			err = commit()
 		}
 	} else if n.txnLock {
-		// A BEGIN IMMEDIATE's commit: the reserved byte is ours already, so only
-		// the state byte is taken -- on OUR descriptor, which a second one would
-		// block against -- and handed back after, unless EXCLUSIVE keeps it.
-		wasExcl := n.txnExclusive
-		n.txnExclusive = true
-		if err = n.applyLocks(); err == nil {
-			err = commit()
-		} else {
-			err = segmentLockBusy(err, "write")
-		}
-		n.txnExclusive = wasExcl
-		n.applyLocks()
+		err = n.yieldLockingModeLock(func() error { return n.txnCommit(commit) })
+	} else if n.DB != nil && n.segLockFile != nil && n.pubFile {
+		err = n.withLockingModeCommit(commit)
 	} else if n.DB != nil && n.segLockFile != nil {
 		err = commit()
 	} else if !n.nothingToCommit() {
 		err = n.withCommitLock(commit)
 	}
-	if !n.InTransaction() {
-		n.EndWriteTxn() // the transaction a BEGIN IMMEDIATE opened is over
+	n.commitF, n.commitPinned = nil, false
+	return err
+}
+
+// txnCommit runs commit for a write transaction (BeginWriteTxn), whose writer
+// byte is this session's already.
+func (n *Session) txnCommit(commit func() error) error {
+	if n.pubFile {
+		// Under the publication a commit holds readers off for nothing but a
+		// replacement's install.
+		n.commitF, n.commitPinned = n.lockFile, n.txnExclusive
+		return commit()
 	}
-	return wrote, err
+	// Only the state byte is taken -- on OUR descriptor, which a second one
+	// would block against -- and handed back after, unless EXCLUSIVE keeps it.
+	wasExcl := n.txnExclusive
+	n.txnExclusive = true
+	err := n.applyLocks()
+	if err == nil {
+		n.commitF, n.commitPinned = n.lockFile, true
+		err = commit()
+	} else {
+		err = segmentLockBusy(err, "write")
+	}
+	n.txnExclusive = wasExcl
+	n.applyLocks()
+	return err
+}
+
+// yieldLockingModeLock runs fn, a write transaction's commit on the session's
+// own lock file, with the engine-direct locking-mode lock (holdLockingModeLock)
+// given back: OFD locks conflict between descriptors, so that lock's SHARED
+// would refuse the commit its own connection makes. Nothing else commits
+// meanwhile, since the transaction holds the writer byte, and the lock is
+// retaken before that is released.
+func (n *Session) yieldLockingModeLock(fn func() error) error {
+	if n.DB == nil || n.segLockFile == nil {
+		return fn()
+	}
+	f := n.segLockFile
+	releaseLock(f, segPubByte, 1)
+	releaseLock(f, segStateByte, 1)
+	err := fn()
+	lerr := acquireLock(f, segStateByte, 1, false, n.busyTimeout())
+	if lerr == nil && n.pubFile {
+		lerr = lockPubShared(f, n.busyTimeout())
+	}
+	if lerr != nil && err == nil {
+		err = segmentLockBusy(lerr, "read")
+	}
+	return err
+}
+
+// writerHeld is the lock file this session holds the writer byte on, if any:
+// a commit's, or a write transaction's or exclusive locking mode's.
+func (n *Session) writerHeld() *os.File {
+	if n.commitF != nil {
+		return n.commitF
+	}
+	if n.lockFile != nil && (n.txnLock || n.modeHeld && n.lockExclusive) {
+		return n.lockFile
+	}
+	return nil
+}
+
+// pubHolder is the lock file this session holds the publication byte shared
+// on, for locking_mode=exclusive, if any: its own (applyLocks), or the
+// engine-direct one (holdLockingModeLock), except while a commit on it has
+// given the byte back (withLockingModeCommit).
+func (n *Session) pubHolder() *os.File {
+	if n.pubShared {
+		return n.lockFile
+	}
+	if n.DB != nil && n.segLockFile != nil && n.pubFile && n.commitF != n.segLockFile {
+		return n.segLockFile
+	}
+	return nil
+}
+
+// ownRecovery is how this session recovers a record that does not describe
+// the files (withSegmentReadLockOn) when its own lock files hold what a
+// recovery on another descriptor would wait for: the writer byte, or the
+// publication byte shared. It recovers through that descriptor, and a
+// publication hold comes back as it was. nil when the session holds neither.
+func (n *Session) ownRecovery(wait time.Duration) func() error {
+	writer, holder := n.writerHeld(), n.pubHolder()
+	if writer == nil && holder == nil {
+		return nil
+	}
+	return func() error {
+		f := writer
+		if f == nil {
+			f = holder
+			if err := acquireLock(f, segReservedByte, 1, true, wait); err != nil {
+				return segmentLockBusy(err, "read")
+			}
+			defer releaseLock(f, segReservedByte, 1)
+		}
+		err := pubRecover(n.segPath, f, false, wait, f == holder)
+		if errors.Is(err, errPubHoldLost) && f == n.lockFile {
+			n.pubShared = false
+		}
+		return err
+	}
+}
+
+// promotedToPub reports that the file this session opened before
+// segPubVersion has since been rewritten into it by another connection (a
+// compaction, which need not move the counter), and switches the session to
+// the publication; its view is then unknown, so the next commit or refresh
+// re-reads the published state. Only a file before the publication pays for
+// the header read: no build writes one back from a later version.
+func (n *Session) promotedToPub() bool {
+	if n.pubFile || n.DB == nil || n.DB.inMemory {
+		return false
+	}
+	if v, _, _, err := segHead(n.segPath); err != nil || v < segPubVersion {
+		return false
+	}
+	n.pubFile, n.viewPub = true, pubRecord{}
+	return true
 }
 
 // nothingToCommit reports, without the commit lock, that a commit would write
@@ -663,6 +845,13 @@ func (n *Session) commitSync() syncMode {
 
 // commitLocked is Commit with the segment-file write lock already held.
 func (n *Session) commitLocked() (bool, error) {
+	// Under the commit's lock, so the version cannot change before the append:
+	// an older file's commit appends past every byte and publishes nothing,
+	// which under the publication is a batch no reader sees and the next
+	// commit writes over.
+	if n.promotedToPub() {
+		return false, errPromotedToPub
+	}
 	// The temp database is committed to its own file (commitTempFile),
 	// since it belongs to the connection and a rebuilt session must recover
 	// it from the file; it is committed even when main produced no delta.
@@ -742,7 +931,11 @@ func (n *Session) commitMainLocked() (bool, error) {
 	// stamp until this commit writes: the compaction check below reuses it
 	// rather than stat'ing both files again.
 	lockedStamp := n.pairStamp()
-	if !n.sameStamp(lockedStamp) {
+	moved, merr := n.pubMoved(false)
+	if merr != nil {
+		return false, merr
+	}
+	if moved || !n.sameStamp(lockedStamp) {
 		if rerr := n.refreshPairIdentity(); rerr != nil {
 			return false, rerr
 		}
@@ -860,7 +1053,8 @@ func (n *Session) commitMainLocked() (bool, error) {
 	}
 	wasCurrent := n.loadedCtr == n.endCtr && n.loadedPages == n.endPages
 	n.endCtr++
-	aerr := appendSegmentDeltaAt(n.segPath, n.baseCtr, n.basePages, recs, n.endCtr, n.endPages, &n.appendAt, n.commitSync())
+	n.appendAt.pubCheck, n.appendAt.pubWait = true, n.busyTimeout()
+	aerr := appendSegmentDeltaAt(n.segPath, n.baseCtr, n.basePages, recs, n.endCtr, n.endPages, &n.appendAt, n.commitSync(), n.pubFile)
 	if aerr != nil {
 		n.endCtr-- // the append failed, so the state did not move
 		if errors.Is(aerr, errDeltaPredatesSegments) || errors.Is(aerr, errDeltaPredatesCatalog) {
@@ -878,6 +1072,9 @@ func (n *Session) commitMainLocked() (bool, error) {
 	}
 	if wasCurrent {
 		n.loadedCtr, n.loadedPages = n.endCtr, n.endPages
+		if n.pubFile {
+			n.viewPub = n.appendAt.pub
+		}
 	}
 	n.deltaEnd = n.appendAt.offset
 	n.seenStat = n.pairStamp()
@@ -1104,8 +1301,10 @@ func (n *Session) Close() error {
 	n.EndWriteTxn()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
+	n.holdDirSynced()
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()
 	n.change.close()
@@ -1196,7 +1395,12 @@ func (n *Session) PrepareCommit() (took bool, err error) {
 	if err := n.BeginWriteTxn(false); err != nil {
 		return false, err
 	}
-	if !n.sameStamp(n.pairStamp()) {
+	moved, err := n.pubMoved(true)
+	if err != nil {
+		n.EndWriteTxn()
+		return false, err
+	}
+	if moved || !n.sameStamp(n.pairStamp()) {
 		if err := n.refreshPairIdentity(); err != nil {
 			n.EndWriteTxn()
 			return false, err
@@ -1252,8 +1456,9 @@ func (n *Session) applyLocks() error {
 	if !stateExcl && !stateShared && !reserved {
 		if n.lockFile != nil {
 			releaseLock(n.lockFile, segStateByte, 2)
+			releaseLock(n.lockFile, segPubByte, 1)
 			n.lockFile.Close()
-			n.lockFile = nil
+			n.lockFile, n.pubShared = nil, false
 		}
 		return nil
 	}
@@ -1272,13 +1477,34 @@ func (n *Session) applyLocks() error {
 	} else {
 		releaseLock(n.lockFile, segReservedByte, 1)
 	}
+	var err error
 	switch {
 	case stateExcl:
-		return acquireLock(n.lockFile, segStateByte, 1, true, wait)
+		err = acquireLock(n.lockFile, segStateByte, 1, true, wait)
 	case stateShared:
-		return acquireLock(n.lockFile, segStateByte, 1, false, wait)
+		err = acquireLock(n.lockFile, segStateByte, 1, false, wait)
+	default:
+		err = releaseLock(n.lockFile, segStateByte, 1)
 	}
-	return releaseLock(n.lockFile, segStateByte, 1)
+	if err != nil {
+		return err
+	}
+	// Under the publication a commit does not take the state byte, so the
+	// locking mode's SHARED holds the publication byte too: another
+	// connection's commit then cannot publish, as it cannot take EXCLUSIVE
+	// past C's SHARED.
+	if stateShared && (n.pubFile || n.promotedToPub()) {
+		if n.pubShared {
+			return nil
+		}
+		if err := lockPubShared(n.lockFile, wait); err != nil {
+			return err
+		}
+		n.pubShared = true
+		return nil
+	}
+	n.pubShared = false
+	return releaseLock(n.lockFile, segPubByte, 1)
 }
 
 // AccessesMainFile reports whether C would open main's file for sqlText -- a read
@@ -1336,6 +1562,7 @@ func (n *Session) Discard() error {
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()
 	n.closed = true
@@ -1367,7 +1594,31 @@ func (n *Session) compactIfLargerThanAt(pair [2]fileStamp, nBytes int64) (bool, 
 	if st := pair[1]; !st.there || n.deltaLogicalSize(st) < nBytes {
 		return false, nil
 	}
-	did, cerr := compactSegmentFile(n.segPath, !n.DB.inMemory && n.maxSize == 0 && deltaTailWanted)
+	tail := !n.DB.inMemory && n.maxSize == 0 && deltaTailWanted
+	var did bool
+	var cerr error
+	if n.commitF != nil {
+		// After a commit, whose writer byte is still held: readers are waited
+		// for not at all, and a compaction they hold off is left for later.
+		did, cerr = compactSegmentFile(n.segPath, tail, n.commitF, func(install func() error) error {
+			return n.replaceFiles(0, false, install)
+		})
+	} else {
+		cerr = withSegmentWriterWait(n.segPath, n.busyTimeout(), func(lf *os.File, pin func(func() error) error) error {
+			var err error
+			did, err = compactSegmentFile(n.segPath, tail, lf, func(install func() error) error {
+				return pin(func() error {
+					if err := pubReplaceAlone(n.segPath, lf, install); err != nil {
+						return err
+					}
+					n.pubFile = true
+					n.viewPub, _ = readPub(lf)
+					return nil
+				})
+			})
+			return err
+		})
+	}
 	if did {
 		// The blocks moved, so the columnar read handle has to be rebuilt before
 		// the next fast path reads one (DB.segColumns).
@@ -2156,6 +2407,25 @@ func (n *Session) RefreshIfStale() (bool, error) {
 		}
 	}
 	now := n.pairStamp()
+	if n.pubFile {
+		// THE PUBLICATION, not the delta's stamp: a commit writes its batch
+		// before it syncs and publishes it, so a stamp taken in between already
+		// covers a batch this session must not read yet, and nothing changes
+		// the files when it is published. The segment file's stamp still
+		// catches a file replaced by something else.
+		if n.live != nil && now[0] == n.seenStat[0] {
+			if n.viewIs(pubLoad(n.live)) {
+				n.seenStat = now
+				n.noteChangeSeen(word, wordOK)
+				return false, nil
+			}
+		}
+		if rerr := n.reopen(false); rerr != nil {
+			return true, rerr
+		}
+		n.noteChangeSeen(word, wordOK && n.change != nil)
+		return true, nil
+	}
 	if n.sameStamp(now) {
 		n.noteChangeSeen(word, wordOK)
 		return false, nil // nothing has touched either file
@@ -2164,18 +2434,18 @@ func (n *Session) RefreshIfStale() (bool, error) {
 	// otherwise is the pair's state read.
 	var ctr, pages uint32
 	moved, known := false, false
-	err := withSegmentReadLockWait(n.segPath, n.busyTimeout(), func() error {
+	err := withSegmentReadLockWait(n.segPath, n.busyTimeout(), func(lim deltaLimit) error {
 		if moved, known = n.deltaMoved(now); known {
 			return nil
 		}
 		var serr error
-		ctr, pages, serr = segmentFileStateUnlocked(n.segPath)
+		ctr, pages, serr = segmentFileStateUnlocked(n.segPath, lim)
 		return serr
 	})
 	if err != nil {
 		return false, err
 	}
-	if known && !moved || !known && ctr == n.loadedCtr && pages == n.loadedPages {
+	if (known && !moved || !known && ctr == n.loadedCtr && pages == n.loadedPages) && !n.promotedToPub() {
 		// Touched but not MOVED -- our own append, or a stat granularity artefact.
 		// Record the stamp so the cheap check answers next time.
 		n.seenStat = now
@@ -2314,12 +2584,13 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	n.endCtr, n.endPages = fresh.endCtr, fresh.endPages
 	n.loadedCtr, n.loadedPages = fresh.loadedCtr, fresh.loadedPages
 	n.tableIndex, n.ipkOf = fresh.tableIndex, fresh.ipkOf
-	n.appendAt.release()
+	n.appendAt.handTo(&fresh.appendAt)
 	n.appendAt = fresh.appendAt
 	n.catalogAtLastWrite = fresh.catalogAtLastWrite
 	n.committed = fresh.committed
 	n.seenStat = fresh.seenStat
 	n.deltaEnd = fresh.deltaEnd
+	n.pubFile, n.viewPub = fresh.pubFile, fresh.viewPub
 	// The rebuilt file may be another version: its own word mapping, or none.
 	n.change.close()
 	n.change, n.changeSeenOK, n.changeable = fresh.change, false, fresh.changeable
@@ -2653,11 +2924,148 @@ func (n *Session) withCommitLock(fn func() error) error {
 		}
 		n.commitLock, n.commitLockFI = f, ofi
 	}
-	if lerr := acquireLock(n.commitLock, segStateByte, 2, true, n.busyTimeout()); lerr != nil {
+	// Under the publication the writer byte alone: readers go on reading the
+	// last published state while the commit syncs.
+	start, length := int64(segStateByte), int64(2)
+	if n.pubFile {
+		start, length = segReservedByte, 1
+	}
+	if lerr := acquireLock(n.commitLock, start, length, true, n.busyTimeout()); lerr != nil {
 		return segmentLockBusy(lerr, "write")
 	}
-	defer releaseLock(n.commitLock, segStateByte, 2)
+	defer releaseLock(n.commitLock, start, length)
+	n.commitF, n.commitPinned = n.commitLock, !n.pubFile
 	return fn()
+}
+
+// withLockingModeCommit commits under the engine-direct locking-mode lock
+// (holdLockingModeLock) on a file under the publication: the writer byte is
+// taken on that descriptor, so two such connections never commit at once, and
+// its held publication byte is given back meanwhile, so the commit's own
+// publication does not wait on it.
+func (n *Session) withLockingModeCommit(fn func() error) error {
+	f := n.segLockFile
+	if err := acquireLock(f, segReservedByte, 1, true, n.busyTimeout()); err != nil {
+		return segmentLockBusy(err, "write")
+	}
+	releaseLock(f, segPubByte, 1)
+	n.commitF, n.commitPinned = f, false
+	err := fn()
+	if lerr := acquireLock(f, segPubByte, 1, false, n.busyTimeout()); lerr != nil && err == nil {
+		err = segmentLockBusy(lerr, "read")
+	}
+	releaseLock(f, segReservedByte, 1)
+	return err
+}
+
+// installPin runs install, a replacement's swap of the files, holding the
+// state byte exclusive on the commit's lock file -- for install alone when the
+// commit does not hold it already, so the replacement files are prepared and
+// synced while readers read on. wait bounds the wait for readers to finish.
+//
+// readers says a commit rides on the install. Under the publication its
+// readers hold the pin only while they read the files, so they are waited
+// for whatever the session's timeout, and wait governs only a
+// locking_mode=exclusive connection, which holds the publication byte shared
+// besides the pin and refuses the commit, as C's SHARED does, before the pin
+// is waited for.
+func (n *Session) installPin(wait time.Duration, readers bool) func(install func() error) error {
+	return func(install func() error) error {
+		f := n.commitF
+		if n.commitPinned || f == nil {
+			return install()
+		}
+		shared := f == n.segLockFile // locking mode's SHARED, given back after
+		pinWait := wait
+		if readers && n.pubFile && !shared {
+			if _, err := pubLoadAs(f, true, wait); err != nil {
+				return err
+			}
+			pinWait = max(wait, BusyTimeout)
+		}
+		if shared {
+			releaseLock(f, segStateByte, 1)
+		}
+		if err := acquireLock(f, segStateByte, 1, true, pinWait); err != nil {
+			if shared {
+				acquireLock(f, segStateByte, 1, false, n.busyTimeout())
+			}
+			return segmentLockBusy(err, "write")
+		}
+		err := install()
+		releaseLock(f, segStateByte, 1)
+		if shared {
+			if lerr := acquireLock(f, segStateByte, 1, false, n.busyTimeout()); lerr != nil && err == nil {
+				err = segmentLockBusy(lerr, "read")
+			}
+		}
+		return err
+	}
+}
+
+// replaceFiles runs install, which renames a segment file the session wrote
+// over its own, under exclusive ownership (installPin), publishes that file
+// alone (pubReplaceAlone), and takes that publication as the session's view.
+// wait and readers are installPin's.
+func (n *Session) replaceFiles(wait time.Duration, readers bool, install func() error) error {
+	return n.installPin(wait, readers)(func() error {
+		lf := n.commitF
+		if lf == nil {
+			f, err := openSegmentLockFile(n.segPath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			lf = f
+		}
+		if err := pubReplaceAlone(n.segPath, lf, install); err != nil {
+			return err
+		}
+		v, _, _, err := segHead(n.segPath)
+		if err != nil {
+			return err
+		}
+		n.pubFile = v >= segPubVersion
+		n.viewPub, _ = readPub(lf)
+		return nil
+	})
+}
+
+// pubMoved reports whether the publication is no longer the one this
+// session's rows are at: another connection committed, or replaced the files.
+// Under the writer byte. excl reads it with the publication byte exclusive,
+// for a caller about to write: a connection holding it for
+// locking_mode=exclusive refuses the write then, before anything is written,
+// as C's SHARED lock refuses a writer's EXCLUSIVE.
+func (n *Session) pubMoved(excl bool) (bool, error) {
+	if !n.pubFile {
+		return false, nil
+	}
+	lf := n.commitF
+	if lf == nil {
+		lf = n.lockFile
+	}
+	if lf == nil {
+		f, err := openSegmentLockFile(n.segPath)
+		if err != nil {
+			return false, err
+		}
+		defer f.Close()
+		lf = f
+	}
+	lim, err := pubLoadAs(lf, excl, n.busyTimeout())
+	if err != nil {
+		return false, err
+	}
+	return !n.viewIs(lim), nil
+}
+
+// releaseLive gives back the session's share of the publication's lifetime.
+func (n *Session) releaseLive() {
+	if n.live != nil {
+		n.live.Close()
+		n.live = nil
+	}
 }
 
 // releaseCommitLock closes the commit lock file, if this session holds one.
@@ -2666,4 +3074,21 @@ func (n *Session) releaseCommitLock() {
 		n.commitLock.Close()
 		n.commitLock, n.commitLockFI = nil, nil
 	}
+}
+
+// holdDirSynced opens the delta again as dirKept when a commit made its
+// directory entry durable through the held descriptor.
+func (n *Session) holdDirSynced() {
+	if !dirSyncs || !n.keepDirSynced || n.appendAt.dirSynced == nil {
+		return
+	}
+	h, err := os.Open(segDeltaPath(n.segPath))
+	if err != nil {
+		return
+	}
+	if !sameOpenFile(h, n.appendAt.dirSynced) {
+		h.Close()
+		return
+	}
+	n.dirKept = h
 }

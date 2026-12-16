@@ -12,6 +12,7 @@ func TestFts3SavepointSealsTheSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE VIRTUAL TABLE t USING fts4(a)`,
 		`BEGIN`,

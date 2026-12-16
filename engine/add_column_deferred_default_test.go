@@ -15,6 +15,7 @@ func TestAddColumnNonConstantDefaultSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE t(x)",
 		"ALTER TABLE t ADD COLUMN ts DEFAULT CURRENT_TIMESTAMP",
@@ -33,6 +34,7 @@ func TestAddColumnNonConstantDefaultSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	if _, _, err := db2.ExecArgs("INSERT INTO t(x) VALUES(2)", nil); err != nil {
 		t.Fatalf("second-session INSERT: %v", err)
 	}

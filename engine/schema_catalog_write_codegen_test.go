@@ -642,6 +642,7 @@ func TestSchemaCatalogWritePreflightIsAskedFirst(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		if err := wsExecAll(t, db, tc.setup...); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
@@ -679,6 +680,7 @@ func TestSchemaCatalogWriteReadOnlyRefusalLeavesChangesAlone(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		if err := wsExecAll(t, db, `CREATE TABLE t(a)`, `INSERT INTO t VALUES(1),(2),(3)`); err != nil {
 			t.Fatalf("setup: %v", err)
 		}

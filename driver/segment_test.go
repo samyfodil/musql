@@ -114,8 +114,8 @@ func TestSegmentHoldsOneSessionPerConnection(t *testing.T) {
 // anyway -- the concurrent run was missing a row its own ledger replay kept.
 //
 // The condition is made directly rather than by timing: another descriptor holds
-// the segment database's lock file, which is what a commit's append has to take
-// (engine's withSegmentWriteLock). See engine's own
+// the lock file's writer byte, which is what a commit's append has to take
+// (engine's withCommitLock). See engine's own
 // TestN4BusyClassificationIsComplete for the same standing-in.
 func TestSegmentBusyCommitLeavesNothingBehind(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "busycommit.musq")
@@ -139,7 +139,7 @@ func TestSegmentBusyCommitLeavesNothingBehind(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holder.Close()
-	if ok, lerr := filelock.LockRange(holder, 0, 0, true); lerr != nil || !ok {
+	if ok, lerr := filelock.LockRange(holder, 1, 1, true); lerr != nil || !ok {
 		t.Fatalf("holder: locking the lock file: ok=%v err=%v", ok, lerr)
 	}
 
@@ -154,7 +154,7 @@ func TestSegmentBusyCommitLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("expected engine.ErrBusy, got %v", err)
 	}
 
-	filelock.UnlockRange(holder, 0, 0)
+	filelock.UnlockRange(holder, 1, 1)
 	engine.BusyTimeout = oldTimeout
 
 	// The next statement on the same connection commits. It must carry ITS OWN

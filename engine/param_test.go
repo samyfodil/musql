@@ -226,6 +226,7 @@ func buildParamTestDB(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, val INTEGER)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
@@ -383,6 +384,7 @@ func TestInsertUpdateDeleteArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 
 	if _, err := db.InsertArgs("INSERT INTO t VALUES (?, ?, ?)", []Value{
 		{Typ: Int, I: 4}, {Typ: Text, S: []byte("d")}, {Typ: Int, I: 40},

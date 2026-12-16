@@ -15,6 +15,7 @@ func i1PagerWith(t *testing.T, stmts ...string) *ReadOnlyPager {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range stmts {
 		if err := db.Exec(s); err != nil {
 			t.Fatalf("Exec(%s): %v", s, err)

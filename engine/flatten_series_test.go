@@ -17,6 +17,7 @@ func TestFlattenedSeriesMatchesATable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE s(value INTEGER)",
 		"INSERT INTO s SELECT value FROM generate_series(1,20)",

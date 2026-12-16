@@ -47,3 +47,7 @@ var renameRetryable = platformRenameRetryable
 func Remove(name string) error {
 	return renameWith(func(from, _ string) error { return os.Remove(from) }, name, "", renameRetryFor, time.Sleep)
 }
+
+// HeldOpen reports whether err is a rename or removal refused because another
+// handle has the file open, which only Windows does.
+func HeldOpen(err error) bool { return renameRetryable(err) }

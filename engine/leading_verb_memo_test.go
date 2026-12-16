@@ -93,6 +93,7 @@ func TestMainReadTxnOfClassificationUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		if _, _, err := db.ExecArgs("CREATE TABLE t(a)", nil); err != nil {
 			t.Fatalf("CREATE TABLE: %v", err)
 		}

@@ -15,6 +15,7 @@ func newRtreeDB(t *testing.T) *engine.Session {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	return db
 }
 
@@ -245,6 +246,7 @@ func TestRtreePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	mustExec(t, db, "CREATE VIRTUAL TABLE t USING rtree(id, minX, maxX)")
 	mustExec(t, db, "INSERT INTO t VALUES(1, 1.0, 2.0)")
 	mustExec(t, db, "INSERT INTO t VALUES(2, 3.0, 4.0)")
@@ -256,6 +258,7 @@ func TestRtreePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWrite: %v", err)
 	}
+	t.Cleanup(func() { db2.Discard() })
 	rows := queryRtree(t, db2, "SELECT id, minX, maxX FROM t ORDER BY id")
 	if len(rows) != 2 || rows[0][0].I != 1 || rows[1][0].I != 2 || rows[0][1].F != 1.0 || rows[1][2].F != 4.0 {
 		t.Fatalf("recovered rows = %v", rows)

@@ -17,6 +17,7 @@ func TestSegmentDeltaMergeCountMatchesScan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { sess.Discard() })
 		if err := sess.Exec(`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)`); err != nil {
 			t.Fatal(err)
 		}

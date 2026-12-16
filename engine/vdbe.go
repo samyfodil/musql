@@ -44,7 +44,7 @@ type vdbeKept struct {
 	jLive []int
 	// jResume is the pcs the entry now in native code was found able to go
 	// on at (jResumable), jResumeN of them.
-	jResume  [4]int32
+	jResume  [8]int32
 	jResumeN int
 
 	// vtKept is the streamed virtual-table scans a correlated source opens
@@ -2469,15 +2469,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpRecQueuePush:
-			q := m.recq
-			if q == nil || op.P2 != q.spec.nCol {
-				return nil, fmt.Errorf("engine: internal: recursive CTE row push with no queue or %d values", op.P2)
+			if err := m.recQueuePush(op); err != nil {
+				return nil, err
 			}
-			row := m.regs[op.P1 : op.P1+op.P2 : op.P1+op.P2]
-			if len(q.spec.orderKeys) > 0 {
-				row = slices.Clone(row)
-			}
-			q.push(row)
 
 		case OpRowidBound:
 			if rid, found, served := m.pager.RowidBound(op.P4.(uint32), op.P3 == 1); served {
@@ -2491,12 +2485,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpRecSelfColumn:
-			cur := m.recCur
-			if cur == nil || op.P4 != any(cur.spec) || op.P2 >= len(cur.row) {
-				return nil, fmt.Errorf("engine: internal: recursive CTE self column %d with no current row", op.P2)
+			if err := m.recSelfColumn(op); err != nil {
+				return nil, err
 			}
-			m.regs[op.P3] = cur.row[op.P2]
-			m.regs[op.P3].Subtype = 0
 
 		case OpRecQueueCheck:
 			if m.recq == nil {

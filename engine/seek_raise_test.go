@@ -138,6 +138,7 @@ func seekRaiseSession(t *testing.T, stage string, stmts []string) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	if stage == "segments" {
 		stmts = append(slices.Clone(stmts), `VACUUM`)
 	}
@@ -161,6 +162,7 @@ func seekRaiseSession(t *testing.T, stage string, stmts []string) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { r.Discard() })
 	return r
 }
 
@@ -466,6 +468,7 @@ func TestSeekRaisingTermStillSeeks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { n.Discard() })
 		served := writeIndexSeeksServed.Load()
 		changed, _, err := n.ExecArgs(tc.q, nil)
 		n.Discard()

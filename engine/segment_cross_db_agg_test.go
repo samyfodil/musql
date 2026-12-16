@@ -15,6 +15,7 @@ func TestCrossDatabaseAggregateCountsItsOwnFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw2.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(x INTEGER)`,
 		`INSERT INTO t VALUES(1),(2),(3),(4),(5)`,

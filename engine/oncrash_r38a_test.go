@@ -13,6 +13,7 @@ func TestR38AOrInOnClauseTerminates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		"CREATE TABLE ta(a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE)",
 		"INSERT INTO ta VALUES('AAA','BBB')",

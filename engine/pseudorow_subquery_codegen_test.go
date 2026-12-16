@@ -258,6 +258,7 @@ func TestTriggerBodyLimitDeclinesWhereItCannotBeCoded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE TABLE t(a INTEGER, c INTEGER)`,
 			`CREATE TABLE u(b INTEGER)`,
@@ -602,6 +603,7 @@ func TestUpsertSetSubqueryLifetimeIsCoded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range setup {
 			if err := db.Exec(s); err != nil {
 				t.Fatal(err)
@@ -659,6 +661,7 @@ func TestUpsertOnceSetSubquerySharesOneSlotAcrossVALUESTuples(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{`CREATE TABLE u(k INTEGER PRIMARY KEY, v)`, `INSERT INTO u VALUES(1,10),(2,10),(3,10)`} {
 			if err := db.Exec(s); err != nil {
 				t.Fatal(err)
@@ -727,6 +730,7 @@ func TestReturningCompoundSubqueryLifetimeIsClassified(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE TABLE t(a,b)`,
 			`CREATE TABLE s(x)`,
@@ -816,6 +820,7 @@ func TestLimitPromotionWithheldWhenTheFromShadowsIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE TABLE t(a INTEGER, c INTEGER)`,
 			`CREATE TABLE u(a INTEGER, b INTEGER)`,

@@ -15,6 +15,7 @@ func TestRenameColumnDeclinesRatherThanHalfApplyingAnIndexRewrite(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t1(a, c)`,
 		`CREATE INDEX i1 ON t1(a)`,

@@ -74,6 +74,7 @@ func TestViewNoInsteadOfLeavesChangesAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE TABLE b(a,c)`,
 			`CREATE VIEW v AS SELECT a,c FROM b`,
@@ -144,6 +145,7 @@ func TestSchemaQualifiedViewWriteAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range setup {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("setup %q: %v", s, err)
@@ -355,6 +357,7 @@ func TestTriggerBodySelectAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { db.Discard() })
 		for _, s := range tc.setup {
 			if err := db.Exec(s); err != nil {
 				t.Fatalf("[%s] setup %q: %v", tc.name, s, err)

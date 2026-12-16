@@ -127,6 +127,7 @@ func TestMultiColumnSeekMatchesTheScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	check("segments", n.Query)
 	n.Discard()
 

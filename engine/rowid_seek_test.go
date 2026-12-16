@@ -13,6 +13,7 @@ func buildRowidSeekTestDB(t *testing.T) *ReadOnlyPager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Discard() })
 	if err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)`); err != nil {
 		t.Fatal(err)
 	}

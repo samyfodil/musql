@@ -86,6 +86,7 @@ func execOne(t *testing.T, path, stmt string) error {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	if err := n.Exec(stmt); err != nil {
 		n.Discard()
 		return err
@@ -131,6 +132,7 @@ func TestVirtualGeneratedRaiseWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	_, _, rerr := n.ExecReturning(`DELETE FROM i WHERE value = 1 RETURNING value`, nil)
 	n.Discard()
 	wantGenRaise(t, rerr, "DELETE ... RETURNING")

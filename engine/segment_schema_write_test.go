@@ -46,6 +46,7 @@ func TestWritableSchemaOnSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t1(a, b, c)`,
 		`INSERT INTO t1 VALUES('x','y','z')`,
@@ -156,6 +157,7 @@ func TestApplicationWordsSurviveAReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		`CREATE TABLE t(a)`,
 		`PRAGMA user_version = 11`,
@@ -204,6 +206,7 @@ func TestRecordedHeaderPropertiesSurviveAReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { nw.Discard() })
 	for _, s := range []string{
 		// Every one of these has to run BEFORE the schema exists, which is C's own
 		// rule for all three.

@@ -17,6 +17,7 @@ func TestRowStoreEqIndexReadsOneColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { n.Discard() })
 	stmts := []string{`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, s TEXT)`}
 	for i := 1; i <= 900; i++ {
 		stmts = append(stmts, fmt.Sprintf(`INSERT INTO t VALUES(%d, %d, 's%d')`, i, i%9, i%4))

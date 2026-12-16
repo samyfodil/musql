@@ -679,6 +679,7 @@ func TestVtabWriteReachesTheFile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create: %v", err)
 			}
+			t.Cleanup(func() { db.Discard() })
 			if err := db.Exec(tc.create); err != nil {
 				t.Fatalf("%q: %v", tc.create, err)
 			}
@@ -696,6 +697,7 @@ func TestVtabWriteReachesTheFile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenWrite: %v", err)
 			}
+			t.Cleanup(func() { db2.Discard() })
 			if _, cerr := db2.compileWrite(tc.stmt); cerr != nil {
 				t.Fatalf("compile: %v", cerr)
 			}
