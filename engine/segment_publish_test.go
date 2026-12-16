@@ -869,3 +869,40 @@ func TestStaleDeltaHeldOpenStillTakesCommits(t *testing.T) {
 		})
 	}
 }
+
+// An install whose rename fails leaves the database as it was: path's delta,
+// holding acknowledged commits, is removed only once the new file is in.
+func TestInstallThatFailsItsRenameKeepsTheDelta(t *testing.T) {
+	shm, err := os.MkdirTemp("/dev/shm", "musql-install-")
+	if err != nil {
+		t.Skip("no /dev/shm")
+	}
+	defer os.RemoveAll(shm)
+	path := fsyncTestDB(t)
+	execDB(t, path, `INSERT INTO t VALUES(2, 'b')`)
+	other := filepath.Join(t.TempDir(), "src.musq")
+	buildDB(t, other, `CREATE TABLE u(x)`)
+	b, err := os.ReadFile(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(shm, "src.musq") // another file system: the rename fails
+	if err := os.WriteFile(src, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var ctr uint32
+	if err := CommitState(path, func(c CommitInfo) error { ctr = c.Counter; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallSegmentFile(path, src, ctr); err == nil {
+		t.Skip("the rename across file systems succeeded")
+	}
+	r, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Discard()
+	if got := fsyncIDs(t, r); got != "1,2" {
+		t.Errorf("after an install that failed, ids %q, want 1,2", got)
+	}
+}
