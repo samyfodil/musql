@@ -367,7 +367,8 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 			continue
 		}
 		mark := len(p.r41Counted)
-		if out, ok := p.windowFlattenScanItem(stmt, i, body, plain); ok {
+		out, ok := p.windowFlattenScanItem(stmt, i, body, plain)
+		if ok {
 			stmt = out
 		} else {
 			p.r41Uncount(mark)
@@ -381,41 +382,112 @@ func (p *ReadOnlyPager) windowFlattenScan(stmt *SelectStmt) *SelectStmt {
 // expression is left alone where some index holds an expression. A subquery of a subquery is
 // taken into that one first, which leaves the statement C ends with.
 func (p *ReadOnlyPager) windowFlattenScanItem(stmt *SelectStmt, i int, body *SelectStmt, plain func(*SelectStmt) bool) (*SelectStmt, bool) {
-	if stmt.From[i].Subquery != nil && body.From[0].Subquery != nil {
-		in := p.r41Flatten(body, true)
-		if in == body || !plain(in) {
+	if _, _, _, nested := p.cSubqueryBody(body.From[0]); stmt.From[i].Subquery != nil && nested {
+		if in := p.r41Flatten(body, true); in != body && plain(in) {
+			cp := *stmt
+			cp.From = append([]FromItem(nil), stmt.From...)
+			cp.From[i].Subquery = in
+			stmt, body = &cp, in
+		}
+	}
+	// A body over a view or CTE, or a view or CTE over a subquery: C
+	// flattens the item into the sub-select, which then holds the item under
+	// it in its place, and flattens that in turn (the loop restarts at the
+	// first item, select.c:7716).
+	for depth := 0; ; depth++ {
+		inner, _, _, nested := p.cSubqueryBody(body.From[0])
+		if !nested {
+			break
+		}
+		if depth >= 8 {
 			return nil, false
 		}
-		cp := *stmt
-		cp.From = append([]FromItem(nil), stmt.From...)
-		cp.From[i].Subquery = in
-		stmt, body = &cp, in
+		asked := windowAskedSubSelect(stmt)
+		if flat, certain := p.cFlattens(asked, stmt.From, i); !flat || !certain {
+			return nil, false
+		}
+		if !plain(inner) {
+			// An ordered or limited body under a pass-through: C takes the
+			// pass-through, and the sub-select's restrictions then decide
+			// on the body as on one written in its place.
+			out, ok := p.r41PassThroughUnder(stmt, asked, i, true)
+			if !ok || len(out.From) != len(stmt.From) {
+				return nil, false
+			}
+			if under, _, _, still := p.cSubqueryBody(out.From[i]); !still || under == nil ||
+				len(under.OrderBy) != len(inner.OrderBy) || under.Limit != inner.Limit {
+				return nil, false
+			}
+			return out, true
+		}
+		out, ok := p.windowTakeItem(stmt, i)
+		if !ok || len(out.From) != len(stmt.From) {
+			return nil, false
+		}
+		stmt = out
+		if body, _, _, ok = p.cSubqueryBody(stmt.From[i]); !ok {
+			// The flattener took the item under it too.
+			if !windowScanBodyCovered(p, inner) {
+				return nil, false
+			}
+			return stmt, true
+		}
+		if !plain(body) {
+			return nil, false
+		}
 	}
-	tbl, ok := p.r37cOrdinaryBase(body.From[0])
-	if !ok || tbl == nil {
+	if !windowScanBodyCovered(p, body) {
 		return nil, false
 	}
+	asked := windowAskedSubSelect(stmt)
+	if flat, certain := p.cFlattens(asked, asked.From, i); !flat || !certain {
+		return nil, false
+	}
+	return p.windowTakeItem(stmt, i)
+}
+
+// windowScanBodyCovered is whether body reads an ordinary table and, where
+// that is a rowid table and some index holds an expression, names columns
+// only: the sub-select names an expression of the body whole, which an index
+// on that expression covers; taken into the statement it names the
+// expression's columns.
+func windowScanBodyCovered(p *ReadOnlyPager, body *SelectStmt) bool {
+	tbl, ok := p.r37cOrdinaryBase(body.From[0])
+	if !ok || tbl == nil {
+		return false
+	}
 	if !tbl.withoutRowid && !noExprIndexAnywhere(p) {
-		// The sub-select names an expression of the body whole, which an
-		// index on that expression covers; taken into this statement it
-		// names the expression's columns.
 		for _, sc := range body.Columns {
 			if _, isCol := sc.Expr.(ColumnExpr); !isCol && !sc.Star {
-				return nil, false
+				return false
 			}
 		}
 	}
+	return true
+}
+
+// windowAskedSubSelect is the sub-select of a window query as flattenSubquery
+// asks its restrictions of it.
+func windowAskedSubSelect(stmt *SelectStmt) *SelectStmt {
 	asked := *stmt
 	asked.Columns, asked.OrderBy = nil, nil
 	asked.Distinct = false
 	asked.Limit, asked.LimitParam, asked.Offset, asked.OffsetParam = nil, nil, nil, nil
 	asked.winSubSelect = true
-	if flat, certain := p.cFlattens(&asked, asked.From, i); !flat || !certain {
-		return nil, false
-	}
+	return &asked
+}
+
+// windowTakeItem flattens item i of a window query into it.
+func (p *ReadOnlyPager) windowTakeItem(stmt *SelectStmt, i int) (*SelectStmt, bool) {
 	defer func(was bool) { p.r41WinParent = was }(p.r41WinParent)
 	p.r41WinParent = true
-	return p.r41FlattenItem(stmt, i, true)
+	out, ok := p.r41FlattenItem(stmt, i, true)
+	if !ok || len(out.Compound) != 0 || len(out.OrderBy) != len(stmt.OrderBy) || out.Limit != stmt.Limit {
+		// The body's ORDER BY or LIMIT is the sub-select's, not this
+		// statement's.
+		return nil, false
+	}
+	return out, true
 }
 
 // windowFlattenItems is windowFlattenJoin for a window query over several
@@ -945,9 +1017,17 @@ func (p *ReadOnlyPager) r41PassThroughUnder(stmt, parent *SelectStmt, i int, exp
 		return &cp, true
 	}
 	if body.From[0].Subquery == nil && p.r41Written && len(body.CTEs) == 0 {
-		// A view the body reads is the subquery C expanded it to.
+		// A view or CTE the body reads is the subquery C expanded it to
+		// (sqlite3SelectExpand, resolveFromTermToCte).
 		mark := len(p.r41Counted)
-		if ex, isView := p.r37cExpandViewRef(body.From[0]); isView && p.r41CountView(body.From[0].Table) {
+		var ex FromItem
+		var expanded bool
+		if _, isCTE := p.lookupCTE(body.From[0].Table); isCTE && body.From[0].Schema == "" {
+			ex, expanded = p.r38cExpandCTERef(body.From[0])
+		} else if ex, expanded = p.r37cExpandViewRef(body.From[0]); expanded {
+			expanded = p.r41CountView(body.From[0].Table)
+		}
+		if expanded {
 			cp := *body
 			cp.From = []FromItem{ex}
 			if in, ok := r41ComposedPassThrough(p, &cp); ok {
