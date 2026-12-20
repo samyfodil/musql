@@ -214,37 +214,10 @@ func (t *segGroupTable) each(f func(k int64, g *segGroupAcc) bool) bool {
 // eachMade is each in the order the groups were made, which reads only them
 // rather than the whole key range.
 func (t *segGroupTable) eachMade(f func(k int64, g *segGroupAcc) bool) bool {
-	if p := t.part; p != nil {
-		na := t.na
-		g := new(segGroupAcc)
-		for i, k := range p.keys {
-			*g = segGroupAcc{n: p.n[i]}
-			if na > 0 {
-				st := p.stats[3*na*i:]
-				g.sums, g.mins, g.maxs = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na]
-				g.abs = p.abs[na*i : na*(i+1)]
-				g.lastDelta = p.last[na*i : na*(i+1)]
-			}
-			if p.ext != nil {
-				g.ext = p.ext[i]
-			}
-			if !f(k, g) {
-				return false
-			}
-		}
-		return true
-	}
 	if t.sorted {
-		na := t.na
 		g := new(segGroupAcc)
 		for i, k := range t.keys {
-			r := &t.runs[i]
-			*g = segGroupAcc{n: r.n, firstSeg: int(r.firstSeg), firstRow: int(r.firstRow), lastSeg: int(r.lastSeg), lastRow: int(r.lastRow)}
-			if na > 0 {
-				st := t.stats[3*na*i:]
-				g.sums, g.mins, g.maxs = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na]
-				g.abs = t.abs[na*i : na*(i+1)]
-			}
+			t.sortedAcc(i, g)
 			if !f(k, g) {
 				return false
 			}
@@ -257,6 +230,32 @@ func (t *segGroupTable) eachMade(f func(k int64, g *segGroupAcc) bool) bool {
 		}
 	}
 	return true
+}
+
+// sortedAcc sets g to a sorted table's group i, its slices views of the
+// table's.
+func (t *segGroupTable) sortedAcc(i int, g *segGroupAcc) {
+	na := t.na
+	if p := t.part; p != nil {
+		*g = segGroupAcc{n: p.n[i]}
+		if na > 0 {
+			st := p.stats[3*na*i:]
+			g.sums, g.mins, g.maxs = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na]
+			g.abs = p.abs[na*i : na*(i+1)]
+			g.lastDelta = p.last[na*i : na*(i+1)]
+		}
+		if p.ext != nil {
+			g.ext = p.ext[i]
+		}
+		return
+	}
+	r := &t.runs[i]
+	*g = segGroupAcc{n: r.n, firstSeg: int(r.firstSeg), firstRow: int(r.firstRow), lastSeg: int(r.lastSeg), lastRow: int(r.lastRow)}
+	if na > 0 {
+		st := t.stats[3*na*i:]
+		g.sums, g.mins, g.maxs = st[:na:na], st[na:2*na:2*na], st[2*na:3*na:3*na]
+		g.abs = t.abs[na*i : na*(i+1)]
+	}
 }
 
 // segGroupBulk's outcomes.
@@ -1113,6 +1112,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	var flags uint8
 	decided, last := false, len(groups.keys)-1
 	i := -1
+	adopted := false
 	if !groups.each(func(key int64, g *segGroupAcc) bool {
 		i++
 		if !decided || !direct || i == last {
@@ -1124,6 +1124,12 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 				sums, flags, direct = segGroupDenseForms(m.hashAgg, argOf, g, direct)
 				if direct {
 					segGroupDirectHits.Add(1)
+					// With no accumulator and no HAVING, the groups between
+					// this one and the last are their keys alone.
+					if len(sums) == 0 && having == nil && groups.sorted && i+1 < last && m.hashAgg.denseAdopt(groups.keys[i+1:last], flags) {
+						adopted = true
+						return false
+					}
 					m.hashAgg.denseReserve(last - i)
 				}
 			}
@@ -1144,8 +1150,15 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 			}
 		}
 		return true
-	}) {
+	}) && !adopted {
 		return bulkFailed
+	}
+	if adopted {
+		g := new(segGroupAcc)
+		groups.sortedAcc(last, g)
+		if !apply(groups.keys[last], g) {
+			return bulkFailed
+		}
 	}
 	return bulkAnswered
 }
@@ -1275,64 +1288,88 @@ func segGroupRuns(perms [][]int32, sorted [][]int64, args [][][]int64, needSum, 
 	for len(h) > 0 {
 		si := h[0]
 		p, ks := perms[si], sorted[si]
-		i := at[si]
-		k := ks[i]
-		j := i + 1
-		for j < len(p) && ks[j] == k {
-			j++
+		// The root's rows up to the least head of the others come first, so
+		// segments whose keys do not interleave are a run after another with
+		// no step down the heap.
+		end := len(p)
+		if len(h) > 1 {
+			o := h[1]
+			if len(h) > 2 && less(h[2], o) {
+				o = h[2]
+			}
+			ok, from := head(o), at[si]
+			end = from + sort.Search(len(p)-from, func(x int) bool {
+				k := ks[from+x]
+				return k > ok || k == ok && si > o
+			})
 		}
-		n := len(t.keys)
-		if n == 0 || t.keys[n-1] != k {
-			t.runs, t.keys = append(t.runs, segGroupRun{firstSeg: int32(si), firstRow: p[i]}), append(t.keys, k)
-			for range na {
-				t.stats = append(t.stats, 0)
+		for at[si] < end {
+			i := at[si]
+			k := ks[i]
+			j := i + 1
+			for j < end && ks[j] == k {
+				j++
 			}
-			for range na {
-				t.stats = append(t.stats, math.MaxInt64)
+			if !runsAdd(t, si, p, i, j, k, args[si], needSum, needMM) {
+				return nil
 			}
-			for range na {
-				t.stats = append(t.stats, math.MinInt64)
-			}
-			for range na {
-				t.abs = append(t.abs, 0)
-			}
-			n++
+			at[si] = j
 		}
-		g := &t.runs[n-1]
-		g.n += int64(j - i)
-		g.lastSeg, g.lastRow = int32(si), p[j-1]
-		for a, col := range args[si] {
-			if !needMM[a] && !needSum[a] {
-				continue
-			}
-			sum, mn, mx, abs := &t.stats[3*na*(n-1)+a], &t.stats[3*na*(n-1)+na+a], &t.stats[3*na*(n-1)+2*na+a], &t.abs[na*(n-1)+a]
-			for _, r := range p[i:j] {
-				v := col[r]
-				if needMM[a] {
-					*mn, *mx = min(*mn, v), max(*mx, v)
-				}
-				if !needSum[a] {
-					continue
-				}
-				*sum += v
-				u := segAbs(v)
-				if *abs+u < *abs || *abs+u > math.MaxInt64 {
-					return nil
-				}
-				*abs += u
-			}
-		}
-		if at[si] = j; j == len(p) {
+		if end == len(p) {
 			h[0] = h[len(h)-1]
 			h = h[:len(h)-1]
-			down(0)
-		} else if len(h) > 1 && less(h[1], si) || len(h) > 2 && less(h[2], si) {
-			// Segments whose keys do not interleave keep their head at the
-			// root, a run after another, without a step down the heap.
-			down(0)
 		}
+		down(0)
 	}
 	return t
+}
+
+// runsAdd adds segment si's rows p[i:j], all of key k, to the last group of
+// t, or to a new one after it. False where a sum could overflow.
+func runsAdd(t *segGroupTable, si int, p []int32, i, j int, k int64, args [][]int64, needSum, needMM []bool) bool {
+	na := t.na
+	n := len(t.keys)
+	if n == 0 || t.keys[n-1] != k {
+		t.runs, t.keys = append(t.runs, segGroupRun{firstSeg: int32(si), firstRow: p[i]}), append(t.keys, k)
+		for range na {
+			t.stats = append(t.stats, 0)
+		}
+		for range na {
+			t.stats = append(t.stats, math.MaxInt64)
+		}
+		for range na {
+			t.stats = append(t.stats, math.MinInt64)
+		}
+		for range na {
+			t.abs = append(t.abs, 0)
+		}
+		n++
+	}
+	g := &t.runs[n-1]
+	g.n += int64(j - i)
+	g.lastSeg, g.lastRow = int32(si), p[j-1]
+	for a, col := range args {
+		if !needMM[a] && !needSum[a] {
+			continue
+		}
+		sum, mn, mx, abs := &t.stats[3*na*(n-1)+a], &t.stats[3*na*(n-1)+na+a], &t.stats[3*na*(n-1)+2*na+a], &t.abs[na*(n-1)+a]
+		for _, r := range p[i:j] {
+			v := col[r]
+			if needMM[a] {
+				*mn, *mx = min(*mn, v), max(*mx, v)
+			}
+			if !needSum[a] {
+				continue
+			}
+			*sum += v
+			u := segAbs(v)
+			if *abs+u < *abs || *abs+u > math.MaxInt64 {
+				return false
+			}
+			*abs += u
+		}
+	}
+	return true
 }
 
 // segGroupRunsRadix is segGroupRuns over segments whose keys interleave,

@@ -177,9 +177,11 @@ func (h *hashAggState) accsOf(b *hashAggBucket) *aggAccumulators {
 		return h.denseAccs
 	}
 	h.storeDense()
-	ds := h.denseOf(b.at)
-	for k, it := range h.denseItems {
-		it.aggSumState = ds[k]
+	if len(h.denseItems) > 0 {
+		ds := h.denseOf(b.at)
+		for k, it := range h.denseItems {
+			it.aggSumState = ds[k]
+		}
 	}
 	a, f := h.denseAccs, h.denseFlags[b.at]
 	a.seenRow, a.magnetHit, a.haveAnchor = f&denseSeen != 0, f&denseHit != 0, f&denseAnchor != 0
@@ -196,9 +198,11 @@ func (h *hashAggState) storeDense() {
 	if b == nil {
 		return
 	}
-	ds := h.denseOf(b.at)
-	for k, it := range h.denseItems {
-		ds[k] = it.aggSumState
+	if len(h.denseItems) > 0 {
+		ds := h.denseOf(b.at)
+		for k, it := range h.denseItems {
+			ds[k] = it.aggSumState
+		}
 	}
 	h.denseFlags[b.at] = denseFlagsOf(h.denseAccs)
 	h.denseCur = nil
@@ -257,6 +261,34 @@ func (h *hashAggState) denseMake(k Value, flags uint8) []aggSumState {
 	}
 	h.made = append(h.made, b)
 	return h.denseOf(at)
+}
+
+// denseAdopt is denseMake of an INTEGER key of each of keys, in order, for a
+// dense aggregate with no accumulators, its groups' flags flags: the groups
+// take keys itself, which the caller no longer writes. False, with nothing
+// made, where denseMake would give them buckets.
+func (h *hashAggState) denseAdopt(keys []int64, flags uint8) bool {
+	if len(h.denseItems) != 0 || h.stream || len(h.tail) > 0 && h.tailAt != len(h.made) {
+		return false
+	}
+	if len(keys) == 0 {
+		return true
+	}
+	at := int32(len(h.denseFlags))
+	if len(h.tail) == 0 {
+		h.tailAt, h.tailDense = len(h.made), at
+		h.tail = keys[:len(keys):len(keys)]
+	} else {
+		h.tail = append(h.tail, keys...)
+	}
+	for c, _ := denseChunkOf(at + int32(len(keys)) - 1); len(h.dense) <= c; {
+		h.dense = append(h.dense, nil)
+	}
+	h.denseFlags = slices.Grow(h.denseFlags, len(keys))
+	for range keys {
+		h.denseFlags = append(h.denseFlags, flags)
+	}
+	return true
 }
 
 // untail gives every tail group its bucket, in its place in made.

@@ -75,6 +75,12 @@ func TestColumnarGroupDirectMatchesTheLoop(t *testing.T) {
 		{`SELECT k, total(v), avg(v) FROM t GROUP BY k`, false},
 		{`SELECT k, count(n), sum(n) FROM t GROUP BY k`, false},
 		{`SELECT sec, min(v) FROM t GROUP BY sec`, false},
+		// No accumulator: the groups are their keys alone (denseAdopt).
+		{`SELECT sec FROM t GROUP BY sec`, true},
+		{`SELECT sec * 2, sec FROM t GROUP BY sec ORDER BY sec DESC`, true},
+		{`SELECT sec FROM t GROUP BY sec LIMIT 7 OFFSET 50000`, true},
+		{`SELECT count(*), sum(sec), min(sec), max(sec) FROM (SELECT sec FROM t GROUP BY sec)`, true},
+		{`SELECT k FROM t GROUP BY k`, true},
 	}
 	for _, c := range cases {
 		want := typedRows(p.mustPlain(c.sql))
