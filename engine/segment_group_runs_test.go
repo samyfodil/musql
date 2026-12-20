@@ -31,6 +31,13 @@ func TestColumnarGroupRunsMatchesTheLoop(t *testing.T) {
 		{`SELECT sec, max(v), id FROM t GROUP BY sec`, false}, // a census picks the bare row
 		{`SELECT sec, count(*) FROM t WHERE v > 0 GROUP BY sec`, false},
 	}
+	// The segments' keys interleave, so their rows are sorted as one.
+	radix := segGroupRadixHits.Load()
+	defer func() {
+		if JITEnabled() && segGroupRadixHits.Load() == radix {
+			t.Errorf("no statement sorted the segments' rows as one")
+		}
+	}()
 	for _, c := range cases {
 		want := typedRows(p.mustPlain(c.sql))
 		before := segGroupRunsHits.Load()

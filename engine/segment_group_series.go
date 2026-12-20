@@ -8,7 +8,8 @@ package engine
 // segGroupSeriesWindow is how many rows of the series are written out at a
 // time, eight bytes a row per column read. A longer series is walked a window
 // at a time, its groups carried from one window to the next (segGroupCarry).
-const segGroupSeriesWindow = 1 << 22
+// A test narrows it, to carry many groups across many windows.
+var segGroupSeriesWindow uint64 = 1 << 22
 
 // segHashAggSeries is segHashAggTable for a plan over the series cur streams.
 func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
@@ -43,7 +44,7 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 	rows := seriesRows{srs: []*seriesCursor{sr}, n: n}
 	var carry *segGroupCarry
 	if n > segGroupSeriesWindow {
-		carry = &segGroupCarry{groups: newSegGroupTable(false, 0, 0)}
+		carry = &segGroupCarry{}
 	}
 	saved := m.hashAgg
 	m.hashAgg = nil

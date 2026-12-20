@@ -62,9 +62,18 @@ type hashAggState struct {
 	denseAccs  *aggAccumulators
 	denseItems []*aggItem
 	denseCur   *hashAggBucket
-	// direct and directKeys hold the buckets and keys denseReserve readied.
-	direct     []hashAggBucket
-	directKeys []Value
+	// tail is the INTEGER keys of the groups denseMake made, in the order it
+	// made them, which is their place in the drain after made's first tailAt;
+	// tail[i]'s state is at tailDense+i. They have no bucket until a sort
+	// needs one (untail), so a walk of millions of groups keeps eight bytes
+	// and its sums a group, none of which the collector scans (#688).
+	// tailCur is the bucket the drain loads a tail group through, and
+	// tailKeys what its keys are carved from.
+	tail      []int64
+	tailAt    int
+	tailDense int32
+	tailCur   hashAggBucket
+	tailKeys  []Value
 
 	// stream is set on a plan C answers as a stream (aggPlan.cStreams): rows
 	// is the rows stepped, emitted how many of sorted's groups had a result
@@ -210,12 +219,14 @@ func denseFlagsOf(a *aggAccumulators) uint8 {
 	return f
 }
 
-// denseReserve readies n more groups for denseMake, their buckets and keys
-// in one array each rather than the slab's chunks.
+// denseReserve readies n more groups for denseMake.
 func (h *hashAggState) denseReserve(n int) {
-	h.direct, h.directKeys = make([]hashAggBucket, 0, n), make([]Value, 0, n)
 	h.denseFlags = slices.Grow(h.denseFlags, n)
-	h.made = slices.Grow(h.made, n)
+	if h.stream {
+		h.made = slices.Grow(h.made, n)
+	} else {
+		h.tail = slices.Grow(h.tail, n)
+	}
 }
 
 // denseMake makes a dense aggregate's group of the one-value key k, which
@@ -225,25 +236,63 @@ func (h *hashAggState) denseReserve(n int) {
 // marks the groups unordered.
 func (h *hashAggState) denseMake(k Value, flags uint8) []aggSumState {
 	at := int32(len(h.denseFlags))
-	var b *hashAggBucket
-	if n := len(h.direct); n < cap(h.direct) && k.S == nil {
-		h.directKeys = append(h.directKeys, k)
-		h.direct = append(h.direct, hashAggBucket{key: h.directKeys[n : n+1 : n+1], at: at})
-		b = &h.direct[n]
-	} else {
-		b = h.slab.bucket()
-		kv := [1]Value{k}
-		*b = hashAggBucket{key: h.slab.cloneValues(kv[:]), at: at}
-	}
-	if h.stream {
-		b.first = h.rows
-	}
 	if c, _ := denseChunkOf(at); c == len(h.dense) {
 		h.dense = append(h.dense, make([]aggSumState, denseChunk<<c*len(h.denseItems)))
 	}
 	h.denseFlags = append(h.denseFlags, flags)
+	// A stream counts its groups' rows through their buckets (streamReads).
+	if k.Typ == Int && !h.stream && (len(h.tail) == 0 || h.tailAt == len(h.made)) {
+		if len(h.tail) == 0 {
+			h.tailAt, h.tailDense = len(h.made), at
+		}
+		h.tail = append(h.tail, k.I)
+		return h.denseOf(at)
+	}
+	h.untail()
+	b := h.slab.bucket()
+	kv := [1]Value{k}
+	*b = hashAggBucket{key: h.slab.cloneValues(kv[:]), at: at}
+	if h.stream {
+		b.first = h.rows
+	}
 	h.made = append(h.made, b)
 	return h.denseOf(at)
+}
+
+// untail gives every tail group its bucket, in its place in made.
+func (h *hashAggState) untail() {
+	if len(h.tail) == 0 {
+		return
+	}
+	bs := make([]hashAggBucket, len(h.tail))
+	keys := make([]Value, len(h.tail))
+	made := make([]*hashAggBucket, 0, len(h.made)+len(h.tail))
+	made = append(made, h.made[:h.tailAt]...)
+	for i, k := range h.tail {
+		keys[i] = Value{Typ: Int, I: k}
+		bs[i] = hashAggBucket{key: keys[i : i+1 : i+1], at: h.tailDense + int32(i)}
+		made = append(made, &bs[i])
+	}
+	h.made = append(made, h.made[h.tailAt:]...)
+	if h.denseCur == &h.tailCur {
+		h.storeDense()
+	}
+	h.tail = nil
+}
+
+// tailGroup loads tail group i into the one accumulator set and returns its
+// key.
+func (h *hashAggState) tailGroup(i int) []Value {
+	h.storeDense()
+	if len(h.tailKeys) == 0 {
+		h.tailKeys = make([]Value, min(len(h.tail)-i, 1024))
+	}
+	key := h.tailKeys[:1:1]
+	h.tailKeys = h.tailKeys[1:]
+	key[0] = Value{Typ: Int, I: h.tail[i]}
+	h.tailCur = hashAggBucket{key: key, at: h.tailDense + int32(i)}
+	h.accsOf(&h.tailCur)
+	return key
 }
 
 // aggSlab carves a hash aggregate's groups out of chunks, so a group costs no
@@ -585,7 +634,7 @@ func (m *vdbe) hashAggFind(keyVals []Value) (b *hashAggBucket, ik hashAggIntKey,
 var hashAggIntKeysOffForTest bool
 
 // groups is how many groups h has made.
-func (h *hashAggState) groups() int { return len(h.made) }
+func (h *hashAggState) groups() int { return len(h.made) + len(h.tail) }
 
 // hashAggSmallKeys bounds the keys hashAggState.small holds: 512 KiB of
 // pointers at most, where a map grown to as many groups costs far more.
@@ -682,7 +731,16 @@ func (m *vdbe) hashAggSort(desc []bool, made bool) bool {
 		return false
 	}
 	h := m.hashAgg
+	if !made && (h.unordered || desc != nil) {
+		h.untail()
+	}
 	h.sorted = h.made
+	if len(h.tail) > 0 {
+		// The tail is in the drain's order already: made's first tailAt,
+		// the tail, the rest of made.
+		h.pos = 0
+		return true
+	}
 	if !made && (h.unordered || desc != nil) {
 		// BINARY order is memcmp over the encoded text, which in a UTF-16
 		// database is not UTF-8 byte order (utf16CompareUTF8); the sorted
@@ -835,8 +893,18 @@ func hashAggSortKeys(buckets []*hashAggBucket, desc []bool) bool {
 // accumulators live (so a following OpAggResult finalizes THIS group) and
 // return its group-key tuple, mirroring vdbeSorter.data.
 func (m *vdbe) hashAggData() []Value {
-	b := m.hashAgg.sorted[m.hashAgg.pos]
-	m.aggAccs = m.hashAgg.accsOf(b)
+	h := m.hashAgg
+	p := h.pos
+	if n := len(h.tail); n > 0 && p >= h.tailAt {
+		if p < h.tailAt+n {
+			key := h.tailGroup(p - h.tailAt)
+			m.aggAccs = h.denseAccs
+			return key
+		}
+		p -= n
+	}
+	b := h.sorted[p]
+	m.aggAccs = h.accsOf(b)
 	return b.key
 }
 
@@ -844,7 +912,7 @@ func (m *vdbe) hashAggData() []Value {
 // order, mirroring vdbeSorter.next.
 func (m *vdbe) hashAggNext() bool {
 	m.hashAgg.pos++
-	return m.hashAgg.pos < len(m.hashAgg.sorted)
+	return m.hashAgg.pos < len(m.hashAgg.sorted)+len(m.hashAgg.tail)
 }
 
 // hashAggKeyBytes canonically encodes a GROUP BY key tuple into bytes such
