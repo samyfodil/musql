@@ -1,5 +1,10 @@
 package engine
 
+import (
+	"slices"
+	"sync/atomic"
+)
+
 // GROUP BY over generate_series. The series is written into INTEGER segments
 // of seriesBlockRows rows, one column for each the plan reads, and the bulk
 // walk answers over them as it does over a table's (segGroupBulk). Only the
@@ -42,6 +47,9 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 		return false
 	}
 	rows := seriesRows{srs: []*seriesCursor{sr}, n: n}
+	if m.segHashAggSeriesKeys(rows, plan) {
+		return true
+	}
 	var carry *segGroupCarry
 	if n > segGroupSeriesWindow {
 		carry = &segGroupCarry{}
@@ -69,6 +77,66 @@ func (m *vdbe) segHashAggSeries(cur *vdbeCursor, plan *segGroupPlan) bool {
 	}
 	m.hashAgg = saved
 	return false
+}
+
+// segSeriesKeysHits counts the GROUP BYs segHashAggSeriesKeys answered.
+var segSeriesKeysHits atomic.Int64
+
+// segSeriesKeysMax is the longest series segHashAggSeriesKeys takes: its keys
+// are eight bytes a row, held at once.
+const segSeriesKeysMax = 1 << 28
+
+// segHashAggSeriesKeys answers a GROUP BY of the series' VALUE that keeps
+// nothing but its key, which is every group's only row: the groups are the
+// series' values in order. The first and last are stepped as segGroupBulk
+// steps a group, and those between are the dense tail it would adopt from its
+// walk (denseAdopt). False, with nothing done, for any other plan.
+func (m *vdbe) segHashAggSeriesKeys(rows seriesRows, plan *segGroupPlan) bool {
+	a := plan.agg
+	if len(plan.keyCols) != 1 || plan.keyCols[0] != seriesColValue || plan.keyProg != nil || len(plan.argCols) != 0 ||
+		plan.bare || plan.keyReal || len(plan.keyRegs) != 1 || a.anchorCheck != nil || a.cStreams || a.havingPlan != nil ||
+		len(aggPlanTemplates(a)) != 0 || denseAggOffForTest || !denseAggPlan(a) || len(rows.srs) != 1 ||
+		rows.n == 0 || rows.n > segSeriesKeysMax {
+		return false
+	}
+	keys := make([]int64, rows.n)
+	rows.fill(keys, 0, seriesColValue)
+	if keys[0] > keys[len(keys)-1] {
+		slices.Reverse(keys)
+	}
+	for i := 1; i < len(keys); i++ {
+		if keys[i-1] >= keys[i] {
+			return false
+		}
+	}
+	saved := m.hashAgg
+	m.hashAggReserve(a, 2, 0)
+	row := growValues(&m.aggRowBuf, a.nCols)
+	rowids := growValues(&m.aggRowidBuf, len(a.scopes))
+	keyVals := make([]Value, 1)
+	step := func(k int64) bool {
+		val := Value{Typ: Int, I: k}
+		m.regs[plan.keyRegs[0]] = val
+		if c := plan.keyCols[0]; c < len(row) {
+			row[c] = val
+		}
+		keyVals[0] = val
+		return m.hashAggStepRow(a, keyVals, plan.seg, row, rowids) == nil
+	}
+	last := len(keys) - 1
+	if !step(keys[0]) {
+		m.hashAgg = saved
+		return false
+	}
+	if last > 0 {
+		_, flags, direct := segGroupDenseForms(m.hashAgg, nil, &segGroupAcc{n: 1}, true)
+		if !direct || last > 1 && !m.hashAgg.denseAdopt(keys[1:last], flags) || !step(keys[last]) {
+			m.hashAgg = saved
+			return false
+		}
+	}
+	segSeriesKeysHits.Add(1)
+	return true
 }
 
 // seriesSegments writes the first width columns of rows from up to to into

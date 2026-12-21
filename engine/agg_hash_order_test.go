@@ -71,7 +71,7 @@ func TestGroupByOrderKeyUsesHashDrain(t *testing.T) {
 		hash, sorters := false, 0
 		for _, in := range prog.Insns {
 			switch in.Op {
-			case OpHashAggData:
+			case OpHashAggData, OpHashAggDrain:
 				hash = true
 			case OpSorterOpen:
 				sorters++

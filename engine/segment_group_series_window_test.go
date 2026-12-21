@@ -61,7 +61,7 @@ func TestColumnarGroupSeriesManyGroupsWindows(t *testing.T) {
 	} {
 		q = fmt.Sprintf(q, n)
 		want := typedRows(p.mustPlain(q))
-		before := segGroupBulkHits.Load()
+		before := segGroupBulkHits.Load() + segSeriesKeysHits.Load()
 		got := typedRows(p.mustFast(q))
 		if len(got) != len(want) {
 			t.Errorf("%s: fast %d rows, plain %d", q, len(got), len(want))
@@ -73,7 +73,7 @@ func TestColumnarGroupSeriesManyGroupsWindows(t *testing.T) {
 				}
 			}
 		}
-		if JITEnabled() && segGroupBulkHits.Load() == before && !strings.Contains(q, "max(value), value") {
+		if JITEnabled() && segGroupBulkHits.Load()+segSeriesKeysHits.Load() == before && !strings.Contains(q, "max(value), value") {
 			t.Errorf("%s: the bulk walk did not answer", q)
 		}
 	}
