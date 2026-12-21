@@ -133,6 +133,7 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 		// composes with whatever did or did not match (segment_row_filter.go).
 		if !segPeepholesOffForTest {
 			segRowFilterPeephole(prog)
+			hashAggDrainPeephole(prog)
 		}
 		skipLimitZeroBody(stmt, prog)
 	}

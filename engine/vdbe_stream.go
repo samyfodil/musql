@@ -264,11 +264,14 @@ func (cur *vdbeCursor) advanceStream() bool {
 		// made so at once, for native code, which walks it (handStream).
 		s.fresh = false
 		s.width = len(row)
+		noop := derivedAffinityNoop(cur.tbl, s.record)
 		for _, r := range s.batch {
 			clearDerivedSubtypes(r, s.keep)
-			if err := derivedRealAffinity(r, cur.tbl, s.record); err != nil {
-				cur.streamErrPending = err
-				return false
+			if !noop {
+				if err := derivedRealAffinity(r, cur.tbl, s.record); err != nil {
+					cur.streamErrPending = err
+					return false
+				}
 			}
 			s.width = min(s.width, len(r))
 		}

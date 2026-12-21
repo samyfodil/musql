@@ -77,6 +77,8 @@ type vdbeKept struct {
 
 	// aggValsBuf is aggResult's finalized aggregate values, reused per call.
 	aggValsBuf []Value
+	// drainKeys is OpHashAggDrain's reading of each result, reused per call.
+	drainKeys []hashAggDrainKey
 
 	// aggNullRow is the row a rowFree step (aggPlan.rowFree) hands on in place
 	// of a gathered one: all NULL, at least as wide as any plan's, never
@@ -4127,6 +4129,20 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpHashAggData:
+			m.recRegs[op.P2] = m.hashAggData()
+
+		case OpHashAggDrain:
+			d := op.P4.(*hashAggDrain)
+			var yield, exhausted bool
+			rows, yield, exhausted = m.hashAggDrainFast(d, rows)
+			if yield {
+				m.resumePC = d.next
+				return rows, nil
+			}
+			if exhausted {
+				pc = op.P3
+				continue
+			}
 			m.recRegs[op.P2] = m.hashAggData()
 
 		case OpHashAggNext:

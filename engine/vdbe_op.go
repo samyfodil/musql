@@ -461,6 +461,12 @@ const (
 
 	OpHashAggData // P2: destination record register rr[P2]. Copies the CURRENT bucket's group-key tuple into rr[P2] and makes that bucket's accumulators the live set (m.aggAccs), so a following OpAggResult finalizes THIS group.
 	OpHashAggNext // P2: jump target. Advances to the next bucket in sorted order; if one exists, jump to P2 (the drain loop's top, exactly like OpSorterNext); otherwise fall through (the drain is exhausted).
+	// OpHashAggDrain is the OpHashAggData of a drain loop hashAggDrainPeephole
+	// recognised (hashagg_drain.go): it writes the result rows of the groups
+	// from the current one that the loop would, jumping to P3 past the loop
+	// when the groups are exhausted, and is OpHashAggData (P2) at any group it
+	// does not write. P4(*hashAggDrain).
+	OpHashAggDrain
 
 	// Subquery opcodes. Each runs a subquery compiled into its own Program (P4).
 	// It is uncorrelated or correlated (p5Correlated for OpSubquery/OpExists,

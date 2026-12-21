@@ -31,6 +31,13 @@ func TestColumnarGroupRunsMatchesTheLoop(t *testing.T) {
 		{`SELECT sec, max(v), id FROM t GROUP BY sec`, false}, // a census picks the bare row
 		{`SELECT sec, count(*) FROM t WHERE v > 0 GROUP BY sec`, false},
 	}
+	// The segments' keys interleave, so their rows are sorted as one.
+	radix := segGroupRadixHits.Load()
+	defer func() {
+		if JITEnabled() && segGroupRadixHits.Load() == radix {
+			t.Errorf("no statement sorted the segments' rows as one")
+		}
+	}()
 	for _, c := range cases {
 		want := typedRows(p.mustPlain(c.sql))
 		before := segGroupRunsHits.Load()
@@ -68,6 +75,12 @@ func TestColumnarGroupDirectMatchesTheLoop(t *testing.T) {
 		{`SELECT k, total(v), avg(v) FROM t GROUP BY k`, false},
 		{`SELECT k, count(n), sum(n) FROM t GROUP BY k`, false},
 		{`SELECT sec, min(v) FROM t GROUP BY sec`, false},
+		// No accumulator: the groups are their keys alone (denseAdopt).
+		{`SELECT sec FROM t GROUP BY sec`, true},
+		{`SELECT sec * 2, sec FROM t GROUP BY sec ORDER BY sec DESC`, true},
+		{`SELECT sec FROM t GROUP BY sec LIMIT 7 OFFSET 50000`, true},
+		{`SELECT count(*), sum(sec), min(sec), max(sec) FROM (SELECT sec FROM t GROUP BY sec)`, true},
+		{`SELECT k FROM t GROUP BY k`, true},
 	}
 	for _, c := range cases {
 		want := typedRows(p.mustPlain(c.sql))

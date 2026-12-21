@@ -920,7 +920,8 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 	// The winning loop's EXPLAIN line rides on the source's seek; a write
 	// compile brings its own winner (compiler.planWinner).
 	if srcs[0].vtabItem != nil {
-		srcs[0].orderSat = wherePlanSeriesOrderSat(p, c, srcs, stmt)
+		srcs[0].orderSat = wherePlanSeriesOrderSat(p, c, srcs, stmt, false)
+		srcs[0].distinctOrdered = stmt.Distinct && len(stmt.OrderBy) == 0 && wherePlanSeriesOrderSat(p, c, srcs, stmt, true)
 		return
 	}
 	var won wherePlanWinner
@@ -1044,7 +1045,12 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 // (WHERE_VIRTUALTABLE), so C codes no sorter, and the module, offered the
 // ORDER BY (vtabOrderOffer), walks the series that way. An IN the module loops
 // over makes C clear orderByConsumed.
-func wherePlanSeriesOrderSat(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) bool {
+//
+// distinct asks the same of a DISTINCT with no ORDER BY, whose result set C
+// hands the module as its ORDER BY (WHERE_DISTINCTBY, where.c:7048): consumed,
+// the loop delivers the result set in order and C tests each row against the
+// one before (WHERE_DISTINCT_ORDERED, where.c:6201).
+func wherePlanSeriesOrderSat(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt, distinct bool) bool {
 	s := &srcs[0]
 	if c.rowOuter != nil || len(stmt.From) != 1 || len(stmt.Compound) > 0 {
 		return false
@@ -1063,7 +1069,14 @@ func wherePlanSeriesOrderSat(p *ReadOnlyPager, c *compiler, srcs []joinSource, s
 	scopes := tableScopesOf(srcs)
 	wherePlanBindOuter(c, scopes)
 	sort, ok := wherePlanSortCtlForOpt([]joinedTable{{tbl: s.tbl}}, scopes, stmt, true)
-	if !ok || !sort.plainOrderBy() {
+	if !ok {
+		return false
+	}
+	if distinct {
+		if !sort.distinctCandidate || sort.nOrderBy() != len(stmt.Columns) {
+			return false
+		}
+	} else if !sort.plainOrderBy() {
 		return false
 	}
 	ordered, ok := seriesOrderConsumed(sort, 0, len(s.vtabItem.TableFuncArgs))
