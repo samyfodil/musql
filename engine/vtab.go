@@ -687,18 +687,33 @@ func vtabRowBound(it FromItem, cols []columnInfo, cs []VtabConstraint, offset in
 
 // vtabOrderOffer is the ORDER BY allocateIndexInfo hands a virtual table: the
 // statement's, when its FROM is this one item and every term is a column of
-// it with no NULLS placement against the direction. Not for an aggregate,
-// DISTINCT, compound or window query, whose sorter takes other keys. false
+// it with no NULLS placement against the direction. A DISTINCT with no ORDER
+// BY offers its result set, ascending, when every column is one of the item's
+// (WHERE_DISTINCTBY, where.c:7048). Not for an aggregate, a DISTINCT with an
+// ORDER BY, a compound or a window query, whose sorter takes other keys. false
 // where there is none to offer.
 func vtabOrderOffer(it FromItem, cols []columnInfo) ([]VtabOrderBy, bool) {
 	s := it.vtabSelect
-	if s == nil || len(s.OrderBy) == 0 || len(s.From) != 1 || len(s.Compound) != 0 || s.Distinct ||
-		selectIsAggregateQuery(s) || cHasWindow(s) {
+	if s == nil || len(s.From) != 1 || len(s.Compound) != 0 || selectIsAggregateQuery(s) || cHasWindow(s) {
 		return nil, false
 	}
 	name := it.Alias
 	if name == "" {
 		name = it.Table
+	}
+	if s.Distinct && len(s.OrderBy) == 0 {
+		orderBy := make([]VtabOrderBy, 0, len(s.Columns))
+		for _, sc := range s.Columns {
+			ci, ok := vtabColMatch(sc.Expr, cols, name)
+			if sc.Star || !ok {
+				return nil, false
+			}
+			orderBy = append(orderBy, VtabOrderBy{Column: ci})
+		}
+		return orderBy, len(orderBy) > 0
+	}
+	if len(s.OrderBy) == 0 || s.Distinct {
+		return nil, false
 	}
 	orderBy := make([]VtabOrderBy, 0, len(s.OrderBy))
 	for _, o := range s.OrderBy {
