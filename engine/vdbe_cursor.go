@@ -1022,6 +1022,24 @@ func derivedRealAffinity(row []Value, tbl *resolvedTable, rec derivedRecord) err
 	return nil
 }
 
+// derivedAffinityNoop reports whether derivedRealAffinity leaves every row of
+// tbl reached by rec as it is: no column is read as REAL, and the values are
+// not a record's.
+func derivedAffinityNoop(tbl *resolvedTable, rec derivedRecord) bool {
+	if tbl == nil {
+		return true
+	}
+	if rec == derivedFromRecord || rec == derivedRecordUnknown {
+		return false
+	}
+	for _, c := range tbl.cols {
+		if c.Aff == affReal && !c.noRealRead {
+			return false
+		}
+	}
+	return true
+}
+
 // derivedRecord is how a subquery's, view's or CTE's rows reach the query
 // reading them. C flattens the body into the query, or runs it as a
 // co-routine, and either way a value arrives as the body made it; or C fills
