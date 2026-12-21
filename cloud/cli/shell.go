@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,12 +124,14 @@ type LineReader interface {
 
 // Shell runs SQL and dot-commands against a database and prints results.
 type Shell struct {
-	DB     *sql.DB
-	Out    io.Writer
-	Mode   string // table, csv or json
-	Timer  bool   // print each statement's run time
-	reads  int    // .read files open, one inside another
-	failed int    // statements and dot-commands that reported an error
+	DB    *sql.DB
+	Out   io.Writer
+	Mode  string // table, csv or json
+	Timer bool   // print each statement's run time
+	// NoHeaders drops the column names from table and csv output (.headers off).
+	NoHeaders bool
+	reads     int // .read files open, one inside another
+	failed    int // statements and dot-commands that reported an error
 	// out is the file .output or .once sends results to, and stdout the
 	// writer Out was before it; once ends it after the next statement.
 	out    *os.File
@@ -271,7 +274,9 @@ func (s *Shell) print(cols []string, data [][]any) error {
 	switch s.Mode {
 	case "csv":
 		w := csv.NewWriter(s.Out)
-		w.Write(cols)
+		if !s.NoHeaders {
+			w.Write(cols)
+		}
 		for _, r := range data {
 			rec := make([]string, len(r))
 			for i, v := range r {
@@ -293,7 +298,7 @@ func (s *Shell) print(cols []string, data [][]any) error {
 			rows[i][j] = cell(v)
 		}
 	}
-	writeTable(s.Out, cols, rows)
+	writeTableHeader(s.Out, cols, rows, !s.NoHeaders)
 	return nil
 }
 
@@ -352,6 +357,7 @@ func writeRowsJSON(w io.Writer, cols []string, data [][]any) error {
 const helpText = `.tables              list tables and views
 .schema [table]      show CREATE statements
 .mode table|csv|json output format
+.headers on|off      show column names in table and csv output
 .timer on|off        print each statement's run time
 .read FILE           run the SQL and dot-commands in FILE
 .output [FILE]       send results to FILE, or stdout without one (off: nowhere)
@@ -371,11 +377,15 @@ func (s *Shell) Meta(ctx context.Context, line string) (quit bool, err error) {
 // meta is Meta, the errors of a .read file's statements printed to errw.
 func (s *Shell) meta(ctx context.Context, line string, errw io.Writer) (quit bool, err error) {
 	f := strings.Fields(line)
-	switch f[0] {
-	case ".quit", ".exit", ".q":
+	cmd, ok := dotCommand(f[0])
+	if !ok {
+		return false, fmt.Errorf("unknown command or invalid arguments:  %q. Enter \".help\" for help", f[0][1:])
+	}
+	switch cmd {
+	case "exit", "quit":
 		return true, nil
-	case ".read":
-		name := strings.TrimSpace(strings.TrimPrefix(line, ".read"))
+	case "read":
+		name := strings.TrimSpace(strings.TrimPrefix(line, f[0]))
 		if len(name) >= 2 && (name[0] == '"' || name[0] == '\'') && name[len(name)-1] == name[0] {
 			name = name[1 : len(name)-1]
 		}
@@ -383,23 +393,23 @@ func (s *Shell) meta(ctx context.Context, line string, errw io.Writer) (quit boo
 			return false, errors.New("usage: .read FILE")
 		}
 		return s.read(ctx, name, errw)
-	case ".output", ".once":
+	case "output", "once":
 		name := strings.TrimSpace(strings.TrimPrefix(line, f[0]))
 		if len(name) >= 2 && (name[0] == '"' || name[0] == '\'') && name[len(name)-1] == name[0] {
 			name = name[1 : len(name)-1]
 		}
-		if f[0] == ".once" && name == "" {
+		if cmd == "once" && name == "" {
 			return false, errors.New("usage: .once FILE")
 		}
-		return false, s.output(name, f[0] == ".once", errw)
-	case ".help":
+		return false, s.output(name, cmd == "once", errw)
+	case "help":
 		io.WriteString(s.Out, helpText)
-	case ".tables":
+	case "tables":
 		saved := s.Mode
 		defer func() { s.Mode = saved }()
 		s.Mode = "table"
 		return false, s.listTables(ctx)
-	case ".schema":
+	case "schema":
 		q := `SELECT sql || ';' FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`
 		var args []any
 		if len(f) > 1 {
@@ -419,20 +429,63 @@ func (s *Shell) meta(ctx context.Context, line string, errw io.Writer) (quit boo
 			fmt.Fprintln(s.Out, sqlText)
 		}
 		return false, rows.Err()
-	case ".mode":
+	case "mode":
 		if len(f) != 2 || (f[1] != "table" && f[1] != "csv" && f[1] != "json") {
 			return false, errors.New("usage: .mode table|csv|json")
 		}
 		s.Mode = f[1]
-	case ".timer":
+	case "timer":
 		if len(f) != 2 || (f[1] != "on" && f[1] != "off") {
 			return false, errors.New("usage: .timer on|off")
 		}
 		s.Timer = f[1] == "on"
-	default:
-		return false, fmt.Errorf("unknown command %s (.help lists them)", f[0])
+	case "headers":
+		if len(f) != 2 {
+			return false, errors.New("Usage: .headers on|off")
+		}
+		on, err := boolValue(f[1])
+		s.NoHeaders = !on
+		return false, err
 	}
 	return false, nil
+}
+
+// dotCommands lists the commands in the order the sqlite3 shell tries them,
+// each with the shortest prefix that selects it there: earlier commands win
+// ties (.he is .headers, .hel is .help), and some need more letters because
+// C SQLite has commands of its own ahead of them (.s is .scanstats).
+var dotCommands = []struct {
+	name string
+	min  int
+}{
+	{"exit", 2}, {"headers", 1}, {"help", 3}, {"mode", 1}, {"output", 1},
+	{"once", 2}, {"quit", 1}, {"read", 3}, {"schema", 3}, {"tables", 2},
+	{"timer", 5},
+}
+
+func dotCommand(word string) (string, bool) {
+	word = strings.TrimPrefix(word, ".")
+	for _, c := range dotCommands {
+		if len(word) >= c.min && strings.HasPrefix(c.name, word) {
+			return c.name, true
+		}
+	}
+	return "", false
+}
+
+// boolValue reads on/yes/off/no or a number as the sqlite3 shell does; text
+// that is none of them is off, with a complaint.
+func boolValue(arg string) (bool, error) {
+	if n, err := strconv.ParseInt(arg, 0, 64); err == nil {
+		return uint32(n) != 0, nil
+	}
+	switch strings.ToLower(arg) {
+	case "on", "yes":
+		return true, nil
+	case "off", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("ERROR: Not a boolean value: %q. Assuming \"no\".", arg)
 }
 
 // output sends results to name, as the sqlite3 shell's .output does: a file,

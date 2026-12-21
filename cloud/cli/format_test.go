@@ -165,7 +165,7 @@ func TestMeta(t *testing.T) {
 	if quit, err := s.Meta(ctx, ".help"); quit || err != nil || out.String() != helpText {
 		t.Fatalf(".help: %v %v %q", quit, err, out.String())
 	}
-	if _, err := s.Meta(ctx, ".nope"); err == nil || !strings.Contains(err.Error(), ".help lists them") {
+	if _, err := s.Meta(ctx, ".nope"); err == nil || !strings.Contains(err.Error(), `unknown command or invalid arguments:  "nope". Enter ".help" for help`) {
 		t.Fatalf("an unknown command: %v", err)
 	}
 	if quit, err := s.Meta(ctx, ".exit"); !quit || err != nil {
@@ -272,5 +272,71 @@ func TestShellReportsFailures(t *testing.T) {
 	}
 	if err := s.Exec(ctx, "SELECT 1"); err == nil {
 		t.Error("ran a statement on a closed database")
+	}
+}
+
+func TestDotCommandPrefixes(t *testing.T) {
+	for word, want := range map[string]string{
+		".h": "headers", ".he": "headers", ".head": "headers", ".headers": "headers",
+		".hel": "help", ".help": "help", ".m": "mode", ".mo": "mode",
+		".ex": "exit", ".exi": "exit", ".q": "quit", ".o": "output", ".ou": "output",
+		".on": "once", ".once": "once", ".rea": "read", ".sch": "schema",
+		".ta": "tables", ".timer": "timer",
+	} {
+		if got, ok := dotCommand(word); !ok || got != want {
+			t.Errorf("%s: %q %v, want %s", word, got, ok, want)
+		}
+	}
+	for _, word := range []string{".e", ".r", ".re", ".s", ".sc", ".t", ".ti", ".time", ".headerz", ".x", "."} {
+		if got, ok := dotCommand(word); ok {
+			t.Errorf("%s resolved to %s", word, got)
+		}
+	}
+}
+
+func TestHeaders(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "h.musq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var out bytes.Buffer
+	s := &Shell{DB: db, Out: &out, Mode: "csv"}
+	run := func(line string) string {
+		out.Reset()
+		var err error
+		if strings.HasPrefix(line, ".") {
+			_, err = s.Meta(ctx, line)
+		} else {
+			err = s.Exec(ctx, line)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		return out.String()
+	}
+	if got := run("SELECT 1 AS a, 'x' AS b"); got != "a,b\n1,x\n" {
+		t.Fatalf("default csv: %q", got)
+	}
+	run(".head off")
+	if got := run("SELECT 1 AS a, 'x' AS b"); got != "1,x\n" {
+		t.Fatalf("csv off: %q", got)
+	}
+	s.Mode = "table"
+	if got := run("SELECT 1 AS a, 'x' AS b"); got != "1  x\n" {
+		t.Fatalf("table off: %q", got)
+	}
+	run(".h on")
+	if got := run("SELECT 1 AS a, 'x' AS b"); got != "a  b\n1  x\n" {
+		t.Fatalf("table on: %q", got)
+	}
+	for _, line := range []string{".headers", ".headers on off"} {
+		if _, err := s.Meta(ctx, line); err == nil || !strings.Contains(err.Error(), "Usage: .headers on|off") {
+			t.Errorf("%s: %v", line, err)
+		}
+	}
+	if _, err := s.Meta(ctx, ".headers maybe"); err == nil || !s.NoHeaders {
+		t.Errorf("a bad boolean: %v, NoHeaders %v", err, s.NoHeaders)
 	}
 }
