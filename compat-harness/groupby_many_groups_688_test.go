@@ -78,3 +78,43 @@ func TestGroupByManyGroups688(t *testing.T) {
 	}
 	check("delta")
 }
+
+// TestSeriesGroupDistinct688 compares, row for row and in order, a GROUP BY
+// and a DISTINCT over a generate_series of many values with C SQLite over the
+// same rows (#688): a DISTINCT the series' order satisfies, one it does not, a
+// GROUP BY that keeps only its key, and each through an outer aggregate. The
+// oracle build has no generate_series, so C reads the series from a recursive
+// CTE, in the same ascending order.
+func TestSeriesGroupDistinct688(t *testing.T) {
+	const lo, hi, step = -70_001, 200_000, 3
+	queries := []string{
+		"SELECT DISTINCT value FROM %s",
+		"SELECT count(value), sum(value) FROM (SELECT DISTINCT value FROM %s)",
+		"SELECT DISTINCT value, value * 2 FROM %s LIMIT 7 OFFSET 30000",
+		"SELECT DISTINCT value %% 7 FROM %s",
+		"SELECT value FROM %s GROUP BY value",
+		"SELECT count(value), sum(value), min(value), max(value) FROM (SELECT value FROM %s GROUP BY value)",
+		"SELECT count(*) FROM (SELECT value, value FROM %s GROUP BY value)",
+	}
+	mu, err := sql.Open(driver.DriverName, filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mu.Close()
+	c, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cte := seriesOracleCTE(lo, hi, step)
+	for _, q := range queries {
+		want, werr := queryRows634(c, cte+" "+fmt.Sprintf(q, "s"))
+		got, gerr := queryRows634(mu, fmt.Sprintf(q, fmt.Sprintf("generate_series(%d, %d, %d)", lo, hi, step)))
+		if werr != nil || gerr != nil {
+			t.Fatalf("%q: musql err %v, C err %v", q, gerr, werr)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: musql %d rows, C %d rows; first difference %s", q, len(got), len(want), firstDiff634(got, want))
+		}
+	}
+}
