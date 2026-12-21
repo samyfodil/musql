@@ -16,6 +16,10 @@ import (
 
 // writeTable prints rows under headers, columns padded to their widest cell.
 func writeTable(w io.Writer, headers []string, rows [][]string) {
+	writeTableHeader(w, headers, rows, true)
+}
+
+func writeTableHeader(w io.Writer, headers []string, rows [][]string, showHeader bool) {
 	widths := make([]int, len(headers))
 	for i, h := range headers {
 		widths[i] = utf8.RuneCountInString(h)
@@ -39,7 +43,9 @@ func writeTable(w io.Writer, headers []string, rows [][]string) {
 		}
 		fmt.Fprintln(w, strings.TrimRight(b.String(), " "))
 	}
-	line(headers)
+	if showHeader {
+		line(headers)
+	}
 	for _, r := range rows {
 		line(r)
 	}
