@@ -207,7 +207,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// session at this file; until then they are kept, for the fallback after it.
 	var bulked []*tableMeta
 	for _, t := range db.tables {
-		if t.bulk != nil {
+		if t.bulk != nil && !t.isTemp { // a TEMP table's load is the temp file's (rewriteTempFile)
 			bulked = append(bulked, t)
 		}
 	}
@@ -246,7 +246,9 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	n.seenStat = n.pairStamp()
 	n.changeable = true // this build wrote the file, in its own version
 	for _, t := range db.tables {
-		t.inFile = !t.isTemp // every main table is the file's now
+		if !t.isTemp { // a TEMP table's is the temp file (rewriteTempFile)
+			t.inFile = true // every main table is the file's now
+		}
 	}
 	src := n.src
 	n.rebase(openSegmentsUnlocked, keepIndexes) // the write lock is held: see openSegmentsUnlocked
@@ -329,12 +331,12 @@ func (n *Session) rebase(open func(string) (*ReadOnlyPager, error), keepIndexes 
 	}
 	// Whatever survives the swap must not alias the mapping being closed: the
 	// TEMP tables, which are never reloaded (as in rewriteFile).
+	old := n.src
 	for _, t := range db.tables {
 		if t.isTemp && t.rows != nil {
-			detachRowsFromMapping(t)
+			detachRowsFromMapping(t, old)
 		}
 	}
-	old := n.src
 	n.src, db.segments = fresh, fresh
 	if old != nil {
 		old.Close()
@@ -800,13 +802,6 @@ func (n *Session) refreshPairIdentity() error {
 	return nil
 }
 
-// detachRowsFromMapping copies every byte slice a table's rows hold, so they no
-// longer point into a segment file's mapping.
-//
-// One table at a time and only where it is needed: a row that came from a
-// segment aliases the mapping (segment.Value hands back a sub-slice, which is
-// what makes a scan allocation-free), and anything that outlives the mapping has
-// to own its bytes.
 // ownValues returns vals with every byte slice copied, so nothing in it points
 // into a segment file's mapping any more.
 func ownValues(vals []Value) []Value {
@@ -820,7 +815,44 @@ func ownValues(vals []Value) []Value {
 	return out
 }
 
-func detachRowsFromMapping(t *tableMeta) {
+func holdsBytes(vals []Value) bool {
+	for i := range vals {
+		if vals[i].S != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// detachRowsFromMapping copies every byte slice a table's rows hold, so they no
+// longer point into closing's mapping, which is about to be closed.
+//
+// One table at a time and only where it is needed: a row that came from a
+// segment aliases the mapping (segment.Value hands back a sub-slice, which is
+// what makes a scan allocation-free), and anything that outlives the mapping has
+// to own its bytes.
+
+func detachRowsFromMapping(t *tableMeta, closing *ReadOnlyPager) {
+	type owned struct {
+		rowid uint64
+		vals  []Value
+	}
+	// A store reading ANOTHER file (a TEMP table's, temp_file.go) keeps its
+	// committed rows there: only the rows written since, in its overlay, can
+	// alias the mapping being closed. Loading it whole cost a temp table of 1M
+	// rows two seconds at every rewrite of main, and left it an in-memory store.
+	if t.rows.seg != nil && t.rows.seg.rp != closing {
+		var todo []owned
+		for rowid, vals := range t.rows.m {
+			if !isSpilled(vals) && holdsBytes(vals) {
+				todo = append(todo, owned{rowid, ownValues(vals)})
+			}
+		}
+		for _, o := range todo {
+			t.rows.rewrite(o.rowid, o.vals)
+		}
+		return
+	}
 	// A store READING the mapping (row_store_seg.go) cannot be detached by
 	// rewriting its rows -- they would land in its overlay with the base still
 	// on the mapping about to be closed. It becomes an owned in-memory store,
@@ -834,10 +866,6 @@ func detachRowsFromMapping(t *tableMeta) {
 		}
 		t.rows = newRowStore(m, nil)
 		return
-	}
-	type owned struct {
-		rowid uint64
-		vals  []Value
 	}
 	var todo []owned
 	for rowid, vals := range t.rows.all() {

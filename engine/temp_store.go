@@ -441,6 +441,7 @@ func (db *DB) tempReader(freeze bool) (*attachedReader, error) {
 		}
 		src.live[t.rootPage] = live
 	}
+	db.tempCommittedColumns(src)
 	src.byRoot[schemaRootPage] = []*segment{}
 	if inserted := db.writableSchemaInsertedRowsIn(true); len(inserted) > 0 {
 		// A row written straight into sqlite_temp_schema is listed after the
