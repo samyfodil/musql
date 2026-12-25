@@ -148,7 +148,8 @@ func keyRunsBeforeTheLoop(insns []Instruction, cursor int) bool {
 // OpSeekIndexHint, which the row-store cursor answers from the store's own
 // equality index (row_store_eqindex.go) instead of materializing the table.
 // It needs no declared index: the candidates come in rowid order, which is the
-// order C visits one key's rows in whether it walks an index or the table, and
+// order C visits one key's rows in whether it walks an index or the table (a
+// WITHOUT ROWID table's are put in PRIMARY KEY order, materializeWriteHits), and
 // the conjunct still runs on every fetched row, so the hint only narrows.
 //
 // Every such conjunct is a key, up to maxSeekKeys, as the hint's slots; the
@@ -156,7 +157,7 @@ func keyRunsBeforeTheLoop(insns []Instruction, cursor int) bool {
 // a key: it is stored NULL. A key behind a raising conjunct is kept only where
 // seekGuard says C's loop leaves it exact.
 func (db *DB) emitWriteIndexSeekHint(c *compiler, tbl *tableMeta, cursor int, from FromItem, where Expr, trig *trigCompileCtx) bool {
-	if writeIndexSeekOffForTest || where == nil || tbl == nil || tbl.withoutRowid || hasGeneratedCols(tbl.cols) {
+	if writeIndexSeekOffForTest || where == nil || tbl == nil || hasGeneratedCols(tbl.cols) {
 		return false
 	}
 	cjs := splitTopLevelAnd(where)
