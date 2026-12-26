@@ -176,6 +176,10 @@ type segment struct {
 	// cover is set on a segment of a segKeyCover: a column with no block
 	// there is not NULL but read from the table's own segments.
 	cover *segKeyCover
+	// virtHold is, per VIRTUAL generated column, whether its NULL cells are
+	// its values (virtualCellsHold).
+	virtMu   eqCountMu
+	virtHold map[int]bool
 	// vseg is native code's view of this segment (segment_vseg.go), built on
 	// first use.
 	vsegMu eqCountMu

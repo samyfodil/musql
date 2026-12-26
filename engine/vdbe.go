@@ -1847,8 +1847,10 @@ func (m *vdbe) outerFrame(levels int) *vdbe {
 // stated up front over the program.
 //
 // Returns nil (decode everything) when any opcode consumes a cursor's whole
-// row. That list is for performance, not correctness: a masked row read via
-// vdbeCursor.fullRow re-decodes rather than return undecoded slots.
+// row. To a decode that list is for performance, not correctness: a masked row
+// read via vdbeCursor.fullRow re-decodes rather than return undecoded slots.
+// segVirtualReads does rely on it: a whole-row reader missing from it lets a
+// columnar answer read a VIRTUAL column's cell that is not its value.
 func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
 	// opened is the one cursor an OpOpenDerived that may read the frame's
 	// rows opens, which that open cannot read: no FROM item reads its own
@@ -1961,8 +1963,7 @@ func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
 // readsWholeCursorRows reports whether an opcode's body reads a cursor's whole
 // current row (gatherCursorRow / gatherScopesRow / gatherFrameRow) or can run a
 // sub-program that reaches back into this frame's cursors through
-// buildOuterEvalCtx. See cursorColumnMasks for why an omission here is a
-// performance bug and not a correctness one.
+// buildOuterEvalCtx. See cursorColumnMasks for what an omission here costs.
 // subReadsNoRow reports a sub-program opcode whose program reads nothing of
 // this one's rows: it is not correlated and was compiled against no enclosing
 // frame (buildOuterEvalCtx), or it is a CTE's body, which runs on its own
@@ -2092,6 +2093,9 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 		code = jx.marked
 	}
 	jitSkip := -1
+	// The columnar answers' check that the cells they read are the columns'
+	// values (segment_virtual.go).
+	var virtMemo segVirtualMemo
 	// A co-routine resumes holding the cursors it kept across its yield.
 	if !m.yield || !m.yieldHolds || !m.jDefer {
 		m.jDefer, m.jLive = false, m.jLive[:0]
@@ -3648,7 +3652,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			m.aggSpare = nil
 
 		case OpSegUnionCount:
-			if m.segUnionCount(insns, op) {
+			if m.segVirtualCellsHold(insns, &virtMemo) && m.segUnionCount(insns, op) {
 				pc = op.P3
 				continue
 			}
@@ -3670,6 +3674,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			cur := m.cursors[op.P2]
 			if cur == nil || cur.tbl == nil || cur.pager == nil {
 				return nil, fmt.Errorf("vdbe: OpSegFilterCount on a closed cursor")
+			}
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
 			}
 			// Resolve each bound from its register now, since a parameter has
 			// no value until the statement runs. A non-integer bound (TEXT,
@@ -3794,6 +3802,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if cur == nil || cur.tbl == nil || cur.pager == nil {
 				return nil, fmt.Errorf("vdbe: OpSegOrderLimit on a closed cursor")
 			}
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			// The int64 path first, because it is measured faster; the Value
 			// path when a key or output column is not a clean int64 block --
 			// a TEXT key, a BLOB column, a NULL-bearing one. Before the second
@@ -3819,7 +3831,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				return nil, fmt.Errorf("vdbe: OpSegVectorTopK without a plan or an open cursor")
 			}
 			// A query whose encoder fails declines: the loop raises the error.
-			if q, ok := vplan.query.value(m.params); ok {
+			if q, ok := vplan.query.value(m.params); ok && m.segVirtualCellsHold(insns, &virtMemo) {
 				if rows, served := cur.pager.segVectorTopK(cur.tbl.root, vplan, cur.tbl.ipkIndex, q); served {
 					segFilterServed.Add(1)
 					m.nRead += min(guardReads(cur, false, -1), m.prologueReadBound(cur, insns, pc+1))
@@ -3835,6 +3847,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			cur := m.cursors[op.P2]
 			if !okPlan || cur == nil || cur.tbl == nil || cur.pager == nil {
 				return nil, fmt.Errorf("vdbe: OpSegDistinct without a plan or an open cursor")
+			}
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
 			}
 			if rows, served := cur.pager.segDistinctTable(cur.tbl.root, dplan.col, cur.tbl.ipkIndex); served {
 				segFilterServed.Add(1)
@@ -3854,6 +3870,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			cur := m.cursors[op.P2]
 			if cur == nil || (!series && (cur.tbl == nil || cur.pager == nil)) {
 				return nil, fmt.Errorf("vdbe: OpSegProgram on a closed cursor")
+			}
+			if !series && !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
 			}
 			var vs []Value
 			var served bool
@@ -3902,6 +3922,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if !okPlan {
 				return nil, fmt.Errorf("vdbe: OpSegJoinAgg without a plan")
 			}
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			m.segJoinProbes = 0
 			served, jerr := m.segJoinAggregate(jp)
 			if jerr != nil {
@@ -3921,6 +3945,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				return nil, fmt.Errorf("vdbe: OpSegJoinGroups without a plan")
 			}
 			m.segJoin = nil
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			m.segJoinProbes = 0
 			if gs, served := m.segJoinGroupsOf(jp); served {
 				m.nRead += m.segJoinReads(jp) + m.segJoinProbes
@@ -3952,6 +3980,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if !okPlan {
 				return nil, fmt.Errorf("vdbe: OpSegJoinHash without a plan")
 			}
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			m.segJoinProbes = 0
 			served, jerr := m.segJoinHashAgg(jp)
 			if jerr != nil {
@@ -3971,6 +4003,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				return nil, fmt.Errorf("vdbe: OpSegJoinTop without a plan")
 			}
 			m.segJoin = nil
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			m.segJoinProbes = 0
 			if gs, served := m.segJoinTopOf(jp); served {
 				m.nRead += m.segJoinReads(jp) + m.segJoinProbes
@@ -4003,6 +4039,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpSegHashAgg:
+			if !m.segVirtualCellsHold(insns, &virtMemo) {
+				segFilterDeclined.Add(1)
+				break
+			}
 			if first, ok := op.P4.(*segAggFirst); ok {
 				served, ferr := m.segAggFirstRow(insns, op, first)
 				if ferr != nil {

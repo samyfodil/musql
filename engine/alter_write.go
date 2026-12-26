@@ -4364,6 +4364,27 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 		}
 	}
 	tbl.cols = append(tbl.cols, col)
+	if fullWidth {
+		// Each VIRTUAL cell is written as the column's value, or NULL where
+		// its expression raises: the columnar paths read the cells
+		// (segment_virtual.go), where a read of the row computes them.
+		for _, w := range todo {
+			row := slices.Clone(w.vals)
+			if ipk := tbl.ipkIndex; ipk >= 0 && ipk < len(row) && row[ipk].Typ == Null {
+				row[ipk] = Value{Typ: Int, I: int64(w.rowid)}
+			}
+			computeGeneratedOnRead(tbl.name, tbl.cols, row)
+			for c := range tbl.cols {
+				if tbl.cols[c].IsGenerated() && !tbl.cols[c].GeneratedStored && c < len(w.vals) {
+					if v := row[c]; v.Typ != valueGenErr {
+						w.vals[c] = v
+					} else {
+						w.vals[c] = Value{Typ: Null}
+					}
+				}
+			}
+		}
+	}
 	if tbl.rows != nil && !fullWidth {
 		for rowid, vals := range tbl.rows.all() {
 			if len(vals) >= len(tbl.cols) {
