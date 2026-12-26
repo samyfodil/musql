@@ -2551,6 +2551,23 @@ func computeGenerated(tblName string, cols []columnInfo, row []Value, onRead boo
 	// one thing two readers of the same schema must never do.
 	scope := tableScope{name: tblName, cols: cols, colIndex: buildColIndex(cols), noRowid: true}
 	ctx := &evalCtx{tables: []tableScope{scope}, vals: row}
+	// A REAL column's integral value may be stored as an integer, as C's
+	// records hold it, and the expressions read it as a REAL: C applies the
+	// table's affinity before computing (sqlite3TableAffinity, insert.c:303),
+	// and a read codes OP_RealAffinity after OP_Column. The row keeps the
+	// value it came with.
+	type keptCell struct {
+		i int
+		v Value
+	}
+	var keptBuf [4]keptCell
+	kept := keptBuf[:0]
+	for i := range cols {
+		if i < len(row) && row[i].Typ == Int && cols[i].Aff == affReal && !cols[i].IsGenerated() {
+			kept = append(kept, keptCell{i, row[i]})
+			row[i] = Value{Typ: Float, F: float64(row[i].I)}
+		}
+	}
 	// Compute in dependency order: a generated column may read another
 	// ("t(a, d AS (e), e AS (a), f AS (d))"), and C computes each on demand
 	// (expr.c:5070-5080). columnInfo.genDeps holds the edges.
@@ -2632,12 +2649,16 @@ func computeGenerated(tblName string, cols []columnInfo, row []Value, onRead boo
 		row[i] = v
 		return nil
 	}
+	var err error
 	for i := range cols {
-		if err := compute(i); err != nil {
-			return err
+		if err = compute(i); err != nil {
+			break
 		}
 	}
-	return nil
+	for _, k := range kept {
+		row[k.i] = k.v
+	}
+	return err
 }
 
 // generatedExprCache memoizes parseCheckExprText per generated-column
