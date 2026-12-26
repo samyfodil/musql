@@ -294,9 +294,15 @@ func TestVirtualGeneratedColumnarServed(t *testing.T) {
 	}
 	served(`SELECT id, b FROM k ORDER BY b DESC, id LIMIT 2`, "49,98;99,98")
 	served(`SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "50")
+	served(`SELECT min(b), max(b) FROM k`, "0,98")
+	served(`SELECT max(b) FROM k WHERE a < 10`, "18")
+	served(`SELECT count(b), sum(b) FROM k WHERE b > 90`, "24,2280")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN c AS (a + id) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c DESC LIMIT 1`, "299,348")
+	served(`SELECT min(c), max(c) FROM k`, "2,348")
 	served(`SELECT a, b FROM k GROUP BY a ORDER BY a LIMIT 2`, "0,0;1,2")
+	execDB(t, path, `INSERT INTO k(id, a, j) VALUES(301, 60, '1')`)
+	served(`SELECT min(c), max(c), max(b) FROM k`, "2,361,120")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN g AS (json_extract(j, '$')) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c LIMIT 1`, "1,2")
 	// A bare column, or an ORDER BY or window over the groups, is read from
@@ -353,6 +359,38 @@ func TestVirtualGeneratedCellsNotValues(t *testing.T) {
 			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.b = p.a + p.a`, "20")
 			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.c = p.c`, "20")
 			wantGenRows(t, path, `SELECT sum(b) FROM k`, "3580")
+			wantGenRows(t, path, `SELECT min(b), max(b), count(b) FROM k`, "160,198,20")
+			wantGenRows(t, path, `SELECT max(c), min(c) FROM k WHERE a < 95`, "60,18")
 		})
 	}
+}
+
+// A segment built from rows holding the error of a VIRTUAL column's new parse,
+// as one of a file an old build wrote is rebuilt (legacy_concat.go): that cell
+// is not the column's value, which here the expression computes for every row.
+func TestVirtualGeneratedErrorCellNotValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "e.musq")
+	b, err := NewBuilder(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt, err := b.Table("k", `CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b AS (a * 2) VIRTUAL)`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 20; i++ {
+		cell := Value{Typ: Int, I: (100 - i) * 2}
+		if i == 5 {
+			cell = Value{Typ: valueGenErr, S: []byte("boom")}
+		}
+		if err := bt.Add(i, []Value{{Typ: Null}, {Typ: Int, I: 100 - i}, cell}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	wantGenRows(t, path, `SELECT min(b), max(b), count(b), sum(b) FROM k`, "160,198,20,3580")
+	wantGenRows(t, path, `SELECT count(*) FROM k WHERE b > 185`, "7")
+	wantGenRows(t, path, `SELECT id, b FROM k ORDER BY b DESC LIMIT 1 OFFSET 4`, "5,190")
 }

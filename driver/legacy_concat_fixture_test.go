@@ -227,6 +227,10 @@ var legacyConcatRaiseAnswers = []struct{ q, want string }{
 	{"SELECT id FROM h ORDER BY x LIMIT 1", "error: malformed JSON\n"},
 	{"SELECT x, count(*) FROM h GROUP BY x", "error: malformed JSON\n"},
 	{"SELECT count(x), max(x), sum(length(x)) FROM h", "error: malformed JSON\n"},
+	{"SELECT count(x) FROM h", "error: malformed JSON\n"},
+	{"SELECT min(x), max(x) FROM h", "error: malformed JSON\n"},
+	{"SELECT max(x) FROM h WHERE id > 100", "error: malformed JSON\n"},
+	{"SELECT count(y), max(y) FROM h", "error: malformed JSON\n"},
 	{"SELECT count(*) FROM h WHERE y = 'x2y'", "error: malformed JSON\n"},
 }
 

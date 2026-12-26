@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"encoding/binary"
 	"math"
 	"math/bits"
 )
@@ -188,27 +190,73 @@ func segFilterSumZoned(s *segment, preds []segPred, col int) (sum int64, matched
 			continue
 		}
 		if all {
-			for _, v := range vals[lo:hi] {
-				sum += v
-			}
+			sum += segSumInt64s(vals[lo:hi])
 			matched += hi - lo
 			continue
 		}
+		// A copy, not a loop setting each flag: that loop is as sensitive to
+		// where it lands as a sum's (segSumInt64s).
 		live := flags[:hi-lo]
-		for i := range live {
-			live[i] = 1
-		}
+		copy(live, segAllLive[:])
 		for _, p := range preds {
 			segApplyPred(s, p, lo, live)
 		}
-		for i, v := range vals[lo:hi] {
-			m := int64(live[i])
-			sum += v & -m
-			matched += int(m)
-		}
+		sm, n := segSumFlagged(vals[lo:hi], live)
+		sum += sm
+		matched += n
 	}
 	flush(s.nRows)
 	return sum, matched, true
+}
+
+// segAllLive is a run's flags before any predicate is applied.
+var segAllLive = [segFilterBatch]uint8(bytes.Repeat([]byte{1}, segFilterBatch))
+
+// segSumInt64s adds vals. The caller has proved that no sum of any of them
+// overflows (segSumCannotOverflow), so the four partial sums are exact and need
+// no check. Unrolled because a loop of one addition a turn runs 1.7x slower
+// where the linker happens to lay it across a 64-byte line.
+func segSumInt64s(vals []int64) int64 {
+	var a, b, c, d int64
+	i := 0
+	for ; i <= len(vals)-4; i += 4 {
+		q := vals[i : i+4 : i+4]
+		a += q[0]
+		b += q[1]
+		c += q[2]
+		d += q[3]
+	}
+	for _, v := range vals[i:] {
+		a += v
+	}
+	return a + b + c + d
+}
+
+// segSumFlagged adds the values whose flag in live, 0 or 1, is set, and
+// counts them. It is unrolled, and its sums exact, as segSumInt64s is. The
+// flags are counted apart, eight a word: in one loop with the four sums, Go
+// runs out of registers.
+func segSumFlagged(vals []int64, live []uint8) (sum int64, n int) {
+	live = live[:len(vals)]
+	var a, b, c, d int64
+	i := 0
+	for ; i <= len(vals)-4; i += 4 {
+		q, f := vals[i:i+4:i+4], live[i:i+4:i+4]
+		a += q[0] & -int64(f[0])
+		b += q[1] & -int64(f[1])
+		c += q[2] & -int64(f[2])
+		d += q[3] & -int64(f[3])
+	}
+	for ; i < len(vals); i++ {
+		a += vals[i] & -int64(live[i])
+	}
+	for ; len(live) >= 8; live = live[8:] {
+		n += bits.OnesCount64(binary.LittleEndian.Uint64(live))
+	}
+	for _, f := range live {
+		n += int(f)
+	}
+	return a + b + c + d, n
 }
 
 // realWholeMag is the greatest magnitude in REAL column col when every value

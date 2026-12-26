@@ -1,6 +1,9 @@
 package engine
 
-import "sync/atomic"
+import (
+	"slices"
+	"sync/atomic"
+)
 
 // When a VIRTUAL generated column's stored cells are its value.
 //
@@ -16,14 +19,18 @@ import "sync/atomic"
 //   - any cell of a row a segment holds short: a table with a VIRTUAL column
 //     reads a short row by its stored slots (expandStoredRow), which a
 //     conversion from C's format writes, so the cells of the columns from the
-//     first VIRTUAL one on are not in their places.
+//     first VIRTUAL one on are not in their places;
+//   - the error of the column's new parse, which a delta row of a file an old
+//     build wrote holds (legacy_concat.go).
 //
-// Both are told apart by the segment alone, so a statement reading such a
-// column is answered by the columnar paths when every segment of the table is
-// full width and each NULL cell of each VIRTUAL column it reads is what the
+// All are told apart by the segment, or the delta row, alone, so a statement
+// reading such a column is answered by the columnar paths when every segment
+// of the table is full width, every row of the delta beside them holds every
+// column, and each NULL cell of each VIRTUAL column it reads is what the
 // expression computes for that row. Otherwise it runs its loop, where the
 // VDBE computes the column and raises its error. A column declared with its
-// table, holding no NULL, costs a lookup per segment.
+// table, holding no NULL, costs a lookup per segment and a look at each delta
+// row.
 
 // segVirtualRead is a cursor opened over a table with a VIRTUAL generated
 // column, and the columns a program reads through it.
@@ -122,8 +129,8 @@ func (m *vdbe) segVirtualCellsHold(insns []Instruction, memo *segVirtualMemo) bo
 	return true
 }
 
-// segVirtualCellsHold reports whether every segment of tbl holds, for each of
-// cols, the column's value in every row.
+// segVirtualCellsHold reports whether every segment of tbl, and every row the
+// delta holds beside them, holds for each of cols the column's value.
 func (p *ReadOnlyPager) segVirtualCellsHold(tbl *resolvedTable, cols []int) bool {
 	if p == nil || p.segs == nil {
 		return true // no segments: nothing reads a cell
@@ -134,6 +141,39 @@ func (p *ReadOnlyPager) segVirtualCellsHold(tbl *resolvedTable, cols []int) bool
 		}
 		for _, c := range cols {
 			if col := &tbl.cols[c]; col.IsGenerated() && !col.GeneratedStored && !s.virtualCellsHold(tbl, c) {
+				return false
+			}
+		}
+	}
+	return p.segs.deltaVirtualCellsHold(tbl, cols)
+}
+
+// deltaVirtualCellsHold is segVirtualCellsHold for the rows the delta puts.
+// An INSERT or UPDATE wrote each as the row it computed, so this is a look at
+// each row's cells; only a NULL is computed again.
+func (src *segSource) deltaVirtualCellsHold(tbl *resolvedTable, cols []int) bool {
+	if src.delta == nil {
+		return true
+	}
+	ti, known := src.tableOf[tbl.root]
+	if !known {
+		return true
+	}
+	for rid, vals := range src.delta.live[ti] {
+		if len(vals) != len(tbl.cols) {
+			return false
+		}
+		for _, c := range cols {
+			if col := &tbl.cols[c]; !col.IsGenerated() || col.GeneratedStored {
+				continue
+			}
+			switch vals[c].Typ {
+			case Int, Float, Text, Blob:
+			case Null:
+				if !virtualNullHolds(tbl, c, rid, slices.Clone(vals)) {
+					return false
+				}
+			default:
 				return false
 			}
 		}
@@ -156,19 +196,82 @@ func (s *segment) virtualCellsHold(tbl *resolvedTable, c int) bool {
 	}
 	ok := true
 	for i := 0; i < s.nRows && ok; i++ {
-		if s.Value(c, i).Typ != Null {
-			continue
+		switch s.Value(c, i).Typ {
+		case Int, Float, Text, Blob:
+		case Null:
+			ok = virtualNullHolds(tbl, c, int64(s.Rowid(i)), s.rowAt(i))
+		default:
+			ok = false
 		}
-		row := s.rowAt(i)
-		if ipk := tbl.ipkIndex; ipk >= 0 && ipk < len(row) && row[ipk].Typ == Null {
-			row[ipk] = Value{Typ: Int, I: int64(s.Rowid(i))}
-		}
-		computeGeneratedOnRead(tbl.name, tbl.cols, row)
-		ok = row[c].Typ == Null
 	}
 	if s.virtHold == nil {
 		s.virtHold = map[int]bool{}
 	}
 	s.virtHold[c] = ok
 	return ok
+}
+
+// virtualNullHolds reports whether row's NULL cell for VIRTUAL column c is
+// the column's value: computed again, it is NULL and does not raise. row is
+// computed into.
+func virtualNullHolds(tbl *resolvedTable, c int, rowid int64, row []Value) bool {
+	if ipk := tbl.ipkIndex; ipk >= 0 && ipk < len(row) && row[ipk].Typ == Null {
+		row[ipk] = Value{Typ: Int, I: rowid}
+	}
+	computeGeneratedOnRead(tbl.name, tbl.cols, row)
+	return row[c].Typ == Null
+}
+
+// segMinMaxCarries reports whether a min() or max() of src may answer a
+// VIRTUAL column's value carrying what its cell does not, which only the loop's
+// read of the column computes: a REAL one's integral value is C's MEM_IntReal
+// (OP_Affinity), which a sorter or an ephemeral table reads back as an
+// INTEGER, and a function's value may hold a subtype, which json_array() and
+// the rest read. Every column the body reads is taken as the argument's.
+func segMinMaxCarries(cols []columnInfo, src *segProgSource) bool {
+	if !slices.ContainsFunc(src.aggs, func(a *aggItem) bool { return a.kind == aggMin || a.kind == aggMax }) {
+		return false
+	}
+	for _, c := range src.cols {
+		if c >= 0 && c < len(cols) && cols[c].IsGenerated() && !cols[c].GeneratedStored && !virtualValuePlain(cols, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// virtualValuePlain reports whether a read of VIRTUAL column c is its cell's
+// value and nothing more: not REAL, its expression calls no function, and it
+// reads no other VIRTUAL column.
+func virtualValuePlain(cols []columnInfo, c int) bool {
+	col := &cols[c]
+	if col.Aff == affReal || col.genProg == nil {
+		return false
+	}
+	for _, d := range col.genDeps {
+		if d < 0 || d >= len(cols) || cols[d].IsGenerated() && !cols[d].GeneratedStored {
+			return false
+		}
+	}
+	e, err := cachedGeneratedExpr(col.GeneratedExpr)
+	return err == nil && !exprCallsFunction(e)
+}
+
+// exprCallsFunction reports whether e calls a function anywhere, through a
+// COLLATE too, or has a shape not named here.
+func exprCallsFunction(e Expr) bool {
+	switch x := e.(type) {
+	case nil, LiteralExpr, ParamExpr, ColumnExpr:
+		return false
+	case InExpr:
+		if x.Sub != nil {
+			return true
+		}
+	case UnaryExpr, IsNullExpr, CollateExpr, CastExpr, BinaryExpr, BetweenExpr, RowExpr, CaseExpr:
+	default:
+		return true
+	}
+	calls := false
+	walkExprOperands(e, func(o Expr) { calls = calls || exprCallsFunction(o) })
+	return calls
 }
