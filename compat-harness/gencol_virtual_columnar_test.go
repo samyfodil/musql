@@ -12,7 +12,8 @@ import (
 // cell is not its value, so a row written before ALTER TABLE ADD COLUMN, or one
 // whose expression raises, must be computed by the VDBE's read. x raises for
 // row 4 (its w is not JSON); y never raises. The rows sit in segments, in the
-// log, or both, and each runs with the JIT on and off (#696).
+// log, or both (#696). The JIT is set for the process (jit_env_test.go), so
+// MUSQL_JIT=0 runs these without it.
 func TestGeneratedVirtualColumnarReads(t *testing.T) {
 	const (
 		create = "CREATE TABLE h(id INTEGER PRIMARY KEY, w TEXT, u INT)"
@@ -83,15 +84,10 @@ func TestGeneratedVirtualColumnarReads(t *testing.T) {
 		"segments-and-log":    {create, fill, "VACUUM", more, addX, addY},
 		"segments-update-log": {create, fill, "VACUUM", addX, addY, "UPDATE h SET u = u + 1 WHERE id > 30"},
 	}
-	for _, jit := range []string{"1", "0"} {
-		t.Run("jit="+jit, func(t *testing.T) {
-			t.Setenv("MUSQL_JIT", jit)
-			for name, setup := range setups {
-				differ(t, "gencol-columnar "+name, append(append([]string{}, setup...), reads...))
-			}
-			differ(t, "gencol-columnar declared", declared)
-		})
+	for name, setup := range setups {
+		differ(t, "gencol-columnar "+name, append(append([]string{}, setup...), reads...))
 	}
+	differ(t, "gencol-columnar declared", declared)
 }
 
 // A file C wrote, converted: its records hold no VIRTUAL column, so the
@@ -113,30 +109,26 @@ func TestGeneratedVirtualColumnarImported(t *testing.T) {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
-	mpath := importedForMusql(t, cpath)
-	for _, jit := range []string{"1", "0"} {
-		t.Setenv("MUSQL_JIT", jit)
-		mdb, err := sql.Open("sqlite", mpath)
-		if err != nil {
-			t.Fatal(err)
+	mdb, err := sql.Open("sqlite", importedForMusql(t, cpath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mdb.Close()
+	for _, q := range []string{
+		"SELECT id, c FROM k ORDER BY c DESC LIMIT 2",
+		"SELECT id, b FROM k ORDER BY b DESC LIMIT 2",
+		"SELECT id, w FROM k ORDER BY w LIMIT 2",
+		"SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 2",
+		"SELECT count(*) FROM (SELECT DISTINCT b FROM k)",
+		"SELECT count(*) FROM k WHERE c > 60",
+		"SELECT max(c), min(b) FROM k",
+		"SELECT id, x FROM k ORDER BY x LIMIT 1",
+		"SELECT count(*) FROM (SELECT DISTINCT x FROM k)",
+	} {
+		want, werr := queryRows634(cdb, q)
+		got, gerr := queryRows634(mdb, q)
+		if (werr != nil) != (gerr != nil) || fmt.Sprint(want) != fmt.Sprint(got) {
+			t.Errorf("%s:\n C:     %v %v\n musql: %v %v", q, want, werr, got, gerr)
 		}
-		for _, q := range []string{
-			"SELECT id, c FROM k ORDER BY c DESC LIMIT 2",
-			"SELECT id, b FROM k ORDER BY b DESC LIMIT 2",
-			"SELECT id, w FROM k ORDER BY w LIMIT 2",
-			"SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 2",
-			"SELECT count(*) FROM (SELECT DISTINCT b FROM k)",
-			"SELECT count(*) FROM k WHERE c > 60",
-			"SELECT max(c), min(b) FROM k",
-			"SELECT id, x FROM k ORDER BY x LIMIT 1",
-			"SELECT count(*) FROM (SELECT DISTINCT x FROM k)",
-		} {
-			want, werr := queryRows634(cdb, q)
-			got, gerr := queryRows634(mdb, q)
-			if (werr != nil) != (gerr != nil) || fmt.Sprint(want) != fmt.Sprint(got) {
-				t.Errorf("jit=%s %s:\n C:     %v %v\n musql: %v %v", jit, q, want, werr, got, gerr)
-			}
-		}
-		mdb.Close()
 	}
 }
