@@ -2475,7 +2475,7 @@ func parseParamInfo(sqlText string) (ParamInfo, error) {
 		}
 	}
 	switch resolvedKW {
-	case "SELECT":
+	case "SELECT", "VALUES":
 		stmt, err := ParseSelect(trimmed)
 		if err != nil {
 			return ParamInfo{}, err

@@ -1,9 +1,14 @@
 package compat
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 )
+
+// limitExprParamDeclines is how many runs of TestLimitExpressionWithParameter
+// the engine declines where C answers.
+const limitExprParamDeclines = 0
 
 // TestLimitExpressionWithParameter is #714: LIMIT and OFFSET take any
 // expression, parameters included, through every body, and a prepared
@@ -47,6 +52,11 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		`SELECT * FROM (SELECT id FROM h UNION ALL SELECT 9 LIMIT §)`,
 		`SELECT count(*) FROM (SELECT id FROM h LIMIT §)`,
 		`SELECT (SELECT id FROM h ORDER BY u, id LIMIT 1 OFFSET §)`,
+		`SELECT (SELECT id FROM h ORDER BY u, id LIMIT §)`,
+		`SELECT (SELECT 5 LIMIT §)`,
+		`SELECT EXISTS(SELECT 1 FROM h LIMIT §)`,
+		`SELECT (SELECT id FROM h ORDER BY id LIMIT § OFFSET 1)`,
+		`SELECT id, (SELECT y.id FROM h y WHERE y.u=h.u AND y.id>h.id ORDER BY y.id LIMIT §) FROM h`,
 		`SELECT id, (SELECT y.id FROM h y WHERE y.u=h.u ORDER BY y.id DESC LIMIT §) FROM h`,
 		`SELECT id FROM h WHERE EXISTS(SELECT 1 FROM h y WHERE y.u=h.u AND y.id<>h.id LIMIT §)`,
 		`SELECT id FROM h WHERE id IN (SELECT id FROM h ORDER BY u, id LIMIT §) ORDER BY id`,
@@ -57,10 +67,9 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<20) SELECT n FROM r LIMIT §`,
 		`SELECT group_concat(id) FROM (SELECT id FROM h ORDER BY u, id LIMIT §)`,
 		`SELECT value FROM json_each('[1,2,3,4]') LIMIT §`,
-		`DELETE FROM d RETURNING a`,
 		`INSERT INTO d SELECT id FROM h ORDER BY u, id LIMIT § RETURNING a`,
 		`INSERT INTO d SELECT id FROM h LIMIT § RETURNING a`,
-		`UPDATE d SET a=a+(SELECT id FROM h LIMIT 1 OFFSET §) RETURNING a`,
+		`UPDATE d SET a=a+(SELECT id FROM h ORDER BY id LIMIT 1 OFFSET §) RETURNING a`,
 		`DELETE FROM d WHERE a IN (SELECT id FROM h ORDER BY u, id LIMIT §) RETURNING a`,
 		`DELETE FROM d LIMIT §`,
 		`UPDATE d SET a=1 LIMIT §`,
@@ -84,18 +93,33 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 				continue
 			}
 			for _, a := range args {
+				// Every run of a write starts from the same rows.
+				for _, db := range []*sql.DB{c, m} {
+					for _, r := range []string{`DELETE FROM d`, `INSERT INTO d VALUES(1),(2),(3)`} {
+						if _, err := db.Exec(r); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 				cv := preparedRows(cs, a)
 				mv := preparedRows(ms, a)
-				if cv != mv {
+				switch {
+				case cv == mv:
+				case strings.HasPrefix(mv, "ERR:") && (strings.Contains(mv, "unsupported") || strings.Contains(mv, "circular reference")):
+					declined++
+				default:
 					n++
-					if true {
-						t.Errorf("%s with %#v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
-					}
+					t.Errorf("%s with %#v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
 				}
 			}
 			cs.Close()
 			ms.Close()
 		}
+	}
+	// The declines are of bodies that decline a bare "?" too: a row order not
+	// provably C's, a compound subquery, and a recursive CTE's own bound.
+	if declined != limitExprParamDeclines {
+		t.Errorf("%d declines, want %d", declined, limitExprParamDeclines)
 	}
 	// LIMIT 0 leaves before the OFFSET is read.
 	for _, q := range []string{
@@ -115,7 +139,20 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 			}
 		}
 	}
+	for _, q := range []string{`VALUES(?)`, `VALUES(1),(2),(3) LIMIT ?`, `WITH x(a) AS (VALUES(1),(2)) VALUES(?)`} {
+		cs, cerr := c.Prepare(q)
+		ms, merr := m.Prepare(q)
+		if cerr != nil || merr != nil {
+			t.Errorf("prepare %s: cgo %v, musql %v", q, cerr, merr)
+			continue
+		}
+		if cv, mv := preparedRows(cs, 1), preparedRows(ms, 1); cv != mv {
+			t.Errorf("%s\n  cgo:    %s\n  musql: %s", q, cv, mv)
+		}
+		cs.Close()
+		ms.Close()
+	}
 	if n > 0 {
-		t.Errorf("%d diverged (%d declines)", n, declined)
+		t.Errorf("%d diverged", n)
 	}
 }

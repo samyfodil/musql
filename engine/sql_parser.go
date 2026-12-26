@@ -676,6 +676,18 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 	return stmt, nil
 }
 
+// oneRowSubquery applies sqlite3CodeSubselect's rewrite to a scalar or EXISTS
+// subquery: its LIMIT X becomes X<>0 under NUMERIC affinity (expr.c:3933-3950),
+// so 'x' or 1.5 is a limit of one row and only a NULL is "datatype mismatch".
+// An integer literal needs no rewrite, every nonzero one giving the one row.
+func oneRowSubquery(sub *SelectStmt) *SelectStmt {
+	if sub.LimitParam != nil {
+		sub.LimitParam = BinaryExpr{Op: "<>", L: sub.LimitParam,
+			R: CastExpr{X: LiteralExpr{Val: Value{Typ: Int}}, Type: "NUMERIC"}}
+	}
+	return sub
+}
+
 // parseLimitTerm parses one LIMIT/OFFSET operand, which may be any expression
 // ("LIMIT 1+1", "LIMIT (SELECT ...)"). A plain integer literal (optionally
 // negated) is the fast path and stays a constant; anything else becomes a
@@ -4238,7 +4250,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 				return nil, err
 			}
 			sub.cLimitOne = true
-			return SubqueryExpr{Stmt: sub}, nil
+			return SubqueryExpr{Stmt: oneRowSubquery(sub)}, nil
 		}
 		e, err := p.parseExpr()
 		if err != nil {
@@ -4331,7 +4343,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return nil, err
 		}
 		sub.cLimitOne = true
-		return ExistsExpr{Stmt: sub}, nil
+		return ExistsExpr{Stmt: oneRowSubquery(sub)}, nil
 
 	case t.kind == tkIdent && t.isKw("CAST"):
 		p.next()
