@@ -3805,7 +3805,6 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			if served {
 				segFilterServed.Add(1)
 				m.nRead += min(guardReads(cur, false, -1), m.prologueReadBound(cur, insns, pc+1))
-				segVirtualRealRows(rows, plan.outCols, cur.tbl)
 				m.segRows, m.segRow = rows[min(plan.offset, len(rows)):], 0
 				pc = op.P3
 				continue

@@ -119,7 +119,7 @@ func compileSelectScanRow(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, r
 			existsInlinePeephole(prog)
 			subqueryInlinePeephole(prog)
 		}
-		if !segPeepholesOffForTest && !segUnionCountPeephole(prog) && !segPeephole(prog) && !segVectorPeephole(prog) && !segOrderPeephole(prog) &&
+		if !segPeepholesOffForTest && !progReadsVirtual(prog) && !segUnionCountPeephole(prog) && !segPeephole(prog) && !segVectorPeephole(prog) && !segOrderPeephole(prog) &&
 			!segGroupPeephole(prog) && !segDistinctPeephole(prog) && !segJoinPeephole(prog) && !segJoinGroupPeephole(prog) && !segJoinHashPeephole(prog) && !segJoinTopPeephole(prog) {
 			if !segProgPeephole(prog) && !segAggFirstPeephole(prog) {
 				segSeriesPairPeephole(prog)

@@ -249,3 +249,24 @@ func TestVirtualGeneratedRaiseFailsWritesThatReadIt(t *testing.T) {
 		}
 	}
 }
+
+// The columnar ORDER BY ... LIMIT read g's stored cell: the error of the row
+// whose g raises became a NULL sort key, and a column that never raises read
+// NULL for every row written before it was added (#696).
+func TestVirtualGeneratedOrderLimitComputes(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		path := genManyFixture(t, true, compact)
+		execDB(t, path, `ALTER TABLE i ADD COLUMN y AS (value * 2) VIRTUAL`)
+		for _, q := range []string{
+			`SELECT value, g FROM i ORDER BY g LIMIT 1`,
+			`SELECT value FROM i ORDER BY g DESC LIMIT 1`,
+			`SELECT g FROM i ORDER BY g LIMIT 2 OFFSET 3`,
+		} {
+			_, err := genRows(t, path, q)
+			wantGenRaise(t, err, q)
+		}
+		wantGenRows(t, path, `SELECT value, y FROM i ORDER BY y DESC LIMIT 2`, "1000,2000;500,1000")
+		wantGenRows(t, path, `SELECT value FROM i ORDER BY y LIMIT 1`, "1")
+		wantGenRows(t, path, `SELECT value, g FROM i WHERE value < 3 ORDER BY g DESC LIMIT 1`, "2,2")
+	}
+}
