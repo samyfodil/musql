@@ -1,0 +1,125 @@
+// A database written before #671, whose generated columns hold values
+// computed with the old "||" precedence (driver/testdata/legacy-concat), read
+// by this build answers as C SQLite does over the same schema and rows: read
+// as it is, exported to C's format, and after a write, which rewrites it.
+package compat
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+
+	_ "github.com/mattn/go-sqlite3"
+	sqliteconv "github.com/samyfodil/musql/convert/sqlite"
+	"github.com/samyfodil/musql/driver"
+)
+
+// legacyConcatSetup is driver/legacy_concat_fixture_test.go's: what the
+// fixture was written from, and what C runs to hold the same database.
+var legacyConcatSetup = []string{
+	"CREATE TABLE g(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT, w TEXT, j TEXT, s AS (a * b || c) STORED, si INT AS (a * b || c) STORED, v AS (a + b || c) VIRTUAL, sv AS (v || 'x') STORED, sw AS (w || j -> 1) STORED, u AS (a * b) STORED)",
+	"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 300) INSERT INTO g(id,a,b,c,w,j) SELECT x, x % 7, x % 5, CAST(x % 3 AS TEXT), CASE x % 2 WHEN 0 THEN ' ' ELSE '' END, json_array(x % 4, x % 9) FROM n",
+	"CREATE INDEX g_e ON g(a * b || c)",
+	"CREATE INDEX g_p ON g(id) WHERE a * b || c = 62",
+	"CREATE INDEX g_s ON g(s)",
+	"CREATE INDEX g_si ON g(si)",
+	"VACUUM",
+	"INSERT INTO g(id,a,b,c,w,j) VALUES (10001,2,3,'1',' ','[1,2]'), (10002,4,4,'4','','[0,7]')",
+	"UPDATE g SET a = 2, b = 3, c = '1' WHERE id = 5",
+	"UPDATE g SET j = '[3,3]' WHERE id = 6",
+	"DELETE FROM g WHERE id = 7",
+}
+
+var legacyConcatQueries = []string{
+	"SELECT id, s, typeof(s), si, typeof(si), v, typeof(v), sv, sw, typeof(sw), u FROM g ORDER BY id",
+	"SELECT count(*) FROM g WHERE s = 62",
+	"SELECT count(*) FROM g WHERE s = '61'",
+	"SELECT count(*) FROM g WHERE si = 62",
+	"SELECT count(*) FROM g WHERE si > 100",
+	"SELECT sum(si), max(si), min(si), sum(u), count(sw) FROM g",
+	"SELECT si, count(*) FROM g GROUP BY si ORDER BY 2 DESC, 1",
+	"SELECT sw, count(*) FROM g GROUP BY sw ORDER BY 2 DESC, 1",
+	"SELECT sv, count(*) FROM g GROUP BY sv ORDER BY 2 DESC, 1",
+	"SELECT count(DISTINCT s), count(DISTINCT si), count(DISTINCT sv), count(DISTINCT sw) FROM g",
+	"SELECT si FROM g ORDER BY si DESC LIMIT 3",
+	"SELECT id, si FROM g ORDER BY si, id LIMIT 3",
+	"SELECT id FROM g WHERE a * b || c = 62 ORDER BY id",
+	"SELECT count(*) FROM g WHERE a * b || c > 100",
+	"SELECT id, a * b || c FROM g ORDER BY a * b || c, id LIMIT 5",
+	"SELECT count(*) FROM g WHERE sv = '33x'",
+	"SELECT count(*) FROM g WHERE sw = ' 3'",
+	"SELECT count(*) FROM g WHERE v = 51",
+	"PRAGMA integrity_check",
+}
+
+func TestLegacyConcatFixtureAgainstC(t *testing.T) {
+	dir := t.TempDir()
+	cdb, err := sql.Open("sqlite3", filepath.Join(dir, "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdb.Close()
+	cdb.SetMaxOpenConns(1)
+	for _, s := range legacyConcatSetup {
+		if _, err := cdb.Exec(s); err != nil {
+			t.Fatalf("C: %s: %v", s, err)
+		}
+	}
+	path := filepath.Join(dir, "fixture.musq")
+	for _, suffix := range []string{"", ".delta"} {
+		data, err := os.ReadFile(filepath.Join("..", "driver", "testdata", "legacy-concat", "fixture.musq"+suffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path+suffix, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compare := func(stage string, db *sql.DB) {
+		t.Helper()
+		for _, q := range legacyConcatQueries {
+			if got, want := renderQuery(db, q), renderQuery(cdb, q); got != want {
+				t.Errorf("%s: %s\n  C:     %s\n  musql: %s", stage, q, want, got)
+			}
+		}
+	}
+	open := func(p string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open(driver.DriverName, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		return db
+	}
+
+	db := open(path)
+	compare("read", db)
+	db.Close()
+
+	exported := filepath.Join(dir, "exported.db")
+	if err := sqliteconv.Export(path, exported, 0); err != nil {
+		t.Fatal(err)
+	}
+	edb, err := sql.Open("sqlite3", exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare("exported, read by C", edb)
+	edb.Close()
+
+	const write = "INSERT INTO g(id,a,b,c,w,j) VALUES (20001,5,6,'2',' ','[4,5]')"
+	if _, err := cdb.Exec(write); err != nil {
+		t.Fatal(err)
+	}
+	db = open(path)
+	if _, err := db.Exec(write); err != nil {
+		t.Fatal(err)
+	}
+	compare("after a write", db)
+	db.Close()
+	db = open(path)
+	defer db.Close()
+	compare("reopened after a write", db)
+}
