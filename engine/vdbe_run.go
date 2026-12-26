@@ -508,7 +508,11 @@ func (p *selfRowExpr) restamp(ctx *evalCtx) (*selfRowExpr, error) {
 	if len(ctx.tables) != 1 {
 		return nil, fmt.Errorf("%w: a schema-time expression needs exactly one table scope", errVDBEUnsupported)
 	}
-	q := compileSelfRowExpr(ctx.tables[0], p.expr, p.ignoreDbQualifier, p.pureCtx)
+	scope := ctx.tables[0]
+	if scope.colIndex == nil {
+		scope.colIndex = buildColIndex(scope.cols)
+	}
+	q := compileSelfRowExpr(scope, p.expr, p.ignoreDbQualifier, p.pureCtx)
 	if !q.runnable(ctx) {
 		return nil, fmt.Errorf("%w: this schema-time expression cannot be compiled against the row it is evaluated over", errVDBEUnsupported)
 	}

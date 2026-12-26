@@ -2548,8 +2548,9 @@ func computeGenerated(tblName string, cols []columnInfo, row []Value, onRead boo
 	// "CREATE TABLE e(x INT, y AS (rowid*2))" is "no such column: rowid" in
 	// 3.53.3 -- and this ctx carries no rowids to answer with anyway. Without
 	// it the two halves disagreed about what "rowid" means here, which is the
-	// one thing two readers of the same schema must never do.
-	scope := tableScope{name: tblName, cols: cols, colIndex: buildColIndex(cols), noRowid: true}
+	// one thing two readers of the same schema must never do. Its colIndex is
+	// built by restamp, the one reader, which a stamped program never reaches.
+	scope := tableScope{name: tblName, cols: cols, noRowid: true}
 	ctx := &evalCtx{tables: []tableScope{scope}, vals: row}
 	// A REAL column's integral value may be stored as an integer, as C's
 	// records hold it, and the expressions read it as a REAL: C applies the
