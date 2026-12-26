@@ -9,9 +9,9 @@
 //	             (reusing an already-computed output column for an
 //	             ordinal/alias-resolved term -- see resolveOrderKeys),
 //	             MakeRecord(key..,output..), SorterInsert; Next->loop;
-//	             end: Close. A LIMIT on the statement's own rows computes
-//	             the key first and the output columns only past the
-//	             limit test (see deferLoad).
+//	             end: Close. A LIMIT on rows C defers computes the key
+//	             first and the output columns only past the limit test
+//	             (see deferLoad).
 //	drain phase: SorterSort->end2; loop2: OFFSET/LIMIT checks, SorterData,
 //	             RecordColumn per output column, ResultRow; SorterNext->
 //	             loop2; end2: Halt.
@@ -313,11 +313,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// that term's key value, the last such term's.
 	//
 	// Any DISTINCT counts, even one whose rows cannot repeat: C tests
-	// eTnctType, which is then WHERE_DISTINCT_UNIQUE, not NOOP. Only the
-	// statement's own rows defer here: the other destinations C defers (an
-	// IN list, a co-routine FROM item, CREATE TABLE AS) still load eagerly,
-	// which can raise where C answers but never answers differently.
-	deferLoad := stmt.rowsOut && !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil)
+	// eTnctType, which is then WHERE_DISTINCT_UNIQUE, not NOOP. The rows are
+	// the statement's own, or go where C defers them too (deferDest); a
+	// scalar subquery's (SRT_Mem, coded into a register named up front) and a
+	// materialized FROM item's (SRT_EphemTab) load eagerly.
+	deferLoad := (stmt.rowsOut || stmt.deferDest) && !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil)
 	loadRow := func() error {
 		for i, oc := range outCols {
 			ref := -1

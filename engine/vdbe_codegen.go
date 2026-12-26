@@ -4420,7 +4420,7 @@ func (c *compiler) compileInSubquery(x InExpr) (int, error) {
 		return 0, semanticf("sub-select returns %d columns - expected %d", n, arity)
 	}
 	c.pager.inRHSCopies++
-	prog, err := c.liveSubSelect(x.Sub)
+	prog, err := c.liveSubSelect(deferredRows(x.Sub))
 	c.pager.inRHSCopies--
 	if err != nil {
 		return 0, err
