@@ -406,6 +406,27 @@ func TestSchemaCTAS(t *testing.T) {
 	c.converge("x\nx\ny\ny\n", `SELECT v FROM copy ORDER BY v`, schemaQ)
 }
 
+// TestSchemaCTASParams: a CTAS with bound parameters replicates as the table
+// and rows it made, not as a statement to run again without the values.
+func TestSchemaCTASParams(t *testing.T) {
+	c := newCluster(t)
+	c.open("a", `CREATE TABLE src(id TEXT PRIMARY KEY, v TEXT)`, `INSERT INTO src VALUES('1', 'x'), ('2', 'y')`)
+	c.open("b")
+	c.converge("1|x\n2|y\n", `SELECT * FROM src ORDER BY id`)
+	for _, st := range []struct {
+		q    string
+		args []any
+	}{
+		{`CREATE TABLE copy AS SELECT v, ? AS k FROM src ORDER BY id LIMIT ?`, []any{5, 1}},
+		{`CREATE TABLE IF NOT EXISTS copy AS SELECT ? AS v`, []any{1}},
+	} {
+		if _, err := c.dbs["a"].Exec(st.q, st.args...); err != nil {
+			t.Fatalf("%s: %v", st.q, err)
+		}
+	}
+	c.converge("x|5\n", `SELECT * FROM copy`, schemaQ)
+}
+
 // TestCompositeKeySyncs: a table keyed on two columns -- declared in the other
 // order -- syncs like any other: rows that share one key column stay apart, the
 // same key written on two nodes is one row, and moving or deleting a row moves

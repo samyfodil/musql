@@ -4746,7 +4746,7 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 	}
 	switch plan.kind {
 	case ddlCreateTable:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.CreateTable(plan.sql))
+		return m.wctx.db.noteSchemaChange(m.wctx.db.createTable(plan.sql, m.params))
 	case ddlCreateIndex:
 		n := len(m.wctx.db.indexes)
 		err := m.wctx.db.CreateIndex(plan.sql)

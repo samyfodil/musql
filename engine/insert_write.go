@@ -2501,8 +2501,50 @@ func parseParamInfo(sqlText string) (ParamInfo, error) {
 			return ParamInfo{}, err
 		}
 		return stmt.params, nil
+	case "CREATE":
+		return createParamInfo(trimmed, toks)
 	}
 	return ParamInfo{}, nil
+}
+
+// createParamInfo counts the parameters of a CREATE TABLE ... AS SELECT, the
+// one CREATE that takes any, from its tokens: the table may be in an attached
+// database, which only execution resolves. Other errors are left to Exec.
+func createParamInfo(sqlText string, toks []token) (ParamInfo, error) {
+	i := 1
+	kw := func(s string) bool {
+		if i < len(toks) && toks[i].kind == tkIdent && toks[i].isKw(s) {
+			i++
+			return true
+		}
+		return false
+	}
+	if !kw("TEMP") {
+		kw("TEMPORARY")
+	}
+	if !kw("TABLE") {
+		return ParamInfo{}, nil
+	}
+	if kw("IF") {
+		kw("NOT")
+		kw("EXISTS")
+	}
+	i++ // the name, or its database
+	if i < len(toks) && toks[i].kind == tkPunct && toks[i].text == "." {
+		i += 2
+	}
+	if !kw("AS") {
+		return ParamInfo{}, nil
+	}
+	p := newParser(sqlText, toks)
+	for _, t := range toks[i:] {
+		if t.kind == tkParam {
+			if _, err := p.makeParamExpr(t.text); err != nil {
+				return ParamInfo{}, err
+			}
+		}
+	}
+	return p.params.info(), nil
 }
 
 // rowidConstraintName is what sqlite3RowidConstraint names in a rowid
