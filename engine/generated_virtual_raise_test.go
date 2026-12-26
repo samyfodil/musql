@@ -294,9 +294,15 @@ func TestVirtualGeneratedColumnarServed(t *testing.T) {
 	}
 	served(`SELECT id, b FROM k ORDER BY b DESC, id LIMIT 2`, "49,98;99,98")
 	served(`SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "50")
+	served(`SELECT min(b), max(b) FROM k`, "0,98")
+	served(`SELECT max(b) FROM k WHERE a < 10`, "18")
+	served(`SELECT count(b), sum(b) FROM k WHERE b > 90`, "24,2280")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN c AS (a + id) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c DESC LIMIT 1`, "299,348")
+	served(`SELECT min(c), max(c) FROM k`, "2,348")
 	served(`SELECT a, b FROM k GROUP BY a ORDER BY a LIMIT 2`, "0,0;1,2")
+	execDB(t, path, `INSERT INTO k(id, a, j) VALUES(301, 60, '1')`)
+	served(`SELECT min(c), max(c), max(b) FROM k`, "2,361,120")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN g AS (json_extract(j, '$')) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c LIMIT 1`, "1,2")
 	// A bare column, or an ORDER BY or window over the groups, is read from
