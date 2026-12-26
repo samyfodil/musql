@@ -113,6 +113,11 @@ type SegmentFile struct {
 	// Without it the file holds rows and no schema, which is why a round trip
 	// used to drop half a database -- see segment_catalog.go.
 	catalog ConvertedCatalog
+
+	// legacyConcat is, in a file before concatFixVersion, each table whose
+	// generated columns were recomputed as the file opened, by its index
+	// (legacy_concat.go); nil in every other file.
+	legacyConcat map[int]*legacyConcatTable
 }
 
 // Catalog is the non-table half of the schema this file carries.
@@ -955,6 +960,12 @@ func parseSegmentFile(m *mmapfile.File) (*SegmentFile, error) {
 	if d.err != nil {
 		m.Close()
 		return nil, fmt.Errorf("segment file: directory is malformed: %w", d.err)
+	}
+	if f.version < concatFixVersion {
+		if err := f.fixLegacyConcat(); err != nil {
+			m.Close()
+			return nil, fmt.Errorf("segment file: recomputing generated columns: %w", err)
+		}
 	}
 	return f, nil
 }
