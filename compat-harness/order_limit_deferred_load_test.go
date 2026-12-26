@@ -1,7 +1,6 @@
 package compat
 
 import (
-	"os"
 	"testing"
 )
 
@@ -80,13 +79,8 @@ func TestOrderLimitDeferredRowLoad(t *testing.T) {
 	}
 }
 
-// The same over a VIRTUAL column, the shape #700 was found with. With the JIT
-// on, the columnar ORDER BY ... LIMIT reads a VIRTUAL column as NULL until
-// #696 lands, so this runs with MUSQL_JIT=0.
+// The same over a VIRTUAL column, the shape #700 was found with.
 func TestOrderLimitDeferredRowLoadVirtual(t *testing.T) {
-	if os.Getenv("MUSQL_JIT") != "0" {
-		t.Skip("needs #696 with the JIT on; run with MUSQL_JIT=0")
-	}
 	queries := []string{
 		"SELECT id, x FROM h ORDER BY u LIMIT 1",
 		"SELECT * FROM h ORDER BY u LIMIT 1",
