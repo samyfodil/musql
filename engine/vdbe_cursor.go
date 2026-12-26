@@ -1510,7 +1510,7 @@ func (cur *vdbeCursor) rewind() error {
 			// A column equality (emitWriteIndexSeekHint): the store's equality
 			// indexes name the candidates, ascending, and nothing else is built.
 			// A key no index can answer falls to the next, and none to the walk.
-			if cur.idxSeekConfigured && !tbl.withoutRowid && tbl.rows != nil {
+			if cur.idxSeekConfigured && tbl.rows != nil {
 				if hits, fromSeg, ok := cur.writeSeekRowids(); ok {
 					writeIndexSeeksServed.Add(1)
 					cur.materializeWriteHits(hits, fromSeg)
@@ -2765,6 +2765,12 @@ func (cur *vdbeCursor) materializeWriteHits(hits []uint64, fromSeg bool) {
 		sortRowsByRowid(cur)
 	} else {
 		cur.rowsBase = base // positions still those eachOf saw
+	}
+	if tbl.withoutRowid && len(cur.rows) > 1 {
+		// Visited in PRIMARY KEY order, as materializeRowStore's rows are; the
+		// positions rowsBase marks do not survive it.
+		cur.orderByWithoutRowidPKOf(tbl)
+		cur.rowsBase = nil
 	}
 	cur.materialized = true
 	cur.pos = -1
