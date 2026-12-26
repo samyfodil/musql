@@ -122,7 +122,8 @@ type tableMeta struct {
 	// loaded from the file, or a rewrite has written it there since. A table
 	// created this session is not -- not even when the file holds one of its
 	// name, dropped earlier in the session -- so a rewrite must not reload it
-	// from there (segment_ddl.go).
+	// from there (segment_ddl.go). A TEMP table's file is the temp database's
+	// (rewriteTempFile), whose segments its fast paths read only while it is set.
 	inFile bool
 
 	// rowsWrittenSinceCommit is rowsMutatedThisSession's per-commit twin, set

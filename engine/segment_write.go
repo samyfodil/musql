@@ -556,9 +556,14 @@ func (n *Session) appendCatalogFingerprint(p catalogPrint) catalogPrint {
 	b = append(b, 'G')
 	b = append(b, n.captureGuard...)
 	p.head = b
+	// MAIN's objects only: the TEMP database is its own file (temp_file.go), so
+	// a temp object moving is no reason to rewrite main's -- which also turned
+	// every temp table back into a whole in-memory store (rebase).
 	s := p.parts
 	for _, t := range n.tables {
-		s = append(s, "T", t.name, t.sql, t.aliasOf)
+		if !t.isTemp {
+			s = append(s, "T", t.name, t.sql, t.aliasOf)
+		}
 	}
 	// A direct catalog edit changes what the file must say without changing the
 	// live schema (applyCatalogEditsForWrite), so the overlay is part of it.
@@ -568,16 +573,22 @@ func (n *Session) appendCatalogFingerprint(p catalogPrint) catalogPrint {
 		}
 	}
 	for _, i := range n.indexes {
-		s = append(s, "I", i.name)
+		if !i.isTemp {
+			s = append(s, "I", i.name)
+		}
 	}
 	// Views and triggers too. Leaving them out let CREATE VIEW through, which is
 	// exactly the shape this exists to stop: accepted, visible for the session,
 	// gone at the next open.
 	for _, v := range n.views {
-		s = append(s, "V", v.name)
+		if !v.isTemp {
+			s = append(s, "V", v.name)
+		}
 	}
 	for _, g := range n.triggers {
-		s = append(s, "G", g.name)
+		if !g.isTemp {
+			s = append(s, "G", g.name)
+		}
 	}
 	// ...and VIRTUAL TABLES, for exactly the reason views and triggers are here. A
 	// module with SHADOW TABLES (fts5, rtree) changed the table list above and so
@@ -586,7 +597,9 @@ func (n *Session) appendCatalogFingerprint(p catalogPrint) catalogPrint {
 	// the next open -- the fingerprint never moved, so the commit appended a delta
 	// batch and the catalog holding that definition was never written.
 	for _, vt := range n.vtabs {
-		s = append(s, "X", vt.name, vt.sql)
+		if !vt.isTemp {
+			s = append(s, "X", vt.name, vt.sql)
+		}
 	}
 	p.parts = s
 	return p

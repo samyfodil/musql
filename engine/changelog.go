@@ -99,17 +99,6 @@ func (l *changeLog) all() iter.Seq[*RowChange] {
 	}
 }
 
-// ptrSeq is all() over a plain slice.
-func ptrSeq(s []RowChange) iter.Seq[*RowChange] {
-	return func(yield func(*RowChange) bool) {
-		for i := range s {
-			if !yield(&s[i]) {
-				return
-			}
-		}
-	}
-}
-
 // flat is the entries from index from on, as one slice. It is a copy.
 func (l *changeLog) flat(from int) []RowChange {
 	if from >= l.n {

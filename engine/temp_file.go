@@ -36,6 +36,89 @@ type tempPair struct {
 	appendAt        SegDeltaAppendState
 	// claimed: connection owns this pair and removes it.
 	claimed bool
+	// cols is the pair read again after a commit appended to its delta, which
+	// src predates; appended says src is stale. See tempColumns.
+	cols     *ReadOnlyPager
+	appended bool
+}
+
+// tempColumns is the TEMP file's committed segments and delta as the columnar
+// fast paths read them -- committedColumns' counterpart: the pair's own pager
+// until a commit appends to its delta, then a reading of the pair taken after
+// it. nil when there is no file or it will not open.
+func (db *DB) tempColumns() *ReadOnlyPager {
+	tp := db.tempPair
+	// An empty fp is a commit that failed part way: the next one rewrites the
+	// file from the live rows, and until then the file is not theirs.
+	if tp == nil || tp.src == nil || tp.fp == "" {
+		return nil
+	}
+	if !tp.appended {
+		return tp.src
+	}
+	if tp.cols == nil {
+		p, err := openSegmentColumnsUnlocked(tp.path)
+		if err != nil {
+			return nil
+		}
+		tp.cols = p
+	}
+	return tp.cols
+}
+
+// fileSize is path's size, 0 when it cannot be read.
+func fileSize(path string) int64 {
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Size()
+	}
+	return 0
+}
+
+// dropTempColumns closes the reading tempColumns took after an append.
+func (tp *tempPair) dropTempColumns() {
+	if tp.cols != nil {
+		tp.cols.Close()
+		tp.cols = nil
+	}
+}
+
+// tempCommittedColumns gives src, the TEMP reader's source, the committed
+// segments of every temp table not written since the temp file's last commit,
+// as buildSegSource does for main's: the table's file and delta are then its
+// rows, and the columnar paths (count, sum, DISTINCT, GROUP BY, the JIT's
+// scans) read them where they would otherwise walk the row store. Its row
+// store still answers row reads.
+func (db *DB) tempCommittedColumns(src *segSource) {
+	if db.tempBorrowed {
+		return
+	}
+	var cols *ReadOnlyPager
+	for _, t := range db.tables {
+		if !t.isTemp || !t.inFile || t.rowsWrittenSinceCommit || t.bulk != nil || t.aliasOf != "" || t.rows == nil {
+			continue
+		}
+		if cols == nil {
+			if cols = db.tempColumns(); cols == nil || cols.segs == nil || cols.segs.file == nil {
+				return
+			}
+		}
+		// The file's entry of its name, as the table still is: an ALTER since
+		// the last rewrite leaves the file describing the table it was.
+		ti, ok := db.tempPair.tableIndex[t.name]
+		if !ok || ti >= len(cols.segs.file.tables) || cols.segs.file.tables[ti].SQL != t.sql {
+			continue
+		}
+		root := cols.segs.file.RootOf(ti)
+		if segs, have := cols.segs.byRoot[root]; have {
+			src.byRoot[t.rootPage] = segs
+			if fti, known := cols.segs.tableOf[root]; known {
+				src.tableOf[t.rootPage] = fti
+			}
+		}
+	}
+	if cols != nil && len(src.tableOf) > 0 {
+		src.delta = cols.segs.delta
+	}
 }
 
 // tempInFile reports whether TEMP is a file (true) or in-memory (false).
@@ -43,11 +126,27 @@ func (db *DB) tempInFile() bool { return db.tempStore != 2 }
 
 // takeTempChanges removes the TEMP tables' changes from the change log, leaving
 // main's in order, and returns them -- the temp commit's input.
-func (db *DB) takeTempChanges() []RowChange {
-	var temp []RowChange
+func (db *DB) takeTempChanges() *changeLog {
+	temp := new(changeLog)
+	allTemp := true
+	for ch := range db.changeLog.all() {
+		if !ch.Temp {
+			allTemp = false
+			break
+		}
+	}
+	// A commit that wrote only TEMP rows hands its log over whole: copying a
+	// million-row load's records out one by one was a fifth of its commit.
+	if allTemp {
+		*temp, db.changeLog = db.changeLog, changeLog{}
+		for ch := range temp.all() {
+			ch.Temp = false // a record of the TEMP file names its table plainly
+		}
+		return temp
+	}
 	db.changeLog.compact(func(ch *RowChange) bool { return !ch.Temp }, func(ch RowChange) {
-		ch.Temp = false // a record of the TEMP file names its table plainly
-		temp = append(temp, ch)
+		ch.Temp = false
+		temp.push(ch)
 	})
 	return temp
 }
@@ -69,13 +168,17 @@ func (db *DB) tempCatalogFingerprint() string {
 
 // tempMutatedOutsideChangeLog is mutatedOutsideChangeLog for the TEMP tables: a
 // temp row written without a change record cannot become a delta record.
-func (db *DB) tempMutatedOutsideChangeLog(changes []RowChange) bool {
+func (db *DB) tempMutatedOutsideChangeLog(changes *changeLog) bool {
 	described := map[string]bool{}
-	for _, c := range changes {
-		described[strings.ToLower(c.Table)] = true
+	last := ""
+	for c := range changes.all() {
+		if c.Table != last { // runs of one table: fold each name once per run
+			described[strings.ToLower(c.Table)] = true
+			last = c.Table
+		}
 	}
 	for _, t := range db.tables {
-		if t.isTemp && t.rowsWrittenSinceCommit && t.rows != nil && !described[strings.ToLower(t.name)] {
+		if t.isTemp && t.rowsWrittenSinceCommit && t.rows != nil && (t.bulk != nil || !described[strings.ToLower(t.name)]) {
 			return true
 		}
 	}
@@ -84,11 +187,16 @@ func (db *DB) tempMutatedOutsideChangeLog(changes []RowChange) bool {
 
 // commitTempFile writes this commit's TEMP changes to the temp file. It runs after
 // main's commit succeeded.
-func (db *DB) commitTempFile(changes []RowChange) error {
+func (db *DB) commitTempFile(changes *changeLog) (err error) {
 	if !db.tempInFile() || (db.tempPair == nil && !db.holdsAnyTempObject()) {
 		return nil
 	}
 	defer func() {
+		// A commit that failed part way leaves a file that is not the rows: the
+		// next one rewrites it from them, and tempColumns serves none of it.
+		if err != nil && db.tempPair != nil {
+			db.tempPair.fp = ""
+		}
 		for _, t := range db.tables {
 			if t.isTemp {
 				t.rowsWrittenSinceCommit = false
@@ -100,10 +208,27 @@ func (db *DB) commitTempFile(changes []RowChange) error {
 	if tp == nil || tp.fp != fp || db.tempMutatedOutsideChangeLog(changes) {
 		return db.rewriteTempFile(fp)
 	}
-	recs, err := segDeltaRecordsInto(nil, len(changes), ptrSeq(changes), tp.tableIndex, tp.ipkOf, db.storeOf(true))
-	if err != nil || len(recs) == 0 {
+	// Main's compaction rule (commitMainLocked): a batch that takes the delta
+	// past compactionThreshold rewrites the file instead, which costs less than
+	// the log and leaves reads nothing to merge. A temp file never compacted, so
+	// a million-row INSERT left every later read replaying a million records.
+	limit := compactionThreshold(fileSize(tp.path)) - fileSize(segDeltaPath(tp.path))
+	if int64(changes.len())*segDeltaMinRecord > limit {
+		return db.rewriteTempFile(fp)
+	}
+	recs, err := segDeltaRecordsInto(nil, changes.len(), changes.all(), tp.tableIndex, tp.ipkOf, db.storeOf(true))
+	if err != nil {
 		return err
 	}
+	if len(recs) == 0 {
+		return nil
+	}
+	if segDeltaBatchBytesExceed(recs, limit) {
+		return db.rewriteTempFile(fp)
+	}
+	// Whatever the append does, src's delta no longer is the file's.
+	tp.appended = true
+	tp.dropTempColumns()
 	tp.endCtr++
 	// No fsync: temp database doesn't outlive the connection.
 	aerr := appendSegmentDeltaAt(tp.path, tp.baseCtr, 0, recs, tp.endCtr, 0, &tp.appendAt, syncNone, true)
@@ -115,7 +240,6 @@ func (db *DB) commitTempFile(changes []RowChange) error {
 	}
 	if aerr != nil {
 		tp.endCtr--
-		tp.fp = "" // the next commit rewrites the file from the live rows
 		return fmt.Errorf("engine: TEMP database: %w", aerr)
 	}
 	return nil
@@ -167,12 +291,16 @@ func (db *DB) rewriteTempFile(fp string) error {
 		if !t.isTemp || t.aliasOf != "" {
 			continue
 		}
+		t.inFile = false
 		if ti, ok := tableIndex[t.name]; ok {
 			t.rows = newSegRowStoreAt(src, src.segs.file.RootOf(ti), t)
+			t.bulk = nil // its direct-path load is the file's segments now
+			t.inFile = true
 		}
 	}
 	old := tp.src
-	tp.src, tp.tableIndex, tp.ipkOf, tp.fp = src, tableIndex, ipkOf, fp
+	tp.dropTempColumns()
+	tp.src, tp.tableIndex, tp.ipkOf, tp.fp, tp.appended = src, tableIndex, ipkOf, fp, false
 	tp.appendAt.release()
 	tp.baseCtr, tp.endCtr = ctr, ctr
 	if old != nil {
@@ -186,6 +314,7 @@ func (tp *tempPair) remove() {
 	if tp == nil {
 		return
 	}
+	tp.dropTempColumns()
 	if tp.src != nil {
 		tp.src.Close()
 		tp.src = nil

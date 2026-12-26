@@ -137,7 +137,7 @@ func (m *vdbe) bulkLoadFor(plan *insertPlan) *segBulkLoad {
 		return m.bulkLoadInTx(plan)
 	}
 	if !plan.appendArmable || !db.commitsEachStatement || db.fkEnforce || db.captureFull ||
-		tbl.isTemp || tbl.withoutRowid || tbl.aliasOf != "" || tbl.rows == nil || tbl.bulk != nil || tbl.rows.len() != 0 {
+		!db.directLoadsInto(tbl) || tbl.withoutRowid || tbl.aliasOf != "" || tbl.rows == nil || tbl.bulk != nil || tbl.rows.len() != 0 {
 		return nil
 	}
 	for _, idx := range db.indexes {
@@ -170,7 +170,16 @@ func newSegBulkLoad(tbl *tableMeta) *segBulkLoad {
 // outside a transaction, and nothing captures or checks the rows one by one.
 func (db *DB) ctasDirect(tbl *tableMeta) bool {
 	return db.commitsEachStatement && !db.inTransaction() && !db.fkEnforce && !db.captureFull &&
-		!tbl.isTemp && !tbl.withoutRowid && tbl.aliasOf == "" && tbl.rows != nil
+		db.directLoadsInto(tbl) && !tbl.withoutRowid && tbl.aliasOf == "" && tbl.rows != nil
+}
+
+// directLoadsInto reports whether tbl's database takes a direct-path load's
+// segments at this session's commit: main's always, and a TEMP table's when the
+// temp database is a file this session commits (rewriteTempFile writes the
+// load as main's rewrite does). Under temp_store=MEMORY nothing would ever
+// write them, and a borrowed temp database is committed by its owner.
+func (db *DB) directLoadsInto(tbl *tableMeta) bool {
+	return !tbl.isTemp || (db.tempInFile() && !db.tempBorrowed)
 }
 
 // bulkLoadInTx is bulkLoadFor inside a transaction: the table's load if it has
