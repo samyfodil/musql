@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -79,9 +81,92 @@ func TestLegacyConcatTableOf(t *testing.T) {
 	}
 }
 
-// A file before concatFixVersion with no such column is opened as it is.
+func copyLegacyConcatV10Fixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fixture.musq")
+	for _, suffix := range []string{"", segDeltaSuffix} {
+		data, err := os.ReadFile(filepath.Join("..", "driver", "testdata", "legacy-concat-v10", "fixture.musq"+suffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path+suffix, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// A version-10 file is recomputed too: a build writing version 10 carried an
+// older file's values into it (driver/testdata/legacy-concat-v10). The first
+// commit compacts it, and the segment it copies as its bytes is the
+// recomputed one: the file it leaves is version 11 and holds only values the
+// new parse computes.
+func TestLegacyConcatRepairWritesRecomputedSegments(t *testing.T) {
+	path := copyLegacyConcatV10Fixture(t)
+	f, err := OpenSegmentFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.version != 10 || len(f.legacyConcat) != 1 {
+		t.Fatalf("version %d, tables recomputed %v; want 10 and one", f.version, f.legacyConcat)
+	}
+	f.Close()
+
+	s, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	SegsCarriedForTest()
+	// Below every rowid the file holds, so the segment of rows 1 to 10002 is
+	// untouched and copied.
+	if err := s.Exec("INSERT INTO g(id,a,b,c,w,j) VALUES (-10,1,1,'1','','[1,1]')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if n := SegsCarriedForTest(); n == 0 {
+		t.Errorf("the compaction copied no segment as its bytes")
+	}
+
+	f, err = OpenSegmentFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.version != segFileVersion || f.legacyConcat != nil {
+		t.Fatalf("after the first commit: version %d, tables recomputed %v", f.version, f.legacyConcat)
+	}
+	rows := 0
+	for _, tb := range f.Tables() {
+		lt := legacyConcatTableOf(tb)
+		if lt == nil {
+			t.Fatalf("table %s: no column to check", tb.Name)
+		}
+		segs, err := tb.openSegments()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sg := range segs {
+			for i := range sg.nRows {
+				rows++
+				if fixed, changed := lt.fixRow(int64(sg.Rowid(i)), sg.rowAt(i)); changed {
+					t.Errorf("rowid %d holds %v, the new parse computes %v", sg.Rowid(i), sg.rowAt(i), fixed)
+				}
+			}
+		}
+	}
+	// The fixture's 303 and the one committed, all in the segments.
+	if rows != 304 {
+		t.Errorf("%d rows in the segments, want 304", rows)
+	}
+}
+
+// A file before concatFixVersion with no such column is opened as it is, and
+// so is one of concatFixVersion with one (the v11 fixture's table gen).
 func TestLegacyConcatLeavesOtherFilesAlone(t *testing.T) {
-	for _, v := range []string{"v7", "v9"} {
+	for _, v := range []string{"v7", "v9", "v10", "v11"} {
 		f, err := OpenSegmentFile(filepath.Join("..", "driver", "testdata", "format", v, "fixture.musq"))
 		if err != nil {
 			t.Fatal(err)
@@ -90,5 +175,75 @@ func TestLegacyConcatLeavesOtherFilesAlone(t *testing.T) {
 			t.Errorf("%s: tables %v recomputed", v, f.legacyConcat)
 		}
 		f.Close()
+	}
+}
+
+// The first commit's compaction is the repair, and it may not happen: it is
+// skipped (here) or fails, and the commit stands. The file is then still of
+// its old version, so every opener recomputes it again, and the commit's own
+// rows were written with the new parse: reads answer as they do once a later
+// commit's compaction has repaired the file.
+func TestLegacyConcatRepairDeferred(t *testing.T) {
+	path := copyLegacyConcatV10Fixture(t)
+	queries := []string{
+		"SELECT count(*) FROM g WHERE s = 62",
+		"SELECT count(*) FROM g WHERE si = 62",
+		"SELECT sum(si), max(si), sum(length(sv)), count(DISTINCT sw) FROM g",
+		"SELECT si, count(*) FROM g GROUP BY si ORDER BY 2 DESC, 1 LIMIT 3",
+		"SELECT id, s, si, v, sv, sw FROM g WHERE id IN (-10, -6, -5, 1, 5, 10001) ORDER BY id",
+	}
+	answers := func() string {
+		t.Helper()
+		r, err := OpenWrite(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		var out string
+		for _, q := range queries {
+			_, rows, err := r.Query(q, nil)
+			if err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+			out += fmt.Sprintf("%s\n%v\n", q, rows)
+		}
+		return out
+	}
+	commit := func(sql string) {
+		t.Helper()
+		s, err := OpenWrite(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	version := func() uint32 {
+		t.Helper()
+		v, _, _, err := segHead(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	compactionOffForTest = true
+	commit("INSERT INTO g(id,a,b,c,w,j) VALUES (-10,2,3,'1','','[1,1]')")
+	compactionOffForTest = false
+	if v := version(); v != 10 {
+		t.Fatalf("a commit that did not compact left version %d", v)
+	}
+	before := answers()
+	commit("UPDATE g SET w = w WHERE id = -10")
+	if v := version(); v != segFileVersion {
+		t.Fatalf("the next commit left version %d", v)
+	}
+	if after := answers(); after != before {
+		t.Errorf("before the repair:\n%s\nafter it:\n%s", before, after)
 	}
 }

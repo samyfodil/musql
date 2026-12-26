@@ -39,9 +39,11 @@ import (
 // computeGeneratedOnRead keeps a STORED column's record value: there is no
 // value C would have written, since C would have refused the row.
 
-// concatFixVersion is the first segment file version every build writing it
-// parsed "||" as C does. Version 10 came after #671.
-const concatFixVersion = 10
+// concatFixVersion is the first segment file version only builds that
+// recompute these values write. Version 10 came after #671, but a version-10
+// build compacting or rewriting an older file carried that file's values
+// into it, so version 10 files are recomputed too.
+const concatFixVersion = 11
 
 // legacyConcatParseDiffers reports whether expr can parse differently under
 // the precedence before #671. It looks at each parenthesized group's own

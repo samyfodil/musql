@@ -72,6 +72,14 @@ import (
 // an earlier version is committed and read as before, and moves to this one
 // at its next rewrite, which holds both bytes exclusive.
 //
+// Version 11 keeps version 10's layout and holds generated-column values
+// computed with C's "||" precedence. Builds writing version 10 parsed as C
+// does but did not recompute what an older file held, so one compacting or
+// rewriting a file from before #671 carried its values into version 10 (a
+// compaction copies an untouched segment as its bytes). A file before version
+// 11 has them recomputed as it opens (legacy_concat.go), so this build writes
+// only recomputed ones.
+//
 // segFileVersion is the format this build writes, and segFileMinVersion the
 // oldest it reads: a file is readable from every build after the one that
 // wrote it. A change to what a reader sees takes a new version, and the reader
@@ -83,7 +91,7 @@ import (
 // segFileMinVersion drops files people may have; it needs a converter first.
 const (
 	segFileMagic      = "MQSF"
-	segFileVersion    = 10
+	segFileVersion    = 11
 	segFileMinVersion = 4
 	segFileHdrSize    = 24 // version 4's header, and the fields every version starts with
 	segFileHdrSizeV5  = 32 // version 5's: those, and the directory's offset

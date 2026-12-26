@@ -1,13 +1,16 @@
 // A database written before #671, whose generated columns hold values
 // computed with the old "||" precedence (driver/testdata/legacy-concat), read
 // by this build answers as C SQLite does over the same schema and rows: read
-// as it is, exported to C's format, and after a write, which rewrites it.
+// as it is, exported to C's format, and after a write, which rewrites it. So
+// does that database after a build writing version 10 compacted it into a
+// version-10 file (driver/testdata/legacy-concat-v10).
 package compat
 
 import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -29,6 +32,14 @@ var legacyConcatSetup = []string{
 	"UPDATE g SET a = 2, b = 3, c = '1' WHERE id = 5",
 	"UPDATE g SET j = '[3,3]' WHERE id = 6",
 	"DELETE FROM g WHERE id = 7",
+}
+
+// legacyConcatV10Setup is driver/legacy_concat_fixture_test.go's: what the
+// version-10 build ran on the fixture.
+var legacyConcatV10Setup = []string{
+	"INSERT INTO g(id,a,b,c,w,j) VALUES (-5,3,4,'2','','[2,8]')",
+	"UPDATE g SET a = 3 WHERE id = -5",
+	"INSERT INTO g(id,a,b,c,w,j) VALUES (-6,1,2,'3',' ','[5,6]')",
 }
 
 var legacyConcatQueries = []string{
@@ -54,21 +65,19 @@ var legacyConcatQueries = []string{
 }
 
 func TestLegacyConcatFixtureAgainstC(t *testing.T) {
-	dir := t.TempDir()
-	cdb, err := sql.Open("sqlite3", filepath.Join(dir, "c.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cdb.Close()
-	cdb.SetMaxOpenConns(1)
-	for _, s := range legacyConcatSetup {
-		if _, err := cdb.Exec(s); err != nil {
-			t.Fatalf("C: %s: %v", s, err)
-		}
-	}
+	testLegacyConcatAgainstC(t, "legacy-concat", legacyConcatSetup)
+}
+
+func TestLegacyConcatV10FixtureAgainstC(t *testing.T) {
+	testLegacyConcatAgainstC(t, "legacy-concat-v10", append(slices.Clone(legacyConcatSetup), legacyConcatV10Setup...))
+}
+
+// copyLegacyConcatFixture copies driver/testdata/<name> to dir.
+func copyLegacyConcatFixture(t *testing.T, name, dir string) string {
+	t.Helper()
 	path := filepath.Join(dir, "fixture.musq")
 	for _, suffix := range []string{"", ".delta"} {
-		data, err := os.ReadFile(filepath.Join("..", "driver", "testdata", "legacy-concat", "fixture.musq"+suffix))
+		data, err := os.ReadFile(filepath.Join("..", "driver", "testdata", name, "fixture.musq"+suffix))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,6 +85,29 @@ func TestLegacyConcatFixtureAgainstC(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return path
+}
+
+func openLegacyConcat(t *testing.T, driverName, p string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open(driverName, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	return db
+}
+
+func testLegacyConcatAgainstC(t *testing.T, name string, setup []string) {
+	dir := t.TempDir()
+	cdb := openLegacyConcat(t, "sqlite3", filepath.Join(dir, "c.db"))
+	defer cdb.Close()
+	for _, s := range setup {
+		if _, err := cdb.Exec(s); err != nil {
+			t.Fatalf("C: %s: %v", s, err)
+		}
+	}
+	path := copyLegacyConcatFixture(t, name, dir)
 	compare := func(stage string, db *sql.DB) {
 		t.Helper()
 		for _, q := range legacyConcatQueries {
@@ -84,17 +116,8 @@ func TestLegacyConcatFixtureAgainstC(t *testing.T) {
 			}
 		}
 	}
-	open := func(p string) *sql.DB {
-		t.Helper()
-		db, err := sql.Open(driver.DriverName, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db.SetMaxOpenConns(1)
-		return db
-	}
 
-	db := open(path)
+	db := openLegacyConcat(t, driver.DriverName, path)
 	compare("read", db)
 	db.Close()
 
@@ -102,10 +125,7 @@ func TestLegacyConcatFixtureAgainstC(t *testing.T) {
 	if err := sqliteconv.Export(path, exported, 0); err != nil {
 		t.Fatal(err)
 	}
-	edb, err := sql.Open("sqlite3", exported)
-	if err != nil {
-		t.Fatal(err)
-	}
+	edb := openLegacyConcat(t, "sqlite3", exported)
 	compare("exported, read by C", edb)
 	edb.Close()
 
@@ -113,13 +133,13 @@ func TestLegacyConcatFixtureAgainstC(t *testing.T) {
 	if _, err := cdb.Exec(write); err != nil {
 		t.Fatal(err)
 	}
-	db = open(path)
+	db = openLegacyConcat(t, driver.DriverName, path)
 	if _, err := db.Exec(write); err != nil {
 		t.Fatal(err)
 	}
 	compare("after a write", db)
 	db.Close()
-	db = open(path)
+	db = openLegacyConcat(t, driver.DriverName, path)
 	defer db.Close()
 	compare("reopened after a write", db)
 }

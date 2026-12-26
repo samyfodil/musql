@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,6 +18,21 @@ import (
 // does; it is regenerated, if ever, by running legacyConcatSetup through the
 // driver of that build.
 const legacyConcatFixtureDir = "testdata/legacy-concat"
+
+// testdata/legacy-concat-v10 is that fixture after a build writing version 10
+// (origin/main at 7b5a827c, which parsed "||" as C does but did not recompute
+// an older file's values) compacted it, ran legacyConcatV10Setup's first
+// statement and compacted again -- copying the segment of rows 1 to 10002 as
+// its bytes -- and then committed the rest to the delta: a version-10 file
+// holding the old precedence's values.
+const legacyConcatV10FixtureDir = "testdata/legacy-concat-v10"
+
+// legacyConcatV10Setup is what the version-10 build ran on the fixture.
+var legacyConcatV10Setup = []string{
+	"INSERT INTO g(id,a,b,c,w,j) VALUES (-5,3,4,'2','','[2,8]')",
+	"UPDATE g SET a = 3 WHERE id = -5",
+	"INSERT INTO g(id,a,b,c,w,j) VALUES (-6,1,2,'3',' ','[5,6]')",
+}
 
 // legacyConcatSetup is what the fixture was written from: STORED and VIRTUAL
 // columns whose two parses differ, one that reads such a column, one with
@@ -65,34 +81,33 @@ var legacyConcatQueries = []string{
 // as it was; then after one write, which leaves a file of the current version
 // holding the recomputed values, and after reopening it.
 func TestLegacyConcatFixture(t *testing.T) {
-	answers := func(db *sql.DB) string {
-		var b strings.Builder
-		for _, q := range legacyConcatQueries {
-			b.WriteString(q + "\n" + formatAnswer(db, q) + "\n")
-		}
-		return b.String()
-	}
-	exec := func(db *sql.DB, stmts ...string) {
-		t.Helper()
-		for _, s := range stmts {
-			if _, err := db.Exec(s); err != nil {
-				t.Fatalf("%s: %v", s, err)
-			}
-		}
-	}
-	dir := t.TempDir()
-	fresh, err := sql.Open(DriverName, filepath.Join(dir, "fresh.musq"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fresh.Close()
-	exec(fresh, legacyConcatSetup...)
-	want := answers(fresh)
+	testLegacyConcatFixture(t, legacyConcatFixtureDir, 9, legacyConcatSetup)
+}
 
-	path := filepath.Join(dir, "fixture.musq")
+// TestLegacyConcatV10Fixture is TestLegacyConcatFixture for a version-10 file
+// holding the old precedence's values, which a version-10 build compacted
+// from the fixture.
+func TestLegacyConcatV10Fixture(t *testing.T) {
+	testLegacyConcatFixture(t, legacyConcatV10FixtureDir, 10, append(slices.Clone(legacyConcatSetup), legacyConcatV10Setup...))
+}
+
+func legacyConcatExec(t *testing.T, db *sql.DB, stmts ...string) {
+	t.Helper()
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+}
+
+// copyLegacyConcatFixture copies the fixture in dir to a temporary directory,
+// checks it is of version, and returns its path and its segment file's bytes.
+func copyLegacyConcatFixture(t *testing.T, dir string, version byte) (string, []byte) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fixture.musq")
 	var orig []byte
 	for _, suffix := range []string{"", ".delta"} {
-		data, err := os.ReadFile(filepath.Join(legacyConcatFixtureDir, "fixture.musq"+suffix))
+		data, err := os.ReadFile(filepath.Join(dir, "fixture.musq"+suffix))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,21 +118,41 @@ func TestLegacyConcatFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if orig[4] != 9 {
-		t.Fatalf("the fixture is version %d, want 9", orig[4])
+	if orig[4] != version {
+		t.Fatalf("%s is version %d, want %d", dir, orig[4], version)
 	}
+	return path, orig
+}
 
-	open := func() *sql.DB {
-		t.Helper()
-		db, err := sql.Open(DriverName, path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db.SetMaxOpenConns(1) // query_only is the connection's
-		return db
+func openLegacyConcatFixture(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open(DriverName, path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	db := open()
-	exec(db, "PRAGMA query_only = 1")
+	db.SetMaxOpenConns(1) // query_only is the connection's
+	return db
+}
+
+func testLegacyConcatFixture(t *testing.T, dir string, version byte, setup []string) {
+	answers := func(db *sql.DB) string {
+		var b strings.Builder
+		for _, q := range legacyConcatQueries {
+			b.WriteString(q + "\n" + formatAnswer(db, q) + "\n")
+		}
+		return b.String()
+	}
+	fresh, err := sql.Open(DriverName, filepath.Join(t.TempDir(), "fresh.musq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	legacyConcatExec(t, fresh, setup...)
+	want := answers(fresh)
+
+	path, orig := copyLegacyConcatFixture(t, dir, version)
+	db := openLegacyConcatFixture(t, path)
+	legacyConcatExec(t, db, "PRAGMA query_only = 1")
 	if got := answers(db); got != want {
 		t.Errorf("read: the fixture answers differently from a fresh database:\n%s", lineDiff(want, got))
 	}
@@ -129,10 +164,10 @@ func TestLegacyConcatFixture(t *testing.T) {
 	}
 
 	const write = "INSERT INTO g(id,a,b,c,w,j) VALUES (20001,5,6,'2',' ','[4,5]')"
-	exec(fresh, write)
+	legacyConcatExec(t, fresh, write)
 	want = answers(fresh)
-	db = open()
-	exec(db, write)
+	db = openLegacyConcatFixture(t, path)
+	legacyConcatExec(t, db, write)
 	if got := answers(db); got != want {
 		t.Errorf("after a write: the fixture answers differently from a fresh database:\n%s", lineDiff(want, got))
 	}
@@ -142,7 +177,7 @@ func TestLegacyConcatFixture(t *testing.T) {
 	} else if data[4] != formatVersionWritten {
 		t.Errorf("after a write the fixture is version %d, want %d", data[4], formatVersionWritten)
 	}
-	db = open()
+	db = openLegacyConcatFixture(t, path)
 	defer db.Close()
 	if got := answers(db); got != want {
 		t.Errorf("reopened after a write: the fixture answers differently from a fresh database:\n%s", lineDiff(want, got))
