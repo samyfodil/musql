@@ -359,12 +359,44 @@ func TestVirtualGeneratedCellsNotValues(t *testing.T) {
 			}
 			check("20,60;19,57")
 			wantGenRows(t, path, `SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 1`, "60,1")
+			wantGenRows(t, path, `SELECT min(b), max(b), count(b) FROM k`, "160,198,20")
+			wantGenRows(t, path, `SELECT max(c), min(c) FROM k WHERE a < 95`, "60,18")
 			execDB(t, path, `UPDATE k SET c = c + 1 WHERE id = 20`)
 			check("20,61;19,57")
 			execDB(t, path, `VACUUM`)
 			check("20,61;19,57")
 		})
 	}
+}
+
+// A segment built from rows holding the error of a VIRTUAL column's new parse,
+// as one of a file an old build wrote is rebuilt (legacy_concat.go): that cell
+// is not the column's value, which here the expression computes for every row.
+func TestVirtualGeneratedErrorCellNotValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "e.musq")
+	b, err := NewBuilder(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt, err := b.Table("k", `CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b AS (a * 2) VIRTUAL)`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 20; i++ {
+		cell := Value{Typ: Int, I: (100 - i) * 2}
+		if i == 5 {
+			cell = Value{Typ: valueGenErr, S: []byte("boom")}
+		}
+		if err := bt.Add(i, []Value{{Typ: Null}, {Typ: Int, I: 100 - i}, cell}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	wantGenRows(t, path, `SELECT min(b), max(b), count(b), sum(b) FROM k`, "160,198,20,3580")
+	wantGenRows(t, path, `SELECT count(*) FROM k WHERE b > 185`, "7")
+	wantGenRows(t, path, `SELECT id, b FROM k ORDER BY b DESC LIMIT 1 OFFSET 4`, "5,190")
 }
 
 // A conversion hands the Builder stored rows, and it writes them at full width,
