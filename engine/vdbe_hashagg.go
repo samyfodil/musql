@@ -467,7 +467,7 @@ func (s *aggSlab) clone(templates []*aggItem) []*aggItem {
 func (s *aggSlab) newAggAccs(plan *aggPlan) *aggAccumulators {
 	a := s.acc()
 	*a = aggAccumulators{out: s.itemSets(len(plan.outPlans)), check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep,
-		fromKeys: plan.rowFromKeys()}
+		fromKeys: plan.rowFromKeys(), virtAnchor: plan.virtAnchor}
 	for i, it := range plan.outPlans {
 		a.out[i] = s.clone(it.aggTemplates)
 	}

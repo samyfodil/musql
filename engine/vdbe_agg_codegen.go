@@ -303,6 +303,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	if argsErr != nil {
 		return nil, argsErr
 	}
+	planVirtualReads(c, stmt, srcs, scopes, plan)
 
 	body := func() error {
 		var whereJumps []int
@@ -2239,6 +2240,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	if !useDistinctBatch && !gp.selectHasSubquery &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
+		planVirtualReads(c, stmt, srcs, scopes, plan)
 		prog, err := compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree)
 		if prog != nil {
 			prog.groupsSortedAsC = sortedAsC
@@ -4673,6 +4675,22 @@ func armOrderSensitive(orderProvable bool, aggs []*aggItem) {
 
 // anyOrderSensitive is armOrderSensitive's question on its own, asked BEFORE the
 // proof is computed so a query that needs no proof does not pay for one.
+// planVirtualReads sets plan.virtReads where the step gathers whole rows
+// (neither rowFree nor rowCols) of a table with a VIRTUAL column, and
+// virtAnchor where C reads them only on the anchor row: a whole-table
+// aggregate, or a GROUP BY whose loop delivers its groups so that C opens
+// no sorter for them.
+func planVirtualReads(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes []tableScope, plan *aggPlan) {
+	if plan.rowFree || plan.rowCols != nil {
+		return
+	}
+	if !slices.ContainsFunc(srcs, func(s joinSource) bool { return s.tbl != nil && hasVirtualCols(s.tbl.cols) }) {
+		return
+	}
+	plan.virtReads = groupByNeededCols(c, stmt, srcs, scopes, plan.nCols)
+	plan.virtAnchor = len(stmt.GroupBy) == 0 || cGroupsDelivered(srcs)
+}
+
 // groupByNeededCols is the [cols..] slots of a GROUP BY's row record that
 // anything after the scan can read: every column named in the select list,
 // HAVING and ORDER BY -- aggregate arguments and bare columns alike, the

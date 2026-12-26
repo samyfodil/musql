@@ -929,6 +929,24 @@ func (cur *vdbeCursor) readColumnFromMaskedRow(i int, dst *Value) error {
 // gatherScopesRow, gatherFrameRow). Same discipline as readColumn: it completes a
 // masked row rather than handing back its undecoded slots.
 func (cur *vdbeCursor) fullRow() ([]Value, error) {
+	vals, err := cur.fullRowGenErrs()
+	if err != nil {
+		return nil, err
+	}
+	// A whole row goes on to readers that do not name a column, so a VIRTUAL
+	// column's error is raised for the row.
+	if cur.hasGeneratedCols() {
+		if err := rowGenErr(vals); err != nil {
+			return nil, err
+		}
+	}
+	return vals, nil
+}
+
+// fullRowGenErrs is fullRow for a reader that knows which columns it reads:
+// a VIRTUAL column whose expression raised holds its error (valueGenErr),
+// for the reader to raise if it reads it.
+func (cur *vdbeCursor) fullRowGenErrs() ([]Value, error) {
 	if cur.segCur != nil {
 		return cur.segFullRow(), nil
 	}
@@ -939,13 +957,6 @@ func (cur *vdbeCursor) fullRow() ([]Value, error) {
 	}
 	if slices.ContainsFunc(cur.rowVals, func(v Value) bool { return v.Typ == valueUnread }) {
 		if err := cur.fillUnread(); err != nil {
-			return nil, err
-		}
-	}
-	// A whole row goes on to readers that do not name a column, so a VIRTUAL
-	// column's error is raised for the row.
-	if cur.hasGeneratedCols() {
-		if err := rowGenErr(cur.rowVals); err != nil {
 			return nil, err
 		}
 	}
