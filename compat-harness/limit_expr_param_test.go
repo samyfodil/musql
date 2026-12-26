@@ -28,7 +28,7 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		`SELECT 7 LIMIT §`,
 		`SELECT 7 LIMIT 1 OFFSET §`,
 		`SELECT count(*) FROM h LIMIT §`,
-		`SELECT max(u) LIMIT §`,
+		`SELECT max(u) FROM h LIMIT §`,
 		`SELECT DISTINCT u FROM h LIMIT §`,
 		`SELECT DISTINCT u FROM h ORDER BY u LIMIT §`,
 		`SELECT u, count(*) FROM h GROUP BY u LIMIT §`,
@@ -88,7 +88,7 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 				mv := preparedRows(ms, a)
 				if cv != mv {
 					n++
-					if n <= 150 {
+					if true {
 						t.Errorf("%s with %#v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
 					}
 				}
