@@ -203,16 +203,25 @@ func TestEngineVacuumAttachedInto(t *testing.T) {
 	goAux, cgoAux := buildAuxPair(t, "aux")
 	dir := t.TempDir()
 	p := newAttachPair(t,
-		[]string{goAux, filepath.Join(dir, "go-copy.db")},
-		[]string{cgoAux, filepath.Join(dir, "cgo-copy.db")})
+		[]string{goAux, filepath.Join(dir, "go-copy.db"), filepath.Join(dir, "go-main-copy.db")},
+		[]string{cgoAux, filepath.Join(dir, "cgo-copy.db"), filepath.Join(dir, "cgo-main-copy.db")})
 	p.agreeExec("CREATE TABLE m(a)")
 	p.agreeExec("ATTACH '{0}' AS aux")
 	p.agreeExec("CREATE TABLE aux.t(x)")
 	p.agreeExec("INSERT INTO aux.t VALUES(1),(2),(3)")
+	p.agreeExec("INSERT INTO aux.t WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i+1 FROM n WHERE i<5000) SELECT i FROM n")
+	p.agreeExec("INSERT INTO m SELECT x FROM aux.t")
+	p.agreeExec("VACUUM INTO '{2}'")
+	p.agreeExec("ATTACH '{2}' AS maincopy")
+	p.agreeQuery("SELECT count(*), sum(a) FROM maincopy.m")
 	p.agreeExec("DELETE FROM aux.t WHERE x = 2")
 	p.agreeExec("VACUUM aux INTO '{1}'")
 	p.agreeExec("VACUUM aux INTO '{1}'")
 	p.agreeExec("ATTACH '{1}' AS copy")
 	p.agreeQuery("SELECT rowid, x FROM copy.t ORDER BY rowid")
 	p.agreeQuery("SELECT rowid, x FROM aux.t ORDER BY rowid")
+	// The copy left the attachment's pending writes where they were.
+	p.agreeExec("DETACH aux")
+	p.agreeExec("ATTACH '{0}' AS aux")
+	p.agreeQuery("SELECT count(*), sum(x) FROM aux.t")
 }

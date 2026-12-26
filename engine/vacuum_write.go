@@ -440,18 +440,14 @@ func (db *DB) execVacuumInto(p *parser, schema, written string) error {
 	if err := vacuumIntoTargetUsable(path); err != nil {
 		return err
 	}
-	// An attached database is copied from its own file: VACUUM is in
-	// autocommit here, so the file holds all of it.
 	src := db
 	if !self {
-		sess, serr := OpenOrCreate(srcPath)
+		attached, done, serr := db.vacuumSource(schema, srcPath)
 		if serr != nil {
 			return fmt.Errorf("engine: VACUUM %s: %w", written, serr)
 		}
-		defer sess.Discard()
-		src = sess.DB
-		src.autoVacuumPendingPlus1 = db.autoVacuumPendingPlus1
-		src.pageSizeRequest = db.pageSizeRequest
+		defer done()
+		src = attached
 	}
 
 	// ON THE SEGMENT FORMAT the copy is a segment file, written from the same
@@ -490,6 +486,34 @@ func (db *DB) execVacuumInto(p *parser, schema, written string) error {
 		return werr
 	}
 	return syncSegFile(path)
+}
+
+// vacuumSource is the attached database a "VACUUM <name> INTO" copies, carrying
+// the connection's deferred page_size and auto_vacuum requests until done. An
+// attachment this session has written holds those rows in its write session
+// until COMMIT/Close; otherwise the file holds all of it (VACUUM is in
+// autocommit here).
+func (db *DB) vacuumSource(name, path string) (src *DB, done func(), err error) {
+	if ad := db.attachedNamed(name); ad != nil && ad.wdb != nil {
+		src, done = ad.wdb, func() {}
+	} else {
+		sess, err := OpenOrCreate(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		src, done = sess.DB, func() { sess.Discard() }
+	}
+	pending, size, release := src.autoVacuumPendingPlus1, src.pageSizeRequest, done
+	if db.autoVacuumPendingPlus1 != 0 {
+		src.autoVacuumPendingPlus1 = db.autoVacuumPendingPlus1
+	}
+	if db.pageSizeRequest != 0 {
+		src.pageSizeRequest = db.pageSizeRequest
+	}
+	return src, func() {
+		src.autoVacuumPendingPlus1, src.pageSizeRequest = pending, size
+		release()
+	}, nil
 }
 
 // vacuumIntoContents is the copy's contents: this database's, with the catalog
@@ -564,7 +588,6 @@ func vacuumIntoTargetUsable(path string) error {
 	}
 	return fmt.Errorf("engine: file is not a database")
 }
-
 
 // tableHasAnyIndex reports whether any index (of any kind: a UNIQUE/PRIMARY KEY
 // auto-index, an explicit CREATE INDEX, or an expression/partial index) is registered against the named table. Its presence is exactly what

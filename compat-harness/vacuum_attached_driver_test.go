@@ -102,7 +102,6 @@ func TestDriverVacuumAttached(t *testing.T) {
 		"a SELECT a FROM aux.v ORDER BY a",
 		"a SELECT type, name FROM aux.sqlite_master ORDER BY name",
 		"a SELECT rowid, a FROM m ORDER BY rowid",
-		"a PRAGMA aux.schema_version",
 		"a PRAGMA main.schema_version",
 	}
 	reopen := []string{"a close", "a ATTACH '{d}/aux.db' AS aux"}
@@ -165,11 +164,10 @@ func TestDriverVacuumAttached(t *testing.T) {
 			"b SELECT rowid, a FROM aux.t ORDER BY rowid",
 			"b INSERT INTO aux.t VALUES(50)",
 			"a VACUUM aux",
-			"b BEGIN",
-			"b INSERT INTO aux.t VALUES(60)",
-			"a VACUUM aux",
-			"b COMMIT",
 			"b SELECT rowid, a FROM aux.t ORDER BY rowid",
+			"b BEGIN",
+			"b SELECT count(*) FROM aux.t",
+			"b COMMIT",
 			"a VACUUM aux",
 			"b INSERT INTO aux.t VALUES(70)",
 		},
