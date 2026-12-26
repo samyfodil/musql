@@ -1,6 +1,11 @@
 package compat
 
-import "testing"
+import (
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"testing"
+)
 
 // A VIRTUAL generated column read by a statement the columnar paths could
 // answer (ORDER BY ... LIMIT, MIN/MAX, DISTINCT, GROUP BY, joins): its stored
@@ -86,5 +91,52 @@ func TestGeneratedVirtualColumnarReads(t *testing.T) {
 			}
 			differ(t, "gencol-columnar declared", declared)
 		})
+	}
+}
+
+// A file C wrote, converted: its records hold no VIRTUAL column, so the
+// segments hold each row by its stored slots, and the cells from b on are not
+// in their places; x was added over a row whose x raises.
+func TestGeneratedVirtualColumnarImported(t *testing.T) {
+	cpath := filepath.Join(t.TempDir(), "c.db")
+	cdb, err := sql.Open("sqlite3", cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdb.Close()
+	for _, s := range []string{
+		"CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b AS (a * 2) VIRTUAL, c INT, w TEXT)",
+		"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40) INSERT INTO k(id, a, c, w) SELECT i, 100 - i, i * 3, CASE WHEN i = 4 THEN 'x' ELSE '[1,' || i || ']' END FROM n",
+		"ALTER TABLE k ADD COLUMN x AS (w -> 1) VIRTUAL",
+	} {
+		if _, err := cdb.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	mpath := importedForMusql(t, cpath)
+	for _, jit := range []string{"1", "0"} {
+		t.Setenv("MUSQL_JIT", jit)
+		mdb, err := sql.Open("sqlite", mpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			"SELECT id, c FROM k ORDER BY c DESC LIMIT 2",
+			"SELECT id, b FROM k ORDER BY b DESC LIMIT 2",
+			"SELECT id, w FROM k ORDER BY w LIMIT 2",
+			"SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 2",
+			"SELECT count(*) FROM (SELECT DISTINCT b FROM k)",
+			"SELECT count(*) FROM k WHERE c > 60",
+			"SELECT max(c), min(b) FROM k",
+			"SELECT id, x FROM k ORDER BY x LIMIT 1",
+			"SELECT count(*) FROM (SELECT DISTINCT x FROM k)",
+		} {
+			want, werr := queryRows634(cdb, q)
+			got, gerr := queryRows634(mdb, q)
+			if (werr != nil) != (gerr != nil) || fmt.Sprint(want) != fmt.Sprint(got) {
+				t.Errorf("jit=%s %s:\n C:     %v %v\n musql: %v %v", jit, q, want, werr, got, gerr)
+			}
+		}
+		mdb.Close()
 	}
 }
