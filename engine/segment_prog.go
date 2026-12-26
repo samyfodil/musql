@@ -102,13 +102,10 @@ func (m *vdbe) segRunProgramAll(p *ReadOnlyPager, tbl *resolvedTable, plan *segP
 		return nil, false, nil
 	}
 	lows, one := plan.forKinds(kinds)
-	if len(lows) == 0 {
+	if len(lows) == 0 || segMinMaxCarries(tbl.cols, plan.src) {
 		return nil, false, nil
 	}
 	for i, low := range lows {
-		if low != nil && (lowReadsVirtual(tbl.cols, low) || lowReadsVirtual(tbl.cols, low.textVar)) {
-			return nil, false, nil
-		}
 		if c := low.textAccSlot(); c >= 0 && (i >= len(plan.src.aggs) || !segArgBinary(plan.src.aggs[i].expr, tbl.cols, low.cols[c])) {
 			return nil, false, nil
 		}
@@ -249,13 +246,6 @@ func segCountsByNull(segs []*segment, c int, utf8 bool) bool {
 		texts = texts && clean && col.phys == PhysText
 	}
 	return !ints && !texts
-}
-
-// lowReadsVirtual reports whether low reads a VIRTUAL generated column. Its
-// stored cell is not its value: a row written before the column was added has
-// none, and a rewrite keeps none. Only the VDBE computes it.
-func lowReadsVirtual(cols []columnInfo, low *segLowered) bool {
-	return low != nil && readsVirtual(cols, low.cols)
 }
 
 // readsVirtual reports whether any of read is a VIRTUAL generated column.
