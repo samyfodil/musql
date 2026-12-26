@@ -1509,12 +1509,19 @@ func indexBelongsTo(idx *indexMeta, tbl *tableMeta) bool {
 //
 // An index the probe cannot answer (expression/partial key, or one the store's
 // conflict index declines) falls back to whole-index validation.
-func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals []Value) error {
+//
+// old is the row the write replaced. An index whose key it already held is not
+// asked, as C skips an index the UPDATE does not change (update.c's aRegIdx):
+// asking builds the store's conflict index, which reads the whole table.
+func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals, old []Value) error {
 	for _, idx := range db.indexes {
 		if !idx.unique || !indexBelongsTo(idx, tbl) {
 			continue
 		}
 		if !idx.exprOrPartial {
+			if sameKeyColumns(idx, vals, old) {
+				continue
+			}
 			// Re-validating the WHOLE index per row written made a bulk UPDATE of a
 			// UNIQUE column quadratic-and-then-some: 3,200 rows of a 32,000-row
 			// table took 49s. The store's conflict index names the rows that may
@@ -1532,6 +1539,17 @@ func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals []Valu
 		}
 	}
 	return nil
+}
+
+// sameKeyColumns reports whether vals and old, two versions of one row, hold the
+// same stored value in every key column of idx.
+func sameKeyColumns(idx *indexMeta, vals, old []Value) bool {
+	for _, c := range idx.colIdx {
+		if c < 0 || c >= len(vals) || c >= len(old) || !valuesIdentical(vals[c], old[c]) {
+			return false
+		}
+	}
+	return true
 }
 
 // uniqueKeyTakenElsewhere reports whether a row OTHER than rowid carries vals'

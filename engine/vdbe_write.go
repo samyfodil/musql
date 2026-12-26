@@ -4282,7 +4282,7 @@ func (m *vdbe) updateRow(op *Instruction, full []Value, newRowid uint64, inPlace
 	// journal_mode=off the statement unwind is skipped, and earlier rows' writes
 	// survive while this one must not, as in C.
 	if !plan.conflictAware {
-		if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full); err != nil {
+		if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldVals); err != nil {
 			tbl.dropRow(newRowid)
 			tbl.putRow(oldRowid, oldVals)
 			return -1, fmt.Errorf("engine: UPDATE %s: %w", plan.displayName, err)
@@ -4637,7 +4637,7 @@ func (m *vdbe) opUpsertStore(op *Instruction) error {
 	// skips the journal replay (DB.journalOffUndoDisabled) would leave this
 	// row's own never-valid write sitting alongside an earlier row's genuinely
 	// applied one.
-	if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full); err != nil {
+	if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldVals); err != nil {
 		tbl.dropRow(newRowid)
 		tbl.putRow(oldRowid, oldVals)
 		return fmt.Errorf("engine: INSERT into %s: %w", plan.displayName, err)

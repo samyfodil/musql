@@ -2139,7 +2139,7 @@ func (db *DB) fkStoreChildRow(child *tableMeta, childIdx []int, rid uint64, stor
 		child.dropRow(newRid)
 		child.putRow(rid, stored)
 	})
-	if err := db.checkUniqueIndexesForRow(child, newRid, toStore); err != nil {
+	if err := db.checkUniqueIndexesForRow(child, newRid, toStore, stored); err != nil {
 		return err
 	}
 	db.noteRowUpdate(child, rid, newRid, stored, toStore)
