@@ -154,6 +154,12 @@ type Session struct {
 	// waits for a commit in flight, which may be waiting for this hold.
 	pubShared bool
 
+	// legacyConcat is "the file this session opened holds generated columns
+	// recomputed as it opened" (SegmentFile.legacyConcat): the first commit
+	// compacts it, so the file holds the recomputed values and is of a version
+	// that is never recomputed again.
+	legacyConcat bool
+
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
 	// is still atomic, it is just not yet on the platter. Off by default -- a
@@ -228,7 +234,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 	var appendAt SegDeltaAppendState
 	var change *changeWord
 	changeable, caught := false, false
-	var pubFile bool
+	var pubFile, legacyConcat bool
 	var viewPub pubRecord
 	// The session's share of the publication's lifetime: a rebuilt one keeps
 	// its own, a new one joins (joinLive), recovering the files if it is the
@@ -284,6 +290,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		if pubFile = f.version >= segPubVersion; pubFile {
 			viewPub = lim.rec
 		}
+		legacyConcat = len(f.legacyConcat) > 0
 		// The change word, mapped under the same lock: trusted only on a file
 		// this format wrote, since an older build may write an older file
 		// without keeping it (segment_change.go).
@@ -363,6 +370,8 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		pubFile:    pubFile,
 		viewPub:    viewPub,
 		live:       live,
+
+		legacyConcat: legacyConcat,
 
 		tableIndex: tableIndex, ipkOf: ipkOf,
 		committed: committed,
@@ -2179,10 +2188,14 @@ func (n *Session) compactIfWorthIt() {
 		return
 	}
 	threshold := compactionThreshold(st.size)
+	if n.legacyConcat {
+		threshold = 0 // see Session.legacyConcat
+	}
 	did, cerr := n.compactIfLargerThanAt(pair, threshold)
 	if !did || cerr != nil {
 		return
 	}
+	n.legacyConcat = false
 	n.changeable = true // this build wrote the file, in its own version
 	// The file this session extends was rewritten, so re-read its identity
 	// before appending. Otherwise every later delta header names the old

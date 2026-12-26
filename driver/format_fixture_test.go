@@ -24,15 +24,16 @@ import (
 // format version is added, into a directory of its own, leaving the old one.
 
 // formatFixtureDir is the fixture the current format writes: segment file
-// version 10, whose delta is committed under the lock file's publication
-// (engine/segment_publish.go), with version 9's layout -- a table's rows in
-// the order of an index on INTEGERs (ord_k), on TEXT (tord_t) and on every
-// class (tord_m) -- and a version-7 delta.
-const formatFixtureDir = "testdata/format/v10"
+// version 11, version 10's layout holding generated-column values computed
+// with C's "||" precedence (engine/legacy_concat.go) -- a delta committed
+// under the lock file's publication (engine/segment_publish.go), a table's
+// rows in the order of an index on INTEGERs (ord_k), on TEXT (tord_t) and on
+// every class (tord_m) -- and a version-7 delta.
+const formatFixtureDir = "testdata/format/v11"
 
 // formatVersionWritten is the segment file version a rewrite writes: a
 // fixture of any older version is written back as this one by its VACUUM.
-const formatVersionWritten = 10
+const formatVersionWritten = 11
 
 // formatFixtureSetup builds the fixture: every storage class and NULL, a
 // NUMERIC column of INTEGERs and a REAL (PhysNumeric, from version 7), a
@@ -40,9 +41,10 @@ const formatVersionWritten = 10
 // partial, a view, a trigger, AUTOINCREMENT, vectors and a vector index,
 // fts4, fts5 and rtree tables, an index on an INTEGER column, whose order
 // the file holds from version 8, and indexes on a TEXT column and on one of
-// every class, whose orders it holds from version 9. The statements after the
-// VACUUM are what the delta log holds: rows, and the catalog records of a
-// view, a trigger and a header word.
+// every class, whose orders it holds from version 9, and generated columns
+// whose two "||" precedences differ, which it holds as C computes them from
+// version 11. The statements after the VACUUM are what the delta log holds:
+// rows, and the catalog records of a view, a trigger and a header word.
 var formatFixtureSetup = []string{
 	"CREATE TABLE kinds(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, b BLOB, n NUMERIC, any)",
 	"INSERT INTO kinds VALUES (1, 42, 1.5, 'text', x'00ff10', 12.5, NULL)",
@@ -78,6 +80,9 @@ var formatFixtureSetup = []string{
 	"INSERT INTO tord VALUES ('pear', 3), ('apple', 'x'), (NULL, 2.5), ('Zebra', x'01'), ('apple', NULL), ('éclair', -1), ('b', 3)",
 	"CREATE INDEX tord_t ON tord(t)",
 	"CREATE INDEX tord_m ON tord(m)",
+	"CREATE TABLE gen(a INT, b INT, c TEXT, s INT AS (a * b || c) STORED, v AS (a + b || c) VIRTUAL)",
+	"INSERT INTO gen(a, b, c) VALUES (2, 3, '1'), (4, 4, '4'), (7, 0, '2')",
+	"CREATE INDEX gen_s ON gen(s)",
 	"VACUUM",
 	// The delta log.
 	"INSERT INTO kinds VALUES (5, 5, 5.5, 'after', x'05', 5, 5)",
@@ -87,6 +92,7 @@ var formatFixtureSetup = []string{
 	"INSERT INTO wr VALUES ('z', 9, 'nine')",
 	"CREATE VIEW kinds_late AS SELECT id, t FROM kinds WHERE id > 3",
 	"CREATE TRIGGER kinds_log AFTER INSERT ON kinds BEGIN INSERT INTO log VALUES ('kinds ' || new.id); END",
+	"INSERT INTO gen(a, b, c) VALUES (5, 6, '2')",
 	"PRAGMA user_version = 9",
 }
 
@@ -126,6 +132,15 @@ var formatFixtureQueriesV9 = []string{
 	"SELECT rowid, quote(m) FROM tord ORDER BY m",
 	"SELECT quote(m) FROM tord ORDER BY m DESC",
 	"SELECT count(DISTINCT t), count(DISTINCT m) FROM tord",
+}
+
+// formatFixtureQueriesV11 are answered too on a fixture written from version
+// 11 on, which holds the table they read: generated columns whose "||" binds
+// tighter than arithmetic, which a version-11 file holds as computed.
+var formatFixtureQueriesV11 = []string{
+	"SELECT rowid, s, typeof(s), v FROM gen ORDER BY rowid",
+	"SELECT count(*) FROM gen WHERE s = 62",
+	"SELECT s, count(*) FROM gen GROUP BY s ORDER BY s",
 }
 
 // formatAnswer renders one query's rows, each value with its type, or its
@@ -170,6 +185,9 @@ func formatAnswers(db *sql.DB, dir string) string {
 	}
 	if v >= 9 {
 		qs = append(qs[:len(qs):len(qs)], formatFixtureQueriesV9...)
+	}
+	if v >= 11 {
+		qs = append(qs[:len(qs):len(qs)], formatFixtureQueriesV11...)
 	}
 	var b strings.Builder
 	for _, q := range qs {

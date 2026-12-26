@@ -5334,6 +5334,29 @@ func (m *vdbe) applyPendingOrder(cur *vdbeCursor) error {
 // automatic indexes a statement built.
 var autoIndexOrdersBuilt atomic.Int64
 
+// orderKeyGenErr is the error of the first row whose VIRTUAL key column
+// raises, which no order can place: C builds an automatic index by computing
+// every row's key, and raises. A declared index on such a column exists only
+// in a file an old build wrote (legacy_concat.go), since CREATE INDEX and
+// every write raise for it.
+func orderKeyGenErr(cur *vdbeCursor, key *autoIndexKey) error {
+	cols := cur.columns()
+	if !hasVirtualCols(cols) {
+		return nil
+	}
+	for k, c := range key.cols {
+		if k < len(key.exprs) && key.exprs[k] != nil || c < 0 || c >= len(cols) || !cols[c].IsGenerated() || cols[c].GeneratedStored {
+			continue
+		}
+		for _, row := range cur.rows {
+			if c < len(row) && row[c].Typ == valueGenErr {
+				return genErrOf(row[c])
+			}
+		}
+	}
+	return nil
+}
+
 // orderCursor is execAutoIndexOrder's permutation of cur's rows by key, built
 // now, or the index seek's list positioned in that order unless built is set.
 func (m *vdbe) orderCursor(cur *vdbeCursor, key *autoIndexKey, built bool) error {
@@ -5372,6 +5395,9 @@ func (m *vdbe) orderCursor(cur *vdbeCursor, key *autoIndexKey, built bool) error
 	cur.keyOrders, cur.ordering = false, false
 	if rerr != nil {
 		return rerr
+	}
+	if err := orderKeyGenErr(cur, key); err != nil {
+		return err
 	}
 	if once && cur.segSrc != nil && cur.segSrc.list {
 		cur.idxListReady = true

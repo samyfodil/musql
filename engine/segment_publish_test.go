@@ -176,7 +176,7 @@ func TestCommitAfterPromotionToThePublication(t *testing.T) {
 				t.Fatalf("compact: %v %v", did, err)
 			}
 			b.Discard()
-			if v, _, _, _ := segHead(path); v != segPubVersion {
+			if v, _, _, _ := segHead(path); v != segFileVersion {
 				t.Fatalf("version after compaction %d", v)
 			}
 			if tc.refresh {

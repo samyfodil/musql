@@ -392,6 +392,9 @@ func replayPublished(f *SegmentFile, data []byte, lim deltaLimit, base func(ti i
 	if err := lim.check(f, st); err != nil {
 		return nil, err
 	}
+	if err := f.fixLegacyConcatDelta(st); err != nil {
+		return nil, err
+	}
 	return st, nil
 }
 
