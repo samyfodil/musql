@@ -1306,6 +1306,7 @@ const (
 	p5KeepReal   uint16 = 0x01  // OpMakeRecord/OpSegEmitRow: a REAL held as an integer stays REAL, where C sorts nothing (wherePlanWinner.revSat).
 	p5RunLimit   uint16 = 0x01  // OpSorterOpen: r[P2] is the LIMIT counter, which bounds the sorter with r[P3] (p5RunOffset) as OP_OffsetLimit does.
 	p5RunOffset  uint16 = 0x02  // OpSorterOpen, with p5RunLimit: r[P3] is the OFFSET counter.
+	p5Reload     uint16 = 0x08  // OpOpenRead: the drain's cursor that reads a sorted row again by its rowid (reloadSortedRow), no FROM item.
 )
 
 // Instruction is one VDBE instruction: an opcode plus SQLite's five operand

@@ -176,6 +176,20 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	revSat := len(srcs) == 1 && srcs[0].revSat || len(srcs) > 1 && srcs[0].pathOrderSat ||
 		distinct && srcs[0].groupOrderSat
 	defers := c.pager != nil && c.pager.sortDefers == stmt
+	// A backward rowid walk sorts nothing in C, whatever the rows' destination:
+	// it computes a row's result columns only once the row is past the OFFSET
+	// (codeOffset precedes them when there is no sorter) and the LIMIT has not
+	// stopped the walk, and it never computes an ORDER BY term after the
+	// rowid. Here the rowid alone is sorted, and the drain reads each row it
+	// lets out again, through a cursor of its own (reload). Only a program run
+	// whole before anything else reads its rows: not a FROM item's, which may
+	// be a co-routine, nor a trigger's.
+	reload := -1
+	if !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil) && c.trig == nil && c.pager != nil &&
+		c.pager.fromBodyDepth == 0 && reloadsSortedRows(srcs, outCols, orderKeys) {
+		reload = c.allocCursor()
+		orderKeys = orderKeys[:1]
+	}
 
 	// The seeks a constant key allows, as compileScanPlain plans them: they
 	// only narrow the rows the loops read, and the sort below orders them.
@@ -442,7 +456,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			}
 		}
 
-		if deferLoad {
+		if deferLoad || reload >= 0 {
 			// The key alone, each term coded from its own expression, as
 			// pushOntoSorter codes pOrderBy with regOrigData 0.
 			for i, ok := range orderKeys {
@@ -549,7 +563,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		if bounded {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
 		}
-		if deferLoad && ki.nOBSat == 0 {
+		if deferLoad && ki.nOBSat == 0 && reload < 0 {
 			if err := loadRow(); err != nil {
 				return err
 			}
@@ -563,7 +577,13 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys), P3: recReg, P5: keep})
 			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg, P3: distinctNum + 1, P5: uint16(len(outCols))})
 		} else {
-			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
+			n := len(orderKeys) + len(outCols)
+			if reload >= 0 {
+				// The payload is the rowid, the first key.
+				c.emit(Instruction{Op: OpSCopy, P1: keyBase, P2: resultBase})
+				n = len(orderKeys) + 1
+			}
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: n, P3: recReg, P5: keep})
 			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
 		}
 
@@ -618,6 +638,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 
 	drainRecReg := c.allocRec()
 	outBase := c.allocN(len(outCols))
+	if reload >= 0 {
+		s := srcs[0]
+		c.emit(Instruction{Op: OpOpenRead, P1: reload, P2: int(s.tbl.root), P3: s.dbIdx, P4: s.tbl, P5: p5Reload})
+		c.emit(Instruction{Op: OpRowidReadBound, P1: reload, P3: 1, P4: []int{}})
+	}
 
 	sortJump := c.emit(Instruction{Op: OpSorterSort, P1: sorterNum})
 	drainLoop := c.here()
@@ -647,16 +672,22 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
-	groupRead := distinct && srcs[0].distinctGroupSorter
-	var fromRec any = &recResult{rec: drainRecReg}
-	for i := range outCols {
-		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
-		if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
-			c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
-			fromRec = nil
+	if reload >= 0 {
+		if err := reloadSortedRow(c, srcs[0], reload, drainRecReg, outCols, outBase); err != nil {
+			return nil, err
 		}
+	} else {
+		groupRead := distinct && srcs[0].distinctGroupSorter
+		var fromRec any = &recResult{rec: drainRecReg}
+		for i := range outCols {
+			c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
+			if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
+				c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
+				fromRec = nil
+			}
+		}
+		c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols), P4: fromRec})
 	}
-	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols), P4: fromRec})
 	if haveLimit {
 		c.emit(Instruction{Op: OpSubtract, P1: oneReg, P2: limitReg, P3: limitReg})
 	}
@@ -695,6 +726,77 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		sortDeferred: defers && !revSat,
 		sortRecorded: !defers && !revSat,
 	}, nil
+}
+
+// reloadsSortedRows reports a sort C codes no sorter for, a rowid walked
+// backward, whose rows the drain can read again by their rowid: a rowid
+// table read alone and ordered by its rowid first, with a result column that
+// is not a stored column's value, which a row C never lets out could raise
+// in computing.
+func reloadsSortedRows(srcs []joinSource, outCols []outputColumn, orderKeys []orderKeySrc) bool {
+	if len(srcs) != 1 || !srcs[0].revSat || len(orderKeys) == 0 || len(outCols) == 0 {
+		return false
+	}
+	s := &srcs[0]
+	if s.tbl == nil || s.tbl.withoutRowid || s.derived != nil || s.cteItem != nil || s.vtabItem != nil ||
+		s.catalogScope != scopeAny || len(s.memberScopes) > 0 || s.dbIdx != 0 {
+		return false
+	}
+	jts, scopes := joinedTablesFor(srcs), tableScopesOf(srcs)
+	if len(scopes) != 1 {
+		return false
+	}
+	e := orderKeys[0].expr
+	if orderKeys[0].outColIdx >= 0 {
+		e = outCols[orderKeys[0].outColIdx].expr
+	}
+	if _, col, isCol := wherePlanColumnRef(jts, scopes, e); !isCol || col >= 0 {
+		return false
+	}
+	for _, oc := range outCols {
+		if _, col, isCol := wherePlanColumnRef(jts, scopes, oc.expr); !isCol || col >= 0 && s.tbl.cols[col].IsGenerated() {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadSortedRow emits the drain's read of the row whose rowid is the
+// sorted record's payload, through cursor cur over s's table, and its
+// result row. The cursor is no FROM item (p5Reload), and its rows were
+// counted when the scan read them.
+func reloadSortedRow(c *compiler, s joinSource, cur, rec int, outCols []outputColumn, outBase int) error {
+	key := c.alloc()
+	c.emit(Instruction{Op: OpRecordColumn, P1: rec, P2: 0, P3: key})
+	c.emit(Instruction{Op: OpSeekRowidHint, P1: cur, P2: key, P3: 1})
+	rewind := c.emit(Instruction{Op: OpRewind, P1: cur})
+	top := c.here()
+	got := c.alloc()
+	c.emit(Instruction{Op: OpRowid, P1: cur, P2: got})
+	other := c.emit(Instruction{Op: OpNe, P1: got, P3: key})
+	saved := c.scopes
+	c.scopes = slices.Clone(saved)
+	for i := range c.scopes {
+		if c.scopes[i].cursor == s.scope.cursor {
+			c.scopes[i].cursor = cur
+		}
+	}
+	for i, oc := range outCols {
+		reg, err := c.compileExpr(oc.expr)
+		if err != nil {
+			c.scopes = saved
+			return err
+		}
+		c.emit(Instruction{Op: OpSCopy, P1: reg, P2: outBase + i})
+	}
+	c.scopes = saved
+	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols)})
+	done := c.emit(Instruction{Op: OpGoto})
+	next := c.emit(Instruction{Op: OpNext, P1: cur, P2: top})
+	c.patch(other, next)
+	c.patch(rewind, c.here())
+	c.patch(done, c.here())
+	return nil
 }
 
 // readsRealFromGroupSorter reports a result column that is a REAL column
