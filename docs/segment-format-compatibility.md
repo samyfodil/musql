@@ -38,6 +38,7 @@ column and treats these three as implementation detail.
 | `INSERT INTO sqlite_schema` of a table or index with a non-zero rootpage | Same reason. Rows for objects with no storage (views, triggers) are served. |
 | `PRAGMA wal_checkpoint` over a non-empty log, except `TRUNCATE` | Its `log`/`checkpointed` columns count C's page frames; the delta holds row records. Over an empty log, and for `TRUNCATE`, it answers exactly. |
 | `VACUUM temp INTO 'file'` | C reports success and writes no file. |
+| Exporting an index on a VIRTUAL generated column whose expression raises for some row | Only a file written before #671 can hold one: its expression, re-parsed with C's `\|\|` precedence, now raises where the old parse did not. C computes every key to write an index and raises the same error, so the export does too; dropping the index exports the rows. |
 
 ## Journal modes
 

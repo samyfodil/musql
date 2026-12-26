@@ -198,7 +198,14 @@ func indexEntryOf(tbl *tableMeta, idx *indexMeta, rowid uint64, vals []Value) ([
 	if !idx.exprOrPartial {
 		keyCols = idx.colIdx
 		for _, ci := range idx.colIdx {
-			key = append(key, indexColumnValue(tbl, rowid, vals, ci))
+			v := indexColumnValue(tbl, rowid, vals, ci)
+			if v.Typ == valueGenErr {
+				// A VIRTUAL key column that raises, which only a file an old
+				// build wrote can index (legacy_concat.go): C computing the
+				// key raises.
+				return nil, false, fmt.Errorf("index %s: %w", idx.name, genErrOf(v))
+			}
+			key = append(key, v)
 		}
 	} else {
 		whereProg, keyProgs := compileIndexExprs(tbl, idx)
@@ -215,7 +222,11 @@ func indexEntryOf(tbl *tableMeta, idx *indexMeta, rowid uint64, vals []Value) ([
 		for i, k := range idx.keys {
 			keyCols = append(keyCols, k.colIdx)
 			if k.colIdx >= 0 {
-				key = append(key, indexColumnValue(tbl, rowid, vals, k.colIdx))
+				v := indexColumnValue(tbl, rowid, vals, k.colIdx)
+				if v.Typ == valueGenErr {
+					return nil, false, fmt.Errorf("index %s: %w", idx.name, genErrOf(v))
+				}
+				key = append(key, v)
 				continue
 			}
 			v, err := keyProgs[i].eval(ctx)

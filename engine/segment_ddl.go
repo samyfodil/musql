@@ -226,6 +226,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// both start again from it.
 	n.baseCtr, n.basePages = n.endCtr, n.endPages
 	n.loadedCtr, n.loadedPages = n.endCtr, n.endPages // every row was folded in above
+	n.legacyConcat = false                            // the file is this build's version now
 	n.appendAt.release()
 	f, ferr := OpenSegmentFile(n.segPath)
 	if ferr != nil {
