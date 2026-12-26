@@ -1,9 +1,6 @@
 package engine
 
-import (
-	"slices"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // When a VIRTUAL generated column's stored cells are its value.
 //
@@ -32,36 +29,27 @@ import (
 // column, and the columns a program reads through it.
 type segVirtualRead struct {
 	cursor int
-	cols   []int
+	cols   columnMask
 }
 
 // segVirtualReads lists insns' reads of tables with a VIRTUAL generated
-// column, nil when there are none.
-func segVirtualReads(insns []Instruction) []segVirtualRead {
+// column, nil when there are none. What a program reads of a cursor is more
+// than its OpColumns: an aggregate step gathers its whole row for a bare
+// column, an ORDER BY or a window over the groups, and a sorter or seek reads
+// its key columns (cursorColumnMasks).
+func (m *vdbe) segVirtualReads(insns []Instruction) []segVirtualRead {
 	var reads []segVirtualRead
 	for _, ins := range insns {
 		if ins.Op != OpOpenRead {
 			continue
 		}
 		if t, _ := ins.P4.(*resolvedTable); t != nil && firstVirtualCol(t.cols) >= 0 {
-			reads = append(reads, segVirtualRead{cursor: ins.P1})
-		}
-	}
-	if reads == nil {
-		return nil
-	}
-	for _, ins := range insns {
-		if ins.Op != OpColumn {
-			continue
-		}
-		for k := range reads {
-			r := &reads[k]
-			if r.cursor == ins.P1 && ins.P2 >= 0 && !slices.Contains(r.cols, ins.P2) {
-				r.cols = append(r.cols, ins.P2)
+			if mask := m.cursorMask(insns, ins.P1); mask != 0 {
+				reads = append(reads, segVirtualRead{cursor: ins.P1, cols: mask})
 			}
 		}
 	}
-	return slices.DeleteFunc(reads, func(r segVirtualRead) bool { return r.cols == nil })
+	return reads
 }
 
 func firstVirtualCol(cols []columnInfo) int {
@@ -88,7 +76,7 @@ type segVirtualMemo struct {
 // cursors are open now.
 func (m *vdbe) segVirtualCellsHold(insns []Instruction, memo *segVirtualMemo) bool {
 	if !memo.scanned {
-		memo.reads, memo.scanned = segVirtualReads(insns), true
+		memo.reads, memo.scanned = m.segVirtualReads(insns), true
 	}
 	for _, r := range memo.reads {
 		var cur *vdbeCursor
@@ -106,8 +94,8 @@ func (m *vdbe) segVirtualCellsHold(insns []Instruction, memo *segVirtualMemo) bo
 			continue
 		}
 		var cols []int
-		for _, c := range r.cols {
-			if c >= first && c < len(t.cols) {
+		for c := first; c < len(t.cols); c++ {
+			if r.cols.has(c) {
 				cols = append(cols, c)
 			}
 		}

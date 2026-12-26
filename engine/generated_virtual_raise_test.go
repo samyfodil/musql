@@ -296,13 +296,23 @@ func TestVirtualGeneratedColumnarServed(t *testing.T) {
 	served(`SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "50")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN c AS (a + id) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c DESC LIMIT 1`, "299,348")
+	served(`SELECT a, b FROM k GROUP BY a ORDER BY a LIMIT 2`, "0,0;1,2")
 	execDB(t, path, `ALTER TABLE k ADD COLUMN g AS (json_extract(j, '$')) VIRTUAL`)
 	served(`SELECT id, c FROM k ORDER BY c LIMIT 1`, "1,2")
-	declined := segVirtualDeclined.Load()
-	_, err := genRows(t, path, `SELECT id FROM k ORDER BY g LIMIT 1`)
-	wantGenRaise(t, err, "ORDER BY g")
-	if segVirtualDeclined.Load() == declined {
-		t.Fatal("ORDER BY g: g's NULL cell was taken for its value")
+	// A bare column, or an ORDER BY or window over the groups, is read from
+	// the group's whole row, which no OpColumn names.
+	for _, q := range []string{
+		`SELECT id FROM k ORDER BY g LIMIT 1`,
+		`SELECT a, g FROM k GROUP BY a`,
+		`SELECT a FROM k GROUP BY a ORDER BY g`,
+		`SELECT a, row_number() OVER (ORDER BY g) FROM k GROUP BY a`,
+	} {
+		declined := segVirtualDeclined.Load()
+		_, err := genRows(t, path, q)
+		wantGenRaise(t, err, q)
+		if segVirtualDeclined.Load() == declined {
+			t.Fatalf("%s: g's NULL cell was taken for its value", q)
+		}
 	}
 }
 

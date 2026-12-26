@@ -1847,8 +1847,10 @@ func (m *vdbe) outerFrame(levels int) *vdbe {
 // stated up front over the program.
 //
 // Returns nil (decode everything) when any opcode consumes a cursor's whole
-// row. That list is for performance, not correctness: a masked row read via
-// vdbeCursor.fullRow re-decodes rather than return undecoded slots.
+// row. To a decode that list is for performance, not correctness: a masked row
+// read via vdbeCursor.fullRow re-decodes rather than return undecoded slots.
+// segVirtualReads does rely on it: a whole-row reader missing from it lets a
+// columnar answer read a VIRTUAL column's cell that is not its value.
 func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
 	// opened is the one cursor an OpOpenDerived that may read the frame's
 	// rows opens, which that open cannot read: no FROM item reads its own
@@ -1961,8 +1963,7 @@ func cursorColumnMasks(insns []Instruction, ncursors int) []columnMask {
 // readsWholeCursorRows reports whether an opcode's body reads a cursor's whole
 // current row (gatherCursorRow / gatherScopesRow / gatherFrameRow) or can run a
 // sub-program that reaches back into this frame's cursors through
-// buildOuterEvalCtx. See cursorColumnMasks for why an omission here is a
-// performance bug and not a correctness one.
+// buildOuterEvalCtx. See cursorColumnMasks for what an omission here costs.
 // subReadsNoRow reports a sub-program opcode whose program reads nothing of
 // this one's rows: it is not correlated and was compiled against no enclosing
 // frame (buildOuterEvalCtx), or it is a CTE's body, which runs on its own
