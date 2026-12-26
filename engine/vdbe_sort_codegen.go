@@ -546,19 +546,15 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// for the measured wrong answer). A paginating application's statement is
 	// ORDER BY ... LIMIT ? OFFSET ?, so it lands here rather than on the plain
 	// scan.
-	if stmt.LimitParam != nil {
-		r, lerr := c.emitLimitOffsetReg(stmt.LimitParam, false)
-		if lerr != nil {
-			return nil, lerr
-		}
-		haveLimit, limitReg = true, r
+	lr, or, err := c.emitLimitOffsetRegs(stmt)
+	if err != nil {
+		return nil, err
 	}
-	if stmt.OffsetParam != nil {
-		r, oerr := c.emitLimitOffsetReg(stmt.OffsetParam, true)
-		if oerr != nil {
-			return nil, oerr
-		}
-		haveOffset, offsetReg = true, r
+	if lr >= 0 {
+		haveLimit, limitReg = true, lr
+	}
+	if or >= 0 {
+		haveOffset, offsetReg = true, or
 	}
 	if !haveOffset && vtabOffsetReg >= 0 {
 		haveOffset, offsetReg = true, vtabOffsetReg
