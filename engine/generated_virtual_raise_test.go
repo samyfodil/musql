@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -268,5 +269,75 @@ func TestVirtualGeneratedOrderLimitComputes(t *testing.T) {
 		wantGenRows(t, path, `SELECT value, y FROM i ORDER BY y DESC LIMIT 2`, "1000,2000;500,1000")
 		wantGenRows(t, path, `SELECT value FROM i ORDER BY y LIMIT 1`, "1")
 		wantGenRows(t, path, `SELECT value, g FROM i WHERE value < 3 ORDER BY g DESC LIMIT 1`, "2,2")
+	}
+}
+
+// A VIRTUAL column's cells are its values wherever a write computed them: one
+// declared with its table, or one ADD COLUMN computed for the rows it found.
+// The columnar paths answer from them, and decline only a column holding a
+// cell that is not its value, here g's NULL for the row whose g raises (#696).
+func TestVirtualGeneratedColumnarServed(t *testing.T) {
+	if !JITEnabled() {
+		t.Skip("the columnar paths are the JIT's")
+	}
+	path := filepath.Join(t.TempDir(), "v.musq")
+	buildDB(t, path, `CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, j TEXT, b AS (a * 2) VIRTUAL)`,
+		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) INSERT INTO k(id, a, j) SELECT i, i % 50, CASE WHEN i = 7 THEN 'bad' ELSE i END FROM c`)
+	execDB(t, path, `VACUUM`)
+	served := func(q, want string) {
+		t.Helper()
+		before, declined := segFilterServed.Load(), segVirtualDeclined.Load()
+		wantGenRows(t, path, q, want)
+		if segFilterServed.Load() == before || segVirtualDeclined.Load() != declined {
+			t.Fatalf("%s: not answered from the segments", q)
+		}
+	}
+	served(`SELECT id, b FROM k ORDER BY b DESC, id LIMIT 2`, "49,98;99,98")
+	served(`SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "50")
+	execDB(t, path, `ALTER TABLE k ADD COLUMN c AS (a + id) VIRTUAL`)
+	served(`SELECT id, c FROM k ORDER BY c DESC LIMIT 1`, "299,348")
+	execDB(t, path, `ALTER TABLE k ADD COLUMN g AS (json_extract(j, '$')) VIRTUAL`)
+	served(`SELECT id, c FROM k ORDER BY c LIMIT 1`, "1,2")
+	declined := segVirtualDeclined.Load()
+	_, err := genRows(t, path, `SELECT id FROM k ORDER BY g LIMIT 1`)
+	wantGenRaise(t, err, "ORDER BY g")
+	if segVirtualDeclined.Load() == declined {
+		t.Fatal("ORDER BY g: g's NULL cell was taken for its value")
+	}
+}
+
+// Cells that are not a VIRTUAL column's values, as files hold them: a NULL in
+// every row, which ADD COLUMN wrote before it computed the column, and rows
+// stored by their stored slots alone, as a conversion from C's format writes
+// them, where every cell from b on is out of its place.
+func TestVirtualGeneratedCellsNotValues(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		t.Run(fmt.Sprintf("short=%v", short), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "c.musq")
+			b, err := NewBuilder(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bt, err := b.Table("k", `CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b AS (a * 2) VIRTUAL, c INT)`, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := int64(1); i <= 20; i++ {
+				row := []Value{{Typ: Null}, {Typ: Int, I: 100 - i}, {Typ: Null}, {Typ: Int, I: i * 3}}
+				if short {
+					row = slices.Delete(row, 2, 3)
+				}
+				if err := bt.Add(i, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Finish(); err != nil {
+				t.Fatal(err)
+			}
+			wantGenRows(t, path, `SELECT id, b FROM k ORDER BY b DESC LIMIT 1`, "1,198")
+			wantGenRows(t, path, `SELECT id, c FROM k ORDER BY c DESC LIMIT 2`, "20,60;19,57")
+			wantGenRows(t, path, `SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "20")
+			wantGenRows(t, path, `SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 1`, "60,1")
+		})
 	}
 }

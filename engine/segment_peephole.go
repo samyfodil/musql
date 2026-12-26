@@ -90,36 +90,6 @@ type segPlanPred struct {
 	Aff affinity
 }
 
-// progReadsVirtual reports whether prog reads a VIRTUAL generated column of a
-// table it scans. The columnar peepholes that answer a statement from the
-// segments read stored cells, and a VIRTUAL column's cell is not its value: a
-// row written before ALTER TABLE ADD COLUMN has none, and a row whose
-// expression raises holds NULL where the read must raise. Only the VDBE's
-// read computes it, so such a program keeps its loop.
-func progReadsVirtual(prog *Program) bool {
-	var tbls map[int]*resolvedTable
-	for _, ins := range prog.Insns {
-		if ins.Op != OpOpenRead {
-			continue
-		}
-		if t, _ := ins.P4.(*resolvedTable); t != nil && hasGeneratedCols(t.cols) {
-			if tbls == nil {
-				tbls = map[int]*resolvedTable{}
-			}
-			tbls[ins.P1] = t
-		}
-	}
-	if tbls == nil {
-		return false
-	}
-	for _, ins := range prog.Insns {
-		if t := tbls[ins.P1]; t != nil && ins.Op == OpColumn && readsVirtual(t.cols, []int{ins.P2}) {
-			return true
-		}
-	}
-	return false
-}
-
 // segPeephole rewrites prog in place when it is a filter-count over a table
 // this build can answer with a vector kernel. Reports whether it did.
 //
