@@ -318,8 +318,10 @@ func TestVirtualGeneratedColumnarServed(t *testing.T) {
 
 // Cells that are not a VIRTUAL column's values, as files hold them: a NULL in
 // every row, which ADD COLUMN wrote before it computed the column, and rows
-// stored by their stored slots alone, as a conversion from C's format writes
-// them, where every cell from b on is out of its place.
+// stored by their stored slots alone, as a conversion from C's format wrote
+// them before it computed the cells, where every cell from b on is out of its
+// place. The cutter takes the rows as such a build wrote them, and a write and
+// a VACUUM rewrite them.
 func TestVirtualGeneratedCellsNotValues(t *testing.T) {
 	for _, short := range []bool{false, true} {
 		t.Run(fmt.Sprintf("short=%v", short), func(t *testing.T) {
@@ -337,22 +339,87 @@ func TestVirtualGeneratedCellsNotValues(t *testing.T) {
 				if short {
 					row = slices.Delete(row, 2, 3)
 				}
-				if err := bt.Add(i, row); err != nil {
+				if err := bt.cut.add(uint64(i), row); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if err := b.Finish(); err != nil {
 				t.Fatal(err)
 			}
-			wantGenRows(t, path, `SELECT id, b FROM k ORDER BY b DESC LIMIT 1`, "1,198")
-			wantGenRows(t, path, `SELECT id, c FROM k ORDER BY c DESC LIMIT 2`, "20,60;19,57")
-			wantGenRows(t, path, `SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "20")
+			check := func(cTop string) {
+				t.Helper()
+				wantGenRows(t, path, `SELECT id, b FROM k ORDER BY b DESC LIMIT 1`, "1,198")
+				wantGenRows(t, path, `SELECT id, c FROM k ORDER BY c DESC LIMIT 2`, cTop)
+				wantGenRows(t, path, `SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "20")
+				wantGenRows(t, path, `SELECT c, b FROM k GROUP BY c ORDER BY c LIMIT 1`, "3,198")
+				wantGenRows(t, path, `SELECT a FROM k GROUP BY a ORDER BY b DESC LIMIT 1`, "99")
+				wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.b = p.a + p.a`, "20")
+				wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.c = p.c`, "20")
+				wantGenRows(t, path, `SELECT sum(b) FROM k`, "3580")
+			}
+			check("20,60;19,57")
 			wantGenRows(t, path, `SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 1`, "60,1")
-			wantGenRows(t, path, `SELECT c, b FROM k GROUP BY c ORDER BY c LIMIT 1`, "3,198")
-			wantGenRows(t, path, `SELECT a FROM k GROUP BY a ORDER BY b DESC LIMIT 1`, "99")
-			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.b = p.a + p.a`, "20")
-			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.c = p.c`, "20")
-			wantGenRows(t, path, `SELECT sum(b) FROM k`, "3580")
+			execDB(t, path, `UPDATE k SET c = c + 1 WHERE id = 20`)
+			check("20,61;19,57")
+			execDB(t, path, `VACUUM`)
+			check("20,61;19,57")
 		})
+	}
+}
+
+// A conversion hands the Builder stored rows, and it writes them at full width,
+// each VIRTUAL cell computed, so the columnar paths answer from the cells as
+// they do for a table created here. g's cell is NULL for the row whose g
+// raises, and a read of g runs its loop (#705).
+func TestVirtualGeneratedBuilderServed(t *testing.T) {
+	if !JITEnabled() {
+		t.Skip("the columnar paths are the JIT's")
+	}
+	path := filepath.Join(t.TempDir(), "b.musq")
+	b, err := NewBuilder(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt, err := b.Table("k", `CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b AS (a * 2) VIRTUAL, c INT, j TEXT, g AS (json_extract(j, '$')) VIRTUAL, d AS (id + c) VIRTUAL)`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 300; i++ {
+		j := fmt.Sprint(i)
+		if i == 7 {
+			j = "bad"
+		}
+		if err := bt.Add(i, []Value{{Typ: Null}, {Typ: Int, I: i % 50}, {Typ: Int, I: i * 3}, {Typ: Text, S: []byte(j)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	served := func(q, want string) {
+		t.Helper()
+		before, declined := segFilterServed.Load(), segVirtualDeclined.Load()
+		wantGenRows(t, path, q, want)
+		if segFilterServed.Load() == before || segVirtualDeclined.Load() != declined {
+			t.Fatalf("%s: not answered from the segments", q)
+		}
+	}
+	served(`SELECT id, b FROM k ORDER BY b DESC, id LIMIT 2`, "49,98;99,98")
+	served(`SELECT id, c FROM k ORDER BY c DESC LIMIT 1`, "300,900")
+	served(`SELECT id, d FROM k ORDER BY d DESC LIMIT 1`, "300,1200")
+	served(`SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "50")
+	served(`SELECT a, sum(d) FROM k GROUP BY a ORDER BY a LIMIT 2`, "0,4200;1,3024")
+	served(`SELECT sum(d) FROM k`, "180600")
+	served(`SELECT count(*) FROM k WHERE d > 600`, "150")
+	for _, q := range []string{
+		`SELECT id FROM k ORDER BY g LIMIT 1`,
+		`SELECT a, g FROM k GROUP BY a`,
+	} {
+		declined := segVirtualDeclined.Load()
+		_, err := genRows(t, path, q)
+		wantGenRaise(t, err, q)
+		if segVirtualDeclined.Load() == declined {
+			t.Fatalf("%s: g's NULL cell was taken for its value", q)
+		}
 	}
 }
