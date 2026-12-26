@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -142,4 +143,44 @@ func testLegacyConcatAgainstC(t *testing.T, name string, setup []string) {
 	db = openLegacyConcat(t, driver.DriverName, path)
 	defer db.Close()
 	compare("reopened after a write", db)
+}
+
+// TestLegacyConcatRaiseFixtureExport exports driver/testdata/legacy-concat-raise,
+// whose VIRTUAL x, which h_x indexes, raises under the new parse where w is
+// 'x'. C writing that index computes each row's key (sqlite3RefillIndex), and
+// raises, so the export refuses with the same error rather than writing a
+// key for those rows.
+func TestLegacyConcatRaiseFixtureExport(t *testing.T) {
+	dir := t.TempDir()
+	path := copyLegacyConcatFixture(t, "legacy-concat-raise", dir)
+	exported := filepath.Join(dir, "exported.db")
+	if err := sqliteconv.Export(path, exported, 0); err == nil || !strings.Contains(err.Error(), "malformed JSON") {
+		t.Errorf("export: %v, want malformed JSON", err)
+	}
+	// Without the index C has the rows: x is computed on every read.
+	db := openLegacyConcat(t, driver.DriverName, path)
+	if _, err := db.Exec("DROP INDEX h_x"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := sqliteconv.Export(path, exported, 0); err != nil {
+		t.Fatal(err)
+	}
+	edb := openLegacyConcat(t, "sqlite3", exported)
+	defer edb.Close()
+	db = openLegacyConcat(t, driver.DriverName, path)
+	defer db.Close()
+	for _, q := range []string{
+		"SELECT id, x, y FROM h WHERE id IN (1, 3, 4, 102) ORDER BY id",
+		"SELECT id, xs, u FROM h ORDER BY id",
+		"SELECT x FROM h WHERE id = 8",
+		"SELECT count(*) FROM h WHERE x = 'x2'",
+		"SELECT count(*) FROM h WHERE x > ''",
+		"SELECT x, count(*) FROM h GROUP BY x",
+		"SELECT id FROM h ORDER BY x",
+	} {
+		if got, want := renderQuery(db, q), renderQuery(edb, q); got != want {
+			t.Errorf("%s\n  C over the export: %s\n  musql:             %s", q, want, got)
+		}
+	}
 }

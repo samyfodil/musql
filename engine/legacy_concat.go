@@ -35,9 +35,13 @@ import (
 // with no such column costs the version check, and one whose tables hold no
 // "||" costs a substring search per table.
 //
-// A value the new parse cannot compute (it raises) keeps its slot, as
-// computeGeneratedOnRead keeps a STORED column's record value: there is no
-// value C would have written, since C would have refused the row.
+// Where the new parse raises, a STORED column keeps its slot, as
+// computeGeneratedOnRead keeps a STORED column's record value and C reads a
+// STORED column without computing it: there is no value C would have written,
+// since C would have refused the row. A VIRTUAL one's slot takes the error, as
+// a row this build loads holds it (valueGenErr), which a segment keeps in its
+// exception list: every read of the column raises, as C's computing it does,
+// and no column index or fast path is built over the stale value.
 
 // concatFixVersion is the first segment file version only builds that
 // recompute these values write. Version 10 came after #671, but a version-10
@@ -163,7 +167,7 @@ func (lt *legacyConcatTable) fixRow(rowid int64, row []Value) ([]Value, bool) {
 	computeGeneratedOnRead(lt.name, lt.cols, full)
 	var out []Value
 	for _, c := range lt.fix {
-		if c >= len(row) || full[c].Typ == valueGenErr || valuesIdentical(full[c], row[c]) {
+		if c >= len(row) || full[c].Typ == valueGenErr && lt.cols[c].GeneratedStored || valuesIdentical(full[c], row[c]) {
 			continue
 		}
 		if out == nil {

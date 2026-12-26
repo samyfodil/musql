@@ -183,3 +183,88 @@ func testLegacyConcatFixture(t *testing.T, dir string, version byte, setup []str
 		t.Errorf("reopened after a write: the fixture answers differently from a fresh database:\n%s", lineDiff(want, got))
 	}
 }
+
+// testdata/legacy-concat-raise is a database the same build as the first
+// fixture wrote, from legacyConcatRaiseSetup: x, a VIRTUAL column, and xs, a
+// STORED one, whose new parse raises ("malformed JSON") on a row where w is
+// 'x', y reading x, an index on x, rows in the segments and in the delta. C
+// would refuse every such row, so it has no database to compare with: the new
+// parse is what C runs on any read of x or y, and it raises.
+const legacyConcatRaiseFixtureDir = "testdata/legacy-concat-raise"
+
+// legacyConcatRaiseSetup is what testdata/legacy-concat-raise was written from.
+var legacyConcatRaiseSetup = []string{
+	"CREATE TABLE h(id INTEGER PRIMARY KEY, w TEXT, j TEXT, x AS (w || j -> 1) VIRTUAL, y AS (x || 'y') VIRTUAL, xs AS (w || j -> 1) STORED, u AS (w || 'u') VIRTUAL)",
+	"WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM n WHERE k < 40) INSERT INTO h(id,w,j) SELECT k, CASE k % 4 WHEN 0 THEN 'x' WHEN 1 THEN ' ' ELSE '' END, json_array(k % 3, k % 5) FROM n",
+	"CREATE INDEX h_x ON h(x)",
+	"VACUUM",
+	"INSERT INTO h(id,w,j) VALUES (101,'x','[7,8]'), (102,' ','[7,9]')",
+	"UPDATE h SET w = 'x' WHERE id = 2",
+	"UPDATE h SET w = '' WHERE id = 4",
+}
+
+// legacyConcatRaiseAnswers are what C answers over the fixture's rows: a
+// VIRTUAL value is computed on every read, so a read of x or y over a row
+// whose x raises raises, whichever plan serves it, and a row whose x computes
+// answers its new value; a STORED value is read as it is, so xs keeps the old
+// parse's where the new one raises.
+var legacyConcatRaiseAnswers = []struct{ q, want string }{
+	{"SELECT id, x, y, typeof(x) FROM h WHERE id IN (1, 3, 4, 102) ORDER BY id", "int64(1) | string(1) | string(1y) | string(text)\nint64(3) | string(3) | string(3y) | string(text)\nint64(4) | string(4) | string(4y) | string(text)\nint64(102) | string(9) | string(9y) | string(text)\n"},
+	{"SELECT id, xs, u FROM h WHERE id IN (2, 4, 8, 101) ORDER BY id", "int64(2) | string(x2) | string(xu)\nint64(4) | string(4) | string(u)\nint64(8) | string(x3) | string(xu)\nint64(101) | string(x8) | string(xu)\n"},
+	{"SELECT count(*), count(xs), sum(length(w)) FROM h", "int64(42) | int64(42) | int64(22)\n"},
+	{"SELECT count(*) FROM h WHERE xs = 'x2'", "int64(3)\n"},
+	{"SELECT x FROM h WHERE id = 8", "error: malformed JSON\n"},
+	{"SELECT x FROM h WHERE id = 2", "error: malformed JSON\n"},
+	{"SELECT x FROM h WHERE id = 101", "error: malformed JSON\n"},
+	{"SELECT y FROM h WHERE id = 8", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h WHERE x IS NULL", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h WHERE x = 'x2'", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h WHERE x > ''", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h NOT INDEXED WHERE x > ''", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h INDEXED BY h_x WHERE x > ''", "error: malformed JSON\n"},
+	{"SELECT id FROM h INDEXED BY h_x WHERE x = 'x2'", "error: malformed JSON\n"},
+	{"SELECT x FROM h INDEXED BY h_x WHERE x > ''", "error: malformed JSON\n"},
+	{"SELECT id FROM h ORDER BY x LIMIT 1", "error: malformed JSON\n"},
+	{"SELECT x, count(*) FROM h GROUP BY x", "error: malformed JSON\n"},
+	{"SELECT count(x), max(x), sum(length(x)) FROM h", "error: malformed JSON\n"},
+	{"SELECT count(*) FROM h WHERE y = 'x2y'", "error: malformed JSON\n"},
+}
+
+// TestLegacyConcatRaiseFixture reads the fixture without writing, after one
+// write, which leaves a file of the current version, and reopened: a VIRTUAL
+// column whose new parse raises raises on every plan, never answering the
+// value the old parse left in its slot.
+func TestLegacyConcatRaiseFixture(t *testing.T) {
+	path, orig := copyLegacyConcatFixture(t, legacyConcatRaiseFixtureDir, 9)
+	check := func(stage string, db *sql.DB) {
+		t.Helper()
+		for _, a := range legacyConcatRaiseAnswers {
+			if got := formatAnswer(db, a.q); got != a.want {
+				t.Errorf("%s: %s\n  want %q\n  got  %q", stage, a.q, a.want, got)
+			}
+		}
+	}
+	db := openLegacyConcatFixture(t, path)
+	legacyConcatExec(t, db, "PRAGMA query_only = 1")
+	check("read", db)
+	db.Close()
+	if data, err := os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(data, orig) {
+		t.Errorf("reading the fixture rewrote it")
+	}
+
+	db = openLegacyConcatFixture(t, path)
+	legacyConcatExec(t, db, "INSERT INTO h(id,w,j) VALUES (-1,'','[0,0]')")
+	legacyConcatExec(t, db, "DELETE FROM h WHERE id = -1")
+	check("after a write", db)
+	db.Close()
+	if data, err := os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	} else if data[4] != formatVersionWritten {
+		t.Errorf("after a write the fixture is version %d, want %d", data[4], formatVersionWritten)
+	}
+	db = openLegacyConcatFixture(t, path)
+	defer db.Close()
+	check("reopened after a write", db)
+}

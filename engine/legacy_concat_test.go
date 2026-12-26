@@ -77,7 +77,15 @@ func TestLegacyConcatTableOf(t *testing.T) {
 	}
 	row = []Value{{Typ: Text, S: []byte("x")}, {Typ: Text, S: []byte("[1,2]")}, {Typ: Text, S: []byte("x2")}}
 	if fixed, ok := lt.fixRow(1, row); ok {
-		t.Errorf("a value the new parse cannot compute was replaced: %v", fixed)
+		t.Errorf("a STORED value the new parse cannot compute was replaced: %v", fixed)
+	}
+	// A VIRTUAL one takes the error, which every read of it raises.
+	lt = legacyConcatTableOf(tbl("CREATE TABLE g(w, j, x AS (w || j -> 1) VIRTUAL)", "w", "j", "x"))
+	if lt == nil {
+		t.Fatal("x parses differently, yet nothing is recomputed")
+	}
+	if fixed, ok := lt.fixRow(1, row); !ok || fixed[2].Typ != valueGenErr {
+		t.Errorf("a VIRTUAL value the new parse cannot compute kept its slot: %v, %v", fixed, ok)
 	}
 }
 
