@@ -50,6 +50,8 @@ type Config struct {
 	syncInterval time.Duration
 	// election is raft's timing for the elections; zero is raft's defaults.
 	election cluster.ElectionTiming
+	// groupEnding, in tests, runs before a group's ending election closes.
+	groupEnding func(id string)
 	// deletedRetention is deleted_retention, parsed.
 	deletedRetention time.Duration
 }
