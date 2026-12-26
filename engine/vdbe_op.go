@@ -298,7 +298,7 @@ const (
 	//     own record register space rr[], since Value has no record storage
 	//     class; OpMakeRecord's P3 and OpSorterData's P2 address rr[];
 	//   - there is no pseudo-cursor: OpRecordColumn reads rr[P1][P2] directly.
-	OpSorterOpen   // P1: sorter number. P4(*sorterKeyInfo): the ORDER BY key's column count and each column's DESC flag. Opens sorter[P1] empty.
+	OpSorterOpen   // P1: sorter number. P4(*sorterKeyInfo): the ORDER BY key's column count and each column's DESC flag. Opens sorter[P1] empty. P5 p5RunLimit: bounded by the LIMIT counter r[P2] plus, with p5RunOffset, the OFFSET counter r[P3] (sorterRunBound).
 	OpMakeRecord   // P1: first source register. P2: register count (the ORDER BY key columns, then the payload/output columns, contiguous in r[]). P3: destination record register (rr[P3]). Packs r[P1..P1+P2-1] into one record, deep-copied so it survives past this loop iteration.
 	OpSorterCheck  // P1: sorter number. P2: jump target. P3: first key register (r[P3..P3+nKey-1], the SAME range OpMakeRecord is about to pack as the record's leading key columns). Emitted only for a BOUNDED sorter (ORDER BY .. LIMIT, sorterKeyInfo.bound): if a row with this key would be discarded again by OpSorterInsert (vdbeSorter.loses), jump to P2, skipping the row's OpMakeRecord entirely. This is pushOntoSorter's own OP_IfNotZero/OP_Last/OP_IdxLE guard, which likewise runs BEFORE the record is built (select.c:832-859).
 	OpSorterInsert // P1: sorter number. P2: source record register (rr[P2]). Appends that record to sorter[P1] as one new entry, split into its key (the leading columns, per sorter[P1]'s KeyInfo) and its payload (the rest). With P3 != 0, rr[P2] is the key alone and the payload is the first P5 values of the row distinctSets[P3-1] remembered last.
@@ -1304,6 +1304,8 @@ const (
 	p5SubKeep    uint16 = 0x100 // OpSubquery, with p5Correlated: its rows are kept in sub-cache slot P2 by the enclosing values it reads (subquery_cache.go).
 	p5TempBTree  uint16 = 0x01  // OpHashAggSort/OpDistinctOpen: C SQLite keeps these groups or rows in a temp b-tree (its EXPLAIN QUERY PLAN line).
 	p5KeepReal   uint16 = 0x01  // OpMakeRecord/OpSegEmitRow: a REAL held as an integer stays REAL, where C sorts nothing (wherePlanWinner.revSat).
+	p5RunLimit   uint16 = 0x01  // OpSorterOpen: r[P2] is the LIMIT counter, which bounds the sorter with r[P3] (p5RunOffset) as OP_OffsetLimit does.
+	p5RunOffset  uint16 = 0x02  // OpSorterOpen, with p5RunLimit: r[P3] is the OFFSET counter.
 )
 
 // Instruction is one VDBE instruction: an opcode plus SQLite's five operand

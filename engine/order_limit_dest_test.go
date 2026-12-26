@@ -101,3 +101,23 @@ func TestOrderLimitDeferredDestinations(t *testing.T) {
 		{`SELECT a, b FROM t4`, nil, `2|2 1|1`},
 	})
 }
+
+// TestOrderLimitParamBound: a LIMIT or OFFSET a parameter gives a subquery
+// bounds its sorter at run time, each run by its own arguments, so the load
+// defers as under a literal.
+func TestOrderLimitParamBound(t *testing.T) {
+	n := orderLimitDestSession(t)
+	one, two, three := []Value{{Typ: Int, I: 1}}, []Value{{Typ: Int, I: 2}}, []Value{{Typ: Int, I: 3}}
+	checkOrderLimitDest(t, n, []orderLimitDestCase{
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ?)`, one, `2|2`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ?)`, two, `2|2 1|1`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ?)`, three, `ERR`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ?)`, []Value{{Typ: Int, I: 0}}, ``},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ?)`, one, `2|2`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ? OFFSET ?) WHERE id > 0`, []Value{{Typ: Int, I: 1}, {Typ: Int, I: 1}}, `1|1`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT ? OFFSET ?) WHERE id > 0`, []Value{{Typ: Int, I: 2}, {Typ: Int, I: 1}}, `ERR`},
+		{`SELECT * FROM (SELECT id, x FROM h ORDER BY u LIMIT 1 OFFSET ?) WHERE id > 0`, one, `1|1`},
+		{`SELECT id FROM h WHERE id IN (SELECT x FROM h ORDER BY u LIMIT ?) ORDER BY id`, two, `1 2`},
+		{`SELECT id FROM h WHERE id IN (SELECT x FROM h ORDER BY u LIMIT ?) ORDER BY id`, three, `ERR`},
+	})
+}
