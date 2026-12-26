@@ -339,6 +339,8 @@ func (p *ReadOnlyPager) explainParse(inner string) (*SelectStmt, error) {
 	if err := resolveNoFromLimitOffset(p, stmt, nil); err != nil {
 		return nil, err
 	}
+	// Its rows are the statement's, as QueryArgs marks them.
+	stmt.rowsOut = true
 	return stmt, nil
 }
 

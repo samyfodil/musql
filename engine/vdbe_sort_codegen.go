@@ -9,7 +9,9 @@
 //	             (reusing an already-computed output column for an
 //	             ordinal/alias-resolved term -- see resolveOrderKeys),
 //	             MakeRecord(key..,output..), SorterInsert; Next->loop;
-//	             end: Close.
+//	             end: Close. A LIMIT on the statement's own rows computes
+//	             the key first and the output columns only past the
+//	             limit test (see deferLoad).
 //	drain phase: SorterSort->end2; loop2: OFFSET/LIMIT checks, SorterData,
 //	             RecordColumn per output column, ResultRow; SorterNext->
 //	             loop2; end2: Halt.
@@ -302,6 +304,43 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		c.emit(Instruction{Op: OpDistinctOpen, P1: distinctNum, P4: distinctCollations(c, outCols), P5: tempBTree})
 	}
 
+	// C's deferred row load (selectInnerLoop, SortCtx.pDeferredRowLoad): a
+	// SELECT whose rows are the statement's output, with a LIMIT and no
+	// DISTINCT, codes the sort key first and the result columns only in
+	// makeSorterRecord, past the limit test, so a row that cannot enter the
+	// top N never evaluates them. A result column that is an ORDER BY term
+	// past the nOBSat prefix is not coded at all (SQLITE_ECEL_OMITREF): it is
+	// that term's key value, the last such term's.
+	//
+	// Any DISTINCT counts, even one whose rows cannot repeat: C tests
+	// eTnctType, which is then WHERE_DISTINCT_UNIQUE, not NOOP. Only the
+	// statement's own rows defer here: the other destinations C defers (an
+	// IN list, a co-routine FROM item, CREATE TABLE AS) still load eagerly,
+	// which can raise where C answers but never answers differently.
+	deferLoad := stmt.rowsOut && !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil)
+	loadRow := func() error {
+		for i, oc := range outCols {
+			ref := -1
+			if deferLoad {
+				for k := ki.nOBSat; k < len(orderKeys); k++ {
+					if orderKeys[k].outColIdx == i {
+						ref = k
+					}
+				}
+			}
+			if ref >= 0 {
+				c.emit(Instruction{Op: OpSCopy, P1: keyBase + ref, P2: resultBase + i})
+				continue
+			}
+			reg, cerr := c.compileExpr(oc.expr)
+			if cerr != nil {
+				return cerr
+			}
+			c.emit(Instruction{Op: OpSCopy, P1: reg, P2: resultBase + i})
+		}
+		return nil
+	}
+
 	var doneJumps []int
 	body := func() error {
 		// WHERE: a false/NULL result skips this combination entirely,
@@ -321,26 +360,38 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			}
 		}
 
-		// Output columns FIRST -- every ordinal/alias-resolved key below
-		// reuses the value just computed here (see orderKeySrc's doc
-		// comment) instead of re-evaluating the expression.
-		for i, oc := range outCols {
-			reg, cerr := c.compileExpr(oc.expr)
-			if cerr != nil {
-				return cerr
+		if deferLoad {
+			// The key alone, each term coded from its own expression, as
+			// pushOntoSorter codes pOrderBy with regOrigData 0.
+			for i, ok := range orderKeys {
+				e := ok.expr
+				if ok.outColIdx >= 0 {
+					e = outCols[ok.outColIdx].expr
+				}
+				reg, cerr := c.compileExpr(e)
+				if cerr != nil {
+					return cerr
+				}
+				c.emit(Instruction{Op: OpSCopy, P1: reg, P2: keyBase + i})
 			}
-			c.emit(Instruction{Op: OpSCopy, P1: reg, P2: resultBase + i})
-		}
-		for i, ok := range orderKeys {
-			if ok.outColIdx >= 0 {
-				c.emit(Instruction{Op: OpSCopy, P1: resultBase + ok.outColIdx, P2: keyBase + i})
-				continue
+		} else {
+			// Output columns FIRST -- every ordinal/alias-resolved key below
+			// reuses the value just computed here (see orderKeySrc's doc
+			// comment) instead of re-evaluating the expression.
+			if err := loadRow(); err != nil {
+				return err
 			}
-			reg, cerr := c.compileExpr(ok.expr)
-			if cerr != nil {
-				return cerr
+			for i, ok := range orderKeys {
+				if ok.outColIdx >= 0 {
+					c.emit(Instruction{Op: OpSCopy, P1: resultBase + ok.outColIdx, P2: keyBase + i})
+					continue
+				}
+				reg, cerr := c.compileExpr(ok.expr)
+				if cerr != nil {
+					return cerr
+				}
+				c.emit(Instruction{Op: OpSCopy, P1: reg, P2: keyBase + i})
 			}
-			c.emit(Instruction{Op: OpSCopy, P1: reg, P2: keyBase + i})
 		}
 
 		// DISTINCT: test the just-computed output columns against every row
@@ -402,12 +453,24 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		// REMEMBERS the row it just tested, so skipping it for a losing row
 		// would let a later duplicate -- with a different ORDER BY key, since a
 		// key may reference a non-output column -- reach the sorter in its place.
+		// A deferred row is loaded where makeSorterRecord runs: ahead of the
+		// nOBSat batch test when there is one, else past the limit test.
+		if deferLoad && ki.nOBSat > 0 {
+			if err := loadRow(); err != nil {
+				return err
+			}
+		}
 		if bound > 0 && ki.nOBSat > 0 {
 			doneJumps = append(doneJumps, c.emit(Instruction{Op: OpSorterDone, P1: sorterNum, P3: keyBase}))
 		}
 		sorterCheckJump := -1
 		if bound > 0 {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
+		}
+		if deferLoad && ki.nOBSat == 0 {
+			if err := loadRow(); err != nil {
+				return err
+			}
 		}
 		if best == nil {
 			recorded()

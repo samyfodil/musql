@@ -137,12 +137,18 @@ func segVectorPeephole(prog *Program) bool {
 	}
 	regs := map[int]src{}
 	plan := &segVectorPlan{}
-	found := false
+	found, checked := false, false
 	pc := rewindAt + 1
 loop:
 	for ; pc < len(in); pc++ {
 		ins := in[pc]
 		switch ins.Op {
+		case OpSorterCheck:
+			// The output columns may follow it (deferLoad).
+			if checked || ins.P1 != sorterNum {
+				return false
+			}
+			checked = true
 		case OpColumn:
 			if ins.P1 != cursor {
 				return false
@@ -198,12 +204,6 @@ loop:
 	}
 	if !found {
 		return false
-	}
-	if pc < len(in) && in[pc].Op == OpSorterCheck {
-		if in[pc].P1 != sorterNum {
-			return false
-		}
-		pc++
 	}
 	if pc+2 >= len(in) || in[pc].Op != OpMakeRecord || in[pc+1].Op != OpSorterInsert || in[pc+2].Op != OpNext {
 		return false

@@ -1840,10 +1840,14 @@ func segJoinTopPeephole(prog *Program) bool {
 	}
 	jp := &segJoinPlan{cursors: l.cursors, edges: l.edges, preds: l.preds, bounds: l.bounds, filters: l.filters, crosses: l.crosses, tags: l.tags, optional: l.outers, agg: nil, orders: l.orders,
 		loads: loads, order: order, keys: ki}
-	// The record's volatile values: the loop computes them on every joined
-	// row, so the walk does, and the copy reads what it got.
+	// The record's volatile values the loop computes ahead of its limit test,
+	// on every joined row: the walk does too, and the copy reads what it got.
+	// One computed past the test (deferLoad) is computed only for a row the
+	// sorter takes then, which the walk cannot tell, so its call declines in
+	// segJoinKeptCalls unless it is random().
+	checkAt := b.copyAt[check]
 	for r := mk.P1; r < mk.P1+mk.P2; r++ {
-		if a := writer[r]; a.expr != nil && a.expr.volatile {
+		if a := writer[r]; a.expr != nil && a.expr.volatile && !slices.ContainsFunc(a.expr.pcs, func(pc int) bool { return pc > checkAt }) {
 			a.reg = r
 			jp.volatiles = append(jp.volatiles, a)
 		}

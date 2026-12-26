@@ -63,8 +63,16 @@ func segOrderPeephole(prog *Program) bool {
 	tbl, _ := in[2].P4.(*resolvedTable)
 	regKey := map[int]*segKeyExpr{}
 	pc := rewindAt + 1
+	checked := false
 	for pc < len(in) {
 		switch ins := in[pc]; ins.Op {
+		case OpSorterCheck:
+			// Sorter size guard: skipped because this path builds only top-k
+			// records. The output columns may follow it (deferLoad).
+			if checked || ins.P1 != sorterNum {
+				return false
+			}
+			checked = true
 		case OpColumn:
 			if ins.P1 != cursor {
 				return false
@@ -101,13 +109,6 @@ func segOrderPeephole(prog *Program) bool {
 		pc++
 	}
 bodyDone:
-	if pc < len(in) && in[pc].Op == OpSorterCheck {
-		// Sorter size guard: skipped because this path builds only top-k records.
-		if in[pc].P1 != sorterNum {
-			return false
-		}
-		pc++
-	}
 	if pc+2 >= len(in) || in[pc].Op != OpMakeRecord || in[pc+1].Op != OpSorterInsert ||
 		in[pc+2].Op != OpNext {
 		return false
