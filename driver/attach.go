@@ -315,6 +315,15 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 		targets = append(targets, target{p, s})
 	}
 
+	// VACUUM <attached> runs on that database's session, which answers to the
+	// name. Inside a transaction it stays on main, whose engine refuses it, so
+	// that nothing joins the transaction.
+	if name, ok := engine.VacuumInPlaceSchema(sqlText); ok && c.tx == nil {
+		if p, s, ok := c.dbForSchema(name); ok {
+			return p, s, sqlText, "", nil
+		}
+	}
+
 	execSQL = sqlText
 	if !understood {
 		// Not a SELECT/INSERT/UPDATE/DELETE. A CREATE/DROP/ALTER names a single

@@ -4,6 +4,7 @@ package compat
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -194,4 +195,24 @@ func TestEngineVacuumAttachedIsolatesOtherDatabases(t *testing.T) {
 	p.agreeQuery("SELECT a, b FROM x2.t2 ORDER BY rowid")
 	p.agreeQuery("SELECT a, b FROM t1 ORDER BY rowid")
 	p.agreeQuery("SELECT a, b FROM x3.t3 ORDER BY rowid")
+}
+
+// TestEngineVacuumAttachedInto is "VACUUM <name> INTO": the copy is the
+// attachment's.
+func TestEngineVacuumAttachedInto(t *testing.T) {
+	goAux, cgoAux := buildAuxPair(t, "aux")
+	dir := t.TempDir()
+	p := newAttachPair(t,
+		[]string{goAux, filepath.Join(dir, "go-copy.db")},
+		[]string{cgoAux, filepath.Join(dir, "cgo-copy.db")})
+	p.agreeExec("CREATE TABLE m(a)")
+	p.agreeExec("ATTACH '{0}' AS aux")
+	p.agreeExec("CREATE TABLE aux.t(x)")
+	p.agreeExec("INSERT INTO aux.t VALUES(1),(2),(3)")
+	p.agreeExec("DELETE FROM aux.t WHERE x = 2")
+	p.agreeExec("VACUUM aux INTO '{1}'")
+	p.agreeExec("VACUUM aux INTO '{1}'")
+	p.agreeExec("ATTACH '{1}' AS copy")
+	p.agreeQuery("SELECT rowid, x FROM copy.t ORDER BY rowid")
+	p.agreeQuery("SELECT rowid, x FROM aux.t ORDER BY rowid")
 }

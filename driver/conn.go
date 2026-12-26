@@ -1244,6 +1244,11 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			return err
 		}
 		db.SetLocalSchema(targetSchema)
+		// "PRAGMA page_size = N" is the connection's (db->nextPagesize): a
+		// VACUUM of an attached database takes it too.
+		if targetPath != c.path && c.ndb != nil && c.ndb.DB.PageSizeRequest() != 0 {
+			db.SetPageSizeRequest(c.ndb.DB.PageSizeRequest())
+		}
 		// Same unconditional wiring the read path does, for the same reason --
 		// see withAttachedReaders. Only when MAIN is the primary: a statement
 		// route sent to an attachment already runs against its owning file.
