@@ -77,6 +77,17 @@ type aggPlan struct {
 	// keyCols[i], set with rowCols, is the row block's column GROUP BY key i
 	// is a bare read of, or -1.
 	keyCols []int
+	// virtReads is set where the step gathers whole rows of a table with a
+	// VIRTUAL column: the row block's columns the select list, HAVING and
+	// ORDER BY name (groupByNeededCols). C computes a VIRTUAL column only
+	// where it is read, so another one's error is not the row's; nil raises
+	// every one.
+	virtReads []bool
+	// virtAnchor is set where C reads those columns only on the row that
+	// becomes the group's anchor (updateAccumulator's regHit test), not on
+	// every row as its GROUP BY sorter does: their errors are raised there
+	// (aggAccumulators.magnetWalk) rather than by the gather.
+	virtAnchor bool
 	// groupExprs is the GROUP BY list, for compile-time questions about which
 	// columns a key reads (groupValueReadAgain); nil without a GROUP BY.
 	groupExprs []Expr
@@ -189,13 +200,16 @@ func (m *vdbe) gatherCursorRow(plan *aggPlan) (row []Value, rowids []Value, err 
 	// and hashAggStep, never re-entrantly from expression evaluation.
 	row = growValues(&m.aggRowBuf, plan.nCols)
 	rowids = growValues(&m.aggRowidBuf, len(plan.scopes))
-	if plan.rowCols != nil && m.gatherCols(plan, row) {
+	if plan.rowCols != nil {
+		if err := m.gatherCols(plan, row); err != nil {
+			return nil, nil, err
+		}
 		return row, m.gatherRowids(plan, rowids), nil
 	}
 	// The ROW, once per physical cursor.
 	for _, g := range plan.gathers {
 		cur := m.cursors[g.cursor]
-		vals, verr := cur.fullRow()
+		vals, verr := cur.fullRowGenErrs()
 		if verr != nil {
 			return nil, nil, verr
 		}
@@ -203,8 +217,32 @@ func (m *vdbe) gatherCursorRow(plan *aggPlan) (row []Value, rowids []Value, err 
 			vals = vals[:g.n] // a cursor may carry more than this source exposes
 		}
 		copy(row[g.offset:g.offset+len(vals)], vals)
+		if cur.hasGeneratedCols() {
+			if err := plan.virtualErrs(row[g.offset:g.offset+len(vals)], g.offset); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	return row, m.gatherRowids(plan, rowids), nil
+}
+
+// virtualErrs raises the error of the first VIRTUAL column of a gathered
+// row that something reads (virtReads), or keeps it for the anchor to raise
+// (virtAnchor), and leaves any other one NULL.
+func (plan *aggPlan) virtualErrs(vals []Value, offset int) error {
+	for i := range vals {
+		if vals[i].Typ != valueGenErr {
+			continue
+		}
+		if plan.virtReads == nil || offset+i >= len(plan.virtReads) || plan.virtReads[offset+i] {
+			if plan.virtAnchor {
+				continue
+			}
+			return genErrOf(vals[i])
+		}
+		vals[i] = Value{}
+	}
+	return nil
 }
 
 // rowFromKeys is whether a step's row is its GROUP BY key's registers: every
@@ -222,25 +260,21 @@ func (plan *aggPlan) rowFromKeys() bool {
 	return true
 }
 
-// gatherCols fills just plan.rowCols of row, reporting false (row untouched)
-// when a column it needs is generated: only a whole-row read computes those.
-func (m *vdbe) gatherCols(plan *aggPlan, row []Value) bool {
+// gatherCols fills just plan.rowCols of row. A VIRTUAL column among them
+// raises its own error, as its read does in C; one outside them is not read.
+func (m *vdbe) gatherCols(plan *aggPlan, row []Value) error {
 	for _, c := range plan.rowCols {
 		for _, g := range plan.gathers {
 			if c < g.offset || c >= g.offset+g.n {
 				continue
 			}
-			cur := m.cursors[g.cursor]
-			if cur.hasGeneratedCols() && cur.columns()[c-g.offset].IsGenerated() {
-				return false
-			}
-			if err := cur.readColumn(c-g.offset, &row[c]); err != nil {
-				return false
+			if err := m.cursors[g.cursor].readColumn(c-g.offset, &row[c]); err != nil {
+				return err
 			}
 			break
 		}
 	}
-	return true
+	return nil
 }
 
 // gatherRowids is gatherCursorRow's rowid half.
@@ -366,6 +400,9 @@ type aggAccumulators struct {
 	magnetHit bool
 	seenRow   bool
 	magnetS   bool
+	// virtAnchor is the plan's: the row that becomes the anchor raises the
+	// error a VIRTUAL column it reads holds.
+	virtAnchor bool
 
 	// check, checkVals, checkSeen and anchorRisk are the anchor certificate's
 	// per-group state (anchor_certificate.go): the slots to compare, the first
@@ -438,6 +475,11 @@ func (a *aggAccumulators) magnetWalk(ctx *evalCtx, regs []Value) error {
 	if a.fromKeys {
 		a.haveAnchor = true
 		return nil
+	}
+	if a.virtAnchor {
+		if err := rowGenErr(ctx.vals); err != nil {
+			return err
+		}
 	}
 	if a.rowFree {
 		a.anchorVals, a.anchorRowids = ctx.vals, ctx.rowids
@@ -613,7 +655,7 @@ func reuseAggAccs(a *aggAccumulators, plan *aggPlan) *aggAccumulators {
 		lean, leanState = a.lean, a.leanState
 	}
 	*a = aggAccumulators{out: a.out, having: a.having, order: a.order, magnets: a.magnets,
-		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep,
+		check: plan.anchorCheck, rowFree: plan.rowFree, rowWidth: plan.rowWidth, cols: plan.rowCols, keep: plan.anchorKeep, virtAnchor: plan.virtAnchor,
 		lean: lean, leanState: leanState, leanOf: plan}
 	if plan.magnet != nil {
 		a.magnetS = plan.magnet.allocS
