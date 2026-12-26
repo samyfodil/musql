@@ -49,6 +49,9 @@ type clusterSide struct {
 	dbs      map[string]*replDB
 	// groups elects each group's master, among the nodes it is placed on.
 	groups map[string]*cluster.Election
+	// ending holds the groups whose election is closing: its raft directory
+	// is still in use, so the next one waits for a later pass.
+	ending map[string]bool
 	// importFrom is a state this node held before, its records not yet
 	// imported into the cluster's.
 	importFrom string
@@ -148,7 +151,7 @@ func (s *Server) openState(ctx context.Context) (*state.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.cl = &clusterSide{node: n, client: n.HTTPClient(), dbs: map[string]*replDB{}, groups: map[string]*cluster.Election{}}
+	s.cl = &clusterSide{node: n, client: n.HTTPClient(), dbs: map[string]*replDB{}, groups: map[string]*cluster.Election{}, ending: map[string]bool{}}
 	if _, err := os.Stat(path + syncingSuffix); err == nil {
 		s.cl.stateSyncing.Store(true)
 	}
@@ -478,12 +481,17 @@ func (s *Server) placeDatabases(ctx context.Context) error {
 	return nil
 }
 
+var errGroupEnding = errors.New("the group's previous election is still closing")
+
 // groupElection starts g's election here, unless it runs already.
 func (s *Server) groupElection(g *state.Group) error {
 	s.cl.mu.Lock()
 	defer s.cl.mu.Unlock()
 	if _, ok := s.cl.groups[g.ID]; ok {
 		return nil
+	}
+	if s.cl.ending[g.ID] {
+		return errGroupEnding
 	}
 	e, err := s.cl.node.Elect(s.groupRaftDir(g.ID), "group/"+g.ID, s.members(g.Locations), s.settle(), s.cfg.election, newGroupLog(s, g.ID))
 	if err != nil {
@@ -502,10 +510,20 @@ func (s *Server) groupRaftDir(id string) string {
 func (s *Server) endGroupElection(id string) {
 	s.cl.mu.Lock()
 	e := s.cl.groups[id]
-	delete(s.cl.groups, id)
-	s.cl.mu.Unlock()
 	if e == nil {
+		s.cl.mu.Unlock()
 		return
+	}
+	delete(s.cl.groups, id)
+	s.cl.ending[id] = true
+	s.cl.mu.Unlock()
+	defer func() {
+		s.cl.mu.Lock()
+		defer s.cl.mu.Unlock()
+		delete(s.cl.ending, id)
+	}()
+	if s.cfg.groupEnding != nil {
+		s.cfg.groupEnding(id)
 	}
 	if err := e.Close(); err != nil {
 		s.log.Printf("group %s: %v", id, err)
