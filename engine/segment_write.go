@@ -2591,6 +2591,11 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	// the old session's *tableMeta and stay behind.
 	fresh.plans = n.plans
 
+	// ...but not the committed column view, unless carryColumns moved it over:
+	// the session holds no other reference to it, so one left open here kept its
+	// mapping and the replaced file's disk space until the process exited.
+	n.DB.releaseCommittedColumns()
+
 	old := n.src
 	n.DB, n.src = fresh.DB, fresh.src
 	n.baseCtr, n.basePages = fresh.baseCtr, fresh.basePages
