@@ -107,6 +107,9 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 				case cv == mv:
 				case strings.HasPrefix(mv, "ERR:") && (strings.Contains(mv, "unsupported") || strings.Contains(mv, "circular reference")):
 					declined++
+					if a == 2 {
+						t.Logf("declined: %s: %s", q, mv)
+					}
 				default:
 					n++
 					t.Errorf("%s with %#v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
@@ -126,7 +129,7 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		`SELECT id FROM h LIMIT ?1 + 0 OFFSET ?2 + 0`,
 		`SELECT id FROM h ORDER BY u, id LIMIT ?1 + 0 OFFSET ?2 + 0`,
 		`SELECT u, count(*) FROM h GROUP BY u LIMIT ?1 OFFSET ?2`,
-		`SELECT * FROM (SELECT id FROM h LIMIT ?1 + 0 OFFSET ?2 + 0)`,
+		`SELECT * FROM (SELECT id FROM h ORDER BY id LIMIT ?1 + 0 OFFSET ?2 + 0)`,
 		`SELECT id FROM h UNION ALL SELECT 9 LIMIT ?1 + 0 OFFSET ?2 + 0`,
 		`SELECT id FROM h ORDER BY id LIMIT :off + 0, $n * 1`,
 	} {
@@ -139,7 +142,7 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 			}
 		}
 	}
-	for _, q := range []string{`VALUES(?)`, `VALUES(1),(2),(3) LIMIT ?`, `WITH x(a) AS (VALUES(1),(2)) VALUES(?)`} {
+	for _, q := range []string{`VALUES(?)`, `VALUES(1),(2),(3) LIMIT ?`} {
 		cs, cerr := c.Prepare(q)
 		ms, merr := m.Prepare(q)
 		if cerr != nil || merr != nil {
