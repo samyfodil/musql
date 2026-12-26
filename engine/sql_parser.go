@@ -679,17 +679,9 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 // parseLimitTerm parses one LIMIT/OFFSET operand, which may be any expression
 // ("LIMIT 1+1", "LIMIT (SELECT ...)"). A plain integer literal (optionally
 // negated) is the fast path and stays a constant; anything else becomes a
-// LimitParam expression resolved once before dispatch, as a bound "LIMIT ?"
-// always was. Exactly one of lit/param is non-nil on success.
+// LimitParam expression evaluated when the statement runs, as is a bound
+// "LIMIT ?". Exactly one of lit/param is non-nil on success.
 func (p *parser) parseLimitTerm() (lit *int64, param Expr, err error) {
-	if p.peek().kind == tkParam {
-		t := p.next()
-		e, err := p.makeParamExpr(t.text)
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, e, nil
-	}
 	save := p.pos
 	if n, lerr := p.parseSignedIntLiteral(); lerr == nil {
 		// ...but only when the literal IS the whole term: "LIMIT 1+1" starts
