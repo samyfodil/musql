@@ -348,6 +348,11 @@ func TestVirtualGeneratedCellsNotValues(t *testing.T) {
 			wantGenRows(t, path, `SELECT id, c FROM k ORDER BY c DESC LIMIT 2`, "20,60;19,57")
 			wantGenRows(t, path, `SELECT count(*) FROM (SELECT DISTINCT b FROM k)`, "20")
 			wantGenRows(t, path, `SELECT c, count(*) FROM k GROUP BY c ORDER BY c DESC LIMIT 1`, "60,1")
+			wantGenRows(t, path, `SELECT c, b FROM k GROUP BY c ORDER BY c LIMIT 1`, "3,198")
+			wantGenRows(t, path, `SELECT a FROM k GROUP BY a ORDER BY b DESC LIMIT 1`, "99")
+			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.b = p.a + p.a`, "20")
+			wantGenRows(t, path, `SELECT count(*) FROM k p JOIN k q ON q.c = p.c`, "20")
+			wantGenRows(t, path, `SELECT sum(b) FROM k`, "3580")
 		})
 	}
 }
