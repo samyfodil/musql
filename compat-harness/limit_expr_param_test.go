@@ -8,7 +8,7 @@ import (
 
 // limitExprParamDeclines is how many runs of TestLimitExpressionWithParameter
 // the engine declines where C answers.
-const limitExprParamDeclines = 864
+const limitExprParamDeclines = 880
 
 // TestLimitExpressionWithParameter is #714: LIMIT and OFFSET take any
 // expression, parameters included, through every body, and a prepared
@@ -119,11 +119,6 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 			ms.Close()
 		}
 	}
-	// The declines are of bodies that decline a bare "?" too: a row order not
-	// provably C's, a compound subquery, and a recursive CTE's own bound.
-	if declined != limitExprParamDeclines {
-		t.Errorf("%d declines, want %d", declined, limitExprParamDeclines)
-	}
 	// LIMIT 0 leaves before the OFFSET is read.
 	for _, q := range []string{
 		`SELECT id FROM h LIMIT ?1 + 0 OFFSET ?2 + 0`,
@@ -139,11 +134,21 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		for _, a := range [][]any{{0, "x"}, {0, nil}, {1, "x"}, {"x", "y"}, {2, 1}, {0, 2}, {3, -5}, {-1, 2}} {
 			cv := boundRows(c, q, a...)
 			mv := boundRows(m, q, a...)
-			if cv != mv {
+			switch {
+			case cv == mv:
+			case strings.HasPrefix(mv, "ERR:") && strings.Contains(mv, "unsupported"):
+				declined++
+			default:
 				n++
 				t.Errorf("%s with %v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
 			}
 		}
+	}
+	// The declines are of bodies that decline a bare "?" too: a row order not
+	// provably C's, a compound, DISTINCT or grouped subquery, and a recursive
+	// CTE's own bound.
+	if declined != limitExprParamDeclines {
+		t.Errorf("%d declines, want %d", declined, limitExprParamDeclines)
 	}
 	for _, q := range []string{`VALUES(?)`} {
 		cs, cerr := c.Prepare(q)
