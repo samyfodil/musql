@@ -2208,7 +2208,10 @@ func whereStaticAffinityOf(jts []joinedTable, scopes []tableScope, e Expr) (affi
 			arm.CTEs = stmt.CTEs // WITH governs the whole compound
 			stmt = &arm
 		}
-		cols := scopes[0].planPager.derivedColumnInfos(stmt, []string{""})
+		outer := &evalCtx{tables: scopes, outer: scopes[0].planOuter, pager: scopes[0].planPager}
+		popCTEs := outer.pager.pushSubqueryCTEs(stmt)
+		cols := outer.pager.subqueryColumnInfos(outer, stmt, []string{""})
+		popCTEs()
 		if len(cols) == 0 {
 			return affNone, false
 		}

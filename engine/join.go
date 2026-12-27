@@ -598,7 +598,9 @@ type derivedSelectScope struct {
 	ok      bool // false when the shape could not be resolved -- every caller then keeps its own default
 }
 
-func (p *ReadOnlyPager) derivedSelectScope(sub *SelectStmt, n int) derivedSelectScope {
+// outer is the scope a scalar subquery's names that its own FROM does not
+// supply resolve in, or nil.
+func (p *ReadOnlyPager) derivedSelectScope(outer *evalCtx, sub *SelectStmt, n int) derivedSelectScope {
 	if sub == nil {
 		return derivedSelectScope{}
 	}
@@ -623,7 +625,7 @@ func (p *ReadOnlyPager) derivedSelectScope(sub *SelectStmt, n int) derivedSelect
 	if err != nil || len(outCols) != n {
 		return derivedSelectScope{}
 	}
-	return derivedSelectScope{ctx: &evalCtx{tables: scopes, pager: p}, outCols: outCols, ok: true}
+	return derivedSelectScope{ctx: &evalCtx{tables: scopes, pager: p, outer: outer}, outCols: outCols, ok: true}
 }
 
 // derivedColumnInfos builds a derived table's []columnInfo from its subquery's
@@ -632,6 +634,12 @@ func (p *ReadOnlyPager) derivedSelectScope(sub *SelectStmt, n int) derivedSelect
 // resolveJoinSources in vdbe_join_codegen.go) so the derived table's column
 // namespace is identical in each.
 func (p *ReadOnlyPager) derivedColumnInfos(sub *SelectStmt, names []string) []columnInfo {
+	return p.subqueryColumnInfos(nil, sub, names)
+}
+
+// subqueryColumnInfos is derivedColumnInfos for a subquery of an expression,
+// whose names may be outer's.
+func (p *ReadOnlyPager) subqueryColumnInfos(outer *evalCtx, sub *SelectStmt, names []string) []columnInfo {
 	names = p.subqueryColumnNames(sub, names)
 	// A repeated name is ":N"-renamed here, as sqlite3ColumnsFromExprList
 	// does. Past the fifth repeat SQLite uses sqlite3_randomness
@@ -639,7 +647,7 @@ func (p *ReadOnlyPager) derivedColumnInfos(sub *SelectStmt, names []string) []co
 	// deterministically instead (compat-harness normalizes this with
 	// tclNormalizeRandomColumnSuffix).
 	names = r32mFinishUniqueColumnNames(names)
-	ds := p.derivedSelectScope(sub, len(names))
+	ds := p.derivedSelectScope(outer, sub, len(names))
 	affs := p.derivedColumnAffinities(sub, len(names), ds)
 	colls := derivedColumnCollations(len(names), ds)
 	computed := derivedColumnComputed(len(names), ds)
