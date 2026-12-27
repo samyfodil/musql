@@ -141,6 +141,7 @@ type parsedCreateView struct {
 	ifNotExi   bool
 	colNames   []string // nil if no explicit "(col, ...)" list was given
 	selectStmt *SelectStmt
+	hasVars    bool // the text holds a parameter, even one a fold dropped
 }
 
 // parseCreateViewStmt parses "CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS]
@@ -241,6 +242,7 @@ func parseCreateViewStmt(sqlText string) (*parsedCreateView, error) {
 		return nil, err
 	}
 	stmt.selectStmt = sel
+	stmt.hasVars = p.params.maxIndex > 0
 	if p.peekIsPunct(";") {
 		p.next()
 	}
@@ -269,6 +271,14 @@ func (db *DB) CreateView(sqlText string) error {
 	if err := db.checkReservedObjectName(stmt.name); err != nil {
 		return err
 	}
+	// A view's SELECT may carry no bound PARAMETER anywhere -- a view has no
+	// call site to bind one at. Verified directly against C SQLite:
+	// "CREATE VIEW v AS SELECT a FROM t1 WHERE b=?" (and the ?1 / :n
+	// spellings, and one nested inside a subquery) all report "parameters are
+	// not allowed in views" (view.test).
+	if stmt.hasVars {
+		return fmt.Errorf("engine: parameters are not allowed in views")
+	}
 	// Collisions are scoped to the catalog this view is created in: a TEMP
 	// view may shadow a main table of the same name (view.test 14.x).
 	scope := createScope(stmt.isTemp)
@@ -286,14 +296,6 @@ func (db *DB) CreateView(sqlText string) error {
 	}
 	if db.findIndexMetaIn(scope, stmt.name) != nil {
 		return fmt.Errorf("engine: there is already an index named %s", stmt.name)
-	}
-	// A view's SELECT may carry no bound PARAMETER anywhere -- a view has no
-	// call site to bind one at. Verified directly against C SQLite:
-	// "CREATE VIEW v AS SELECT a FROM t1 WHERE b=?" (and the ?1 / :n
-	// spellings, and one nested inside a subquery) all report "parameters are
-	// not allowed in views" (view.test).
-	if selectHasParam(stmt.selectStmt) {
-		return fmt.Errorf("engine: parameters are not allowed in views")
 	}
 	// Nor may it reference another database. This engine has one schema, so
 	// any qualifier that is not the local one is such a reference -- real
