@@ -278,8 +278,13 @@ func (db *DB) vacuumInPlace() error {
 	db.vacuumRenumberSchemaRowids()
 	// A VACUUM is where a "PRAGMA page_size=N" on an existing database takes
 	// effect (vacuum.c:209-212, db->nextPagesize); the page size is a catalog
-	// field the rewrite writes.
-	db.pageSize = db.vacuumIntoPageSize()
+	// field the rewrite writes. A database in WAL mode keeps its size, and the
+	// request is dropped (vacuum.c:273-278).
+	if db.inWALMode() {
+		db.pageSizeRequest = 0
+	} else {
+		db.pageSize = db.vacuumIntoPageSize()
+	}
 	db.segmentVacuumPending = true
 	// The schema cookie moves by one (vacuum.c:359).
 	db.bumpSchema(false)
@@ -311,6 +316,9 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 	if err := w.vacuumInPlace(); err != nil {
 		ad.discardWrite()
 		return err
+	}
+	if w.inWALMode() {
+		db.pageSizeRequest = 0 // the connection's request; see vacuumInPlace
 	}
 
 	// Committed through the Session that owns w, like every attached write

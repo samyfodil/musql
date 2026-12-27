@@ -70,6 +70,7 @@ func (c *Conn) attachmentAt(path string) *attachedDB {
 
 // keepFileModes reads back from path's session what it holds per database.
 func (c *Conn) keepFileModes(path string, db *engine.DB) {
+	c.pageSizeRequest = db.PageSizeRequest() // the connection's; see Conn.pageSizeRequest
 	if a := c.attachmentAt(path); a != nil {
 		a.autoVacuumPending, a.journalMode = db.AutoVacuumPending(), db.JournalMode()
 		return
