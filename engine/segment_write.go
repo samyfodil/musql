@@ -160,6 +160,10 @@ type Session struct {
 	// that is never recomputed again.
 	legacyConcat bool
 
+	// swept says this session has removed what a crash left of an earlier
+	// rewrite (removeLeftovers).
+	swept bool
+
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
 	// is still atomic, it is just not yet on the platter. Off by default -- a
