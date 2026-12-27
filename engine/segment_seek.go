@@ -277,6 +277,7 @@ func (src *segSource) seekIndexRowids(rootPage uint32, col int, probe Value, fol
 	if err != nil {
 		return nil, false // the caller scans, and the scan reports the error
 	}
+	rows = rows.indexed()
 	if !live {
 		// However large the log, its rows are tested against the probe before
 		// they join (withDeltaRowids), so the seek never fetches more than a
@@ -651,6 +652,7 @@ func (src *segSource) seekIndexEstimate(rootPage uint32, col int, probe Value) (
 	if err != nil {
 		return 0, 0, false
 	}
+	rows = rows.indexed()
 	segs, ok := src.byRoot[rootPage]
 	if live {
 		if (probe.Typ == Int || isBytesClass(probe.Typ)) && rows.prefersEqIndex(col) {

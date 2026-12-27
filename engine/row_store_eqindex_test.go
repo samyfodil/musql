@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -384,4 +385,42 @@ func TestRowStoreEqIndexTracksTextMutations(t *testing.T) {
 	exec(`DELETE FROM t`)
 	clear(oracle)
 	check("after a DELETE of everything")
+}
+
+// TestAFrozenCopyAsksItsStoreOnlyWhileTheyAreTheSame: a frozen copy seeks in the
+// index of the store it was taken of, which every copy would otherwise build
+// again, until either is written; from there each answers for its own rows. It
+// does not keep that store in memory.
+func TestAFrozenCopyAsksItsStoreOnlyWhileTheyAreTheSame(t *testing.T) {
+	five := []Value{{Typ: Int, I: 5}}
+	s := &rowStore{m: map[uint64][]Value{1: five, 2: {{Typ: Int, I: 6}}}}
+	ask := func(name string, of *rowStore, want ...uint64) {
+		t.Helper()
+		if got, ok := of.indexed().eqRowids(0, 5); !ok || !slices.Equal(got, want) {
+			t.Errorf("%s: rows of 5 are %v (%v), want %v", name, got, ok, want)
+		}
+	}
+	first := s.freeze(nil)
+	ask("a copy", first, 1)
+	if first.indexed() != s || s.eqIdx[0] == nil || first.eqIdx != nil {
+		t.Error("a copy built an index of its own")
+	}
+	if s.freeze(nil).indexed() != s {
+		t.Error("the next copy does not ask the store")
+	}
+	s.put(3, five)
+	ask("the store, written", s, 1, 3)
+	ask("the copy taken before", first, 1)
+	second := s.freeze(nil)
+	second.put(4, five)
+	ask("a copy, written", second, 1, 3, 4)
+	s.drop(1) // as many writes as the copy has had
+	ask("the store, a row dropped", s, 3)
+	ask("the copy, both written", second, 1, 3, 4)
+	s = nil
+	runtime.GC()
+	if first.from.Value() != nil {
+		t.Error("a copy keeps its store in memory")
+	}
+	runtime.KeepAlive(first)
 }

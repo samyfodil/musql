@@ -314,7 +314,7 @@ func (db *DB) routedTriggerBodyMirrorable(attachName, table string, events []tri
 // (attach.c:495, 547; sqlite3FindTable, build.c:374-384), not w's catalog --
 // otherwise "src" in main is "no such table", or worse binds a same-named
 // table in the attachment. The run needs it too: liveLower re-lowers
-// sub-programs per firing against w.SnapshotPager(), which carries
+// sub-programs per firing against a pager of w, which carries
 // w.attachedReaders.
 //
 // reads=true unconditionally: execRoutedToAttached's tokensContainSelect gate

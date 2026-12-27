@@ -24,7 +24,7 @@
 // Here a compiled read binds its cursors to an immutable image (OpOpenRead's
 // *resolvedTable root resolved against one *ReadOnlyPager), and a write program
 // has one snapshot per statement (writeSubqueryPager). The equivalent of
-// reading live is to lower the SELECT again against a fresh image when the
+// reading live is to lower the SELECT again against a fresh pager when the
 // sub-program runs, pager and root pages together (swapping only the pager
 // could make a root name another table). That is still a compile, opcodes only
 // (RULE #1); C itself re-prepares when the schema moves (sqlite3Reprepare).
@@ -189,8 +189,8 @@ func programNeedsRowContextSeen(prog *Program, seen map[*Program]bool) bool {
 }
 
 // liveLower returns the (program, pager) a sub-program must run as: the given
-// pair for an ordinary program, or for a live one a fresh image of the
-// database and prog.LiveSource lowered against it. It sits in runSubOnce, the
+// pair for an ordinary program, or for a live one a fresh pager over the
+// database as it stands and prog.LiveSource lowered against it. It sits in runSubOnce, the
 // one path for uncorrelated sub-programs (OpSubquery, OpExists, OpInSub,
 // OpRowSub, OpOpenDerived), and so inherits its per-execution cache: OP_Once
 // under a per-firing frame, paid once per firing.
@@ -225,8 +225,11 @@ func (m *vdbe) liveLower(prog *Program, pager *ReadOnlyPager) (*Program, *ReadOn
 			return nil, nil, fmt.Errorf("vdbe: statement-start sub-program with no statement image")
 		}
 	} else {
+		// The session's rows themselves, not a copy of them: every caller runs
+		// the lowered program to its end before the statement writes again, and
+		// a copy for each firing cost the rows written since the last merge.
 		var err error
-		if live, err = m.wctx.db.SnapshotPager(); err != nil {
+		if live, err = m.wctx.db.segmentReadPager(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -454,16 +457,13 @@ func liveOuter(prog *Program) *compiler {
 // and a correlated subquery has EP_VarSelect (resolve.c:1403-1404) so no
 // OP_Once (expr.c:3889): it re-runs per row over the live b-tree, seeing
 // earlier rows' writes. So the body is lowered again per call (execWithParent)
-// against a fresh image.
+// against a fresh pager.
 //
 // The write loop's cursor 0 sits on the row for the whole SET span
 // (vdbe_write_rowlive.go), so the stub (the target's scope on cursor 0,
 // row-live) binds a reference to an OpOuterColumn one frame up, identically in
 // both lowerings. compileUpdateStmt hands it out only where nothing but a WITH
 // (pushed by both lowerings) could otherwise resolve: no trigger context.
-//
-// A deliberate simplification: an image per row, so a self-correlated UPDATE of n rows builds n
-// images. Cache the image on a row-store write generation if that ever shows up.
 type liveRowCtx struct {
 	tbl       *tableMeta
 	alias     string

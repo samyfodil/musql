@@ -83,7 +83,7 @@ const subStreamBatch = 256
 // stays materialized: a correlated body (run per outer row through
 // execWithParent), a compound (whose arms are the frames and which has no
 // instructions to yield from), a LIVE body (re-lowered by runSubOnce against a
-// fresh image), and the UPDATE ... FROM destinations, which post-process the
+// fresh pager), and the UPDATE ... FROM destinations, which post-process the
 // whole row set.
 func (m *vdbe) streamsDerived(ds *derivedSource, insns []Instruction) bool {
 	if ds.prog != nil && ds.prog.Compound != nil {

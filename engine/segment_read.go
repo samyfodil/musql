@@ -129,7 +129,7 @@ func (src *segSource) loadRows(db *DB, t *tableMeta) (*rowStore, error) {
 		return nil, err
 	}
 	if src.frozen {
-		return t.rows.clone(t), nil
+		return t.rows.freeze(t), nil
 	}
 	return t.rows, nil
 }

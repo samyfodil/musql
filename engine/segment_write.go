@@ -2779,7 +2779,7 @@ func (db *DB) buildSegSource(rows []SchemaRow, cols *ReadOnlyPager, freeze bool)
 		// table" for a table the same session had just created.
 		live := t.rows
 		if freeze {
-			live = t.rows.clone(t)
+			live = t.rows.freeze(t)
 		}
 		if !t.loaded {
 			if src.unloaded == nil {

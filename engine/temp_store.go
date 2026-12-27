@@ -437,7 +437,7 @@ func (db *DB) tempReader(freeze bool) (*attachedReader, error) {
 		}
 		live := t.rows
 		if freeze {
-			live = t.rows.clone(t)
+			live = t.rows.freeze(t)
 		}
 		src.live[t.rootPage] = live
 	}

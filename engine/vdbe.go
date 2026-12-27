@@ -1569,7 +1569,7 @@ func (prog *Program) execWithParentFirst(parent *vdbe) ([][]Value, error) {
 }
 
 // execWithParentOn is execWithParent over an explicit pager: the parent's own
-// for every ordinary body, the fresh image liveLower built for a live one.
+// for every ordinary body, the fresh one liveLower built for a live one.
 func (prog *Program) execWithParentOn(parent *vdbe, pager *ReadOnlyPager) (rows [][]Value, err error) {
 	return prog.execWithParentRun(parent, pager, false, 0)
 }
