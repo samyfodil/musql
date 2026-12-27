@@ -2503,43 +2503,47 @@ func parseParamInfo(sqlText string) (ParamInfo, error) {
 			return ParamInfo{}, err
 		}
 		return stmt.params, nil
+	// Statements whose parameters are only counted: each token is one,
+	// whatever the parser then drops or refuses.
 	case "CREATE":
-		return createParamInfo(trimmed, toks)
+		if len(toks) > 1 && toks[1].kind == tkIdent && toks[1].isKw("VIRTUAL") {
+			return ParamInfo{}, nil // a module's arguments are text
+		}
+		info, err := countParams(trimmed, toks)
+		if _, _, _, _, ctas, _ := tryParseCreateTableAsSelect(trimmed); !ctas {
+			info.Unchecked = info.NumParams > 0
+		}
+		return info, err
+	case "ALTER":
+		// Only ADD takes an expression.
+		if !slices.ContainsFunc(toks, func(t token) bool { return t.kind == tkIdent && t.isKw("ADD") }) {
+			return ParamInfo{}, paramSyntaxError(toks)
+		}
+		info, err := countParams(trimmed, toks)
+		info.Unchecked = info.NumParams > 0
+		return info, err
+	case "VACUUM":
+		// "VACUUM [schema] INTO expr": a variable ahead of INTO is no expression.
+		if i := slices.IndexFunc(toks, func(t token) bool { return t.kind == tkIdent && t.isKw("INTO") }); i < 0 {
+			return ParamInfo{}, paramSyntaxError(toks)
+		} else if err := paramSyntaxError(toks[:i]); err != nil {
+			return ParamInfo{}, err
+		}
+		return countParams(trimmed, toks)
+	case "ATTACH", "DETACH":
+		return countParams(trimmed, toks)
+	// No rule of these takes a variable.
+	case "PRAGMA", "ANALYZE", "REINDEX", "DROP", "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+		return ParamInfo{}, paramSyntaxError(toks)
 	}
 	return ParamInfo{}, nil
 }
 
-// createParamInfo counts the parameters of a CREATE TABLE ... AS SELECT, the
-// one CREATE that takes any, from its tokens: the table may be in an attached
-// database, which only execution resolves. Other errors are left to Exec.
-func createParamInfo(sqlText string, toks []token) (ParamInfo, error) {
-	i := 1
-	kw := func(s string) bool {
-		if i < len(toks) && toks[i].kind == tkIdent && toks[i].isKw(s) {
-			i++
-			return true
-		}
-		return false
-	}
-	if !kw("TEMP") {
-		kw("TEMPORARY")
-	}
-	if !kw("TABLE") {
-		return ParamInfo{}, nil
-	}
-	if kw("IF") {
-		kw("NOT")
-		kw("EXISTS")
-	}
-	i++ // the name, or its database
-	if i < len(toks) && toks[i].kind == tkPunct && toks[i].text == "." {
-		i += 2
-	}
-	if !kw("AS") {
-		return ParamInfo{}, nil
-	}
+// countParams numbers the parameters of a statement from its tokens. Its other
+// errors are left to Exec, which knows the schema.
+func countParams(sqlText string, toks []token) (ParamInfo, error) {
 	p := newParser(sqlText, toks)
-	for _, t := range toks[i:] {
+	for _, t := range toks {
 		if t.kind == tkParam {
 			if _, err := p.makeParamExpr(t.text); err != nil {
 				return ParamInfo{}, err
@@ -2547,6 +2551,17 @@ func createParamInfo(sqlText string, toks []token) (ParamInfo, error) {
 		}
 	}
 	return p.params.info(), nil
+}
+
+// paramSyntaxError is the parser's error at the first variable of a statement
+// whose grammar has no expression.
+func paramSyntaxError(toks []token) error {
+	for _, t := range toks {
+		if t.kind == tkParam {
+			return fmt.Errorf("engine: near %q: syntax error", t.text)
+		}
+	}
+	return nil
 }
 
 // rowidConstraintName is what sqlite3RowidConstraint names in a rowid

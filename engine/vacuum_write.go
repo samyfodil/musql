@@ -150,7 +150,7 @@ func (db *DB) execReindex(sqlText string) error {
 // form (declining VACUUM INTO, an in-transaction VACUUM, and an unknown schema
 // qualifier -- see this file's package doc comment), then renumbers the rowids
 // of every eligible main-schema table exactly as C SQLite's VACUUM does.
-func (db *DB) execVacuum(sqlText string) error {
+func (db *DB) execVacuum(sqlText string, params []Value) error {
 	// VACUUM renumbers every page in the file; the incremental commit path's
 	// page numbers (from the ORIGINAL file) would be meaningless afterward.
 	toks, err := lex(sqlText)
@@ -172,7 +172,7 @@ func (db *DB) execVacuum(sqlText string) error {
 	// execVacuumInto, which owns every rule that form has of its own.
 	if p.peek().kind == tkIdent && equalFoldName(p.peek().text, "INTO") {
 		p.next() // INTO
-		return db.execVacuumInto(p, schema)
+		return db.execVacuumInto(p, schema, params)
 	}
 	if err := expectDropTrailer(p, "engine: VACUUM"); err != nil {
 		return err
@@ -333,7 +333,7 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 //   - a deferred "PRAGMA auto_vacuum = MODE": C applies it to the copy only;
 //     this engine applies a pending mode at VACUUM only. (A pending page_size
 //     is honoured; see notePageSizeRequest.)
-func (db *DB) execVacuumInto(p *parser, schema string) error {
+func (db *DB) execVacuumInto(p *parser, schema string, params []Value) error {
 	if db.confined {
 		return ErrConfined
 	}
@@ -377,14 +377,14 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 	if perr != nil {
 		return perr
 	}
-	tv, everr := pager.selectExprValue(target)
+	tv, everr := pager.selectExprValueIn(target, nil, params)
 	if everr != nil {
 		return everr
 	}
 	if tv.Typ != Text {
 		return fmt.Errorf("engine: non-text filename")
 	}
-	path := string(tv.S)
+	path := cString(string(tv.S))
 	if path == "" || path == ":memory:" {
 		// A private, discarded copy (see the function comment), so the other
 		// target rules do not apply. Case-sensitive on purpose: btree.c:2556

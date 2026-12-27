@@ -37,13 +37,11 @@
 //	                                  detach database temp" once a temp table
 //	                                  exists; only the first is reproduced)
 //
-// The PATH is evaluated as an expression (parseAttachPath). Still declined:
-// a NAME beyond a single literal token ("AS 'a'||'b'"), and a trailing "KEY
-// <expr>" clause. Single tokens resolve as attach.c's resolveAttachExpr does
+// The PATH, NAME and KEY are expressions that may hold parameters
+// (parseAttachArg). Single tokens resolve as attach.c's resolveAttachExpr does
 // (attachExprLiteral), not as expression evaluation would: a bare or quoted
-// identifier is its own spelling, NULL is "", a number is its value's text,
-// and an unbound parameter is NULL (ATTACH/DETACH always go through Exec;
-// attach3.test section 12).
+// identifier is its own spelling, NULL is "", a number is its value's text. An
+// unbound parameter is NULL (attach3.test section 12).
 //
 // "file:" URIs (resolveAttachURIPath) accept only parameters this engine can
 // honor: mode (rw/rwc/memory; ro declined), 8_3_names (a no-op off Windows),
@@ -71,12 +69,12 @@ type TableRef struct {
 	Table  string
 }
 
-// ParseAttachStmt recognizes "ATTACH [DATABASE] <path-expr> AS <name-expr>".
-// ok=false with nil error means "not an ATTACH". An ATTACH this parser cannot
-// handle (a complex name, a missing AS, a KEY clause) returns ok=true with an
-// error. path is the resolved value (':memory:' handled by the caller); name is
-// resolved as in attachExprLiteral.
-func ParseAttachStmt(sqlText string) (path, name string, ok bool, err error) {
+// ParseAttachStmt recognizes "ATTACH [DATABASE] expr AS expr [KEY expr]"
+// (parse.y) and evaluates its arguments with params bound. ok=false with nil
+// error means "not an ATTACH". path is the resolved value (':memory:' handled by
+// the caller). The key is evaluated and ignored, as attachFunc does without a
+// codec.
+func ParseAttachStmt(sqlText string, params []Value) (path, name string, ok bool, err error) {
 	toks, lerr := lex(strings.TrimSpace(sqlText))
 	if lerr != nil {
 		return "", "", false, nil
@@ -87,24 +85,26 @@ func ParseAttachStmt(sqlText string) (path, name string, ok bool, err error) {
 	p := newParser(sqlText, toks)
 	p.next() // ATTACH
 	p.consumeKeyword("DATABASE")
-	pathText, perr := parseAttachPath(p)
-	if perr != nil {
-		return "", "", true, perr
+	var args [3]attachArg
+	if args[0], err = parseAttachArg(p); err != nil {
+		return "", "", true, err
 	}
 	if !p.consumeKeyword("AS") {
-		return "", "", true, fmt.Errorf("engine: ATTACH: expected AS")
+		return "", "", true, attachSyntaxError(p)
 	}
-	nt := p.next()
-	name, err = attachSchemaName(nt)
+	if args[1], err = parseAttachArg(p); err != nil {
+		return "", "", true, err
+	}
+	if p.consumeKeyword("KEY") {
+		if args[2], err = parseAttachArg(p); err != nil {
+			return "", "", true, err
+		}
+	}
+	values, err := attachValues(p, args[:], params)
 	if err != nil {
 		return "", "", true, err
 	}
-	if p.peekIsPunct(";") { // parse.y's "ecmd ::= cmdx SEMI"
-		p.next()
-	}
-	if p.peek().kind != tkEOF {
-		return "", "", true, fmt.Errorf("engine: ATTACH: trailing tokens (a KEY clause is not supported)")
-	}
+	pathText, name := values[0], values[1]
 	// A "file:" path is a SQLite URI, not a filename: the oracle resolves
 	// ATTACH 'file:uritest.db' to the file "uritest.db" (verified directly),
 	// so taking it literally here would let two ATTACHes SQLite maps onto ONE
@@ -125,55 +125,83 @@ func ParseAttachStmt(sqlText string) (path, name string, ok bool, err error) {
 	return pathText, name, true, nil
 }
 
-// parseAttachPath resolves ATTACH's PATH argument, consuming its tokens so the
-// caller lands on AS.
+// attachArg is one ATTACH/DETACH argument after resolveAttachExpr (attach.c):
+// a single token's text, or an expression still to run.
+type attachArg struct {
+	text string
+	expr Expr
+}
+
+// parseAttachArg consumes one argument.
 //
-// attachExprLiteral's single-token subset is tried first and kept when AS
-// follows, because it differs from evaluation: a bare identifier is its own
-// spelling ("ATTACH x AS y" attaches "x"), not a column.
+// attachExprLiteral's single-token subset is tried first and kept when the
+// argument ends there, because it differs from evaluation: a bare identifier is
+// its own spelling ("ATTACH x AS y" attaches "x"), not a column.
 //
-// Anything else is an expression compiled with no row context, as codeAttach
-// does (sqlite3ExprCode, attach.c:403; called as a function, attach.c:409), via
-// selectExprValue (expr_value.go). auth.test's "ATTACH ':mem' || 'ory:' AS
-// test1" attaches a private database. A FROM-less subquery works ("ATTACH
-// (SELECT 'q.db') AS y") even with no pager (selectNeedsNoRowSource). A
-// subquery reading a table is still declined: it needs the connection's
-// snapshot, which this shared text->path entry point is not given.
-//
-// attachExprLiteral's syntax error is not terminal here for keywords that can
-// open an expression (attachExprOpeningKeywords): "ATTACH CASE WHEN 1 THEN
-// '<path>' END AS x" is valid in C.
-//
-// The value uses TEXT's NULL -> "" rule (valueToText); "" means a private
-// database.
-func parseAttachPath(p *parser) (string, error) {
+// Anything else is an expression. attachExprLiteral's syntax error is not
+// terminal for keywords that can open one (attachExprOpeningKeywords): "ATTACH
+// CASE WHEN 1 THEN '<path>' END AS x" is valid in C.
+func parseAttachArg(p *parser) (attachArg, error) {
 	start := p.pos
 	t := p.next()
 	text, ok, err := attachExprLiteral(t)
 	if err != nil && !(t.kind == tkIdent && !t.quoted && attachExprOpeningKeywords[t.upper()]) {
-		return "", err
+		return attachArg{}, err
 	}
-	if ok && p.peekIsKeyword("AS") {
-		return text, nil
+	if ok && (p.peek().kind == tkEOF || p.peekIsPunct(";") || p.peekIsKeyword("AS") || p.peekIsKeyword("KEY")) {
+		return attachArg{text: text}, nil
 	}
 	p.pos = start
-	e, perr := p.parseExpr()
-	if perr != nil {
-		return "", fmt.Errorf("engine: ATTACH: %w", perr)
+	e, err := p.parseExpr()
+	return attachArg{expr: e}, err
+}
+
+// attachValues ends the statement, then resolves every argument before running
+// any, as codeAttach does: under a zeroed NameContext (attach.c:373), so a
+// column, an aggregate, FILTER or OVER is a resolve-time error, and through
+// selectExprValue with no row behind it. A subquery reading a table is still
+// declined: it needs the connection's snapshot, which this shared text->value
+// entry point is not given. NULL is "" (valueToText), and a value ends at its
+// first NUL.
+func attachValues(p *parser, args []attachArg, params []Value) ([]string, error) {
+	if p.peekIsPunct(";") { // parse.y's "ecmd ::= cmdx SEMI"
+		p.next()
 	}
-	// Resolve under the zeroed NameContext codeAttach gives its arguments
-	// (attach.c:373, :377-379), so an aggregate, FILTER or OVER in the path
-	// is a resolve-time error as in C ("FILTER may not be used with
-	// non-aggregate ltrim()") rather than parsed and ignored
-	// (requireZeroedNameContext, expr_value.go; i4_compiled_expr_test.go).
-	if err := requireZeroedNameContext(e); err != nil {
-		return "", err
+	if p.peek().kind != tkEOF {
+		return nil, attachSyntaxError(p)
 	}
-	v, verr := (*ReadOnlyPager)(nil).selectExprValue(e)
-	if verr != nil {
-		return "", fmt.Errorf("engine: ATTACH: database path expression: %w", verr)
+	for _, a := range args {
+		if a.expr != nil {
+			if err := requireZeroedNameContext(a.expr); err != nil {
+				return nil, err
+			}
+		}
 	}
-	return valueToText(v), nil
+	values := make([]string, len(args))
+	for i, a := range args {
+		values[i] = a.text
+		if a.expr != nil {
+			v, err := (*ReadOnlyPager)(nil).selectExprValueIn(a.expr, nil, params)
+			if err != nil {
+				return nil, err
+			}
+			values[i] = cString(valueToText(v))
+		}
+	}
+	return values, nil
+}
+
+func attachSyntaxError(p *parser) error {
+	if p.peek().kind == tkEOF {
+		return fmt.Errorf("engine: incomplete input")
+	}
+	return fmt.Errorf("engine: near %q: syntax error", p.peek().text)
+}
+
+// cString is s as C reads a text value: up to its first NUL.
+func cString(s string) string {
+	s, _, _ = strings.Cut(s, "\x00")
+	return s
 }
 
 // resolveAttachURIPath resolves a "file:" ATTACH path as SQLite's URI layer
@@ -401,10 +429,9 @@ func resolveAttachURIPath(raw string) (string, error) {
 	return pathPart, nil
 }
 
-// ParseDetachStmt recognizes "DETACH [DATABASE] <name>". Like ParseAttachStmt,
-// ok=false means "not a DETACH statement"; ok=true with a non-nil error means a
-// malformed DETACH the caller should decline.
-func ParseDetachStmt(sqlText string) (name string, ok bool, err error) {
+// ParseDetachStmt recognizes "DETACH [DATABASE] expr" and evaluates it with
+// params bound. Like ParseAttachStmt, ok=false means "not a DETACH statement".
+func ParseDetachStmt(sqlText string, params []Value) (name string, ok bool, err error) {
 	toks, lerr := lex(strings.TrimSpace(sqlText))
 	if lerr != nil {
 		return "", false, nil
@@ -415,18 +442,15 @@ func ParseDetachStmt(sqlText string) (name string, ok bool, err error) {
 	p := newParser(sqlText, toks)
 	p.next() // DETACH
 	p.consumeKeyword("DATABASE")
-	nt := p.next()
-	name, err = attachSchemaName(nt)
+	arg, err := parseAttachArg(p)
 	if err != nil {
 		return "", true, err
 	}
-	if p.peekIsPunct(";") { // parse.y's "ecmd ::= cmdx SEMI"
-		p.next()
+	values, err := attachValues(p, []attachArg{arg}, params)
+	if err != nil {
+		return "", true, err
 	}
-	if p.peek().kind != tkEOF {
-		return "", true, fmt.Errorf("engine: DETACH: trailing tokens")
-	}
-	return name, true, nil
+	return values[0], true, nil
 }
 
 // attachExprLiteral decodes one token standing for an ATTACH/DETACH PATH or
@@ -450,8 +474,6 @@ func ParseDetachStmt(sqlText string) (name string, ok bool, err error) {
 //   - NULL is "" ("DETACH null" is "no such database: ").
 //   - a number is its value's text ("DETACH 12.5", "ATTACH 0123 AS x"
 //     attaches "123"; stat.test).
-//   - an unbound parameter is NULL, since no caller threads bound values
-//     here.
 //
 // ok is false with nil error for anything else (an expression), leaving the
 // caller to report it; err is set only for the syntax-error case.
@@ -465,14 +487,9 @@ func attachExprLiteral(t token) (text string, ok bool, err error) {
 			return "", false, fmt.Errorf("engine: near %q: syntax error", t.text)
 		}
 		if !t.quoted && attachIncompleteKeywords[t.upper()] {
-			// ok=false, not an error: this token OPENS an expression, so the
-			// PATH position must still get to try parsing one ("ATTACH
-			// CAST(7 AS TEXT) AS y" is a real, accepted statement). Erroring
-			// here instead broke exactly that case. Where the word really is
-			// the whole argument, both callers then reject it -- the path via
-			// parseExpr, the name via attachSchemaName -- which is the
-			// agreement that matters; the oracle's own wording there is
-			// "incomplete input".
+			// ok=false, not an error: this token OPENS an expression
+			// ("ATTACH CAST(7 AS TEXT) AS y"). Where the word is the whole
+			// argument, parseExpr then rejects it.
 			return "", false, nil
 		}
 		if !t.quoted {
@@ -495,8 +512,6 @@ func attachExprLiteral(t token) (text string, ok bool, err error) {
 			return formatFloatText(f), true, nil
 		}
 		return "", false, nil
-	case tkParam:
-		return "", true, nil
 	}
 	return "", false, nil
 }
@@ -525,21 +540,6 @@ var attachExprOpeningKeywords = map[string]bool{"CASE": true, "EXISTS": true, "N
 // them to the identical zero-argument calls).
 var attachCTimeKeywords = map[string]string{
 	"CURRENT_DATE": "date", "CURRENT_TIME": "time", "CURRENT_TIMESTAMP": "datetime",
-}
-
-// attachSchemaName is attachExprLiteral for the NAME position specifically,
-// where an unresolved token is always a terminal error (there is no
-// position-specific fallback message to give, unlike ParseAttachStmt's PATH,
-// which has its own "only a string-literal database path is supported").
-func attachSchemaName(nt token) (string, error) {
-	text, ok, err := attachExprLiteral(nt)
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		return "", fmt.Errorf("engine: ATTACH/DETACH: expected a database name")
-	}
-	return text, nil
 }
 
 // attachedDB is one live ATTACH binding on a write session (DB.attached).
@@ -650,11 +650,11 @@ const maxAttachedDatabases = 10
 // db.attached. The database is opened immediately, so a file that is not ours
 // fails here (C defers that to first access). A missing or zero-length file is
 // created empty first, as C creates it at ATTACH.
-func (db *DB) execAttach(trimmed string) error {
+func (db *DB) execAttach(trimmed string, params []Value) error {
 	if db.confined {
 		return ErrConfined
 	}
-	path, name, ok, err := ParseAttachStmt(trimmed)
+	path, name, ok, err := ParseAttachStmt(trimmed, params)
 	if !ok {
 		// Unreachable: compileWriteProgram only emits ddlAttach for an ATTACH.
 		return fmt.Errorf("engine: ATTACH: not an ATTACH statement: %q", trimmed)
@@ -842,8 +842,8 @@ func (db *DB) execAttach(trimmed string) error {
 // and releasing its pager. The error texts mirror the oracle exactly (verified
 // directly): "main" is a distinct "cannot detach" case, while "temp" -- which
 // is never IN the attached set -- reports the ordinary "no such database".
-func (db *DB) execDetach(trimmed string) error {
-	name, ok, err := ParseDetachStmt(trimmed)
+func (db *DB) execDetach(trimmed string, params []Value) error {
+	name, ok, err := ParseDetachStmt(trimmed, params)
 	if !ok {
 		return fmt.Errorf("engine: DETACH: not a DETACH statement: %q", trimmed)
 	}

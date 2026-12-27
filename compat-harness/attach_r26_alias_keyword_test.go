@@ -57,7 +57,7 @@ func attachAliasOutcomeEngine(t *testing.T, dir, kw string) string {
 	if err := edb.Exec(`ATTACH '` + filepath.Join(dir, "e_"+kw+".db") + `' AS ` + kw); err != nil {
 		return "rejected"
 	}
-	_, name, ok, perr := engine.ParseAttachStmt(`ATTACH '' AS ` + kw)
+	_, name, ok, perr := engine.ParseAttachStmt(`ATTACH '' AS ` + kw, nil)
 	if perr != nil || !ok {
 		t.Fatalf("[%s] the engine ACCEPTED the ATTACH but its parser now refuses the same name", kw)
 	}

@@ -32,10 +32,10 @@ func TestI4AttachSubqueryOverATableStillDeclined(t *testing.T) {
 	}
 	if _, err := cgodb.Exec("ATTACH (SELECT p FROM t) AS y"); err != nil {
 		t.Errorf("the oracle now REJECTS the disclosed shape (%v) -- group I4 recorded it as ACCEPTED; "+
-			"re-read engine/attach.go's parseAttachPath before trusting that disclosure again", err)
+			"re-read engine/attach.go's parseAttachArg before trusting that disclosure again", err)
 	}
 
-	if _, _, ok, err := engine.ParseAttachStmt("ATTACH (SELECT p FROM t) AS y"); err == nil && ok {
+	if _, _, ok, err := engine.ParseAttachStmt("ATTACH (SELECT p FROM t) AS y", nil); err == nil && ok {
 		t.Errorf("the engine now ACCEPTS the disclosed shape -- that is the FIX landing, and it needs a real " +
 			"parity gate (same file attached, writes reach it) rather than this decline pin")
 	}
