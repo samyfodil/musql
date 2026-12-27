@@ -103,3 +103,19 @@ func TestRecursiveCTEParameterLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestRecursiveCTELimitSubquerySlots: a subquery in a recursive CTE's LIMIT or
+// OFFSET has a cache slot of the queue program's own, apart from those of an
+// arm inlined into it.
+func TestRecursiveCTELimitSubquerySlots(t *testing.T) {
+	c, m := boundPair(t, []string{`CREATE TABLE h(id INTEGER PRIMARY KEY)`, `INSERT INTO h VALUES(1),(2),(3)`})
+	for _, q := range []string{
+		`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+(SELECT count(*) FROM h) FROM r WHERE n<20 LIMIT (SELECT 9) OFFSET (SELECT 1)) SELECT group_concat(n) FROM r`,
+		`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<9 LIMIT (SELECT 3) OFFSET (SELECT 1)) SELECT group_concat(n) FROM r`,
+		`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+(SELECT max(id) FROM h) FROM r WHERE n<20 LIMIT (SELECT count(*) FROM h)) SELECT group_concat(n) FROM r`,
+	} {
+		if cv, mv := boundRows(c, q), boundRows(m, q); cv != mv {
+			t.Errorf("%s\n  cgo:    %s\n  musql: %s", q, cv, mv)
+		}
+	}
+}
