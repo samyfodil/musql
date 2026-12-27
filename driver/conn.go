@@ -1401,7 +1401,6 @@ func (c *Conn) execAuxTxn(path, schema, sqlText string, args []engine.Value) (dr
 		return nil, err
 	}
 	c.keepFileModes(path, db)
-	c.tempStore = db.TempStore() // see Conn.tempStore
 	return &execResult{rowsAffected: n, lastInsertID: c.lastInsertRowid}, nil
 }
 

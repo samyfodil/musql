@@ -402,12 +402,14 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 			}
 		} else if stmt, p, s, ok := c.attachedPragma(sqlText); !ok {
 			addTarget(c.path, "")
-		} else if stmt.Name == "database_list" || stmt.Name == "encoding" && !stmt.HasValue {
+		} else if stmt.Name == "database_list" || (stmt.Name == "encoding" || stmt.Name == "temp_store") && !stmt.HasValue {
 			// About the connection: C ignores the qualifier.
 			execSQL = "PRAGMA " + stmt.Name
 			addTarget(c.path, "")
-		} else if stmt.Name == "page_count" || stmt.Name == "freelist_count" {
-			// C's answer counts b-tree pages, which this format has none of.
+		} else if stmt.Name == "page_count" || stmt.Name == "freelist_count" || stmt.Name == "temp_store" {
+			// C's page counts are of b-tree pages, which this format has none
+			// of. A temp_store assignment reaches the temp database, which an
+			// attachment's session does not own.
 			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
 		} else {
 			addTarget(p, s)
