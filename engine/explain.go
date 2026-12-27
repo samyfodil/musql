@@ -908,6 +908,9 @@ func (p *ReadOnlyPager) explainPlanScans(prog *Program, st *explainPlanState) []
 		}
 		switch in.Op {
 		case OpOpenRead:
+			if in.P5&p5Reload != 0 {
+				continue
+			}
 			s := &explainScan{cursor: in.P1, name: explainSourceName(in.P4), order: 1 << 30, plan: prog.scanPlans[in.P1]}
 			scans = append(scans, s)
 			byCursor[in.P1] = s

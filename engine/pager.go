@@ -138,6 +138,10 @@ type ReadOnlyPager struct {
 	// which an unusable INDEXED BY partial index is a decline and not C's
 	// "no query solution" (indexedByNoSolution, where_plan_indexed_by.go).
 	fromBodyDepth int
+	// cSeparate holds, for each body enterFromBody entered, whether C runs it
+	// as a select of its own rather than flattening it into the query that
+	// reads it (cDefersItem); false where that is not known.
+	cSeparate []bool
 	// sortDeferArmed marks the next compileSubProgram as a FROM-clause
 	// subquery's or view's body, and sortDefers is that body while it
 	// compiles: its ORDER BY sorter keeps a MEM_IntReal, and the query
