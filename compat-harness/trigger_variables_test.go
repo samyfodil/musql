@@ -58,6 +58,8 @@ func TestTriggerVariables(t *testing.T) {
 		body(`SELECT ? AND (0)`),
 		body(`SELECT 0x0 AND ?`),
 		body(`SELECT 1 AND 0 AND ?`),
+		body(`SELECT (1 AND 0) AND ?`),
+		body(`SELECT 0 AND 1 AND abs(?)`),
 		body(`SELECT 0 AND (SELECT ?)`),
 		body(`SELECT 0 AND abs(?)`),
 		body(`SELECT -0 AND ?`),
@@ -69,21 +71,76 @@ func TestTriggerVariables(t *testing.T) {
 		`CREATE VIEW w AS SELECT 0 AND ?`,
 		`CREATE VIEW IF NOT EXISTS v AS SELECT ?`,
 	}
-	for _, c := range cases {
-		differ(t, c, append(append([]string{}, setup...), c,
-			`INSERT INTO t VALUES(1)`,
-			`INSERT INTO t VALUES(2)`,
-			`SELECT count(*), quote(min(x)) FROM log`,
+	run := func(driver string, stmts []string) string {
+		db := openDB(t, driver, filepath.Join(t.TempDir(), driver+".db"))
+		defer db.Close()
+		var out strings.Builder
+		// Exec, not the worker: C counts a parameter its parser dropped, so
+		// Query and Exec answer such a CREATE differently there.
+		for _, s := range stmts {
+			_, err := db.Exec(s)
+			fmt.Fprintf(&out, "%s => %s\n", s, errorText(err))
+		}
+		out.WriteString(queryText(db, []string{
+			`SELECT count(*) || ',' || quote(min(x)) FROM log`,
 			`SELECT name FROM sqlite_schema WHERE type IN ('trigger','view') ORDER BY name`,
-		))
+		}))
+		return out.String()
+	}
+	check := func(stmts ...string) {
+		all := append(append([]string{}, setup...), stmts...)
+		all = append(all, `INSERT INTO t VALUES(1)`, `INSERT INTO t VALUES(2)`)
+		if got, want := run("sqlite", all), run("sqlite3", all); got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+	}
+	for _, c := range cases {
+		check(c)
 	}
 
 	// IF NOT EXISTS over an existing trigger returns before the body is checked.
-	differ(t, "if not exists", append(append([]string{}, setup...),
-		body(`SELECT 1`),
+	check(body(`SELECT 1`),
 		`CREATE TRIGGER IF NOT EXISTS tr AFTER INSERT ON t BEGIN SELECT ?; END`,
-		`CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT ?; END`,
-	))
+		`CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT ?; END`)
+}
+
+func openDB(t *testing.T, driver, path string) *sql.DB {
+	db, err := sql.Open(driver, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	return db
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return strings.TrimPrefix(err.Error(), "engine: ")
+}
+
+func queryText(db *sql.DB, stmts []string) string {
+	var out strings.Builder
+	for _, s := range stmts {
+		fmt.Fprintf(&out, "%s => ", s)
+		rows, err := db.Query(s)
+		if err == nil {
+			for rows.Next() {
+				var v string
+				if err = rows.Scan(&v); err != nil {
+					break
+				}
+				fmt.Fprintf(&out, "[%s]", v)
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			rows.Close()
+		}
+		out.WriteString(errorText(err) + "\n")
+	}
+	return out.String()
 }
 
 // A stored trigger with a parameter, which only writable_schema can make, runs
@@ -110,42 +167,9 @@ func TestTriggerStoredVariables(t *testing.T) {
 		`DROP TRIGGER tr`,
 		`ALTER TABLE u RENAME TO u2`,
 	}
-	open := func(driver, path string) *sql.DB {
-		db, err := sql.Open(driver, path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db.SetMaxOpenConns(1)
-		return db
-	}
-	exec := func(db *sql.DB, stmts []string) string {
-		var out strings.Builder
-		for _, s := range stmts {
-			fmt.Fprintf(&out, "%s => ", s)
-			rows, err := db.Query(s)
-			if err == nil {
-				for rows.Next() {
-					var v string
-					if err = rows.Scan(&v); err != nil {
-						break
-					}
-					fmt.Fprintf(&out, "[%s]", v)
-				}
-				if err == nil {
-					err = rows.Err()
-				}
-				rows.Close()
-			}
-			if err != nil {
-				out.WriteString(strings.TrimPrefix(err.Error(), "engine: "))
-			}
-			out.WriteByte('\n')
-		}
-		return out.String()
-	}
 	build := func(driver string) string {
 		path := filepath.Join(t.TempDir(), driver+".db")
-		db := open(driver, path)
+		db := openDB(t, driver, path)
 		defer db.Close()
 		for _, s := range create {
 			if _, err := db.Exec(s); err != nil {
@@ -155,9 +179,9 @@ func TestTriggerStoredVariables(t *testing.T) {
 		return path
 	}
 	answer := func(driver, path string) string {
-		db := open(driver, path)
+		db := openDB(t, driver, path)
 		defer db.Close()
-		return exec(db, use)
+		return queryText(db, use)
 	}
 
 	cgoPath := build("sqlite3")

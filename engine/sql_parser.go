@@ -2380,9 +2380,16 @@ func (p *parser) parseOr() (Expr, error) {
 	return l, nil
 }
 
-func isZeroLiteral(e Expr) bool {
-	l, ok := e.(LiteralExpr)
-	return ok && l.Val.Typ == Int && l.Val.I == 0
+// isFalseOperand reports EP_IsFalse: the literal 0, or an AND that
+// sqlite3ExprAnd has already reduced to it.
+func isFalseOperand(e Expr) bool {
+	switch x := e.(type) {
+	case LiteralExpr:
+		return x.Val.Typ == Int && x.Val.I == 0
+	case BinaryExpr:
+		return x.Op == "AND" && !exprHasFuncCall(x) && (isFalseOperand(x.L) || isFalseOperand(x.R))
+	}
+	return false
 }
 
 // maxExprDepth is SQLITE_MAX_EXPR_DEPTH's default. A chain of n operands of
@@ -2415,7 +2422,7 @@ func (p *parser) parseAnd() (Expr, error) {
 		// sqlite3ExprAnd (expr.c) drops both operands of "0 AND x" unless one
 		// holds a function, and with them any parameter CREATE TRIGGER would
 		// have refused.
-		if p.triggerVars > vars && (isZeroLiteral(l) || isZeroLiteral(r)) &&
+		if p.triggerVars > vars && (isFalseOperand(l) || isFalseOperand(r)) &&
 			!exprHasFuncCall(l) && !exprHasFuncCall(r) {
 			p.triggerVars = vars
 			l = LiteralExpr{Val: boolValue(false)}
