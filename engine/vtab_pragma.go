@@ -47,11 +47,9 @@
 //     so a second argument is an arity error, matching "too many arguments on
 //     pragma_table_list() - max 1" (pragmaVtabSingleArgOnly).
 //   - with no argument, both list everything rather than return zero rows
-//     (pragmaVtabAbsentArgListsAll). Their unordered row order is C's hash
-//     iteration and not reproduced, so gates use ORDER BY (fkey5.test 13.12);
-//     foreign_key_check's content does not depend on order
-//     (fkCheckWholeDatabaseRows), except a "foreign key mismatch" whose text
-//     would, which declines.
+//     (pragmaVtabAbsentArgListsAll). table_list's unordered row order is C's
+//     hash iteration and not reproduced, so gates use ORDER BY;
+//     foreign_key_check's is (fkCheckWholeDatabaseRows).
 package engine
 
 import "fmt"

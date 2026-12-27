@@ -1,9 +1,7 @@
 // This file implements PRAGMA [schema.]foreign_key_check[(<table>)] -- both
 // the single-table form and the unqualified whole-database one. See
 // pragmaForeignKeyCheck for the semantics (every one verified directly against
-// mattn/go-sqlite3) and fkCheckWholeDatabaseRows for why the whole-database
-// form's unreproducible internal visiting order does not make its ROW SET a
-// guess, only (in one narrow case) its error TEXT.
+// mattn/go-sqlite3).
 package engine
 
 import (
@@ -65,27 +63,11 @@ type fkCheckPlan struct {
 //     answers ZERO rows; a name that resolves to nothing at all is an error.
 //     A table with no foreign keys answers zero rows.
 //
-// The UNQUALIFIED form (no table named) checks every table in ONE catalog.
-// Its ROW ORDER is C SQLite's internal schema HASH-TABLE iteration order,
-// which is not reproducible here (five tables created mmm,aaa,zzz,bbb,kkk
-// report as bbb,zzz,kkk,mmm,aaa -- verified directly). That order is NOT the
-// same thing as the row SET being a guess, though: see
-// fkCheckWholeDatabaseRows for why this engine's own (different) visiting
-// order still produces the identical set of rows, just possibly grouped by
-// table in a different sequence -- which is exactly what an explicit
-// "ORDER BY ...table..." on the caller's own SELECT (the only shape this is
-// wrapped for -- vtab_pragma.go) irons back out. Its EXEC form (a bare
-// unqualified "PRAGMA foreign_key_check") is served too, because an Exec
-// discards a pragma's rows in C SQLite anyway and what is left is the
-// accept/decline decision plus the error: see fkCheckWholeDatabase.
+// The UNQUALIFIED form (no table named) checks every table in ONE catalog: see
+// fkCheckWholeDatabaseRows.
 func (p *ReadOnlyPager) pragmaForeignKeyCheck(scope schemaScope, stmt *PragmaStmt) (cols []string, rows [][]Value, err error) {
 	cols = []string{"table", "rowid", "parent", "fkid"}
 	if !stmt.HasValue {
-		// The whole-database form. Its OWN row order is not a guess -- see
-		// fkCheckWholeDatabaseRows -- which is what makes this servable as a
-		// QUERY now (vtab_pragma.go's pragma_foreign_key_check wrapper,
-		// fkey5.test 13.12: "SELECT *, '|' FROM pragma_foreign_key_check AS x
-		// ORDER BY x.\"table\"").
 		return p.fkCheckWholeDatabaseRows(scope)
 	}
 	// An UNQUALIFIED single-table argument resolves across every attached
@@ -121,36 +103,17 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheck(scope schemaScope, stmt *PragmaStm
 //   - A "foreign key mismatch" ANYWHERE aborts the WHOLE pragma -- with
 //     "bad(x REFERENCES p(a))" beside a perfectly good child, the bare pragma
 //     reports the mismatch and none of the good child's violations.
-//
-// The one thing the hash order costs: with TWO mismatching tables, WHICH
-// mismatch is reported depends on which is visited first. So this DECLINES when
-// the tables disagree on the error text, and answers when they cannot (one
-// distinct message, or none). A decline is mirrored onto both engines by the
-// corpus harness and can never cost correctness.
 func (p *ReadOnlyPager) fkCheckWholeDatabase(scope schemaScope) error {
 	_, _, err := p.fkCheckWholeDatabaseRows(scope)
 	return err
 }
 
-// fkCheckWholeDatabaseRows is fkCheckWholeDatabase's ROW-returning form -- the
-// same scan (MAIN only once unqualified, views/virtual tables skipped, a
-// "foreign key mismatch" ANYWHERE aborting the whole pragma, and the identical
-// decline when two mismatched tables disagree on their error text), but
-// collecting every table's violation rows instead of discarding them. This is
-// what makes pragma_foreign_key_check's own bare/whole-database form servable
-// as a QUERY, not just an Exec (pragmaForeignKeyCheck, vtab_pragma.go).
-//
-// The scan order here is this engine's OWN schema order, not C SQLite's
-// internal hash-table iteration -- but unlike the single "which error wins"
-// question above, that never makes the ROW SET wrong: each table's own
-// violations already come back in a fixed (rowid, fkid) order
-// (pragmaForeignKeyCheckTable), so visiting tables in a different sequence only
-// ever reorders whole per-table BLOCKS relative to each other, never reshuffles
-// rows within one. The differential corpus compares order-insensitively unless
-// the SQL itself sorts, and a stable sort by "table" undoes exactly
-// that block-level reordering while leaving each table's own internal order
-// untouched -- which is why every gate for this shape (fkey5.test 13.12,
-// compat-harness/pragma_fkcheck_test.go) pins the ORDER BY "table" spelling.
+// fkCheckWholeDatabaseRows is fkCheckWholeDatabase's ROW-returning form. C
+// visits the tables in its schema hash table's order (pragma.c,
+// PragTyp_FOREIGN_KEY_CHECK), which holds the catalog, the views and the
+// virtual tables too. The order is that of a schema loaded from the file: C's
+// can differ in a connection that dropped a table, or created the first
+// AUTOINCREMENT one, since it loaded its own.
 func (p *ReadOnlyPager) fkCheckWholeDatabaseRows(scope schemaScope) (cols []string, rows [][]Value, err error) {
 	cols = []string{"table", "rowid", "parent", "fkid"}
 	if scope == scopeAny {
@@ -160,27 +123,25 @@ func (p *ReadOnlyPager) fkCheckWholeDatabaseRows(scope schemaScope) (cols []stri
 	if err != nil {
 		return nil, nil, err
 	}
-	rows = [][]Value{}
-	var mismatch error
-	for i := range schemaRows {
-		r := &schemaRows[i]
-		if r.Type != "table" || !scope.accepts(r.Temp) || isCreateVirtualTableSQL(r.SQL) {
-			continue
-		}
-		_, trows, terr := p.pragmaForeignKeyCheckTable(scope, r.Name)
-		if terr != nil {
-			if mismatch != nil && mismatch.Error() != terr.Error() {
-				return nil, nil, fmt.Errorf("%w: PRAGMA foreign_key_check with no table named: two tables report a different error (%v / %v) and which one C SQLite reports depends on its schema hash-table visit order", errVDBEUnsupported, mismatch, terr)
-			}
-			mismatch = terr
-			continue
-		}
-		if mismatch == nil {
-			rows = append(rows, trows...)
+	objs, names := []SchemaRow{{}}, []string{"sqlite_master"}
+	if scope == scopeTemp || isTempSchemaQualifier(p.localSchema) {
+		names[0] = "sqlite_temp_master"
+	}
+	for _, r := range schemaRows {
+		if (r.Type == "table" || r.Type == "view") && scope.accepts(r.Temp) {
+			objs, names = append(objs, r), append(names, r.Name)
 		}
 	}
-	if mismatch != nil {
-		return nil, nil, mismatch
+	rows = [][]Value{}
+	for _, i := range sqliteHashOrder(names) {
+		if objs[i].Type != "table" || isCreateVirtualTableSQL(objs[i].SQL) {
+			continue
+		}
+		_, trows, err := p.pragmaForeignKeyCheckTable(scope, objs[i].Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows = append(rows, trows...)
 	}
 	return cols, rows, nil
 }

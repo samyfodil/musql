@@ -161,12 +161,11 @@ func TestForeignKeyCheckMatchesCSQLite(t *testing.T) {
 		}
 	}
 
-	// The unqualified form is deliberately declined (table order is non-deterministic).
+	// Two tables of this schema mismatch in their own words: the unqualified
+	// form reports the one C SQLite visits first.
 	_, _, err = rp.QueryArgs("PRAGMA foreign_key_check", nil)
-	if err == nil {
-		t.Fatalf("PRAGMA foreign_key_check (unqualified): expected a clean decline, got rows")
-	}
-	if !strings.Contains(err.Error(), "foreign_key_check") {
-		t.Fatalf("PRAGMA foreign_key_check (unqualified): decline should name the pragma, got %v", err)
+	_, cErr := sdb.Exec("PRAGMA foreign_key_check")
+	if err == nil || cErr == nil || !strings.HasSuffix(err.Error(), cErr.Error()) {
+		t.Fatalf("PRAGMA foreign_key_check (unqualified): got %v, C SQLite %v", err, cErr)
 	}
 }
