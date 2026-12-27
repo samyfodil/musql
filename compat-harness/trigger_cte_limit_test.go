@@ -45,6 +45,8 @@ func TestTriggerCTELimitFiringRow(t *testing.T) {
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log ` + rec + `LIMIT 3 OFFSET new.b) SELECT n FROM r; END`}, ins},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log ` + rec + `LIMIT new.a OFFSET 1) SELECT n FROM r; END`}, ins},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log ` + rec + `LIMIT new.a+new.b) SELECT n FROM r; END`}, ins},
+		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log ` + rec + `LIMIT new.a+(SELECT count(*) FROM w WHERE v>0) OFFSET (SELECT new.b)) SELECT n FROM r; END`}, ins},
+		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH r(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT new.a+(SELECT count(*) FROM w WHERE v>0) OFFSET (SELECT new.b)) SELECT n FROM r; END`}, ins},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n%5+1 FROM r ORDER BY 1 DESC LIMIT new.a OFFSET new.b) SELECT n FROM r; END`}, ins},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r LIMIT new.a) SELECT n FROM r; END`},
 			[]string{`INSERT INTO t VALUES(3,1)`, `INSERT INTO t VALUES(2,0),(4,2)`, `INSERT INTO t VALUES(0,0)`, `INSERT INTO t VALUES('x',0)`}},
@@ -164,6 +166,24 @@ func TestCompoundSubqueryParameterLimit(t *testing.T) {
 			}
 			cs.Close()
 			ms.Close()
+		}
+	})
+}
+
+// TestRecursiveCTELimitSubquerySlots: a subquery in a recursive CTE's LIMIT or
+// OFFSET has a cache slot of the queue program's own, apart from those of an
+// arm inlined into it.
+func TestRecursiveCTELimitSubquerySlots(t *testing.T) {
+	withAndWithoutJIT(t, func(t *testing.T) {
+		c, m := boundPair(t, []string{`CREATE TABLE h(id INTEGER PRIMARY KEY)`, `INSERT INTO h VALUES(1),(2),(3)`})
+		for _, q := range []string{
+			`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+(SELECT count(*) FROM h) FROM r WHERE n<20 LIMIT (SELECT 9) OFFSET (SELECT 1)) SELECT group_concat(n) FROM r`,
+			`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<9 LIMIT (SELECT 3) OFFSET (SELECT 1)) SELECT group_concat(n) FROM r`,
+			`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+(SELECT max(id) FROM h) FROM r WHERE n<20 LIMIT (SELECT count(*) FROM h)) SELECT group_concat(n) FROM r`,
+		} {
+			if cv, mv := boundRows(c, q), boundRows(m, q); cv != mv {
+				t.Errorf("%s\n  cgo:    %s\n  musql: %s", q, cv, mv)
+			}
 		}
 	})
 }

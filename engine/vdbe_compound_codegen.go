@@ -114,7 +114,8 @@ func compoundBounds(pager *ReadOnlyPager, cp *compoundProgram, stmt *SelectStmt,
 	}
 	c.emit(Instruction{Op: OpResultRow, P1: out, P2: 2})
 	c.emit(Instruction{Op: OpHalt})
-	cp.bounds = &Program{Insns: c.insns, NReg: c.nReg, NResultCol: 2, ColNames: []string{"limit", "offset"}}
+	cp.bounds = &Program{Insns: c.insns, NReg: c.nReg, NCursors: c.nCursor, NRecRegs: c.nRec, NSorters: c.nSorter,
+		NSubCache: c.nSub, NDistinct: c.nDistinct, NResultCol: 2, ColNames: []string{"limit", "offset"}}
 	cp.boundLimit, cp.boundOffset = limitReg >= 0, offsetReg >= 0
 	return nil
 }
