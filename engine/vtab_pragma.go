@@ -54,7 +54,10 @@
 //     would, which declines.
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // pragmaVtabColumns is each wrapped pragma's own result columns, in order. It
 // restates what the queryPragmaStmt implementations return because Connect must
@@ -145,11 +148,9 @@ var pragmaVtabSingleArgOnly = map[string]bool{
 // written. "SELECT cache_size, schema FROM pragma_cache_size('main')" is
 // (-2000, NULL).
 //
-// So a schema constraint declines: C sets omit=1 in pragmaVtabBestIndex so
-// "WHERE schema='temp'" is never re-tested, while this engine re-applies the
-// WHERE and would either drop the row or report a non-NULL schema. vtab_omit.go
-// could now omit a consumed conjunct (omittingVtabModule), but the two-input
-// pragma modules have not been proven against the oracle for it.
+// C sets omit=1 in pragmaVtabBestIndex, so "WHERE schema='temp'" is not
+// re-tested against that NULL. A constraint this engine could not omit
+// (OmittedConjunct: only a lone literal) declines.
 var pragmaVtabSchemaOnlyHidden = map[string]bool{
 	"cache_size":     true,
 	"collation_list": true,
@@ -166,6 +167,9 @@ func init() {
 const (
 	pragmaVtabHasArg    = 1 << 0
 	pragmaVtabHasSchema = 1 << 1
+	// pragmaVtabSchemaReapplied: a schema-only pragma's constraint is still in
+	// the WHERE.
+	pragmaVtabSchemaReapplied = 1 << 2
 )
 
 // pragmaVtabModule is the VtabModule for one wrapped pragma.
@@ -214,6 +218,25 @@ type pragmaVtabTable struct {
 	schemaOnly bool
 }
 
+// OmittedConjunct claims a schema-only pragma's "schema = <literal>" (see
+// pragmaVtabSchemaOnlyHidden).
+func (m pragmaVtabModule) OmittedConjunct(conj []Expr, scopeName string) int {
+	if !pragmaVtabSchemaOnlyHidden[m.pragma] || pragmaVtabSingleArgOnly[m.pragma] {
+		return -1
+	}
+	cols := []columnInfo{{Name: m.pragma}, {Name: "schema"}}
+	found := -1
+	for i, e := range conj {
+		if ci, op, rhs, ok := matchVtabConstraint(e, cols, scopeName); ok && ci == 1 && op == VtabEQ {
+			if found >= 0 || !vtabOmitLiteralRHS(rhs) {
+				return -1
+			}
+			found = i
+		}
+	}
+	return found
+}
+
 // BestIndex consumes an equality on arg and/or schema, assigning argv slots in
 // that fixed order so Filter/pragmaVtabRows can read them positionally. This is
 // also what makes the CALL form work: a table-valued call's arguments arrive as
@@ -243,11 +266,18 @@ func (t pragmaVtabTable) BestIndex(info *VtabIndexInfo) error {
 			break
 		}
 		for i, c := range info.Constraints {
-			if c.Usable && c.Op == VtabEQ && c.Column == target.col && info.Usage[i].ArgvIndex == 0 {
+			// A schema-only pragma takes the omitted constraint if there is one.
+			if c.Usable && c.Op == VtabEQ && c.Column == target.col && info.Usage[i].ArgvIndex == 0 &&
+				(!t.schemaOnly || c.Omitted || !slices.ContainsFunc(info.Constraints, func(o VtabConstraint) bool {
+					return o.Usable && o.Op == VtabEQ && o.Column == target.col && o.Omitted
+				})) {
 				argv++
 				info.Usage[i].ArgvIndex = argv
 				info.Usage[i].Omit = false // the engine re-applies WHERE; never omit
 				idxNum |= target.bit
+				if t.schemaOnly && !c.Omitted {
+					idxNum |= pragmaVtabSchemaReapplied
+				}
 				break
 			}
 		}
@@ -296,13 +326,8 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 	if idxNum&pragmaVtabHasSchema != 0 {
 		schemaV = argv[i]
 	}
-	// A schema-only-hidden pragma cannot serve a schema CONSTRAINT byte-exactly
-	// without an omit this engine's BestIndex does not have -- see
-	// pragmaVtabSchemaOnlyHidden for the C and for why either alternative is a
-	// wrong answer. Declined, so the unconstrained form (which IS byte-exact,
-	// echoed NULL and all) can still be served.
-	if t.schemaOnly && idxNum&pragmaVtabHasSchema != 0 {
-		return nil, nil, fmt.Errorf("%w: pragma_%s with a schema argument (its hidden \"schema\" column reads back NULL in C SQLite -- pragmaVtabFilter writes azArg[1] where pragmaVtabColumn reads azArg[0] -- which only works because pragmaVtabBestIndex omits the constraint, and this engine re-applies WHERE)", errVDBEUnsupported, t.pragma)
+	if idxNum&pragmaVtabSchemaReapplied != 0 {
+		return nil, nil, fmt.Errorf("%w: pragma_%s with a schema constraint other than a literal or a call argument", errVDBEUnsupported, t.pragma)
 	}
 	if argV.Typ != Null && !pragmaVtabTakesArg[t.pragma] {
 		return nil, nil, fmt.Errorf("engine: pragma_%s takes no argument", t.pragma)
@@ -337,6 +362,10 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 	// where C SQLite answers its row).
 	cols, rows, err := p.queryPragmaStmt(stmt)
 	if err != nil {
+		// pragmaVtabFilter prepares "PRAGMA %Q.name", so C's error quotes it.
+		if t.schemaOnly && err.Error() == "engine: unknown database "+stmt.Schema {
+			err = fmt.Errorf("engine: unknown database '%s'", stmt.Schema)
+		}
 		return nil, nil, err
 	}
 	// The declared schema and the pragma's actual shape must agree; a mismatch
@@ -361,10 +390,9 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 		if !t.schemaOnly {
 			full = append(full, argV)
 		}
-		if !t.singleArg {
-			// schemaV is necessarily NULL for a schemaOnly pragma (a schema
-			// constraint was declined above), which is also what the oracle echoes
-			// there -- see pragmaVtabSchemaOnlyHidden.
+		if t.schemaOnly && !t.singleArg {
+			full = append(full, Value{}) // see pragmaVtabSchemaOnlyHidden
+		} else if !t.singleArg {
 			full = append(full, schemaV)
 		}
 		out[r] = full
