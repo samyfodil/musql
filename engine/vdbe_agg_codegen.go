@@ -292,6 +292,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 	// Index-driven inner-side seeks (annotateJoinSeeks, vdbe_join_seek.go): the
 	// seek preserves ascending-rowid (full-scan) inner order, so an
 	// order-sensitive aggregate (e.g. group_concat) sees the same row sequence.
+	planPropagatedKeySeek(c, srcs, jplan.execOrder, stmt.Where)
 	annotateJoinSeeks(c, srcs, jplan)
 	deferredWhere := andConjuncts(jplan.deferred)
 

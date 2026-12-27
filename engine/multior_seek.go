@@ -348,7 +348,7 @@ func multiOrSubKey(c *compiler, srcs []joinSource, sub Expr, acc wherePlanAccess
 	default:
 		return multiOrSeekKey{}, false
 	}
-	_, first, ok := detectIndexSeekKey(c, srcs, sub, true)
+	_, first, ok := detectIndexSeekKey(c, srcs, sub, true, -1)
 	if !ok {
 		return multiOrSeekKey{}, false
 	}

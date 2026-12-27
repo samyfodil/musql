@@ -208,6 +208,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// Index-driven inner-side seeks (see annotateJoinSeeks, vdbe_join_seek.go).
 	// Safe here for the same reason as the plain scan -- and the final ORDER BY
 	// sort re-imposes output order regardless -- so it only prunes the inner scan.
+	planPropagatedKeySeek(c, srcs, plan.execOrder, stmt.Where)
 	annotateJoinSeeks(c, srcs, plan)
 	deferredWhere := andConjuncts(plan.deferred)
 
