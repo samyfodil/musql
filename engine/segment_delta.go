@@ -1644,11 +1644,12 @@ func withSegmentReadLockOn(segPath string, lf *os.File, recover func() error, wa
 const segmentLockSuffix = ".lock"
 
 // RemoveDatabaseFiles deletes a database file and every file the engine keeps
-// beside it: the delta log, the lock file, and a rollback journal. It is for a
-// database whose life is over -- an in-memory one whose last connection has
-// closed -- and reports nothing, since any of them may never have existed.
+// beside it: the delta log, a compacted file not yet in place, the lock file,
+// and a rollback journal. It is for a database whose life is over -- an
+// in-memory one whose last connection has closed -- and reports nothing, since
+// any of them may never have existed.
 func RemoveDatabaseFiles(path string) {
-	for _, p := range []string{path, path + segDeltaSuffix, path + segmentLockSuffix, path + "-journal"} {
+	for _, p := range []string{path, path + segDeltaSuffix, path + segNextSuffix, path + segmentLockSuffix, path + "-journal"} {
 		os.Remove(p)
 	}
 }

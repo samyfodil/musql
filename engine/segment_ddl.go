@@ -88,6 +88,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// An append load's rows (insert_append_delta.go) are entries for a delta
 	// this rewrite replaces: into the row store, which the rewrite writes from.
 	db.settleAppendLoads(true)
+	stopMerge(n.segPath)
 	// Every change to the pair is announced in the lock file's change word
 	// (segment_change.go), so a reader's freshness check can skip the stamps.
 	endChange, cerr := segChangeBegin(n.segPath)
@@ -137,7 +138,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	dir := filepath.Dir(n.segPath)
 	if n.commitF != nil && !db.inMemory && !n.swept {
 		n.swept = true // once a session: a small rewrite must not list a large directory each time
-		removeLeftovers(n.segPath)
+		removeLeftovers(n.segPath, n.commitF)
 	}
 	w, werr := newSegFileWriterFor(n.segPath)
 	if werr != nil {

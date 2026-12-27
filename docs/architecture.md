@@ -155,6 +155,12 @@ the file.
   `user_version`) is a catalog record in the delta
   (`segment_delta_catalog.go`); any other DDL rewrites the file
   (`segment_ddl.go`).
+  From 32 MiB up no commit waits for a compaction
+  (`segment_compact_beside.go`): the new file is built on a goroutine while
+  commits go on, and put in place with a delta of what was committed since. A
+  crash between the swap's two renames leaves the new file as
+  `<db>.compact-next`, which the next open puts in place; until then it is part
+  of the database, so keep it with the other files.
 - Locking across processes uses OFD byte-range locks (`lock.go`,
   `internal/filelock`).
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/samyfodil/musql/internal/filelock"
 	"github.com/samyfodil/musql/internal/fsio"
 	"github.com/samyfodil/musql/internal/mmapfile"
 )
@@ -106,47 +107,12 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		}
 	}
 
-	removeLeftovers(segPath)
-	w, werr := newSegFileWriterFor(segPath)
+	removeLeftovers(segPath, lf)
+	tmpPath, werr := writeCompacted(segPath, f, st, nil)
 	if werr != nil {
-		f.Close()
 		return false, werr
 	}
-	defer w.discard()
-	tables, berr := mergeSegmentsWithDelta(f, st, w)
-	// The CATALOG rides through unchanged. Compaction rewrites the ROWS; it has no
-	// business touching the schema, and calling the catalog-less WriteSegmentFile
-	// here silently dropped every index, view, trigger and AUTOINCREMENT counter
-	// from the file it produced -- caught by TestExportImportIsLossless, which
-	// compacts on the way out. The log's last catalog record is the catalog by
-	// now (applyDeltaCatalog), and is folded in with the rows.
-	cat := f.Catalog()
-	if berr != nil {
-		f.Close()
-		return false, berr
-	}
-
-	tmp, terr := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+rewriteCompact)
-	if terr != nil {
-		f.Close()
-		return false, terr
-	}
-	tmpPath := tmp.Name()
-	tmp.Close()
 	defer os.Remove(tmpPath) // a no-op once the rename below has taken it
-
-	// The compacted file records the state the PAIR was at, which is what makes
-	// it a drop-in replacement: a reader that accepted segments+delta accepts
-	// this file alone. The old file stays mapped until here: carried segments
-	// were written to the scratch straight out of it.
-	werr = w.finish(tmpPath, tables, cat, st.endCtr, st.endPages)
-	f.Close()
-	if werr != nil {
-		return false, werr
-	}
-	if serr := syncSegFile(tmpPath); serr != nil {
-		return false, serr
-	}
 	// Only the rename is the swap. The new file holds exactly the published
 	// state, so it is published at once, before the directory's sync: a reader
 	// can see nothing the old pair did not hold, and a crash before the sync
@@ -174,6 +140,51 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 	return true, nil
 }
 
+// writeCompacted writes the file that f and its log st fold into beside
+// segPath, synced, and returns its name. It closes f. stop, when not nil, ends
+// it early once set.
+func writeCompacted(segPath string, f *SegmentFile, st *segDeltaState, stop *atomic.Bool) (tmpPath string, err error) {
+	defer f.Close()
+	w, err := newSegFileWriterFor(segPath)
+	if err != nil {
+		return "", err
+	}
+	w.stop = stop
+	defer w.discard()
+	tables, err := mergeSegmentsWithDelta(f, st, w)
+	if err != nil {
+		return "", err
+	}
+	// The CATALOG rides through unchanged. Compaction rewrites the ROWS; it has no
+	// business touching the schema, and calling the catalog-less WriteSegmentFile
+	// here silently dropped every index, view, trigger and AUTOINCREMENT counter
+	// from the file it produced -- caught by TestExportImportIsLossless, which
+	// compacts on the way out. The log's last catalog record is the catalog by
+	// now (applyDeltaCatalog), and is folded in with the rows.
+	cat := f.Catalog()
+
+	tmp, err := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+rewriteCompact)
+	if err != nil {
+		return "", err
+	}
+	tmpPath = tmp.Name()
+	tmp.Close()
+	defer func() {
+		if err != nil {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	// The compacted file records the state the PAIR was at, which is what makes
+	// it a drop-in replacement: a reader that accepted segments+delta accepts
+	// this file alone. The old file stays mapped until here: carried segments
+	// were written to the scratch straight out of it.
+	if err := w.finish(tmpPath, tables, cat, st.endCtr, st.endPages); err != nil {
+		return "", err
+	}
+	return tmpPath, syncSegFile(tmpPath)
+}
+
 // The names of the files a rewrite of a database makes beside it, after the
 // database's own (os.CreateTemp puts digits for the star). The .tmp at their end
 // is what lets removeLeftovers remove them: a copy someone made by hand and
@@ -187,9 +198,23 @@ const (
 
 // removeLeftovers removes what a crash left of an earlier rewrite of segPath,
 // up to a whole database a file. Every such file is made under the writer byte,
-// which the caller holds, so none is in use. What a build before this one left
-// has other names and stays: ".segments-N" does not say whose it is.
-func removeLeftovers(segPath string) {
+// which the caller holds, or under the merge byte, which is taken here on lf
+// unless it is held: then a file is being built, and nothing is removed. So
+// none is in use. What a build before this one left has other names and stays:
+// ".segments-N" does not say whose it is.
+func removeLeftovers(segPath string, lf *os.File) {
+	if ok, err := filelock.LockRange(lf, segMergeByte, 1, true); err != nil || !ok {
+		return
+	}
+	defer releaseLock(lf, segMergeByte, 1)
+	removeLeftoversHeld(segPath)
+}
+
+// removeLeftoversHeld is removeLeftovers for a caller holding both bytes.
+func removeLeftoversHeld(segPath string) {
+	if _, ctr, pages, err := segHead(segPath); err != nil || swapUnfinished(segPath, ctr, pages) {
+		return // what is there is part of the database: a recovery's to put in place
+	}
 	dir, base := filepath.Split(segPath)
 	if dir == "" {
 		dir = "."
@@ -201,6 +226,10 @@ func removeLeftovers(segPath string) {
 	for _, e := range entries {
 		rest, ok := strings.CutPrefix(e.Name(), base)
 		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		if rest == segNextSuffix {
+			os.Remove(filepath.Join(dir, e.Name()))
 			continue
 		}
 		for _, name := range []string{rewriteScratch, rewriteCompact, rewriteDDL, rewriteDelta} {

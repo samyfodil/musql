@@ -263,6 +263,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 			return nil, false, err
 		}
 		live = lf
+		joinMerges(segPath)
 	}
 	fail := func(err error) (*Session, bool, error) {
 		if caught {
@@ -270,6 +271,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		}
 		if ownLive {
 			live.Close()
+			leaveMerges(segPath, false)
 		}
 		return nil, false, err
 	}
@@ -967,6 +969,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	if merr != nil {
 		return false, merr
 	}
+	wasBase := [2]uint32{n.baseCtr, n.basePages}
 	if moved || !n.sameStamp(lockedStamp) {
 		if rerr := n.refreshPairIdentity(); rerr != nil {
 			return false, rerr
@@ -1005,7 +1008,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	// measure them was 10% of a 10M-row load. Same order as below: a stale image
 	// is refused before anything is written.
 	if !compactionOffForTest && lockedStamp[0].there && n.maxSize == 0 &&
-		int64(changes.len())*segDeltaMinRecord+segDeltaBatchBytes(segRecs) > compactionThreshold(lockedStamp[0].size)-n.deltaLogicalSize(lockedStamp[1]) {
+		int64(changes.len())*segDeltaMinRecord+segDeltaBatchBytes(segRecs) > compactionThreshold(lockedStamp[0].size)-n.logBeforeLoad(lockedStamp) {
 		if n.loadedCtr != n.endCtr || n.loadedPages != n.endPages {
 			return false, fmt.Errorf("%w: another connection committed while this transaction was open", ErrBusy)
 		}
@@ -1067,7 +1070,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	// own compaction check (compactIfWorthIt) rewrites at, appending it first
 	// only writes the rows twice -- once into the delta, once more into the
 	// file the compaction then builds. Rewrite now, once.
-	if !compactionOffForTest && compactionDueAfter(lockedStamp[0], n.deltaLogicalSize(lockedStamp[1]), recs) {
+	if !compactionOffForTest && compactionDueAfter(lockedStamp[0], n.logBeforeLoad(lockedStamp), recs) {
 		if err := n.rewriteFileKeeping(true); err != nil {
 			return false, err
 		}
@@ -1106,6 +1109,13 @@ func (n *Session) commitMainLocked() (bool, error) {
 		n.loadedCtr, n.loadedPages = n.endCtr, n.endPages
 		if n.pubFile {
 			n.viewPub = n.appendAt.pub
+			if wasBase != [2]uint32{n.baseCtr, n.basePages} {
+				// A compaction replaced the files since this session read them. Its
+				// rows stand, but the next statement reads the new ones: a session
+				// always in a transaction when it happens would keep the file it
+				// opened, and every row committed since, for good.
+				n.viewPub = pubRecord{}
+			}
 		}
 	}
 	n.deltaEnd = n.appendAt.offset
@@ -1200,7 +1210,7 @@ func (n *Session) drainSmallLoads(stamp [2]fileStamp) {
 	if compactionOffForTest || !stamp[0].there {
 		return
 	}
-	room := compactionThreshold(stamp[0].size) - n.deltaLogicalSize(stamp[1]) - int64(db.changeLog.len())*segDeltaMinRecord
+	room := compactionThreshold(stamp[0].size) - n.logBeforeLoad(stamp) - int64(db.changeLog.len())*segDeltaMinRecord
 	// Logging a row costs far more per byte than the rewrite's copy (a million
 	// rows on a 1 GiB file: 4.4 s drained, 3.1 s rewritten), so only a load
 	// small beside the file drains.
@@ -1349,6 +1359,7 @@ func (n *Session) Close() error {
 	n.appendAt.release()
 	n.releaseCommitLock()
 	n.releaseLive()
+	leaveMerges(n.segPath, true)
 	n.segStat.release()
 	n.deltaStat.release()
 	n.change.close()
@@ -1607,6 +1618,7 @@ func (n *Session) Discard() error {
 	n.appendAt.release()
 	n.releaseCommitLock()
 	n.releaseLive()
+	leaveMerges(n.segPath, false)
 	n.segStat.release()
 	n.deltaStat.release()
 	n.closed = true
@@ -2198,6 +2210,18 @@ func (n *Session) deltaLogicalSize(d fileStamp) int64 {
 	return d.size
 }
 
+// logBeforeLoad is how much of the log a commit counts with its own batch when
+// it decides whether to rewrite the file at once: all of it, or none where the
+// compaction runs beside the commits, so that only a batch past the threshold by
+// itself is a load.
+func (n *Session) logBeforeLoad(pair [2]fileStamp) int64 {
+	log := n.deltaLogicalSize(pair[1])
+	if n.mergesBeside(pair[0].size + log) {
+		return 0
+	}
+	return log
+}
+
 func (n *Session) compactIfWorthIt() {
 	if compactionOffForTest {
 		return
@@ -2213,6 +2237,8 @@ func (n *Session) compactIfWorthIt() {
 	threshold := compactionThreshold(st.size)
 	if n.legacyConcat {
 		threshold = 0 // see Session.legacyConcat
+	} else if n.compactBeside(st.size, n.deltaLogicalSize(pair[1]), threshold) {
+		return
 	}
 	did, cerr := n.compactIfLargerThanAt(pair, threshold)
 	if !did || cerr != nil {
