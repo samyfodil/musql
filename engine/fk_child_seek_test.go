@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -68,13 +69,19 @@ func TestAParentRowFindsItsChildrenWithoutReadingTheTable(t *testing.T) {
 						for i := 1; i <= 5; i++ {
 							run(fmt.Sprintf(f.write, i))
 						}
-						var before, after runtime.MemStats
-						runtime.ReadMemStats(&before)
-						for i := 11; i <= 30; i++ {
-							run(fmt.Sprintf(f.write, i))
+						// The cheapest of three rounds: an index the session builds once,
+						// for the writes that follow, is not a cost of each row.
+						least := uint64(math.MaxUint64)
+						for first := 11; first <= 51; first += 20 {
+							var before, after runtime.MemStats
+							runtime.ReadMemStats(&before)
+							for i := first; i < first+20; i++ {
+								run(fmt.Sprintf(f.write, i))
+							}
+							runtime.ReadMemStats(&after)
+							least = min(least, (after.Mallocs-before.Mallocs)/20)
 						}
-						runtime.ReadMemStats(&after)
-						return (after.Mallocs - before.Mallocs) / 20
+						return least
 					}
 					if few, many := cost(1000), cost(20000); many > few+few/2+100 {
 						t.Errorf("a parent row allocates %d times among 1,000 child rows, %d among 20,000", few, many)
