@@ -184,10 +184,11 @@ func (t jsonEachTable) BestIndex(info *VtabIndexInfo) error {
 	return nil
 }
 
-// jsonEachIsCText reports whether v is what sqlite3_result_text(-1) makes of
-// its own text rendering: a TEXT without an embedded NUL.
+// jsonEachIsCText reports whether v equals what sqlite3_result_text(-1) makes
+// of its own text rendering: a TEXT without an embedded NUL, or an INTEGER,
+// which the hidden column's NUMERIC affinity reads back.
 func jsonEachIsCText(v Value) bool {
-	return v.Typ == Text && bytes.IndexByte(v.S, 0) < 0
+	return v.Typ == Text && bytes.IndexByte(v.S, 0) < 0 || v.Typ == Int
 }
 
 // jsonEachInputName spells the hidden input column col for an error message.

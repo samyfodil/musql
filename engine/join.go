@@ -30,6 +30,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -121,8 +122,10 @@ type joinedTable struct {
 
 	// tvfArgs is a table-valued function's argument list, whose column
 	// references are dependencies of its binding position
-	// (placeAfterTvfArgs); nil for every other source.
-	tvfArgs []Expr
+	// (placeAfterTvfArgs); nil for every other source. tvfNeeds is the tables
+	// its hidden-column constraints read (joinSource.vtabNeeds).
+	tvfArgs  []Expr
+	tvfNeeds map[int]bool
 }
 
 // resolveFrom resolves every table named in a FROM clause and computes each
@@ -2421,11 +2424,12 @@ func computeExecOrder(jts []joinedTable, scopes []tableScope, where Expr) ([]int
 }
 
 // placeAfterTvfArgs keeps each table-valued function after the tables its
-// arguments read. C adds every argument as a WHERE term on the function's
-// hidden column (whereexpr.c:1926-1935), making those tables prerequisites;
-// without this "json_each(t.a) j, t" put j outermost. Each step binds the first
-// table whose dependencies are bound; an unsatisfiable dependency leaves placed
-// unchanged and the argument then refuses to fold.
+// arguments read, or the constraints on its hidden columns. C adds every
+// argument as a WHERE term on the function's hidden column
+// (whereexpr.c:1926-1935), making those tables prerequisites; without this
+// "json_each(t.a) j, t" put j outermost. Each step binds the first table whose
+// dependencies are bound; an unsatisfiable dependency leaves placed unchanged
+// and the argument then refuses to fold.
 func placeAfterTvfArgs(placed []int, jts []joinedTable, scopes []tableScope) []int {
 	deps := map[int]map[int]bool{}
 	for _, t := range placed {
@@ -2434,6 +2438,12 @@ func placeAfterTvfArgs(placed []int, jts []joinedTable, scopes []tableScope) []i
 				deps[t] = map[int]bool{}
 			}
 			collectTableRefs(a, scopes, deps[t])
+		}
+		if len(jts[t].tvfNeeds) > 0 {
+			if deps[t] == nil {
+				deps[t] = map[int]bool{}
+			}
+			maps.Copy(deps[t], jts[t].tvfNeeds)
 		}
 		delete(deps[t], t)
 	}

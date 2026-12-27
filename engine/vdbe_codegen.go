@@ -35,6 +35,9 @@ type compiler struct {
 	// reads its code makes of this frame and those above it (outerReadSink).
 	subSink *outerReadSink
 
+	// inSubqueries is inSubquery's answers.
+	inSubqueries map[*SelectStmt]inSubquery
+
 	// rowOrderFree is set by compileScanAggregate around its loops when no part
 	// of the result can depend on the order the rows arrive in -- every
 	// aggregate a count, no bare column, nothing reading the anchor row -- so

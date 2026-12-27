@@ -255,18 +255,7 @@ func withVtabWhere(p *ReadOnlyPager, stmt *SelectStmt) []FromItem {
 	// INDEX turns on whether the statement offered a MATCH, and answering
 	// "it did not" for an item nobody ever handed the WHERE to would be a
 	// wrong answer rather than a decline.
-	conj := []Expr{}
-	if stmt.Where != nil {
-		conj = splitTopLevelAnd(stmt.Where)
-	}
-	// "x BETWEEN a AND b" is also offered as "x >= a" and "x <= b", the two
-	// virtual terms exprAnalyze adds for it (whereexpr.c, TK_BETWEEN). They go
-	// after the conjuncts, whose positions the omit stamps count.
-	for _, e := range conj[:len(conj):len(conj)] {
-		if b, ok := e.(BetweenExpr); ok && !b.Not {
-			conj = append(conj, BinaryExpr{Op: ">=", L: b.X, R: b.Lo}, BinaryExpr{Op: "<=", L: b.X, R: b.Hi})
-		}
-	}
+	conj := vtabWhereTerms(stmt.Where)
 	out := make([]FromItem, len(from))
 	copy(out, from)
 	for i := range out {
@@ -275,6 +264,21 @@ func withVtabWhere(p *ReadOnlyPager, stmt *SelectStmt) []FromItem {
 		out[i].fts3ContentUnneeded, out[i].fts3ContentWanted = fts3StmtContentUnneeded(p, stmt, out[i].Table, out[i].Alias)
 	}
 	return out
+}
+
+// vtabWhereTerms is clause's top-level conjuncts as a virtual table is offered
+// them, never nil.
+func vtabWhereTerms(clause Expr) []Expr {
+	conj := append([]Expr{}, splitTopLevelAnd(clause)...)
+	// "x BETWEEN a AND b" is also offered as "x >= a" and "x <= b", the two
+	// virtual terms exprAnalyze adds for it (whereexpr.c, TK_BETWEEN). They go
+	// after the conjuncts, whose positions the omit stamps count.
+	for _, e := range conj[:len(conj):len(conj)] {
+		if b, ok := e.(BetweenExpr); ok && !b.Not {
+			conj = append(conj, BinaryExpr{Op: ">=", L: b.X, R: b.Lo}, BinaryExpr{Op: "<=", L: b.X, R: b.Hi})
+		}
+	}
+	return conj
 }
 
 // ---- read-path integration (join.go's resolveFrom calls these) ----
@@ -460,58 +464,27 @@ func (p *ReadOnlyPager) materializeVtab(it FromItem, params []Value, outer *eval
 
 	// A module whose rows come from the DATABASE this pager reads, rather than
 	// from the module alone, is served here instead of through a cursor: a
-	// VtabCursor never sees a pager. The eponymous pragma_* table-valued
-	// functions (vtab_pragma.go) are that case -- they run the wrapped PRAGMA
-	// against p -- and they still go through BestIndex above, because their
-	// hidden arg/schema inputs arrive as ordinary constraints.
-	if pt, isPragma := tab.(pragmaVtabTable); isPragma {
-		rows, rowids, perr := pt.pragmaVtabRows(p, info.IdxNum, argv)
-		if perr != nil {
-			return nil, nil, nil, perr
-		}
-		return cols, rows, rowids, nil
+	// VtabCursor never sees a pager. They still go through BestIndex above,
+	// because their hidden inputs arrive as ordinary constraints.
+	var fromPager func(argv []Value) ([][]Value, []int64, error)
+	switch t := tab.(type) {
+	case pragmaVtabTable: // runs the wrapped PRAGMA against p (vtab_pragma.go)
+		fromPager = func(argv []Value) ([][]Value, []int64, error) { return t.pragmaVtabRows(p, info.IdxNum, argv) }
+	case fts3AuxTable: // the target fts3/fts4 table's term index (vtab_fts3aux.go)
+		fromPager = func(argv []Value) ([][]Value, []int64, error) { return t.fts3AuxRows(p, info.IdxNum, argv) }
+	case fts5VocabTable: // the target fts5 table's %_content, tokenized again (vtab_fts5vocab.go)
+		fromPager = func(argv []Value) ([][]Value, []int64, error) { return t.fts5VocabRows(p, info.IdxNum, argv) }
+	case dbstatTable: // this database's tables and indexes (vtab_dbstat.go)
+		fromPager = func(argv []Value) ([][]Value, []int64, error) { return t.dbstatRows(p, info.IdxNum, argv) }
+	case vec1CatTable: // the connection's vec1 tables (vec1_cat.go)
+		fromPager = func([]Value) ([][]Value, []int64, error) { return p.vec1CatRows() }
+	case vectorTopKTable: // a search of a table of this database (vector_index.go)
+		fromPager = func(argv []Value) ([][]Value, []int64, error) { return p.vectorTopKRows(info.IdxNum, argv) }
 	}
-	// fts4aux is the other one: it reads the TARGET fts3/fts4 table's term
-	// index out of the same database (vtab_fts3aux.go).
-	if at, isAux := tab.(fts3AuxTable); isAux {
-		rows, rowids, aerr := at.fts3AuxRows(p, info.IdxNum, argv)
-		if aerr != nil {
-			return nil, nil, nil, aerr
-		}
-		return cols, rows, rowids, nil
-	}
-	// fts5vocab is fts4aux's fts5 counterpart: it reads the TARGET fts5
-	// table's %_content and re-tokenizes it (vtab_fts5vocab.go).
-	if vt, isVocab := tab.(fts5VocabTable); isVocab {
-		rows, rowids, verr := vt.fts5VocabRows(p, info.IdxNum, argv)
-		if verr != nil {
-			return nil, nil, nil, verr
-		}
-		return cols, rows, rowids, nil
-	}
-
-	// dbstat sizes this database's tables and indexes (vtab_dbstat.go).
-	if dt, isStat := tab.(dbstatTable); isStat {
-		rows, rowids, serr := dt.dbstatRows(p, info.IdxNum, argv)
-		if serr != nil {
-			return nil, nil, nil, serr
-		}
-		return cols, rows, rowids, nil
-	}
-
-	// vec1cat lists the connection's vec1 tables (vec1_cat.go).
-	if _, isCat := tab.(vec1CatTable); isCat {
-		rows, rowids, cerr := p.vec1CatRows()
-		if cerr != nil {
-			return nil, nil, nil, cerr
-		}
-		return cols, rows, rowids, nil
-	}
-	// vector_top_k searches a table of this database (vector_index.go).
-	if _, isTopK := tab.(vectorTopKTable); isTopK {
-		rows, rowids, verr := p.vectorTopKRows(info.IdxNum, argv)
-		if verr != nil {
-			return nil, nil, nil, verr
+	if fromPager != nil {
+		rows, rowids, err := vtabInLoopRows(info.inLoops, argv, fromPager)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 		return cols, rows, rowids, nil
 	}
@@ -595,8 +568,11 @@ func (p *ReadOnlyPager) vtabFilterArgs(it FromItem, cols []columnInfo, tab Virtu
 		info.omitOffset = info.Usage[i].ArgvIndex > 0 && info.Usage[i].Omit
 	}
 	for i, in := range loops {
-		// The WHERE no longer tests an IN the module was to consume.
 		if info.Usage[i].ArgvIndex < 1 {
+			if !constraints[i].Omitted {
+				continue
+			}
+			// The WHERE no longer tests an IN the module was to consume.
 			return nil, nil, nil, fmt.Errorf("%w: %s() did not take the IN it was given", errVDBEUnsupported, it.Table)
 		}
 		info.inLoops = append(info.inLoops, vtabInLoop{arg: info.Usage[i].ArgvIndex - 1, vals: in})
@@ -885,15 +861,20 @@ func (p *ReadOnlyPager) buildVtabConstraints(it FromItem, cols []columnInfo, par
 	}
 	for ci2, conj := range it.tvfWhere {
 		if f, isLoop := conj.(FuncExpr); isLoop && f.Name == vtabInLoopFn {
-			col, in, lerr := p.vtabInLoopValues(f, params, outer, trig, from, corr, ci2)
+			cons, in, lerr := p.vtabInLoopValues(f, params, outer, trig, from, corr, ci2)
 			if lerr != nil {
 				return nil, nil, nil, nil, lerr
 			}
-			if loops == nil {
-				loops = map[int][]Value{}
+			if !cons.Omitted && r33sFoldIdent(it.Table) == "generate_series" && slices.ContainsFunc(in, func(v Value) bool { return v.Typ != Int }) {
+				cons.Usable = false // the column reads the integer it made of it
 			}
-			loops[len(cs)] = in
-			cs = append(cs, VtabConstraint{Column: col, Op: VtabEQ, Usable: true, Omitted: true})
+			if cons.Usable {
+				if loops == nil {
+					loops = map[int][]Value{}
+				}
+				loops[len(cs)] = in
+			}
+			cs = append(cs, cons)
 			vals = append(vals, Value{})
 			srcs = append(srcs, -1)
 			continue

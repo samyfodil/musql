@@ -2048,8 +2048,9 @@ func (fs *triggerFireState) leave() {
 // checkTriggerBodyTables rejects a trigger whose body names a table that does
 // not exist. C compiles the trigger program at prepare time, so the error does
 // not depend on how many rows match (fts3conf.test 4.4.2: "no such table:
-// main.AFTS" even for an empty table). Virtual tables and views count as
-// existing, as sqlite3LocateTable resolves all three (fts5content.test 2.1).
+// main.AFTS" even for an empty table). Virtual tables, a table-valued function
+// named without a call among them, and views count as existing, as
+// sqlite3LocateTable resolves them all (fts5content.test 2.1).
 func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 	schema := localSchemaOr(db.localSchema)
 	for _, tr := range trs {
@@ -2057,7 +2058,7 @@ func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 			if name == "" {
 				continue
 			}
-			if db.findTableMeta(name) == nil && db.findViewMeta(name) == nil && db.findVtabMeta(name) == nil {
+			if db.findTableMeta(name) == nil && db.findViewMeta(name) == nil && db.findVtabMeta(name) == nil && !isEponymousVtabName(name) {
 				// A TEMP trigger's unqualified body reference gets the full
 				// TEMP/MAIN/ATTACHED search (sqlite3FindTable, build.c:373-385):
 				// sqlite3FixInit sets bTemp = (iDb==1) (attach.c:539), so the

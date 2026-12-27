@@ -24,7 +24,8 @@ package engine
 // - Equality operators only, but for a right-hand side that reads only an
 //   enclosing query's row, which is fixed for the whole run.
 // - Only sources whose rows are driven by the module's BestIndex/Filter.
-// - INNER joins only; RIGHT/FULL need the full row set materialized upfront.
+// - INNER and LEFT joins only, a LEFT JOIN's function taking what its own ON
+//   gives; RIGHT/FULL need the full row set materialized upfront.
 // - Not combined with an index-order key from the planner.
 
 // vtabCorrTerm is one virtual-table constraint whose right-hand side is
@@ -166,10 +167,8 @@ func annotateVtabCorrelations(c *compiler, srcs []joinSource, plan joinPlan) {
 		if rightTVF >= 0 {
 			continue
 		}
-		if level == 0 || s.left {
-			if !s.left {
-				terms = append(terms, enclosingRowTerms(c, s)...)
-			}
+		if level == 0 {
+			terms = append(terms, enclosingRowTerms(c, s)...)
 			if len(terms) > 0 {
 				srcs[origIdx].vtabCorr = withConstantTerms(s, terms)
 			}
@@ -181,44 +180,49 @@ func annotateVtabCorrelations(c *compiler, srcs []joinSource, plan joinPlan) {
 				continue
 			}
 			// Skip literals and constants that already fold standalone.
-			if !keyRefsOnlyCursors(c, rhs, outer) || keyRefsOnlyCursors(c, rhs, nil) {
-				continue
+			if tvfArgIsLateral(c, rhs, outer) {
+				terms = append(terms, vtabCorrTerm{conj: j, col: ci, op: op, rhs: rhs})
 			}
-			terms = append(terms, vtabCorrTerm{conj: j, col: ci, op: op, rhs: rhs})
 		}
-		terms = append(terms, inRowsTerms(s)...)
+		terms = append(terms, inLoopTerms(c, s, outer)...)
 		if len(terms) > 0 {
 			srcs[origIdx].vtabCorr = withConstantTerms(s, terms)
 		}
 	}
 }
 
-// inRowsTerms is the rows of every IN subquery s consumes that reads an
-// enclosing query's row (vtabInRowsFn): fixed for one run of the statement,
-// so computed where any level opens.
-func inRowsTerms(s joinSource) []vtabCorrTerm {
+// inLoopTerms is the values of every IN s consumes that read a row of outer or
+// of an enclosing query, a subquery's (vtabInRowsFn) all together.
+func inLoopTerms(c *compiler, s joinSource, outer map[int]bool) []vtabCorrTerm {
 	var terms []vtabCorrTerm
 	for j, conj := range s.vtabItem.tvfWhere {
-		if f, isLoop := conj.(FuncExpr); isLoop && f.Name == vtabInLoopFn {
-			for k, e := range f.Args[3:] {
-				if rows, ok := e.(FuncExpr); ok && rows.Name == vtabInRowsFn {
-					terms = append(terms, vtabCorrTerm{conj: j, elem: k + 1, op: VtabEQ, rhs: e})
+		list, _ := vtabInLoopList(conj)
+		for k, e := range list {
+			ok := tvfArgIsLateral(c, e, outer)
+			if f, isFn := e.(FuncExpr); isFn && f.Name == vtabInRowsFn {
+				in, known := c.inSubquery(f.Args[0].(SubqueryExpr).Stmt)
+				ok = known
+				for cursor := range in.reads {
+					ok = ok && outer[cursor]
 				}
+			}
+			if ok {
+				terms = append(terms, vtabCorrTerm{conj: j, elem: k + 1, op: VtabEQ, rhs: e})
 			}
 		}
 	}
 	return terms
 }
 
-// withConstantTerms adds to a correlated source's terms its arguments and
-// constraints that read no row at all, so they are coded once into the
-// program with the rest rather than compiled and run again for every outer
-// row (foldVtabInputValue).
+// withConstantTerms adds to a correlated source's terms its arguments,
+// constraints and IN values that read no row at all, so they are coded once
+// into the program with the rest rather than compiled and run again for every
+// outer row (foldVtabInputValue).
 func withConstantTerms(s joinSource, terms []vtabCorrTerm) []vtabCorrTerm {
 	constant := func(e Expr) bool { return exprRefsOnly(e, func(ColumnExpr) bool { return false }) }
-	has := func(arg, conj int) bool {
+	has := func(arg, conj, elem int) bool {
 		for _, t := range terms {
-			if arg > 0 && t.arg == arg || arg == 0 && t.arg == 0 && t.elem == 0 && t.conj == conj {
+			if arg > 0 && t.arg == arg || arg == 0 && t.arg == 0 && t.elem == elem && t.conj == conj {
 				return true
 			}
 		}
@@ -227,14 +231,20 @@ func withConstantTerms(s joinSource, terms []vtabCorrTerm) []vtabCorrTerm {
 	if s.vtabItem.TableFunc {
 		hidden := hiddenColIndices(s.scope.cols)
 		for ai, arg := range s.vtabItem.TableFuncArgs {
-			if ai < len(hidden) && !has(ai+1, 0) && constant(arg) {
+			if ai < len(hidden) && !has(ai+1, 0, 0) && constant(arg) {
 				terms = append(terms, vtabCorrTerm{arg: ai + 1, col: hidden[ai], op: VtabEQ, rhs: arg})
 			}
 		}
 	}
 	for j, conj := range s.vtabItem.tvfWhere {
-		if ci, op, rhs, ok := matchVtabConstraint(conj, s.scope.cols, s.scope.name); ok && !has(0, j) && constant(rhs) {
+		if ci, op, rhs, ok := matchVtabConstraint(conj, s.scope.cols, s.scope.name); ok && !has(0, j, 0) && constant(rhs) {
 			terms = append(terms, vtabCorrTerm{conj: j, col: ci, op: op, rhs: rhs})
+		}
+		list, _ := vtabInLoopList(conj)
+		for k, e := range list {
+			if !has(0, j, k+1) && constant(e) {
+				terms = append(terms, vtabCorrTerm{conj: j, elem: k + 1, op: VtabEQ, rhs: e})
+			}
 		}
 	}
 	return terms
@@ -251,19 +261,8 @@ func enclosingRowTerms(c *compiler, s joinSource) []vtabCorrTerm {
 		if ok && tvfArgIsLateral(c, rhs, nil) {
 			terms = append(terms, vtabCorrTerm{conj: j, col: ci, op: op, rhs: rhs})
 		}
-		// A consumed IN's values the same way, each its own term.
-		if f, isLoop := conj.(FuncExpr); isLoop && f.Name == vtabInLoopFn && len(f.Args) > 3 {
-			if _, isSub := f.Args[3].(SubqueryExpr); isSub {
-				continue
-			}
-			for k, e := range f.Args[3:] {
-				if rows, ok := e.(FuncExpr); ok && rows.Name == vtabInRowsFn || tvfArgIsLateral(c, e, nil) {
-					terms = append(terms, vtabCorrTerm{conj: j, elem: k + 1, op: VtabEQ, rhs: e})
-				}
-			}
-		}
 	}
-	return terms
+	return append(terms, inLoopTerms(c, s, nil)...)
 }
 
 // tvfArgIsLateral reports whether a table-valued function argument reads a
