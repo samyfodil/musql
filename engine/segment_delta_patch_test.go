@@ -72,7 +72,7 @@ func TestSegDeltaPatchRoundTrip(t *testing.T) {
 			t.Errorf("v%d: %d patches read the committed row, want %d", version, patches, wantPatches)
 		}
 		for r, w := range want {
-			if got := st.live[0][r]; !reflect.DeepEqual(normalizeForCompare(got), normalizeForCompare(w)) {
+			if got := st.live[0].row(r); !reflect.DeepEqual(normalizeForCompare(got), normalizeForCompare(w)) {
 				t.Errorf("v%d: row %d = %v, want %v", version, r, got, w)
 			}
 		}

@@ -1815,24 +1815,22 @@ func (src *segSource) deltaSplitFor(rootPage uint32, segs []*segment, low *segLo
 		return nil, false
 	}
 	live, dead := src.delta.live[ti], src.delta.dead[ti]
-	if len(live)+len(dead) > segDeltaSplitMax {
+	if live.len()+len(dead) > segDeltaSplitMax {
 		return nil, false
 	}
-	sp := &segDeltaSplit{named: make(map[int64]bool, len(live)+len(dead)), blocks: make([][]int64, len(low.cols))}
+	sp := &segDeltaSplit{named: make(map[int64]bool, live.len()+len(dead)), blocks: make([][]int64, len(low.cols))}
 	for rid := range dead {
 		sp.named[rid] = true
 	}
-	rids := make([]int64, 0, len(live))
-	for rid := range live {
+	rids := live.rowids() // ascending, as a scan meets them
+	for _, rid := range rids {
 		sp.named[rid] = true
-		rids = append(rids, rid)
 	}
-	slices.Sort(rids) // ascending, as a scan meets them
 	for i := range sp.blocks {
 		sp.blocks[i] = make([]int64, len(rids))
 	}
 	for r, rid := range rids {
-		vals := live[rid]
+		vals := live.row(rid)
 		for i, c := range low.cols {
 			asNull := i < len(low.nullCol) && low.nullCol[i]
 			isIPK := c == ipkCol && ipkCol >= 0

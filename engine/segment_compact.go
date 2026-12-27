@@ -264,14 +264,14 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 				emitErr = cut.add(rowid, vals)
 			}
 		}
-		dRows := st.rowsFor(ti)
+		dRows, dVals := st.rowsFor(ti), st.live[ti]
 		di := 0
 		for k, sg := range segs {
 			nCols := len(sg.cols)
 			if sg.nRows > 0 {
 				lo, hi := int64(sg.Rowid(0)), int64(sg.Rowid(sg.nRows-1))
 				for di < len(dRows) && dRows[di].rowid < lo {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				// A SEGMENT NO LOG RECORD TOUCHES IS CARRIED OVER AS ITS BYTES.
@@ -311,11 +311,11 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			for i := 0; i < sg.nRows; i++ {
 				rowid := int64(sg.Rowid(i))
 				for di < len(dRows) && dRows[di].rowid < rowid {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				if di < len(dRows) && dRows[di].rowid == rowid {
-					emit(uint64(rowid), dRows[di].vals)
+					emit(uint64(rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 					continue
 				}
@@ -334,7 +334,7 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			}
 		}
 		for ; di < len(dRows); di++ {
-			emit(uint64(dRows[di].rowid), dRows[di].vals)
+			emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 		}
 		if emitErr != nil {
 			return nil, emitErr

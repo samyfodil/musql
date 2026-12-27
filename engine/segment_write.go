@@ -1155,7 +1155,7 @@ func (n *Session) extendCommittedColumns(batch []byte, recs []SegDeltaRecord) bo
 	}
 	st := cols.segs.delta
 	if st == nil {
-		st = &segDeltaState{live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}, version: segDeltaVersion}
+		st = &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}, version: segDeltaVersion}
 	}
 	// QUEUED, not applied, when every record carries its row: nothing may read
 	// the view before the next commit, or ever (a run of writes with no

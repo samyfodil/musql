@@ -57,7 +57,7 @@ func TestApplyRecsMatchesApplyBatch(t *testing.T) {
 		}
 	}
 	fresh := func() *segDeltaState {
-		return &segDeltaState{live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}}
+		return &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}}
 	}
 	a, b := fresh(), fresh()
 	if !a.applyRecs(recs) {
@@ -71,11 +71,11 @@ func TestApplyRecsMatchesApplyBatch(t *testing.T) {
 	}
 	// Row by row, a float by its bits (a NaN is not DeepEqual to itself).
 	for ti, rows := range a.live {
-		if len(rows) != len(b.live[ti]) {
-			t.Fatalf("table %d: %d rows, applyBatch %d", ti, len(rows), len(b.live[ti]))
+		if rows.len() != b.live[ti].len() {
+			t.Fatalf("table %d: %d rows, applyBatch %d", ti, rows.len(), b.live[ti].len())
 		}
-		for rid, got := range rows {
-			want := b.live[ti][rid]
+		for rid := range rows.keys() {
+			got, want := rows.row(rid), b.live[ti].row(rid)
 			if len(got) != len(want) {
 				t.Fatalf("table %d row %d: %v, applyBatch %v", ti, rid, got, want)
 			}

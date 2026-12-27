@@ -160,7 +160,12 @@ func (src *segSource) deltaVirtualCellsHold(tbl *resolvedTable, cols []int) bool
 	if !known {
 		return true
 	}
-	for rid, vals := range src.delta.live[ti] {
+	var mask columnMask
+	for _, c := range cols {
+		mask = mask.with(c)
+	}
+	live := src.delta.live[ti]
+	return live.each(mask, func(rid int64, vals []Value) bool {
 		if len(vals) != len(tbl.cols) {
 			return false
 		}
@@ -171,15 +176,15 @@ func (src *segSource) deltaVirtualCellsHold(tbl *resolvedTable, cols []int) bool
 			switch vals[c].Typ {
 			case Int, Float, Text, Blob:
 			case Null:
-				if !virtualNullHolds(tbl, c, rid, slices.Clone(vals)) {
+				if !virtualNullHolds(tbl, c, rid, live.row(rid)) {
 					return false
 				}
 			default:
 				return false
 			}
 		}
-	}
-	return true
+		return true
+	})
 }
 
 // virtualCellsHold reports whether each NULL cell of s's VIRTUAL column c is

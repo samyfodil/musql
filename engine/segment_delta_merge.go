@@ -19,7 +19,7 @@ func (src *segSource) segDeltaCorrection(rootPage uint32, segs []*segment, preds
 	}
 	live := src.delta.live[ti]
 	dead := src.delta.dead[ti]
-	if len(live) == 0 && len(dead) == 0 {
+	if live.len() == 0 && len(dead) == 0 {
 		return 0, 0, true
 	}
 	// SUBTRACT: every rowid the log names -- superseded (live) or removed (dead)
@@ -46,14 +46,18 @@ func (src *segSource) segDeltaCorrection(rootPage uint32, segs []*segment, preds
 	}
 	// ADD: the log's own live rows, tested as ROWS rather than through a column
 	// block -- they are row-major and there is no block to read.
-	for _, vals := range live {
+	var cols columnMask
+	for _, pr := range preds {
+		cols = cols.with(pr.Col)
+	}
+	if !live.each(cols, func(_ int64, vals []Value) bool {
 		matched, ok := rowMatchesPreds(vals, preds)
-		if !ok {
-			return 0, 0, false
-		}
 		if matched {
 			add++
 		}
+		return ok
+	}) {
+		return 0, 0, false
 	}
 	return sub, add, true
 }
@@ -121,7 +125,7 @@ func rowMatchesPreds(vals []Value, preds []segPred) (matched, served bool) {
 //
 // served is false when a position cannot be resolved exactly, which no caller may
 // paper over: skipping the wrong row is a wrong answer.
-func (src *segSource) segDeltaSkips(rootPage uint32, segs []*segment) (skips [][]int, live map[int64][]Value, served bool) {
+func (src *segSource) segDeltaSkips(rootPage uint32, segs []*segment) (skips [][]int, live *deltaRows, served bool) {
 	skips = make([][]int, len(segs))
 	if src.delta == nil {
 		return skips, nil, true
@@ -132,7 +136,7 @@ func (src *segSource) segDeltaSkips(rootPage uint32, segs []*segment) (skips [][
 	}
 	live = src.delta.live[ti]
 	dead := src.delta.dead[ti]
-	if len(live) == 0 && len(dead) == 0 {
+	if live.len() == 0 && len(dead) == 0 {
 		return skips, nil, true
 	}
 	// Shared with every other caller of this delta: read, never written.
@@ -150,7 +154,7 @@ func (st *segDeltaState) namedPositions(ti int, segs []*segment) [][]int {
 	st.posMu.Lock()
 	defer st.posMu.Unlock()
 	if c := st.posCache; c != nil && c.ti == ti && c.batches == st.batches &&
-		c.nLive == len(live) && c.nDead == len(dead) && slices.Equal(c.segs, segs) {
+		c.nLive == live.len() && c.nDead == len(dead) && slices.Equal(c.segs, segs) {
 		return c.pos
 	}
 	pos := make([][]int, len(segs))
@@ -162,7 +166,7 @@ func (st *segDeltaState) namedPositions(ti int, segs []*segment) [][]int {
 			}
 		}
 	}
-	for rid := range live {
+	for _, rid := range live.rowids() {
 		mark(rid)
 	}
 	for rid := range dead {
@@ -171,7 +175,7 @@ func (st *segDeltaState) namedPositions(ti int, segs []*segment) [][]int {
 	for si := range pos {
 		slices.Sort(pos[si])
 	}
-	st.posCache = &namedPosCache{ti: ti, batches: st.batches, nLive: len(live), nDead: len(dead), segs: slices.Clone(segs), pos: pos}
+	st.posCache = &namedPosCache{ti: ti, batches: st.batches, nLive: live.len(), nDead: len(dead), segs: slices.Clone(segs), pos: pos}
 	return pos
 }
 
@@ -210,7 +214,7 @@ func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, pr
 		return dc, true
 	}
 	live, dead := src.delta.live[ti], src.delta.dead[ti]
-	if len(live) == 0 && len(dead) == 0 {
+	if live.len() == 0 && len(dead) == 0 {
 		return dc, true
 	}
 	// take folds one row's value into sum, n and dc.abs, if it matches.
@@ -246,12 +250,13 @@ func (src *segSource) segDeltaSumCorrection(rootPage uint32, segs []*segment, pr
 			}
 		}
 	}
-	for _, vals := range live {
-		if !take(vals, &dc.addSum, &dc.addN, &dc.addApprox) {
-			return dc, false
-		}
+	var cols columnMask
+	for _, pr := range preds {
+		cols = cols.with(pr.Col)
 	}
-	return dc, true
+	return dc, live.each(cols.with(col), func(_ int64, vals []Value) bool {
+		return take(vals, &dc.addSum, &dc.addN, &dc.addApprox)
+	})
 }
 
 // segPredsOnIPK reports whether a predicate reads the table's INTEGER PRIMARY
