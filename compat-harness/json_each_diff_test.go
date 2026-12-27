@@ -209,6 +209,44 @@ func TestJSONEachNested(t *testing.T) {
 	}
 }
 
+// TestJSONEachColumnsInEveryForm compares every column, the hidden json and
+// root included, wherever the rows of one scan are held at once or written on:
+// json is one value those rows share, so a statement that changed its bytes
+// for one row would change them for the others.
+func TestJSONEachColumnsInEveryForm(t *testing.T) {
+	const doc = `'{"a":[1,2.5,"x"],"b c":{"d":null,"e":true},"f":"t\"q","g":[]}'`
+	const raw = `e.key, e.value, e.type, e.atom, e.id, e.parent, e.fullkey, e.path, e.json, e.root`
+	const cols = `quote(e.key), quote(e.value), e.type, quote(e.atom), e.id, e.parent, e.fullkey, e.path, quote(e.json), quote(e.root)`
+	for _, fn := range []string{"json_each", "json_tree", "jsonb_each", "jsonb_tree"} {
+		for _, arg := range []string{doc, `jsonb(` + doc + `)`} {
+			scan := fn + `(` + arg + `) e`
+			differ(t, scan, []string{
+				`CREATE TABLE t(n INTEGER PRIMARY KEY, j)`,
+				`CREATE TABLE d(key, value, type, atom, id, parent, fullkey, path, json, root)`,
+				`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO d SELECT ` + raw + ` FROM ` + fn + `(NEW.j) e; END`,
+				`INSERT INTO t VALUES (1, ` + arg + `), (2, '[10,[20,30]]'), (3, jsonb('{"z":[7,8]}'))`,
+				`INSERT INTO d SELECT ` + raw + ` FROM ` + scan,
+				`SELECT ` + cols + ` FROM d e ORDER BY rowid`,
+				`SELECT ` + cols + ` FROM ` + scan,
+				`SELECT ` + cols + ` FROM ` + fn + `(` + arg + `, '$.a') e`,
+				`SELECT t.n, ` + cols + ` FROM t, ` + fn + `(t.j) e ORDER BY t.n, e.id`,
+				`SELECT ` + cols + `, o.id, quote(o.json) FROM ` + scan + ` JOIN ` + fn + `('[3,4]') o ORDER BY e.id, o.id`,
+				`SELECT n FROM t WHERE j IN (SELECT json FROM ` + scan + `) ORDER BY n`,
+				`SELECT id FROM d WHERE value IN (SELECT value FROM ` + scan + `) ORDER BY rowid`,
+				`SELECT hex(json), count(*), hex(group_concat(json, id)) FROM ` + scan + ` GROUP BY json`,
+				// 9 is as long as the 1 it replaces, so an edit in place would fit.
+				`SELECT hex(jsonb_set(json, '$.a[0]', 9)), hex(json_set(json, '$.a[1]', id)), hex(jsonb_remove(json, '$.a')),` +
+					` hex(json || id), hex(upper(json)), hex(json) FROM ` + scan + ` ORDER BY id`,
+				`UPDATE d SET json = jsonb_set(json, '$.a[0]', 9) WHERE rowid % 2`,
+				`UPDATE d SET json = json || id WHERE rowid % 3 = 0`,
+				`SELECT hex(json) FROM d ORDER BY rowid`,
+				// A text input ends at its first NUL.
+				`SELECT id, hex(json) FROM ` + fn + `('[1,2]' || char(0) || 'x')`,
+			})
+		}
+	}
+}
+
 // TestJSONEachFuzzDifferential generates random JSON documents and compares
 // every column of both modules against the oracle. This is the real gate on the
 // "id" column: the JSONB size classes are crossed only by documents whose
