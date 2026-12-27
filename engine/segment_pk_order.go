@@ -549,6 +549,82 @@ func (p *ReadOnlyPager) segPKSeek(cur *vdbeCursor, whole bool) bool {
 	return true
 }
 
+// pkSortedSeek makes an OpSortedSeek on the PRIMARY KEY of cur's WITHOUT ROWID
+// table, whole or a prefix of it, the seek of that key it is in C, run again at
+// every rewind as OpSeekIndexHint's is: the rows of h's run, in the order the
+// built rows hold them. false where the rows are to be built and sorted: h's
+// columns are no such key (pkPrefix), something else seeks or orders the
+// cursor, or nothing answers the key but a walk of the table.
+func (cur *vdbeCursor) pkSortedSeek(h *sortedSeekHint, key Value, regs []Value) bool {
+	if cur.noPKSeek || cur.tbl == nil || !cur.tbl.withoutRowid {
+		return false
+	}
+	pk := cur.tbl.pkOrderKey()
+	if cur.pkSought == 0 {
+		if empty, known := cur.tableEmpty(); known && !empty && !h.built && cur.segSortable() && !cur.materialized && cur.fill == nil && !cur.ranged &&
+			!cur.seekConfigured && !cur.idxSeekConfigured && !cur.seekSetConfigured && cur.segSrc == nil && !cur.keyListReady &&
+			cur.pendingOrder == nil && cur.segOrder == nil {
+			cur.pkSought = h.pkPrefix(pk)
+		}
+		if cur.noPKSeek = cur.pkSought == 0; cur.noPKSeek {
+			return false
+		}
+	}
+	keys := cur.pkProbe[:0]
+	for _, c := range pk.cols[:cur.pkSought] {
+		k, v := h.on(c), key
+		if k.reg >= 0 {
+			v = regs[k.reg]
+		}
+		keys = append(keys, idxSeekKey{col: c, probe: applyAffinityToValue(v, k.aff), coll: k.coll, strict: k.aff == affNone})
+	}
+	cur.pkProbe = keys
+	cur.idxSeekConfigured, cur.idxSeekCol, cur.idxSeekProbe = true, keys[0].col, keys[0].probe
+	cur.idxSeekColl, cur.idxSeekStrict, cur.idxSeekMore = keys[0].coll, keys[0].strict, keys[1:]
+	cur.seekReseek, cur.pkList = true, true
+	if _, ok := cur.pager.segPKSegments(cur); ok {
+		return true
+	}
+	if _, ok := cur.idxSeekRowids(); ok {
+		return true
+	}
+	cur.noPKSeek, cur.idxSeekConfigured, cur.seekReseek, cur.pkList = true, false, false, false
+	cur.idxSeekMore, cur.materialized, cur.rows, cur.rowids, cur.segSrc, cur.segCur, cur.pos = nil, false, nil, nil, nil, nil, -1
+	return false
+}
+
+// on is h's key of column col, nil if it has none; the first's register is -1.
+func (h *sortedSeekHint) on(col int) *sortedSeekCol {
+	if col == h.col {
+		return &sortedSeekCol{col: col, coll: h.coll, aff: h.aff, reg: -1}
+	}
+	for i := range h.more {
+		if h.more[i].col == col {
+			return &h.more[i]
+		}
+	}
+	return nil
+}
+
+// pkPrefix is how many leading columns of pk, a PRIMARY KEY, h's keys name,
+// each compared under the collation it is sorted by: all of h's columns, or all
+// of pk's, a single row. 0 for any other h, whose run may be a few rows of a
+// long run of pk's.
+func (h *sortedSeekHint) pkPrefix(pk *autoIndexKey) int {
+	n := 0
+	for pk != nil && n < len(pk.cols) {
+		k := h.on(pk.cols[n])
+		if k == nil || !equalFoldName(effectiveCollation(k.coll), effectiveCollation(pk.colls[n])) {
+			break
+		}
+		n++
+	}
+	if n <= len(h.more) && (pk == nil || n < len(pk.cols)) {
+		return 0
+	}
+	return n
+}
+
 // segPKSeekSpan is the run of o's order segPKSeek lists, lo up to hi. weigh
 // is segPKOrderOnceWorth's.
 func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n int) (int, bool)) (o *segPKOrder, lo, hi int, ok bool) {
@@ -632,7 +708,13 @@ func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n 
 		// The whole key names one row at most; the run is searched for
 		// otherwise.
 		if hi = min(lo+1, o.n); len(probes) < len(key.cols) || hi < o.n && at(hi) == 0 {
-			hi = lo + sort.Search(o.n-lo, func(i int) bool { return at(lo+i) > 0 })
+			// A run is mostly short: its end is looked for from its start, in
+			// steps that grow, and not in the whole order again.
+			from, to := lo, lo+1
+			for to < o.n && at(to-1) <= 0 {
+				from, to = to, to+2*(to-lo)
+			}
+			hi = from + sort.Search(min(to, o.n)-from, func(i int) bool { return at(from+i) > 0 })
 		} else if lo < hi && at(lo) != 0 {
 			hi = lo
 		}

@@ -264,6 +264,13 @@ type vdbeCursor struct {
 	// serving the seek.
 	segOrder *Instruction
 
+	// pkSought is how many PRIMARY KEY columns the cursor's sorted seeks seek
+	// by (pkSortedSeek), pkProbe their keys, and noPKSeek is set once one
+	// was not such a seek.
+	pkSought int
+	pkProbe  []idxSeekKey
+	noPKSeek bool
+
 	// closed is set by close(); an open makes a fresh cursor.
 	closed bool
 
