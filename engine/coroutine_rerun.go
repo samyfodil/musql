@@ -821,6 +821,93 @@ func (p *ReadOnlyPager) cCoroutineVerdict(parent *SelectStmt, items []FromItem, 
 	return true, true
 }
 
+// cDefersItem reports whether C loads the rows of item i of c.flatOuter, a
+// subquery or a view, only past its ORDER BY's LIMIT test: neither it nor a
+// subquery ahead of it is flattened and fromClauseTermCanBeCoroutine holds
+// (select.c:8063), or it is flattened into a query whose rows C defers. That
+// query must be a select of its own in C, so a body inside another is asked
+// only when C does not flatten that one either.
+func (p *ReadOnlyPager) cDefersItem(c *compiler, i int) bool {
+	if p == nil || c == nil || c.pager != p || c.groupSpanRecursion {
+		return false
+	}
+	d := p.fromBodyDepth
+	if d < 1 || len(p.cSeparate) != d {
+		return false
+	}
+	if d >= 2 && !p.cSeparate[d-2] {
+		return false
+	}
+	parent := c.flatOuter
+	if parent == nil || i < 0 || i >= len(parent.From) {
+		return false
+	}
+	flattens := func(k int) (flat, certain bool) {
+		// A scalar or EXISTS body has its LIMIT 1 when C plans it
+		// (sqlite3CodeSubselect), so (13) keeps a limited subquery apart.
+		if sub, _, _, _ := p.cSubqueryBody(parent.From[k]); parent.cLimitOne && sub != nil && (sub.Limit != nil || sub.LimitParam != nil) {
+			return false, true
+		}
+		return p.cFlattens(parent, parent.From, k)
+	}
+	for k := 0; k < i; k++ {
+		if _, _, _, ok := p.cSubqueryBody(parent.From[k]); !ok {
+			continue
+		}
+		if flat, certain := flattens(k); flat || !certain {
+			return false
+		}
+	}
+	flat, certain := flattens(i)
+	// Not knowing whether parent is a compound's arm, (15): flattened if it
+	// is not, and a co-routine if it is, so the item must defer either way.
+	arm := false
+	if !certain && !parent.soleSelect {
+		sole := *parent
+		sole.soleSelect = true
+		flat, certain = p.cFlattens(&sole, sole.From, i)
+		arm = flat
+	}
+	if !certain {
+		return false
+	}
+	if flat {
+		// The sort moves to parent with the item's tables. Subqueries it reads
+		// would move there too, to be decided again in parent's FROM.
+		sub, _, _, _ := p.cSubqueryBody(parent.From[i])
+		if sub == nil || len(sub.OrderBy) == 0 || sub.Limit == nil && sub.LimitParam == nil || len(sub.Compound) != 0 ||
+			slices.ContainsFunc(sub.From, func(it FromItem) bool { _, _, _, sq := p.cSubqueryBody(it); return sq }) {
+			return false
+		}
+		if !(d == 1 && parent.rowsOut || parent.deferDest) || parent.Distinct {
+			return false
+		}
+		if !arm {
+			return true
+		}
+	} else {
+		p.cSeparate[d-1] = true
+	}
+	co, certain := p.cCoroutineVerdict(parent, parent.From, i, nil)
+	return co && certain
+}
+
+// deferredRows is body marked as one whose rows go where C defers loading a
+// sorted row (deferDest), when that can matter: it sorts under a LIMIT, or a
+// subquery that does may be flattened into it.
+func deferredRows(body *SelectStmt) *SelectStmt {
+	if body == nil || body.deferDest {
+		return body
+	}
+	sorted := len(body.OrderBy) != 0 && (body.Limit != nil || body.LimitParam != nil)
+	if !sorted && !slices.ContainsFunc(body.From, func(it FromItem) bool { return it.Subquery != nil }) {
+		return body
+	}
+	co := *body
+	co.deferDest = true
+	return &co
+}
+
 // markCoroutineReruns finds the FROM items C runs as an inner-loop co-routine
 // over a body that is not deterministic, and makes each re-run its body at
 // every rewind under C's own loop order. It answers an error -- a decline --

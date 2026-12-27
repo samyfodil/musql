@@ -141,11 +141,17 @@ bodyDone:
 	}
 
 	offset, outBase, nOut, ok := segSorterDrain(in, pc+3, sorterNum, ki.bound)
+	var reloadCols []int
 	if !ok {
-		return false
+		offset, outBase, reloadCols, ok = segSorterReloadDrain(in, pc+3, sorterNum, ki.bound, tbl)
+		if !ok {
+			return false
+		}
+		nOut = len(reloadCols)
 	}
-	// Output column i is record field nKey + i (payload starts after keys).
-	if ki.nKey+nOut > nRec {
+	// Output column i is record field nKey + i (payload starts after keys),
+	// or what the drain reads again (reloadCols).
+	if reloadCols == nil && ki.nKey+nOut > nRec {
 		return false
 	}
 	plan := &segOrderPlan{limit: ki.bound, offset: offset, nOut: nOut}
@@ -163,6 +169,10 @@ bodyDone:
 		plan.keyColl = append(plan.keyColl, coll)
 	}
 	for i := 0; i < nOut; i++ {
+		if reloadCols != nil {
+			plan.outCols = append(plan.outCols, reloadCols[i])
+			continue
+		}
 		plan.outCols = append(plan.outCols, cols[ki.nKey+i])
 	}
 	if hasExpr {
@@ -184,7 +194,7 @@ bodyDone:
 	out = append(out, Instruction{Op: OpSegOrderLimit, P1: outBase, P2: cursor, P3: emitAt, P4: plan})
 	for _, ins := range in[3:] {
 		switch ins.Op {
-		case OpRewind, OpNext, OpIfNot, OpSorterSort, OpSorterNext, OpIf, OpGoto, OpSorterCheck:
+		case OpRewind, OpNext, OpIfNot, OpSorterSort, OpSorterNext, OpIf, OpGoto, OpSorterCheck, OpNe:
 			ins.P2++
 		}
 		out = append(out, ins)
@@ -202,6 +212,91 @@ bodyDone:
 // fill loop at closeAt to the program's final OpHalt -- exactly, because a
 // drain the recognizer misread would emit wrong rows. It reports the OFFSET,
 // the first output register and the number of output columns.
+// segSorterReloadDrain is segSorterDrain for a drain that reads each sorted
+// row again by its rowid (reloadSortedRow): the output is what it reads
+// through its cursor over tbl, each a column read as it is.
+//
+//	close: Close c; [Integer offset]; Integer limit; Integer 1
+//	       OpenRead d (p5Reload); RowidReadBound d; SorterSort s -> end
+//	       [offset skip]; If limit -> rows; Goto end
+//	rows:  SorterData s -> rec; RecordColumn rec 0 -> key
+//	       SeekRowidHint d key; Rewind d -> after
+//	top:   Rowid d -> got; Ne got key -> next
+//	       Column d.x -> r; SCopy r -> out+i ...; ResultRow out n; Goto after
+//	next:  Next d -> top
+//	after: Subtract; SorterNext s -> rows; end: Halt
+func segSorterReloadDrain(in []Instruction, closeAt, sorterNum, bound int, tbl *resolvedTable) (offset, outBase int, outCols []int, ok bool) {
+	at := closeAt
+	if tbl == nil || at >= len(in) || in[at].Op != OpClose {
+		return 0, 0, nil, false
+	}
+	at++
+	if at+2 >= len(in) || in[at].Op != OpInteger || in[at+1].Op != OpInteger {
+		return 0, 0, nil, false
+	}
+	if in[at+2].Op == OpInteger {
+		offset = int(in[at].P1)
+		if offset < 0 || offset+int(in[at+1].P1) != bound {
+			return 0, 0, nil, false
+		}
+		at++
+	}
+	at += 2
+	if at+2 >= len(in) || in[at].Op != OpOpenRead || in[at].P5&p5Reload == 0 || in[at].P4 != any(tbl) ||
+		in[at+1].Op != OpRowidReadBound || in[at+2].Op != OpSorterSort || in[at+2].P1 != sorterNum {
+		return 0, 0, nil, false
+	}
+	cur := in[at].P1
+	sortAt := at + 2
+	if offset > 0 {
+		if sortAt+4 >= len(in) || in[sortAt+1].Op != OpIf || in[sortAt+1].P2 != sortAt+3 ||
+			in[sortAt+2].Op != OpGoto || in[sortAt+2].P2 != sortAt+5 || in[sortAt+3].Op != OpSubtract || in[sortAt+4].Op != OpGoto {
+			return 0, 0, nil, false
+		}
+		sortAt += 4
+	}
+	at = sortAt + 1
+	if at+8 >= len(in) || in[at].Op != OpIf || in[at+1].Op != OpGoto || in[at+2].Op != OpSorterData || in[at+2].P1 != sorterNum {
+		return 0, 0, nil, false
+	}
+	rec, key := in[at+2].P2, in[at+3].P3
+	if in[at+3].Op != OpRecordColumn || in[at+3].P1 != rec || in[at+3].P2 != 0 ||
+		in[at+4].Op != OpSeekRowidHint || in[at+4].P1 != cur || in[at+4].P2 != key ||
+		in[at+5].Op != OpRewind || in[at+5].P1 != cur ||
+		in[at+6].Op != OpRowid || in[at+6].P1 != cur ||
+		in[at+7].Op != OpNe || in[at+7].P1 != in[at+6].P2 || in[at+7].P3 != key {
+		return 0, 0, nil, false
+	}
+	top := at + 6
+	at += 8
+	outBase = -1
+	for at+1 < len(in) && in[at].Op == OpColumn {
+		c, sc := in[at], in[at+1]
+		if c.P1 != cur || sc.Op != OpSCopy || sc.P1 != c.P3 {
+			return 0, 0, nil, false
+		}
+		if outBase < 0 {
+			outBase = sc.P2
+		} else if sc.P2 != outBase+len(outCols) {
+			return 0, 0, nil, false
+		}
+		outCols = append(outCols, c.P2)
+		at += 2
+	}
+	if len(outCols) == 0 || at+5 != len(in)-1 {
+		return 0, 0, nil, false
+	}
+	after := at + 3
+	if in[at].Op != OpResultRow || in[at].P1 != outBase || in[at].P2 != len(outCols) ||
+		in[at+1].Op != OpGoto || in[at+1].P2 != after ||
+		in[at+2].Op != OpNext || in[at+2].P1 != cur || in[at+2].P2 != top ||
+		in[at+3].Op != OpSubtract || in[at+4].Op != OpSorterNext || in[at+4].P1 != sorterNum ||
+		in[at+5].Op != OpHalt || in[top-1].P2 != after || in[top+1].P2 != at+2 {
+		return 0, 0, nil, false
+	}
+	return offset, outBase, outCols, true
+}
+
 func segSorterDrain(in []Instruction, closeAt, sorterNum, bound int) (offset, outBase, nOut int, ok bool) {
 	at := closeAt
 	if at >= len(in) || in[at].Op != OpClose {

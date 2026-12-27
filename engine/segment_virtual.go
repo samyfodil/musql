@@ -17,9 +17,10 @@ import (
 //     as they are; and a row whose expression raises holds NULL, where a read
 //     must raise;
 //   - any cell of a row a segment holds short: a table with a VIRTUAL column
-//     reads a short row by its stored slots (expandStoredRow), which a
-//     conversion from C's format writes, so the cells of the columns from the
-//     first VIRTUAL one on are not in their places;
+//     reads a short row by its stored slots (expandStoredRow), as a
+//     conversion from C's format wrote it in builds before it computed the
+//     cells, so the cells of the columns from the first VIRTUAL one on are
+//     not in their places;
 //   - the error of the column's new parse, which a delta row of a file an old
 //     build wrote holds (legacy_concat.go).
 //
@@ -37,6 +38,9 @@ import (
 type segVirtualRead struct {
 	cursor int
 	cols   columnMask
+	// reload is the table of a drain's cursor that reads sorted rows again
+	// (p5Reload), opened past the scan a columnar path replaces.
+	reload *resolvedTable
 }
 
 // segVirtualReads lists insns' reads of tables with a VIRTUAL generated
@@ -52,7 +56,11 @@ func (m *vdbe) segVirtualReads(insns []Instruction) []segVirtualRead {
 		}
 		if t, _ := ins.P4.(*resolvedTable); t != nil && firstVirtualCol(t.cols) >= 0 {
 			if mask := m.cursorMask(insns, ins.P1); mask != 0 {
-				reads = append(reads, segVirtualRead{cursor: ins.P1, cols: mask})
+				r := segVirtualRead{cursor: ins.P1, cols: mask}
+				if ins.P5&p5Reload != 0 && ins.P3 == 0 {
+					r.reload = t
+				}
+				reads = append(reads, r)
 			}
 		}
 	}
@@ -90,12 +98,20 @@ func (m *vdbe) segVirtualCellsHold(insns []Instruction, memo *segVirtualMemo) bo
 		if r.cursor >= 0 && r.cursor < len(m.cursors) {
 			cur = m.cursors[r.cursor]
 		}
-		if cur == nil || cur.tbl == nil {
+		var t *resolvedTable
+		pager := m.pager
+		switch {
+		case r.reload != nil && m.pager != nil:
+			// Not open before the drain, so whatever the cursor number holds
+			// now is another program's.
+			t = r.reload
+		case r.reload == nil && cur != nil && cur.tbl != nil:
+			// The table open now, which a cursor number used twice may not be r's.
+			t, pager = cur.tbl, cur.pager
+		default:
 			segVirtualDeclined.Add(1)
 			return false
 		}
-		// The table open now, which a cursor number used twice may not be r's.
-		t := cur.tbl
 		first := firstVirtualCol(t.cols)
 		if first < 0 {
 			continue
@@ -106,7 +122,7 @@ func (m *vdbe) segVirtualCellsHold(insns []Instruction, memo *segVirtualMemo) bo
 				cols = append(cols, c)
 			}
 		}
-		if cols != nil && !cur.pager.segVirtualCellsHold(t, cols) {
+		if cols != nil && !pager.segVirtualCellsHold(t, cols) {
 			segVirtualDeclined.Add(1)
 			return false
 		}

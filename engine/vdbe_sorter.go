@@ -148,6 +148,20 @@ func (s *vdbeSorter) done(key []Value) bool {
 	return less && !tie
 }
 
+// sorterRunBound is the bound of a sorter whose LIMIT and OFFSET counters the
+// program codes: OP_OffsetLimit's sum, 0 (unbounded) for a LIMIT that is not
+// positive or a sum past the largest int.
+func sorterRunBound(limit, offset int64) int {
+	if limit <= 0 {
+		return 0
+	}
+	sum := limit + max(offset, 0)
+	if sum < limit || sum > int64(^uint(0)>>1) {
+		return 0
+	}
+	return int(sum)
+}
+
 // newSorter creates an empty sorter cursor for the given key shape.
 func newSorter(ki *sorterKeyInfo, enc TextEncoding) *vdbeSorter {
 	return &vdbeSorter{keyInfo: *ki, enc: enc}
