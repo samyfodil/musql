@@ -268,16 +268,17 @@ func (db *DB) CreateView(sqlText string) error {
 	if err != nil {
 		return err
 	}
-	if err := db.checkReservedObjectName(stmt.name); err != nil {
-		return err
-	}
 	// A view's SELECT may carry no bound PARAMETER anywhere -- a view has no
 	// call site to bind one at. Verified directly against C SQLite:
 	// "CREATE VIEW v AS SELECT a FROM t1 WHERE b=?" (and the ?1 / :n
 	// spellings, and one nested inside a subquery) all report "parameters are
-	// not allowed in views" (view.test).
+	// not allowed in views" (view.test). C checks it ahead of the name
+	// (sqlite3CreateView, before sqlite3StartTable).
 	if stmt.hasVars {
 		return fmt.Errorf("engine: parameters are not allowed in views")
+	}
+	if err := db.checkReservedObjectName(stmt.name); err != nil {
+		return err
 	}
 	// Collisions are scoped to the catalog this view is created in: a TEMP
 	// view may shadow a main table of the same name (view.test 14.x).

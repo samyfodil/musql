@@ -70,6 +70,7 @@ func TestTriggerVariables(t *testing.T) {
 		`CREATE VIEW w AS SELECT ? IN ()`,
 		`CREATE VIEW w AS SELECT 0 AND ?`,
 		`CREATE VIEW IF NOT EXISTS v AS SELECT ?`,
+		`CREATE VIEW sqlite_v AS SELECT ?`,
 	}
 	run := func(driver string, stmts []string) string {
 		db := openDB(t, driver, filepath.Join(t.TempDir(), driver+".db"))
