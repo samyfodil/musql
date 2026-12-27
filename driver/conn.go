@@ -805,6 +805,10 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 	db.SetJournalMode(c.journalMode)                  // see Conn.journalMode
 	db.SetTempJournalMode(c.tempJournalMode)          // see Conn.tempJournalMode
 	db.SetTempStore(c.tempStore)                      // see Conn.tempStore
+	if a := c.attachmentAt(path); a != nil {
+		db.SetAutoVacuumPending(a.autoVacuumPending)
+		db.SetJournalMode(a.journalMode)
+	}
 	// Seed the session with this CONNECTION's changes()/total_changes()/
 	// last_insert_rowid(), which a session other than the one that ran the last
 	// statement would otherwise not know; noteConnState reads them back
@@ -1098,6 +1102,11 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			if serr := engine.PragmaValueSpellingError(sqlText); serr != nil {
 				return nil, serr
 			}
+			defer func() {
+				if err == nil {
+					err = c.journalModeOfAttached(sqlText)
+				}
+			}()
 			// A row-returning pragma whose row an Exec discards, exactly like
 			// journal_mode's -- but the SETTER must still be APPLIED here, since
 			// that is the path a plain db.Exec takes.
@@ -1152,6 +1161,11 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			}
 			if handled, err := c.columnNamePragma(sqlText); handled {
 				return &execResult{lastInsertID: c.lastInsertRowid}, err
+			}
+			if _, _, _, ok := c.attachedPragma(sqlText); ok {
+				if handled, err := c.encodingPragma(sqlText); handled {
+					return &execResult{lastInsertID: c.lastInsertRowid}, err
+				}
 			}
 			// The tuning pragmas are Conn state as well -- see tuningPragma.
 			if _, handled, err := c.tuningPragma(sqlText); handled {
@@ -1276,8 +1290,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 		// every other statement: openWriteOrCreatePath seeded the session from
 		// these same fields.
 		if err == nil {
-			c.autoVacuumPendingPlus1 = db.AutoVacuumPending()
-			c.journalMode = db.JournalMode()
+			c.keepFileModes(targetPath, db)
 			c.tempJournalMode = db.TempJournalMode()
 			c.tempStore = db.TempStore() // see Conn.tempStore
 			// A RESET the engine performed turned the flag OFF without the setter
@@ -1387,6 +1400,8 @@ func (c *Conn) execAuxTxn(path, schema, sqlText string, args []engine.Value) (dr
 		}
 		return nil, err
 	}
+	c.keepFileModes(path, db)
+	c.tempStore = db.TempStore() // see Conn.tempStore
 	return &execResult{rowsAffected: n, lastInsertID: c.lastInsertRowid}, nil
 }
 
@@ -1457,6 +1472,11 @@ func (c *Conn) encodingPragma(sqlText string) (handled bool, err error) {
 	stmt, perr := engine.ParsePragma(sqlText)
 	if perr != nil || stmt == nil || stmt.Name != "encoding" || !stmt.HasValue {
 		return false, nil
+	}
+	// C ignores an assignment naming an ATTACHed database once main has its
+	// encoding.
+	if _, _, _, ok := c.attachedPragma(sqlText); ok && c.databaseExists() {
+		return true, nil
 	}
 	if _, eerr := c.execArgs(sqlText, nil); eerr != nil {
 		return true, eerr
@@ -2548,6 +2568,9 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		return nil, rerr
 	}
 	sqlText = execSQL
+	if targetSchema != "" && isPragmaStmt(sqlText) {
+		return c.queryAttachedPragma(sqlText, args, targetPath, targetSchema)
+	}
 	// An INSERT/UPDATE/DELETE ... RETURNING statement is a WRITE that produces
 	// a result set. database/sql routes it here (Query) whenever the caller
 	// uses db.Query/QueryRow on it; run it through the write path's
@@ -2795,20 +2818,24 @@ func (c *Conn) walCheckpointQueryArgs(stmt *engine.PragmaStmt) (driver.Rows, err
 		return &Rows{cols: cols, rows: rows}, nil
 	}
 
-	// route() sends every PRAGMA to c.path regardless of any schema qualifier
-	// (see route's own "everything else (PRAGMA, ...) runs against main"
-	// branch), and wal_checkpoint's own engine implementation never consults
-	// stmt.Schema either (pragma_wal.go) -- so there is nothing here to route.
-	// This mirrors execArgs' own autocommit branch for this identical
-	// statement, substituting WalCheckpointPragma's captured row for
-	// ExecArgs' discarded one.
+	// An attachment's name picks its file; wal_checkpoint's engine half never
+	// consults stmt.Schema (pragma_wal.go). This mirrors execArgs' own
+	// autocommit branch, keeping WalCheckpointPragma's row.
+	path, schema, ok := c.dbForSchema(stmt.Schema)
+	if !ok {
+		if stmt.Schema != "" {
+			return nil, fmt.Errorf("driver: unknown database %s", stmt.Schema)
+		}
+		path = c.path
+	}
 	var cols []string
 	var rows [][]engine.Value
 	err := busyRetry(c.pragmaState.BusyTimeout(), func() error {
-		db, oerr := c.openWriteOrCreatePath(c.path)
+		db, oerr := c.openWriteOrCreatePath(path)
 		if oerr != nil {
 			return oerr
 		}
+		db.SetLocalSchema(schema)
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
 			c.discardSession(db)
@@ -2818,8 +2845,7 @@ func (c *Conn) walCheckpointQueryArgs(stmt *engine.PragmaStmt) (driver.Rows, err
 		cols, rows, cerr = db.WalCheckpointPragma(stmt)
 		release()
 		if cerr == nil {
-			c.autoVacuumPendingPlus1 = db.AutoVacuumPending()
-			c.journalMode = db.JournalMode()
+			c.keepFileModes(path, db)
 			c.tempJournalMode = db.TempJournalMode()
 			c.tempStore = db.TempStore() // see Conn.tempStore
 		}

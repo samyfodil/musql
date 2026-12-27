@@ -49,6 +49,51 @@ type attachedDB struct {
 	// Set by route when a statement in a held transaction names the database,
 	// cleared when the transaction ends (clearTouched).
 	touchedInTxn bool
+
+	// journalMode and autoVacuumPending are Conn's fields of the same names
+	// for this database: C keeps both per database.
+	journalMode       string
+	autoVacuumPending int
+}
+
+// attachmentAt is the ATTACHed database whose file is path, nil for main's.
+func (c *Conn) attachmentAt(path string) *attachedDB {
+	if path != c.path {
+		for _, a := range c.attached {
+			if a.path == path {
+				return a
+			}
+		}
+	}
+	return nil
+}
+
+// keepFileModes reads back from path's session what it holds per database.
+func (c *Conn) keepFileModes(path string, db *engine.DB) {
+	if a := c.attachmentAt(path); a != nil {
+		a.autoVacuumPending, a.journalMode = db.AutoVacuumPending(), db.JournalMode()
+		return
+	}
+	c.autoVacuumPendingPlus1, c.journalMode = db.AutoVacuumPending(), db.JournalMode()
+}
+
+// journalModeOfAttached applies an unqualified "PRAGMA journal_mode = <mode>"
+// to every attachment too, as C does.
+func (c *Conn) journalModeOfAttached(sqlText string) error {
+	if len(c.attached) == 0 || !isPragmaStmt(sqlText) {
+		return nil
+	}
+	stmt, err := engine.ParsePragma(sqlText)
+	if err != nil || stmt.Name != "journal_mode" || !stmt.HasValue || stmt.Schema != "" {
+		return nil
+	}
+	quote := func(s, q string) string { return q + strings.ReplaceAll(s, q, q+q) + q }
+	for _, a := range c.attached {
+		if _, err := c.execArgs("PRAGMA "+quote(a.name, `"`)+".journal_mode="+quote(stmt.ValueText, "'"), nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // markTouched records that the held transaction used the attachment whose
@@ -318,8 +363,8 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 	execSQL = sqlText
 	if !understood {
 		// Not a SELECT/INSERT/UPDATE/DELETE. A CREATE/DROP/ALTER names a single
-		// target database (StatementTargetSchema); everything else (PRAGMA, ...)
-		// runs against main.
+		// target database (StatementTargetSchema), as a qualified PRAGMA does;
+		// everything else runs against main.
 		if sch, isDDL := engine.StatementTargetSchema(sqlText); isDDL {
 			typed := sch
 			if kind, name, ok := engine.UnqualifiedDropOrAlterTarget(sqlText); ok {
@@ -355,8 +400,17 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 					return "", "", "", "", terr
 				}
 			}
-		} else {
+		} else if stmt, p, s, ok := c.attachedPragma(sqlText); !ok {
 			addTarget(c.path, "")
+		} else if stmt.Name == "database_list" || stmt.Name == "encoding" && !stmt.HasValue {
+			// About the connection: C ignores the qualifier.
+			execSQL = "PRAGMA " + stmt.Name
+			addTarget(c.path, "")
+		} else if stmt.Name == "page_count" || stmt.Name == "freelist_count" {
+			// C's answer counts b-tree pages, which this format has none of.
+			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
+		} else {
+			addTarget(p, s)
 		}
 	} else {
 		for _, r := range refs {
@@ -952,6 +1006,47 @@ func (c *Conn) dbForSchema(name string) (path, schema string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+// attachedPragma parses a PRAGMA whose qualifier names an ATTACHed database
+// and returns that database's path and name.
+func (c *Conn) attachedPragma(sqlText string) (stmt *engine.PragmaStmt, path, schema string, ok bool) {
+	if len(c.attached) == 0 || !isPragmaStmt(sqlText) {
+		return nil, "", "", false
+	}
+	stmt, err := engine.ParsePragma(sqlText)
+	if err != nil || stmt.Schema == "" {
+		return nil, "", "", false
+	}
+	path, schema, ok = c.dbForSchema(stmt.Schema)
+	return stmt, path, schema, ok && schema != ""
+}
+
+// queryAttachedPragma answers a PRAGMA about an ATTACHed database from that
+// database's own session, which holds the open transaction's writes to it.
+func (c *Conn) queryAttachedPragma(sqlText string, args []engine.Value, path, schema string) (driver.Rows, error) {
+	if err := c.ensureFileExistsPath(path); err != nil {
+		return nil, err
+	}
+	nw, err := c.sessionFor(path)
+	if err != nil {
+		return nil, err
+	}
+	pager, err := nw.ReadPager()
+	if err != nil {
+		return nil, err
+	}
+	defer pager.Close()
+	pager.SetLocalSchema(schema)
+	c.stampReadPager(pager, path)
+	if a := c.attachmentAt(path); a != nil {
+		pager.SetJournalMode(a.journalMode)
+	}
+	cols, rows, err := pager.QueryArgs(sqlText, args)
+	if err != nil {
+		return nil, err
+	}
+	return c.rowsWithDeclTypes(pager, sqlText, cols, rows), nil
 }
 
 // dbHasTable reports whether the database file at path contains an object of
