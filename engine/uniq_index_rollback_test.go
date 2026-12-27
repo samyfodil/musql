@@ -37,7 +37,7 @@ func conflictIndexes(t *testing.T, n *Session, after string) int {
 func TestRollbackKeepsConflictIndex(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "r.musq")
 	buildDB(t, path, `CREATE TABLE t(k INT UNIQUE, v)`,
-		`INSERT INTO t WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) SELECT i, 0 FROM c`)
+		`INSERT INTO t WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50) SELECT i, 0 FROM c`) // few enough rows that one write builds the index
 	n, err := OpenWrite(path)
 	if err != nil {
 		t.Fatal(err)

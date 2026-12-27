@@ -136,11 +136,12 @@ func sortedCopy(l []uint64) []uint64 {
 	return l
 }
 
-// buildIndexes has s build the indexes a replicated write builds: the UNIQUE
+// buildIndexes has s build the indexes many replicated writes build: the UNIQUE
 // probe of an upsert, and an equality index on p.k.
 func buildIndexes(t *testing.T, s *Session) {
 	t.Helper()
 	mustCommit(t, s, `INSERT INTO c VALUES('t', x'0001', 'a', -1) ON CONFLICT(tbl, pk, col) DO UPDATE SET v = excluded.v`)
+	s.tableNamed("c").rows.buildUniqIndex([]int{0, 1, 2}, make([]uint8, 3), -1)
 	p := s.tableNamed("p")
 	if err := s.ensureTableLoaded(p); err != nil {
 		t.Fatal(err)
