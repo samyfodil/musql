@@ -19,12 +19,19 @@ func conflictIndexes(t *testing.T, n *Session, after string) int {
 		}
 		for _, ix := range tb.rows.uqIdx {
 			held++
-			want := (&rowStore{}).buildUniqIndex(ix.cols, ix.colls, ix.ipk)
+			want := &rsUniqIndex{cols: ix.cols, colls: ix.colls, ipk: ix.ipk, keys: map[string][]uint64{}}
+			if ix.entry != nil {
+				i := slices.IndexFunc(n.indexes, func(idx *indexMeta) bool { return idx.name == ix.name && indexBelongsTo(idx, tb) })
+				if i < 0 {
+					t.Fatalf("after %s: a conflict index of %s for %s, which is no more", after, tb.name, ix.name)
+				}
+				want.entry = uniqEntryFunc(tb, n.indexes[i])
+			}
 			for rid, vals := range tb.rows.all() {
 				want.add(rid, vals)
 			}
 			if !sameRowidLists(ix.keys, want.keys) || !slices.Equal(sortedCopy(ix.loose), sortedCopy(want.loose)) {
-				t.Fatalf("after %s: the conflict index of %s over columns %v is not that of its rows", after, tb.name, ix.cols)
+				t.Fatalf("after %s: the conflict index of %s over columns %v %s is not that of its rows", after, tb.name, ix.cols, ix.name)
 			}
 		}
 	}

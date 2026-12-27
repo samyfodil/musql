@@ -21,6 +21,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -803,7 +804,8 @@ func resolveIndexKeys(tbl *tableMeta, parsed *parsedCreateIndex) ([]indexKey, er
 //
 // It compiles per call rather than caching on indexMeta: ALTER TABLE can
 // reorder tbl's columns under a long-lived indexMeta, and programs address
-// columns by position. Every caller scans the table anyway.
+// columns by position. A caller asked for every row keeps what it got
+// (rsUniqIndex.entry), and the others scan the table anyway.
 func compileIndexExprs(tbl *tableMeta, idx *indexMeta) (whereProg *selfRowExpr, keyProgs []*selfRowExpr) {
 	scope := selfRowScope(tbl)
 	whereProg = compileSelfRowExpr(scope, idx.where, true /* NC_PartIdx: resolve.c:316 drops the db qualifier */, pureCtxIndex)
@@ -1141,6 +1143,11 @@ func (db *DB) DropIndex(sqlText string) error {
 					return fmt.Errorf("engine: index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
 				}
 				db.indexes = append(db.indexes[:i], db.indexes[i+1:]...)
+				for _, t := range db.tables {
+					if indexBelongsTo(ix, t) {
+						db.dropUnaskedUniqIndexes(t)
+					}
+				}
 				db.bumpSchema(ix.isTemp)
 				if !ix.isTemp {
 					db.stat1 = db.stat1.forgetIndex(ix.name)
@@ -1507,32 +1514,36 @@ func indexBelongsTo(idx *indexMeta, tbl *tableMeta) bool {
 // violation found here was introduced by this row, since every earlier write
 // was checked the same way. The error text matches validateUniqueIndex's.
 //
-// An index the probe cannot answer (expression/partial key, or one the store's
-// conflict index declines) falls back to whole-index validation.
+// An index the probe cannot answer, one the store's conflict index declines,
+// falls back to whole-index validation.
 //
-// old is the row the write replaced. An index whose key it already held is not
-// asked, as C skips an index the UPDATE does not change (update.c's aRegIdx):
-// asking builds the store's conflict index, which reads the whole table.
-func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals, old []Value) error {
+// old is the row the write replaced, under oldRowid. An index it leaves as it
+// was is not asked (keepsEntry).
+func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals []Value, oldRowid uint64, old []Value) error {
 	for _, idx := range db.indexes {
-		if !idx.unique || !indexBelongsTo(idx, tbl) {
+		if !idx.unique || !indexBelongsTo(idx, tbl) || idx.keepsEntry(tbl, rowid, vals, oldRowid, old) {
 			continue
 		}
-		if !idx.exprOrPartial {
-			if sameKeyColumns(idx, vals, old) {
-				continue
+		if idx.exprOrPartial {
+			hits, err := exprIndexConflicts(db, tbl, idx, rowid, vals)
+			if err != nil {
+				return err
 			}
-			// Re-validating the WHOLE index per row written made a bulk UPDATE of a
-			// UNIQUE column quadratic-and-then-some: 3,200 rows of a 32,000-row
-			// table took 49s. The store's conflict index names the rows that may
-			// hold this key and each is re-checked exactly (row_store_uniqindex.go),
-			// the probe findRowConflicts makes for INSERT.
-			if clash, answered := db.uniqueKeyTakenElsewhere(tbl, idx, rowid, vals); answered {
-				if clash {
-					return uniqueIndexConflictError(tbl, idx)
-				}
-				continue
+			if len(hits) > 0 {
+				return uniqueIndexConflictError(tbl, idx)
 			}
+			continue
+		}
+		// Re-validating the WHOLE index per row written made a bulk UPDATE of a
+		// UNIQUE column quadratic-and-then-some: 3,200 rows of a 32,000-row
+		// table took 49s. The store's conflict index names the rows that may
+		// hold this key and each is re-checked exactly (row_store_uniqindex.go),
+		// the probe findRowConflicts makes for INSERT.
+		if clash, answered := db.uniqueKeyTakenElsewhere(tbl, idx, rowid, vals); answered {
+			if clash {
+				return uniqueIndexConflictError(tbl, idx)
+			}
+			continue
 		}
 		if err := validateUniqueIndex(tbl, idx, db.encoding()); err != nil {
 			return err
@@ -1541,8 +1552,20 @@ func (db *DB) checkUniqueIndexesForRow(tbl *tableMeta, rowid uint64, vals, old [
 	return nil
 }
 
+// keepsEntry reports whether idx's entry for a row stays as it is when an UPDATE
+// puts vals under rowid in place of old under oldRowid. C does not open an index
+// none of whose columns the UPDATE changes, in its key or its WHERE (update.c's
+// aRegIdx), and asking would read the table. colIdx names both; a stored INTEGER
+// PRIMARY KEY is NULL, so an expression over it goes by the rowid.
+func (idx *indexMeta) keepsEntry(tbl *tableMeta, rowid uint64, vals []Value, oldRowid uint64, old []Value) bool {
+	if idx.exprOrPartial && rowid != oldRowid && slices.Contains(idx.colIdx, tbl.ipkIndex) {
+		return false
+	}
+	return sameKeyColumns(idx, vals, old)
+}
+
 // sameKeyColumns reports whether vals and old, two versions of one row, hold the
-// same stored value in every key column of idx.
+// same stored value in every column of idx.
 func sameKeyColumns(idx *indexMeta, vals, old []Value) bool {
 	for _, c := range idx.colIdx {
 		if c < 0 || c >= len(vals) || c >= len(old) || !valuesIdentical(vals[c], old[c]) {

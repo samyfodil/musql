@@ -999,10 +999,14 @@ func (db *DB) reloadSchemaFromEdits() (reloaded bool) {
 
 // noteSchemaReloaded moves schemaGen when *reloaded: the reloaded catalog's
 // tables are new tableMetas, and a write program compiled before it holds
-// the old ones (cachedWriteProgram).
+// the old ones (cachedWriteProgram). So do the conflict indexes of the row
+// stores, which the reload keeps.
 func (db *DB) noteSchemaReloaded(reloaded *bool) {
 	if *reloaded {
 		db.schemaGen++
+		for _, t := range db.tables {
+			db.dropUnaskedUniqIndexes(t)
+		}
 	}
 }
 

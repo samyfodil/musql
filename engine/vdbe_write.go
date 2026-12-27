@@ -3925,7 +3925,7 @@ func (m *vdbe) storeResolvingConflicts(plan *insertPlan, rowid uint64, full []Va
 		// Out of order: the built rows are in the row store now; this one
 		// takes the ordinary path below.
 	}
-	hits := findRowConflicts(db, tbl, rowid, full)
+	hits := findRowConflicts(db, tbl, rowid, full, nil)
 	if len(hits) > 0 {
 		nonReplace, actions, replaceRowids := classifyHits(hits, func(h conflictHit) conflictAction {
 			return effectiveHitAction(db, tbl, h, plan.action, plan.explicitOr)
@@ -3967,7 +3967,7 @@ func (m *vdbe) storeResolvingConflicts(plan *insertPlan, rowid uint64, full []Va
 			// "sqlite3UniqueConstraint(pParse, OE_Abort, pIdx);" and
 			// insert.c:2704 "sqlite3RowidConstraint(pParse, OE_Abort, pTab);").
 			// replaceRecheckHit (conflict.go) is that filter.
-			if rh, ok := replaceRecheckHit(db, tbl, findRowConflicts(db, tbl, rowid, full), plan.action, plan.explicitOr); ok {
+			if rh, ok := replaceRecheckHit(db, tbl, findRowConflicts(db, tbl, rowid, full, nil), plan.action, plan.explicitOr); ok {
 				return false, conflictHalt{action: conflictAbort,
 					err: fmt.Errorf("engine: INSERT into %s: %w", plan.displayName, uniqueConflictError(tbl, rh))}
 			}
@@ -4175,7 +4175,9 @@ func (m *vdbe) updateRow(op *Instruction, full []Value, newRowid uint64, inPlace
 		// The UNIQUE/rowid probe, resolved by the ON CONFLICT action: the same
 		// sqlite3GenerateConstraintChecks an INSERT uses (update.c:1031), with the row
 		// already removed so it cannot conflict with itself.
-		hits := findRowConflicts(m.wctx.db, tbl, newRowid, full)
+		hits := findRowConflicts(m.wctx.db, tbl, newRowid, full, func(idx *indexMeta) bool {
+			return idx.keepsEntry(tbl, newRowid, full, oldRowid, oldVals)
+		})
 		if len(hits) > 0 {
 			nonReplace, actions, replaceRowids := classifyHits(hits, func(h conflictHit) conflictAction {
 				return effectiveHitAction(m.wctx.db, tbl, h, plan.action, plan.explicitOr)
@@ -4222,7 +4224,7 @@ func (m *vdbe) updateRow(op *Instruction, full []Value, newRowid uint64, inPlace
 					// replace trigger has fired, under a hardcoded OE_Abort
 					// (insert.c:2663 / :2704) -- replaceRecheckHit is that
 					// filter.
-					if rh, ok := replaceRecheckHit(m.wctx.db, tbl, findRowConflicts(m.wctx.db, tbl, newRowid, full), plan.action, plan.explicitOr); ok {
+					if rh, ok := replaceRecheckHit(m.wctx.db, tbl, findRowConflicts(m.wctx.db, tbl, newRowid, full, nil), plan.action, plan.explicitOr); ok {
 						fireErr = conflictHalt{action: conflictAbort,
 							err: fmt.Errorf("engine: UPDATE %s: %w", plan.displayName, uniqueConflictError(tbl, rh))}
 					}
@@ -4282,7 +4284,7 @@ func (m *vdbe) updateRow(op *Instruction, full []Value, newRowid uint64, inPlace
 	// journal_mode=off the statement unwind is skipped, and earlier rows' writes
 	// survive while this one must not, as in C.
 	if !plan.conflictAware {
-		if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldVals); err != nil {
+		if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldRowid, oldVals); err != nil {
 			tbl.dropRow(newRowid)
 			tbl.putRow(oldRowid, oldVals)
 			return -1, fmt.Errorf("engine: UPDATE %s: %w", plan.displayName, err)
@@ -4481,7 +4483,7 @@ func (m *vdbe) opUpsertFind(op *Instruction) (target int, err error) {
 	copy(full, m.regs[candBase:candBase+len(tbl.cols)])
 	candRowid := uint64(m.regs[plan.existRowidReg].I) // caller staged the candidate rowid here; overwritten below on a hit
 
-	hits := findRowConflicts(m.wctx.db, tbl, candRowid, full)
+	hits := findRowConflicts(m.wctx.db, tbl, candRowid, full, nil)
 	if len(hits) == 0 {
 		return op.P2, nil // no conflict: jump to the plain-insert block
 	}
@@ -4637,7 +4639,7 @@ func (m *vdbe) opUpsertStore(op *Instruction) error {
 	// skips the journal replay (DB.journalOffUndoDisabled) would leave this
 	// row's own never-valid write sitting alongside an earlier row's genuinely
 	// applied one.
-	if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldVals); err != nil {
+	if err := m.wctx.db.checkUniqueIndexesForRow(tbl, newRowid, full, oldRowid, oldVals); err != nil {
 		tbl.dropRow(newRowid)
 		tbl.putRow(oldRowid, oldVals)
 		return fmt.Errorf("engine: INSERT into %s: %w", plan.displayName, err)

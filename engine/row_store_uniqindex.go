@@ -12,9 +12,16 @@ import (
 // The index is maintained by put/drop/clear. It is found by the key it is over
 // (uniqIndexOn), not by the indexMeta that asked for it: a ROLLBACK puts a copy
 // in place of each indexMeta and leaves the store, whose rows it undoes.
+//
+// An expression or partial index's (exprConflictCandidates) holds the entries
+// of the rows its WHERE admits, computed by entry, and is found by its name.
+// Its programs address columns by position: dropUnaskedUniqIndexes drops it
+// where an index of that name, or a column's place, may change.
 type rsUniqIndex struct {
-	cols  []int
+	cols  []int   // nil with entry
 	colls []uint8 // uqBinary, uqNocase or uqRtrim, per key column
+	name  string
+	entry func(rowid uint64, vals []Value) ([]Value, bool, error)
 	ipk   int
 	keys  map[string][]uint64
 	loose []uint64
@@ -45,6 +52,57 @@ func (s *rowStore) uniqConflictCandidates(tbl *tableMeta, idx *indexMeta, cand [
 		}
 		ix = s.buildUniqIndex(idx.colIdx, colls, tbl.ipkIndex)
 	}
+	return ix.candidates(cand)
+}
+
+// exprConflictCandidates is uniqConflictCandidates for the UNIQUE expression or
+// partial index idx, where the row being written has the entry key. Its plain
+// key columns are sought in the segments, whose rows outside the WHERE are
+// candidates too.
+func (s *rowStore) exprConflictCandidates(db *DB, tbl *tableMeta, idx *indexMeta, key []Value) ([]uint64, bool) {
+	if s == nil || isUTF16(db.encoding()) {
+		return nil, false
+	}
+	colls, ok := uniqCollations(idx)
+	if !ok {
+		return nil, false
+	}
+	if ix := s.exprUniqIndex(idx); ix != nil {
+		return ix.candidates(key)
+	}
+	var cols []int
+	var colColls []uint8
+	var cand []Value
+	for i, k := range idx.keys {
+		if k.colIdx >= 0 {
+			cols, colColls, cand = append(cols, k.colIdx), append(colColls, colls[i]), append(cand, key[i])
+		}
+	}
+	if rowids, ok := s.segUniqCandidates(tbl, cols, colColls, cand); ok {
+		return rowids, true
+	}
+	// Not tbl itself: a ROLLBACK puts another in its place, and an ALTER changes it.
+	at := &tableMeta{name: tbl.name, cols: tbl.cols, ipkIndex: tbl.ipkIndex, withoutRowid: tbl.withoutRowid}
+	ix := &rsUniqIndex{colls: colls, name: idx.name, entry: uniqEntryFunc(at, idx), keys: map[string][]uint64{}}
+	return s.fillUniqIndex(ix).candidates(key)
+}
+
+// exprUniqIndex is the conflict index s holds for the expression or partial
+// index idx, or nil.
+func (s *rowStore) exprUniqIndex(idx *indexMeta) *rsUniqIndex {
+	if s == nil {
+		return nil
+	}
+	for _, ix := range s.uqIdx {
+		if ix.entry != nil && ix.name == idx.name {
+			return ix
+		}
+	}
+	return nil
+}
+
+// candidates is the rowids ix holds under cand.
+func (ix *rsUniqIndex) candidates(cand []Value) ([]uint64, bool) {
 	key, keyed := ix.keyOf(cand)
 	if !keyed {
 		return nil, false
@@ -106,12 +164,20 @@ const (
 	uniqWalkShare = 16
 )
 
-// uniqCollations maps idx's per-column collations onto the three this index can
+// uniqCollations maps the collations of idx's key onto the three this index can
 // normalize for, or false.
 func uniqCollations(idx *indexMeta) ([]uint8, bool) {
-	colls := make([]uint8, len(idx.colIdx))
-	for i := range idx.colIdx {
-		switch c := effectiveCollation(atOrEmpty(idx.colCollation, i)); {
+	n := len(idx.colIdx)
+	if idx.exprOrPartial {
+		n = len(idx.keys)
+	}
+	colls := make([]uint8, n)
+	for i := range colls {
+		coll := atOrEmpty(idx.colCollation, i)
+		if idx.exprOrPartial {
+			coll = idx.keys[i].collation
+		}
+		switch c := effectiveCollation(coll); {
 		case asciiEqualFold(c, "BINARY"):
 			colls[i] = uqBinary
 		case asciiEqualFold(c, "NOCASE"):
@@ -138,7 +204,8 @@ func (s *rowStore) uniqIndexOn(cols []int, colls []uint8, ipk int) *rsUniqIndex 
 
 // dropUnaskedUniqIndexes drops the conflict indexes of tbl's store that no
 // UNIQUE index finds its conflicts in, after a change of the schema: they would
-// stay, and every write maintain them.
+// stay, and every write maintain them. An expression or partial index's, which
+// has no cols, always goes: the columns its programs read may have moved.
 func (db *DB) dropUnaskedUniqIndexes(tbl *tableMeta) {
 	if tbl.rows == nil {
 		return
@@ -155,12 +222,16 @@ func (db *DB) dropUnaskedUniqIndexes(tbl *tableMeta) {
 }
 
 func (s *rowStore) buildUniqIndex(cols []int, colls []uint8, ipk int) *rsUniqIndex {
-	ix := &rsUniqIndex{
+	return s.fillUniqIndex(&rsUniqIndex{
 		cols:  slices.Clone(cols),
 		colls: colls,
 		ipk:   ipk,
 		keys:  make(map[string][]uint64, len(s.m)),
-	}
+	})
+}
+
+// fillUniqIndex adds every row of s to ix, and ix to the ones s keeps.
+func (s *rowStore) fillUniqIndex(ix *rsUniqIndex) *rsUniqIndex {
 	for rid, vals := range s.all() {
 		ix.add(rid, vals)
 	}
@@ -171,6 +242,14 @@ func (s *rowStore) buildUniqIndex(cols []int, colls []uint8, ipk int) *rsUniqInd
 // rowKey is the key of stored row vals under rowid, false when it has a NULL
 // component (it conflicts with nothing), and loose when it cannot be keyed.
 func (ix *rsUniqIndex) rowKey(rowid uint64, vals []Value) (key []byte, ok, loose bool) {
+	if ix.entry != nil {
+		cand, in, _ := ix.entry(rowid, vals)
+		if !in {
+			return nil, false, false
+		}
+		key, keyed := ix.keyOf(cand)
+		return key, keyed, !keyed
+	}
 	cand := ix.cand[:0]
 	for _, c := range ix.cols {
 		if c < 0 || c >= len(vals) {
