@@ -759,10 +759,7 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 	// body's FROM compiles what it holds, so the rest works on a fresh one.
 	rowids := false
 	for _, c := range body.Columns {
-		if c.Star {
-			return FromItem{}, false // "*" mixed with other items: positions shift
-		}
-		if c.HasAlias {
+		if c.Star || c.HasAlias {
 			continue
 		}
 		peeled, _ := skipCollateOnly(c.Expr)
@@ -782,7 +779,10 @@ func (p *ReadOnlyPager) r37cExpandViewRef(it FromItem) (FromItem, bool) {
 	if err != nil || !ok || fresh.selectStmt == nil {
 		return FromItem{}, false
 	}
-	body = fresh.selectStmt
+	body = p.r41SpellStars(fresh.selectStmt)
+	if slices.ContainsFunc(body.Columns, func(c SelectColumn) bool { return c.Star }) {
+		return FromItem{}, false
+	}
 	if rowids && !p.r37cNameViewRowids(body) {
 		return FromItem{}, false
 	}
