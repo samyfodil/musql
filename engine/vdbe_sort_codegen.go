@@ -9,9 +9,9 @@
 //	             (reusing an already-computed output column for an
 //	             ordinal/alias-resolved term -- see resolveOrderKeys),
 //	             MakeRecord(key..,output..), SorterInsert; Next->loop;
-//	             end: Close. A LIMIT on the statement's own rows computes
-//	             the key first and the output columns only past the
-//	             limit test (see deferLoad).
+//	             end: Close. A LIMIT on rows C defers computes the key
+//	             first and the output columns only past the limit test
+//	             (see deferLoad).
 //	drain phase: SorterSort->end2; loop2: OFFSET/LIMIT checks, SorterData,
 //	             RecordColumn per output column, ResultRow; SorterNext->
 //	             loop2; end2: Halt.
@@ -176,6 +176,20 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	revSat := len(srcs) == 1 && srcs[0].revSat || len(srcs) > 1 && srcs[0].pathOrderSat ||
 		distinct && srcs[0].groupOrderSat
 	defers := c.pager != nil && c.pager.sortDefers == stmt
+	// A backward rowid walk sorts nothing in C, whatever the rows' destination:
+	// it computes a row's result columns only once the row is past the OFFSET
+	// (codeOffset precedes them when there is no sorter) and the LIMIT has not
+	// stopped the walk, and it never computes an ORDER BY term after the
+	// rowid. Here the rowid alone is sorted, and the drain reads each row it
+	// lets out again, through a cursor of its own (reload). Only a program run
+	// whole before anything else reads its rows: not a FROM item's, which may
+	// be a co-routine, nor a trigger's.
+	reload := -1
+	if !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil) && c.trig == nil && c.pager != nil &&
+		c.pager.fromBodyDepth == 0 && reloadsSortedRows(srcs, outCols, orderKeys) {
+		reload = c.allocCursor()
+		orderKeys = orderKeys[:1]
+	}
 
 	// The seeks a constant key allows, as compileScanPlain plans them: they
 	// only narrow the rows the loops read, and the sort below orders them.
@@ -233,16 +247,16 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// there is no literal LIMIT, or the bound would overflow / isn't smaller than
 	// a plausible row count. DISTINCT is fine: duplicates are dropped before
 	// OpSorterInsert (below), so the sorter only ever sees rows that count toward
-	// the bound. A runtime-parameter LIMIT (stmt.LimitParam, already resolved to a
-	// literal by the caller when possible) that remains non-literal stays
-	// unbounded.
+	// the bound. A clause that remains non-literal (stmt.LimitParam or
+	// stmt.OffsetParam, already resolved to a literal by the caller when
+	// possible) bounds the sorter at run time instead (see counters below).
 	bound := 0
 	if stmt.Limit != nil && *stmt.Limit > 0 && stmt.OffsetParam == nil {
-		// stmt.OffsetParam != nil is the case that must stay UNBOUNDED even
-		// though the LIMIT is a literal: the drain consumes OFFSET+LIMIT rows and
-		// the OFFSET is not known until the program runs, so sizing the sorter
-		// from the LIMIT alone throws away the rows the offset was going to skip
-		// past. Measured against 3.53.3 with a trigger body
+		// stmt.OffsetParam != nil is the case that must not be bounded here
+		// even though the LIMIT is a literal: the drain consumes OFFSET+LIMIT
+		// rows and the OFFSET is not known until the program runs, so sizing
+		// the sorter from the LIMIT alone throws away the rows the offset was
+		// going to skip past. Measured against 3.53.3 with a trigger body
 		// "INSERT INTO dst SELECT b FROM u ORDER BY b LIMIT 2 OFFSET new.c" over
 		// u = 1,2,3,4 and new.c = 1: the oracle writes 2,3 and a sorter bounded
 		// at 2 kept only 1,2 and wrote 2.
@@ -254,6 +268,81 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			bound = int(sum)
 		}
 	}
+	// LIMIT/OFFSET counters, coded in the drain below unless a clause only the
+	// run knows (LimitParam, OffsetParam) bounds the sorter: then they are
+	// coded here, ahead of the scan, where computeLimitRegisters codes them,
+	// and OpSorterOpen takes OP_OffsetLimit's sum of them.
+	var offsetReg, limitReg, oneReg int
+	haveOffset, haveLimit := false, false
+	limitZeroJump := -1
+	vtabOffsetReg := -1
+	// An UNRESOLVED clause (LimitParam/OffsetParam) is CODED into the same
+	// counter register a literal would have gone into -- computeLimitRegisters'
+	// only treatment of a non-integer-literal clause (select.c:2547-2558), and
+	// what this engine already does on the unsorted path (compileScanPlain).
+	// LIMIT is coded before OFFSET, matching C's order, so two expressions
+	// evaluate in the order 3.53.3 evaluates them, and OpLimitCounter applies
+	// OP_MustBeInt to each. A LIMIT of 0 leaves before the OFFSET is coded
+	// (select.c:2551).
+	//
+	// "LIMIT ?" is the reason this arm is here at all: execSelect deliberately
+	// does NOT fold a clause holding a bound parameter, because the plan cache is
+	// keyed on SQL TEXT and a folded value would make the second execution of a
+	// prepared statement reuse the first one's limit (see query.go's own comment
+	// for the measured wrong answer). A paginating application's statement is
+	// ORDER BY ... LIMIT ? OFFSET ?, so it lands here rather than on the plain
+	// scan.
+	counters := func(early bool) error {
+		if stmt.LimitParam != nil {
+			r, lerr := c.emitLimitOffsetReg(stmt.LimitParam, false)
+			if lerr != nil {
+				return lerr
+			}
+			haveLimit, limitReg = true, r
+		} else if early && stmt.Limit != nil && *stmt.Limit >= 0 {
+			haveLimit = true
+			limitReg = c.alloc()
+			c.emit(literalIntInstr(*stmt.Limit, limitReg))
+		}
+		if early && haveLimit {
+			limitZeroJump = c.emit(Instruction{Op: OpIfNot, P1: limitReg})
+		}
+		if stmt.OffsetParam != nil {
+			r, oerr := c.emitLimitOffsetReg(stmt.OffsetParam, true)
+			if oerr != nil {
+				return oerr
+			}
+			haveOffset, offsetReg = true, r
+		}
+		if !haveOffset && vtabOffsetReg >= 0 {
+			haveOffset, offsetReg = true, vtabOffsetReg
+		}
+		if !haveOffset && stmt.Offset != nil {
+			off := *stmt.Offset
+			if off > 0 {
+				haveOffset = true
+				offsetReg = c.alloc()
+				c.emit(literalIntInstr(off, offsetReg))
+			}
+		}
+		if !haveLimit && stmt.Limit != nil && *stmt.Limit >= 0 {
+			haveLimit = true
+			limitReg = c.alloc()
+			c.emit(literalIntInstr(*stmt.Limit, limitReg))
+		}
+		if haveOffset || haveLimit {
+			oneReg = c.alloc()
+			c.emit(literalIntInstr(1, oneReg))
+		}
+		return nil
+	}
+	early := stmt.LimitParam != nil || stmt.OffsetParam != nil
+	if early {
+		if err := counters(true); err != nil {
+			return nil, err
+		}
+	}
+	bounded := bound > 0 || early && haveLimit
 	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound, results: true}
 	if !revSat && !(distinct && srcs[0].distinctGroupSorter) {
 		ki.explain = "ORDER BY"
@@ -269,7 +358,14 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			}
 		}
 	}
-	c.emit(Instruction{Op: OpSorterOpen, P1: sorterNum, P4: ki})
+	open := Instruction{Op: OpSorterOpen, P1: sorterNum, P4: ki}
+	if early && haveLimit {
+		open.P2, open.P5 = limitReg, p5RunLimit
+		if haveOffset {
+			open.P3, open.P5 = offsetReg, p5RunLimit|p5RunOffset
+		}
+	}
+	c.emit(open)
 
 	// Key registers (keyBase..keyBase+len(orderKeys)-1), then the output/
 	// payload registers (resultBase..resultBase+len(outCols)-1) reserved
@@ -313,11 +409,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// that term's key value, the last such term's.
 	//
 	// Any DISTINCT counts, even one whose rows cannot repeat: C tests
-	// eTnctType, which is then WHERE_DISTINCT_UNIQUE, not NOOP. Only the
-	// statement's own rows defer here: the other destinations C defers (an
-	// IN list, a co-routine FROM item, CREATE TABLE AS) still load eagerly,
-	// which can raise where C answers but never answers differently.
-	deferLoad := stmt.rowsOut && !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil)
+	// eTnctType, which is then WHERE_DISTINCT_UNIQUE, not NOOP. The rows are
+	// the statement's own, or go where C defers them too (deferDest); a
+	// scalar subquery's (SRT_Mem, coded into a register named up front) and a
+	// materialized FROM item's (SRT_EphemTab) load eagerly.
+	deferLoad := (stmt.rowsOut || stmt.deferDest) && !stmt.Distinct && (stmt.Limit != nil || stmt.LimitParam != nil)
 	loadRow := func() error {
 		for i, oc := range outCols {
 			ref := -1
@@ -360,7 +456,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			}
 		}
 
-		if deferLoad {
+		if deferLoad || reload >= 0 {
 			// The key alone, each term coded from its own expression, as
 			// pushOntoSorter codes pOrderBy with regOrigData 0.
 			for i, ok := range orderKeys {
@@ -460,14 +556,14 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 				return err
 			}
 		}
-		if bound > 0 && ki.nOBSat > 0 {
+		if bounded && ki.nOBSat > 0 {
 			doneJumps = append(doneJumps, c.emit(Instruction{Op: OpSorterDone, P1: sorterNum, P3: keyBase}))
 		}
 		sorterCheckJump := -1
-		if bound > 0 {
+		if bounded {
 			sorterCheckJump = c.emit(Instruction{Op: OpSorterCheck, P1: sorterNum, P3: keyBase})
 		}
-		if deferLoad && ki.nOBSat == 0 {
+		if deferLoad && ki.nOBSat == 0 && reload < 0 {
 			if err := loadRow(); err != nil {
 				return err
 			}
@@ -481,7 +577,13 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys), P3: recReg, P5: keep})
 			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg, P3: distinctNum + 1, P5: uint16(len(outCols))})
 		} else {
-			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: len(orderKeys) + len(outCols), P3: recReg, P5: keep})
+			n := len(orderKeys) + len(outCols)
+			if reload >= 0 {
+				// The payload is the rowid, the first key.
+				c.emit(Instruction{Op: OpSCopy, P1: keyBase, P2: resultBase})
+				n = len(orderKeys) + 1
+			}
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: n, P3: recReg, P5: keep})
 			c.emit(Instruction{Op: OpSorterInsert, P1: sorterNum, P2: recReg})
 		}
 
@@ -513,7 +615,6 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	// A virtual table offered the OFFSET zeroes its counter once filtered,
 	// so that counter is set before the loop, where computeLimitRegisters
 	// sets it.
-	vtabOffsetReg := -1
 	if stmt.LimitParam == nil && stmt.OffsetParam == nil && stmt.Offset != nil && *stmt.Offset > 0 && oneVtabSource(srcs) {
 		vtabOffsetReg = c.alloc()
 		c.emit(literalIntInstr(*stmt.Offset, vtabOffsetReg))
@@ -526,59 +627,22 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		c.patch(j, c.here())
 	}
 
-	// Drain phase. LIMIT/OFFSET counters are established here -- AFTER the
-	// scan that fills the sorter -- and counted against the SORTED output,
-	// never the scan above (see this file's package-level doc comment).
-	var offsetReg, limitReg, oneReg int
-	haveOffset, haveLimit := false, false
-	// An UNRESOLVED clause (LimitParam/OffsetParam) is CODED into the same
-	// counter register a literal would have gone into -- computeLimitRegisters'
-	// only treatment of a non-integer-literal clause (select.c:2547-2558), and
-	// what this engine already does on the unsorted path (compileScanPlain).
-	// LIMIT is coded before OFFSET, matching C's order, so two expressions
-	// evaluate in the order 3.53.3 evaluates them, and OpLimitCounter applies
-	// OP_MustBeInt to each.
-	//
-	// "LIMIT ?" is the reason this arm is here at all: execSelect deliberately
-	// does NOT fold a clause holding a bound parameter, because the plan cache is
-	// keyed on SQL TEXT and a folded value would make the second execution of a
-	// prepared statement reuse the first one's limit (see query.go's own comment
-	// for the measured wrong answer). A paginating application's statement is
-	// ORDER BY ... LIMIT ? OFFSET ?, so it lands here rather than on the plain
-	// scan.
-	lr, or, err := c.emitLimitOffsetRegs(stmt)
-	if err != nil {
-		return nil, err
-	}
-	if lr >= 0 {
-		haveLimit, limitReg = true, lr
-	}
-	if or >= 0 {
-		haveOffset, offsetReg = true, or
-	}
-	if !haveOffset && vtabOffsetReg >= 0 {
-		haveOffset, offsetReg = true, vtabOffsetReg
-	}
-	if !haveOffset && stmt.Offset != nil {
-		off := *stmt.Offset
-		if off > 0 {
-			haveOffset = true
-			offsetReg = c.alloc()
-			c.emit(literalIntInstr(off, offsetReg))
+	// Drain phase. LIMIT/OFFSET counters not coded ahead of the scan are
+	// established here, and all are counted against the SORTED output, never
+	// the scan above (see this file's package-level doc comment).
+	if !early {
+		if err := counters(false); err != nil {
+			return nil, err
 		}
-	}
-	if !haveLimit && stmt.Limit != nil && *stmt.Limit >= 0 {
-		haveLimit = true
-		limitReg = c.alloc()
-		c.emit(literalIntInstr(*stmt.Limit, limitReg))
-	}
-	if haveOffset || haveLimit {
-		oneReg = c.alloc()
-		c.emit(literalIntInstr(1, oneReg))
 	}
 
 	drainRecReg := c.allocRec()
 	outBase := c.allocN(len(outCols))
+	if reload >= 0 {
+		s := srcs[0]
+		c.emit(Instruction{Op: OpOpenRead, P1: reload, P2: int(s.tbl.root), P3: s.dbIdx, P4: s.tbl, P5: p5Reload})
+		c.emit(Instruction{Op: OpRowidReadBound, P1: reload, P3: 1, P4: []int{}})
+	}
 
 	sortJump := c.emit(Instruction{Op: OpSorterSort, P1: sorterNum})
 	drainLoop := c.here()
@@ -608,16 +672,22 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	}
 
 	c.emit(Instruction{Op: OpSorterData, P1: sorterNum, P2: drainRecReg})
-	groupRead := distinct && srcs[0].distinctGroupSorter
-	var fromRec any = &recResult{rec: drainRecReg}
-	for i := range outCols {
-		c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
-		if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
-			c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
-			fromRec = nil
+	if reload >= 0 {
+		if err := reloadSortedRow(c, srcs[0], reload, drainRecReg, outCols, outBase); err != nil {
+			return nil, err
 		}
+	} else {
+		groupRead := distinct && srcs[0].distinctGroupSorter
+		var fromRec any = &recResult{rec: drainRecReg}
+		for i := range outCols {
+			c.emit(Instruction{Op: OpRecordColumn, P1: drainRecReg, P2: i, P3: outBase + i})
+			if groupRead && readsRealFromGroupSorter(srcs, outCols[i].expr) {
+				c.emit(Instruction{Op: OpRealAffinity, P1: outBase + i})
+				fromRec = nil
+			}
+		}
+		c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols), P4: fromRec})
 	}
-	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols), P4: fromRec})
 	if haveLimit {
 		c.emit(Instruction{Op: OpSubtract, P1: oneReg, P2: limitReg, P3: limitReg})
 	}
@@ -629,6 +699,9 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 
 	drainEnd := c.here()
 	c.patch(sortJump, drainEnd)
+	if limitZeroJump >= 0 {
+		c.patch(limitZeroJump, drainEnd)
+	}
 	if limExhausted >= 0 {
 		c.patch(limExhausted, drainEnd)
 	}
@@ -653,6 +726,77 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		sortDeferred: defers && !revSat,
 		sortRecorded: !defers && !revSat,
 	}, nil
+}
+
+// reloadsSortedRows reports a sort C codes no sorter for, a rowid walked
+// backward, whose rows the drain can read again by their rowid: a rowid
+// table read alone and ordered by its rowid first, with a result column that
+// is not a stored column's value, which a row C never lets out could raise
+// in computing.
+func reloadsSortedRows(srcs []joinSource, outCols []outputColumn, orderKeys []orderKeySrc) bool {
+	if len(srcs) != 1 || !srcs[0].revSat || len(orderKeys) == 0 || len(outCols) == 0 {
+		return false
+	}
+	s := &srcs[0]
+	if s.tbl == nil || s.tbl.withoutRowid || s.derived != nil || s.cteItem != nil || s.vtabItem != nil ||
+		s.catalogScope != scopeAny || len(s.memberScopes) > 0 || s.dbIdx != 0 {
+		return false
+	}
+	jts, scopes := joinedTablesFor(srcs), tableScopesOf(srcs)
+	if len(scopes) != 1 {
+		return false
+	}
+	e := orderKeys[0].expr
+	if orderKeys[0].outColIdx >= 0 {
+		e = outCols[orderKeys[0].outColIdx].expr
+	}
+	if _, col, isCol := wherePlanColumnRef(jts, scopes, e); !isCol || col >= 0 {
+		return false
+	}
+	for _, oc := range outCols {
+		if _, col, isCol := wherePlanColumnRef(jts, scopes, oc.expr); !isCol || col >= 0 && s.tbl.cols[col].IsGenerated() {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadSortedRow emits the drain's read of the row whose rowid is the
+// sorted record's payload, through cursor cur over s's table, and its
+// result row. The cursor is no FROM item (p5Reload), and its rows were
+// counted when the scan read them.
+func reloadSortedRow(c *compiler, s joinSource, cur, rec int, outCols []outputColumn, outBase int) error {
+	key := c.alloc()
+	c.emit(Instruction{Op: OpRecordColumn, P1: rec, P2: 0, P3: key})
+	c.emit(Instruction{Op: OpSeekRowidHint, P1: cur, P2: key, P3: 1})
+	rewind := c.emit(Instruction{Op: OpRewind, P1: cur})
+	top := c.here()
+	got := c.alloc()
+	c.emit(Instruction{Op: OpRowid, P1: cur, P2: got})
+	other := c.emit(Instruction{Op: OpNe, P1: got, P3: key})
+	saved := c.scopes
+	c.scopes = slices.Clone(saved)
+	for i := range c.scopes {
+		if c.scopes[i].cursor == s.scope.cursor {
+			c.scopes[i].cursor = cur
+		}
+	}
+	for i, oc := range outCols {
+		reg, err := c.compileExpr(oc.expr)
+		if err != nil {
+			c.scopes = saved
+			return err
+		}
+		c.emit(Instruction{Op: OpSCopy, P1: reg, P2: outBase + i})
+	}
+	c.scopes = saved
+	c.emit(Instruction{Op: OpResultRow, P1: outBase, P2: len(outCols)})
+	done := c.emit(Instruction{Op: OpGoto})
+	next := c.emit(Instruction{Op: OpNext, P1: cur, P2: top})
+	c.patch(other, next)
+	c.patch(rewind, c.here())
+	c.patch(done, c.here())
+	return nil
 }
 
 // readsRealFromGroupSorter reports a result column that is a REAL column

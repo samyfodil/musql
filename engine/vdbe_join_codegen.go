@@ -1579,6 +1579,9 @@ func (p *ReadOnlyPager) resolveDerivedSource(c *compiler, state *joinDesugarStat
 		co.winReadByPosition = true
 		body = &co
 	}
+	if c.flatOuter != nil && i < len(c.flatOuter.From) && c.flatOuter.From[i].Subquery == it.Subquery && p.cDefersItem(c, i) {
+		body = deferredRows(body)
+	}
 	prog, perr := compileSubProgram(p, body, derivedOuterBarrier(c))
 	leave()
 	if perr != nil {
@@ -1948,7 +1951,7 @@ func viewBodyNoSuchTableRewrite(err error) error {
 // resolveGroupSource can use it for a view connector without resolveViewSource's
 // cursor allocation and desugarJoinItem call, which would double-register the
 // item index.
-func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsedCreateView) (cols []columnInfo, prog *Program, orderProvable, needsOuterSafety, orderAlone bool, err error) {
+func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsedCreateView, at int) (cols []columnInfo, prog *Program, orderProvable, needsOuterSafety, orderAlone bool, err error) {
 	sub := pcv.selectStmt
 	// An unknown COLLATE name in the view body is deferred until the view is used,
 	// which is here (build.c:3115 sqlite3ViewGetColumnNames; view_collate.go), and
@@ -2000,6 +2003,9 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 			co := *sub
 			co.rowsOut = true
 			sub = &co
+		}
+		if at >= 0 && parent != nil && at < len(parent.From) && cSameView(parent.From[at], it) && p.cDefersItem(c, at) {
+			sub = deferredRows(sub)
 		}
 		prog, perr = compileSubProgram(p, sub, nil)
 	}
@@ -2085,7 +2091,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 //  4. A circular view chain is caught here at compile time via
 //     p.viewExpansion, returning "circularly defined" instead of recursing.
 func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, i int, it FromItem, pcv *parsedCreateView, offset int) (joinSource, error) {
-	cols, prog, orderProvable, needsOuterSafety, orderAlone, err := p.resolveViewColumns(c, it, pcv)
+	cols, prog, orderProvable, needsOuterSafety, orderAlone, err := p.resolveViewColumns(c, it, pcv, i)
 	if err != nil {
 		return joinSource{}, err
 	}
@@ -2805,7 +2811,7 @@ func (p *ReadOnlyPager) resolveGroupSource(c *compiler, state *joinDesugarState,
 		for k, v := range rp.viewRefCount {
 			savedRefCount[k] = v
 		}
-		cols, _, _, _, _, cerr := rp.resolveViewColumns(c, it, pcv)
+		cols, _, _, _, _, cerr := rp.resolveViewColumns(c, it, pcv, -1)
 		rp.viewRefCount = savedRefCount
 		if cerr != nil {
 			return joinSource{}, cerr

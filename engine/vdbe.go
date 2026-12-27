@@ -3513,7 +3513,15 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 			}
 
 		case OpSorterOpen:
-			m.sorters[op.P1] = newSorter(op.P4.(*sorterKeyInfo), m.encoding())
+			s := newSorter(op.P4.(*sorterKeyInfo), m.encoding())
+			if op.P5&p5RunLimit != 0 {
+				var off int64
+				if op.P5&p5RunOffset != 0 {
+					off = m.regs[op.P3].I
+				}
+				s.keyInfo.bound = sorterRunBound(m.regs[op.P2].I, off)
+			}
+			m.sorters[op.P1] = s
 
 		case OpMakeRecord:
 			if _, view := op.P4.(recView); view {
