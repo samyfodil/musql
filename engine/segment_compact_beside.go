@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,7 +78,7 @@ type mergeAhead struct {
 	segPath string
 	lf      *os.File // holds segMergeByte
 	stop    atomic.Bool
-	closing atomic.Bool // the last session waits for it: no swap waits long
+	awaited atomic.Bool // someone waits for it: its swap gives up after BusyTimeout
 	done    chan struct{}
 
 	// Set before done is closed.
@@ -139,7 +140,7 @@ func leaveMerges(segPath string, finish bool) {
 	}
 	m.Unlock()
 	if last && b != nil {
-		b.closing.Store(true)
+		b.awaited.Store(true)
 		if !finish {
 			b.stop.Store(true)
 		}
@@ -167,6 +168,34 @@ func (n *Session) compactBeside(segSize, logSize, threshold int64) bool {
 	}
 	startMerge(n.segPath, logSize, threshold/4)
 	return true
+}
+
+// foldLog folds every batch committed so far into the file, beside the commits
+// that go on (segmentWALCheckpoint). false leaves it to a rewrite.
+func (n *Session) foldLog() bool {
+	if n.txnLock || n.live == nil {
+		return false
+	}
+	now, ok := readPub(n.live)
+	if !ok || !n.mergesBeside(n.pairStamp()[0].size+now.end) {
+		return false
+	}
+	// A compaction already running may have begun before the last of them.
+	for range 2 {
+		b := startMerge(n.segPath, math.MaxInt64, 0)
+		if b == nil {
+			return false
+		}
+		b.awaited.Store(true)
+		<-b.done
+		if b.err != nil {
+			return false
+		}
+		if b.from.endCtr >= now.endCtr {
+			return true
+		}
+	}
+	return false
 }
 
 // startMerge starts a compaction of segPath beside the commits, or answers the
@@ -307,7 +336,7 @@ func (b *mergeAhead) swap(tmp string, ctr, pages uint32) error {
 		return err
 	}
 	for start := time.Now(); ; time.Sleep(mergeSwapWait) {
-		if b.stop.Load() || b.closing.Load() && time.Since(start) > BusyTimeout {
+		if b.stop.Load() || b.awaited.Load() && time.Since(start) > BusyTimeout {
 			return errMergeStopped
 		}
 		err := withSegmentWriterWait(b.segPath, mergeSwapWait, func(lf *os.File, pin func(func() error) error) error {

@@ -187,14 +187,18 @@ func (db *DB) WalAutoCheckpoint() int { return db.walAutoCheckpoint }
 
 // segmentWALCheckpoint is PRAGMA wal_checkpoint's action: not in wal mode it is
 // C's non-WAL answer, 0|-1|-1, and touches nothing; an EMPTY log is 0|0|0 in
-// every mode; TRUNCATE over a non-empty log rewrites the file at commit and
-// answers 0|0|0; any other mode over one is declined (walCheckpointDecline).
+// every mode; TRUNCATE over a non-empty log folds it into the file, beside other
+// connections' commits where the file is large (foldLog) and by a rewrite at
+// commit otherwise, and answers 0|0|0; any other mode over one is declined
+// (walCheckpointDecline).
 func (db *DB) segmentWALCheckpoint(mode string) ([]string, [][]Value, error) {
 	if db.segWAL && segLogNonEmpty(db.path) {
 		if mode != "truncate" {
 			return nil, nil, walCheckpointDecline(mode)
 		}
-		db.segmentVacuumPending = true // the rewrite IS the checkpoint; see Session.rewriteFile
+		if db.session == nil || !db.session.foldLog() {
+			db.segmentVacuumPending = true // the rewrite IS the checkpoint; see Session.rewriteFile
+		}
 	}
 	cols, rows := walCheckpointRows(db.segWAL)
 	return cols, rows, nil

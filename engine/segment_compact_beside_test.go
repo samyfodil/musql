@@ -370,7 +370,7 @@ func TestCompactionBesideWaitsForTheLastSession(t *testing.T) {
 		}
 		b := runningMerge(path)
 		go func() { // the swap is held until the session leaves
-			for !b.closing.Load() || !finish && !b.stop.Load() {
+			for !b.awaited.Load() || !finish && !b.stop.Load() {
 				time.Sleep(time.Millisecond)
 			}
 			close(besideGo)
@@ -483,5 +483,79 @@ func TestRewriteBesideACompaction(t *testing.T) {
 	besideWrite(t, s, next)
 	if got, want := fileState(t, path), sessionState(t, s); got != want {
 		t.Fatalf("a commit after: got\n%.600s\nwant\n%.600s", got, want)
+	}
+}
+
+// TestCheckpointBesideCommits: PRAGMA wal_checkpoint(TRUNCATE) of a large pair
+// folds in what was committed before it while other sessions commit, and what
+// they committed meanwhile stays in the log.
+func TestCheckpointBesideCommits(t *testing.T) {
+	path, s := besideDB(t)
+	defer s.Discard()
+	mustCommit(t, s, `PRAGMA journal_mode=WAL`)
+	for i := range 20 {
+		besideWrite(t, s, i)
+	}
+	want := sessionState(t, s)
+	c, err := OpenWrite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Discard()
+	built, held := make(chan struct{}), make(chan struct{})
+	mergeSwapHookForTest = func(step int) error {
+		if step == 1 {
+			close(built)
+			<-held
+		}
+		return nil
+	}
+	done := make(chan error)
+	go func() {
+		err := c.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		if err == nil {
+			_, err = c.Commit()
+		}
+		done <- err
+	}()
+	<-built
+	if got := fileState(t, path); got != want {
+		t.Fatalf("while it runs a reader has\n%.600s\nwant\n%.600s", got, want)
+	}
+	for i := range 5 {
+		besideWrite(t, s, 20+i) // does not wait for it
+	}
+	want = sessionState(t, s)
+	close(held)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := fileState(t, path); got != want {
+		t.Fatalf("after it a reader has\n%.600s\nwant\n%.600s", got, want)
+	}
+	var batches int
+	if err := withPubLimit(path, func(lim deltaLimit) error {
+		f, st, err := readSegmentPairUnlocked(path, lim)
+		if err == nil {
+			batches = st.batches
+			f.Close()
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if batches != 5 {
+		t.Fatalf("%d batches in the log after it, want the 5 committed since", batches)
+	}
+	mergeSwapHookForTest = nil
+	if _, err := c.RefreshIfStale(); err != nil {
+		t.Fatal(err)
+	}
+	mustCommit(t, c, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if segLogNonEmpty(path) {
+		t.Fatal("a checkpoint nobody commits beside left a log")
+	}
+	if got := fileState(t, path); got != want {
+		t.Fatalf("after the second a reader has\n%.600s\nwant\n%.600s", got, want)
 	}
 }
