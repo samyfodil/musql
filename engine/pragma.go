@@ -1553,7 +1553,9 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			// names answer from connection state an attached pager does not mirror, so they
 			// keep declining (pragmaRoutableToAttached).
 			if pragmaRoutableToAttached[stmt.Name] {
-				if owner, found := p.attachedReaderNamed(stmt.Schema); found {
+				// The integrity checks read a connection flag an attached
+				// pager may not mirror.
+				if owner, found := p.attachedReaderNamed(stmt.Schema); found && owner.IgnoreCheckConstraints() == p.IgnoreCheckConstraints() {
 					return owner.queryPragmaStmt(stmt)
 				}
 			}
