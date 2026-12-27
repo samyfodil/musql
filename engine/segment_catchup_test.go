@@ -169,17 +169,14 @@ func TestCatchUpFoldsInTheNewBatches(t *testing.T) {
 	for i, r := range rounds {
 		mustCommit(t, a, r...)
 		render(t, b, `SELECT count(*) FROM p WHERE k < 5`)
-		if b.segColumns == nil || b.segColumnsStale {
-			t.Fatalf("round %d: a read left no committed column view", i)
-		}
 		if refreshed, err := b.RefreshIfStale(); err != nil || !refreshed {
 			t.Fatalf("round %d: refresh %v, %v", i, refreshed, err)
 		}
 		if fold && deltaStateOf(b.src) != st {
 			t.Fatalf("round %d: the refresh replayed the delta whole instead of folding in the new batches", i)
 		}
-		if fold && (b.segColumns == nil || b.segColumnsStale) {
-			t.Fatalf("round %d: the refresh dropped the committed column view instead of moving it past the new batches", i)
+		if b.segColumns != nil {
+			t.Fatalf("round %d: the session holds a second read of the file and its delta", i)
 		}
 		for _, q := range []string{`SELECT rowid, * FROM c ORDER BY rowid`, `SELECT rowid, * FROM p ORDER BY rowid`, `SELECT k, count(*) FROM p WHERE k = 4 GROUP BY k`,
 			`SELECT count(*), sum(k) FROM p WHERE k < 5`, `SELECT count(*) FROM c WHERE v > 100`} {

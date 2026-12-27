@@ -783,3 +783,18 @@ func (s *rowStore) rowidBound(max bool) (uint64, bool) {
 	}
 	return best, found
 }
+
+// settle lets go of the rows and drops the store holds over its base, which has
+// just taken them in (Session.absorbCommit). What it answers does not change,
+// so the count, the bounds and the indexes stand.
+func (s *rowStore) settle(src *ReadOnlyPager) {
+	if s.seg == nil || s.seg.rp != src || s.spill != nil || len(s.m) == 0 && len(s.gone) == 0 && !s.baseGone {
+		return
+	}
+	s.m, s.mPeak, s.gone, s.goneBits, s.baseGone = map[uint64][]Value{}, 0, nil, nil, false
+	s.over, s.overValid, s.memBytes, s.unspilt = nil, false, 0, nil
+	s.joinTable = nil
+	s.swaps++
+	s.writes++
+	s.reshapes++
+}

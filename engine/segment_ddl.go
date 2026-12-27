@@ -311,6 +311,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 // a rewrite that moves bytes and no row.
 func (n *Session) rebase(open func(string) (*ReadOnlyPager, error), keepIndexes bool) {
 	db := n.DB
+	n.srcBehind = true // until the end: the file moved, and src is of the one before
 	if db.txActive || len(db.vtabs) > 0 {
 		return
 	}
@@ -362,7 +363,9 @@ func (n *Session) rebase(open func(string) (*ReadOnlyPager, error), keepIndexes 
 		n.appendAt.release()
 		n.appendAt = SegDeltaAppendState{offset: st.bytes, cksum: st.cksum, version: st.version, known: true}
 	}
+	db.releaseCommittedColumns() // of the file before, if a commit had left src behind
 	n.noteCommittedColumnsStale()
+	n.srcBehind = false
 }
 
 // segmentFileContents is this session's whole database as a segment file's

@@ -20,9 +20,9 @@ func TestDeltaMaxLiveFollowsEveryChange(t *testing.T) {
 		case 1:
 			st.kill(ti, rowid)
 		case 2:
-			st.applyRecs([]SegDeltaRecord{{Table: ti, Rowid: rowid, Vals: row}, {Table: ti, Rowid: rowid + 1, Vals: row}})
+			st.applyRecs([]SegDeltaRecord{{Table: ti, Rowid: rowid, Vals: row}, {Table: ti, Rowid: rowid + 1, Vals: row}}, nil)
 		default:
-			st.applyRecs([]SegDeltaRecord{{Table: ti, Rowid: rowid, Kill: true}})
+			st.applyRecs([]SegDeltaRecord{{Table: ti, Rowid: rowid, Kill: true}}, nil)
 		}
 		if rng.IntN(3) > 0 {
 			continue

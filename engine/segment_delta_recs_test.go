@@ -60,9 +60,7 @@ func TestApplyRecsMatchesApplyBatch(t *testing.T) {
 		return &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}}
 	}
 	a, b := fresh(), fresh()
-	if !a.applyRecs(recs) {
-		t.Fatal("applyRecs refused records that all carry their values")
-	}
+	a.applyRecs(recs, nil)
 	if err := b.applyBatch(batch); err != nil {
 		t.Fatal(err)
 	}

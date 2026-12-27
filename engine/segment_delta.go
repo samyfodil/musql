@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,7 +9,7 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -334,12 +335,16 @@ func (st *segDeltaState) rowsFor(table int) []segOverlayRow {
 	if m.len() == 0 {
 		return nil
 	}
-	out := make([]segOverlayRow, 0, m.len())
-	for rowid, ref := range m.at {
-		out = append(out, segOverlayRow{rowid: rowid, ref: ref})
+	st.posMu.Lock()
+	defer st.posMu.Unlock()
+	if m.sorted == nil {
+		m.sorted = make([]segOverlayRow, 0, m.len())
+		for rowid, ref := range m.at {
+			m.sorted = append(m.sorted, segOverlayRow{rowid: rowid, ref: ref})
+		}
+		slices.SortFunc(m.sorted, func(a, b segOverlayRow) int { return cmp.Compare(a.rowid, b.rowid) })
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].rowid < out[j].rowid })
-	return out
+	return m.sorted
 }
 
 // maxLive is the largest rowid table has live in the delta, kept between calls
@@ -456,10 +461,6 @@ type SegDeltaAppendState struct {
 	// for f's reason.
 	lockF *os.File
 
-	// lastBatch is the records of the batch the last append wrote, when it fit
-	// in one chunk; nil otherwise. Session.commitMainLocked applies it to the
-	// committed read view instead of re-reading the whole pair.
-	lastBatch []byte
 	// buf is the buffer the session's commits encode their batches into
 	// (writeSegDeltaBatch's encBuf), kept from one to the next.
 	buf []byte
@@ -710,15 +711,11 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	if st.version < 7 && hasCatalogRecord(recs) {
 		return errDeltaPredatesCatalog
 	}
-	var keep *[]byte
-	if carry != nil {
-		keep = &carry.lastBatch
-	}
 	var encBuf *[]byte
 	if carry != nil {
 		encBuf = &carry.buf
 	}
-	end, cksum, werr := writeSegDeltaBatch(f, st.bytes, st.cksum, st.version, recs, endCtr, endPages, keep, encBuf)
+	end, cksum, werr := writeSegDeltaBatch(f, st.bytes, st.cksum, st.version, recs, endCtr, endPages, encBuf)
 	if werr != nil {
 		return werr
 	}
@@ -790,7 +787,7 @@ func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) b
 		err = datasyncUnpublish(f)
 	}
 	if carry != nil {
-		carry.known, carry.lastBatch = false, nil
+		carry.known = false
 	}
 	return err == nil
 }
@@ -821,7 +818,7 @@ const segDeltaChunk = 1 << 20
 //
 // encBuf, when not nil, is a buffer to encode into, which the batch hands
 // back for the next.
-func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs []SegDeltaRecord, endCtr, endPages uint32, keep, encBuf *[]byte) (end int64, cksum uint64, err error) {
+func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs []SegDeltaRecord, endCtr, endPages uint32, encBuf *[]byte) (end int64, cksum uint64, err error) {
 	lenWidth := segDeltaLenWidth(version)
 	var n int64
 	var scratch []Value // a patch record's values, gathered (patchValues)
@@ -967,16 +964,6 @@ func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs
 	}
 	if written != n {
 		return 0, 0, fmt.Errorf("engine: segment delta: batch wrote %d bytes where %d were predicted", written, n)
-	}
-	// The batch's records, for a caller that applies them to a delta state it
-	// already holds (applyBatch, as a replay of this batch would). Only when no
-	// chunk went out early, so buf still holds every record: a single-row
-	// commit always, a bulk one never.
-	if keep != nil {
-		*keep = nil
-		if at == off {
-			*keep = append((*keep)[:0], buf[lenWidth:lenWidth+n]...)
-		}
 	}
 	var tr [segDeltaTrailerSz]byte
 	binary.LittleEndian.PutUint32(tr[0:], endCtr)
@@ -1338,23 +1325,26 @@ func (st *segDeltaState) committedRow(table int, rowid int64) ([]Value, bool) {
 }
 
 // applyRecs applies a batch's records as applyBatch would apply the batch
-// written from them. false, having applied nothing, when a put reads its row
-// from a store while it is written (SegDeltaRecord.src): the caller decodes
-// the batch.
-func (st *segDeltaState) applyRecs(recs []SegDeltaRecord) bool {
+// written from them, without what could fail: segs is its segment records'
+// segments, opened, and a catalog record is the caller's to decode.
+func (st *segDeltaState) applyRecs(recs []SegDeltaRecord, segs []*segment) {
 	for i := range recs {
-		if recs[i].Seg != nil || recs[i].Catalog != nil || (!recs[i].Kill && recs[i].src != nil) {
-			return false
-		}
-	}
-	for i := range recs {
-		if r := &recs[i]; r.Kill {
+		r := &recs[i]
+		switch {
+		case r.Catalog != nil:
+		case r.Seg != nil:
+			st.noteSegment(r.Table, segs[0])
+			segs = segs[1:]
+		case r.Kill:
 			st.kill(r.Table, r.Rowid)
-		} else {
-			st.put(r.Table, r.Rowid, r.Vals)
+		default:
+			d := st.rows(r.Table)
+			b, ref := d.ownRecord(r.recordLen())
+			r.appendRecordTo(b)
+			d.set(r.Rowid, ref)
+			st.notePut(r.Table, r.Rowid)
 		}
 	}
-	return true
 }
 
 func (st *segDeltaState) put(table int, rowid int64, vals []Value) {
@@ -1738,11 +1728,15 @@ func (st *segDeltaState) addSegment(table int, raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("engine: segment delta: segment record: %w", err)
 	}
+	st.noteSegment(table, sg)
+	return nil
+}
+
+func (st *segDeltaState) noteSegment(table int, sg *segment) {
 	if st.segs == nil {
 		st.segs = map[int][]*segment{}
 	}
 	st.segs[table] = append(st.segs[table], sg)
-	return nil
 }
 
 // alignedCopy is b in 8-aligned memory of its own.

@@ -1052,7 +1052,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		}
 		return err
 	}
-	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.lastBatch, &carry.buf)
+	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.buf)
 	if werr != nil {
 		return unpublish(werr)
 	}

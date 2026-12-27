@@ -28,6 +28,9 @@ type deltaRows struct {
 	// held is the bytes of own a row is in, and waste those no row is in any
 	// more: a row put again leaves its last record there (packed).
 	held, waste int
+	// sorted is every row in rowid order, kept until the next put or kill
+	// (rowsFor): a transaction's statements each walk the same log.
+	sorted []segOverlayRow
 	// walk is every row in the order its record was written, which each builds
 	// and which is kept until a row is put again or killed. In the map's order
 	// every record was a cache miss, half of a scan over 700,000 rows.
@@ -212,7 +215,9 @@ func (d *deltaRows) kill(rid int64) {
 	delete(d.at, rid)
 }
 
+// forget is what a put or kill of rid does to what is kept about its last row.
 func (d *deltaRows) forget(rid int64) {
+	d.sorted = nil
 	ref, ok := d.at[rid]
 	if ok {
 		d.walk = nil

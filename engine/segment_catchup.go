@@ -9,8 +9,8 @@ import (
 )
 
 // A session reopened after another connection's commit replays only the delta
-// batches past its own view (caughtUp) and carries its indexes and column view
-// into the reopened stores (carryOut, carryIn, carryColumns). Each step first
+// batches past its own view (caughtUp) and carries its indexes
+// into the reopened stores (carryOut, carryIn). Each step first
 // checks that the bytes it already read are unchanged -- the same segment
 // file, the delta's running checksum where it left off -- and otherwise the
 // pair is read whole.
@@ -336,72 +336,28 @@ type carriedTable struct {
 	was  [][]Value
 }
 
-// caughtUpTouched is the batches past this session's view among those its
-// catch-up read, and what they wrote. false when the view does not end on one
-// of them.
-func (n *Session) caughtUpTouched(batches []deltaBatch) (tail []deltaBatch, rows map[int][]int64, segs map[int]bool, ok bool) {
+// caughtUpTouched is what the batches past this session's view, among those its
+// catch-up read, wrote. false when the view does not end on one of them.
+func (n *Session) caughtUpTouched(batches []deltaBatch) (rows map[int][]int64, segs map[int]bool, ok bool) {
 	st := deltaStateOf(n.src)
 	if st == nil || !n.appendAt.known || n.appendAt.offset != n.deltaEnd {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	k := 0
 	if n.deltaEnd != st.bytes || n.appendAt.cksum != st.cksum {
 		k = slices.IndexFunc(batches, func(b deltaBatch) bool { return b.end == n.deltaEnd })
 		if k < 0 || batches[k].cksum != n.appendAt.cksum {
-			return nil, nil, nil, false
+			return nil, nil, false
 		}
 		k++
 	}
 	rows, segs = map[int][]int64{}, map[int]bool{}
 	for _, b := range batches[k:] {
 		if !batchTouched(b.body, rows, segs) {
-			return nil, nil, nil, false
+			return nil, nil, false
 		}
 	}
-	return batches[k:], rows, segs, true
-}
-
-// carryColumns moves the committed column view (DB.segColumns) into fresh,
-// advanced past tail as a commit of this session's own would advance it. A
-// stale view, another file, or a segment record in tail leaves fresh to build
-// its own.
-func (n *Session) carryColumns(fresh *Session, tail []deltaBatch) {
-	db := n.DB
-	cols := db.segColumns
-	if cols == nil || db.segColumnsStale || cols.segs == nil || cols.segs.file == nil || cols.segs.file.shared == nil ||
-		fresh.src.segs == nil || fresh.src.segs.file == nil || fresh.src.segs.file.shared == nil ||
-		cols.segs.file.shared.key != fresh.src.segs.file.shared.key {
-		return
-	}
-	segs := map[int]bool{}
-	for _, b := range tail {
-		if !batchTouched(b.body, map[int][]int64{}, segs) || len(segs) > 0 {
-			return
-		}
-	}
-	st := cols.segs.delta
-	if st == nil {
-		st = &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}, version: fresh.appendAt.version}
-	}
-	if st.base == nil {
-		// Commits of this session's own apply whole rows; a patch in tail needs
-		// the file's row under it.
-		st.base = cols.segs.file.committedRows()
-	}
-	db.flushColsPending(st)
-	for _, b := range tail {
-		if st.applyBatch(b.body) != nil {
-			return
-		}
-	}
-	st.endCtr, st.endPages = fresh.endCtr, fresh.endPages
-	st.batches += len(tail)
-	st.posMu.Lock()
-	st.posCache, st.eqCache = nil, nil
-	st.posMu.Unlock()
-	cols.segs.delta = st
-	fresh.DB.segColumns, fresh.DB.segColumnsStale = cols, false
-	db.segColumns = nil
+	return rows, segs, true
 }
 
 // reopenedTouched is what the batches between this session's view and fresh's
