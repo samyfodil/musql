@@ -2259,8 +2259,19 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	was := p.refCountsNow()
 	barrier := derivedOuterBarrier(c)
 	armsFree := p.r41ArmsHeld == 0
+	trigReads := p.trigRowReads
 	prog, perr := compileSubProgram(p, b.core, barrier)
 	leave()
+	if perr == nil && !prog.Correlated && p.trigRowReads != trigReads {
+		// A body that reads a trigger's NEW/OLD differs per firing row, which
+		// runCTEOnce cannot see: it runs as a derived table of this firing's
+		// machine. Each reference runs its own, so a body whose rows could
+		// differ between two runs is refused unless it is read once.
+		if p.cVolatile(b.core) && (b.declUse != 1 || b.uses() != 1) {
+			return joinSource{}, false, fmt.Errorf("%w: CTE %s reads the firing row and is not deterministic", errVDBEUnsupported, cteName)
+		}
+		return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+	}
 	if perr != nil || !prog.Correlated {
 		// A body whose every name bound inside it binds inside it under any
 		// enclosing query: no later reference need compile it to ask. Only

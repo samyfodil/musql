@@ -142,7 +142,9 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 	// whose parent is the queue's, and the queue's parent is the statement's
 	// (execWithParent), so outer stands for the statement's frame with its own
 	// FROM hidden (derivedOuterBarrier), exactly as for a correlated CTE.
-	c := &compiler{pager: p, outer: outer}
+	// trig: the LIMIT and OFFSET are coded here, and a trigger body's NEW/OLD
+	// resolve in them as in any other scope (resolve.c:525).
+	c := &compiler{pager: p, outer: outer, trig: enclosingTriggerCtx(outer)}
 	rs := b.recursive
 	if b.multiSelfRef {
 		// select.c:5786-5792 -- see cteBinding.multiSelfRef. Checked before the
