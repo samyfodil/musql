@@ -106,7 +106,7 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	}
 	// sumsFree: no order of the rows changes a sum, which is all of the
 	// scan's order the aggregates read.
-	sumsFree := plan.intOrderFree && len(deltaLive) == 0 && !segAnySkips(skips) && segIntSumsOrderFree(segs, plan.argCols)
+	sumsFree := plan.intOrderFree && segIntSumsOrderFree(segs, plan.argCols, deltaLive)
 	if plan.intOrderFree && !sumsFree && plan.pkOrder == 0 {
 		return false
 	}
@@ -134,7 +134,11 @@ func (m *vdbe) segHashAggWalk(p *ReadOnlyPager, tbl *resolvedTable, plan *segGro
 	}
 	// The walk steps the segments' rows and then the log's, which is C's
 	// rowid order only where each comes after the last.
-	if !tbl.withoutRowid && !segRowsInRowidOrder(segs, deltaLive) && !segGroupOrderFree(segs, plan, deltaLive) {
+	inOrder := !tbl.withoutRowid && segRowsInRowidOrder(segs, deltaLive)
+	if !tbl.withoutRowid && !inOrder && !segGroupOrderFree(segs, plan, deltaLive) {
+		return false
+	}
+	if len(deltaLive) > 0 && !inOrder && !segGroupKeysAlike(tbl, segs, plan, deltaLive) {
 		return false
 	}
 	if pk != nil && !sumsFree {
@@ -329,9 +333,10 @@ func segAnySkips(skips [][]int) bool {
 // segIntSumsOrderFree reports whether every argument column holds integers
 // only, small enough that no running sum of all of them, in any order, leaves
 // int64: an integer sum is exact then, and the order its rows arrive in
-// cannot change it. The zone maps bound each column.
-func segIntSumsOrderFree(segs []*segment, cols []int) bool {
-	n := int64(0)
+// cannot change it. The zone maps bound each column, and the log's live rows
+// are read; a row the log removed or replaced only makes the bound looser.
+func segIntSumsOrderFree(segs []*segment, cols []int, live map[int64][]Value) bool {
+	n := int64(len(live))
 	var bound int64
 	for _, s := range segs {
 		n += int64(s.nRows)
@@ -346,7 +351,56 @@ func segIntSumsOrderFree(segs []*segment, cols []int) bool {
 			bound = max(bound, -z.min, z.max)
 		}
 	}
+	for _, vals := range live {
+		for _, c := range cols {
+			if c < 0 || c >= len(vals) || vals[c].Typ != Int || vals[c].I == math.MinInt64 {
+				return false
+			}
+			bound = max(bound, -vals[c].I, vals[c].I)
+		}
+	}
 	return n == 0 || bound < math.MaxInt64/n
+}
+
+// segGroupKeysAlike reports whether a group's key reads the same whichever of
+// its rows comes first, which is the row it is output from: no log row's key
+// equals a key that is not identical to it, as 5 does 5.0 and, under NOCASE,
+// 'a' does 'A'.
+func segGroupKeysAlike(tbl *resolvedTable, segs []*segment, plan *segGroupPlan, live map[int64][]Value) bool {
+	if plan.keyProg != nil {
+		return false
+	}
+	ints := make([]bool, len(plan.keyCols))
+	for i, c := range plan.keyCols {
+		if c < 0 || c >= len(tbl.cols) {
+			return false
+		}
+		ints[i] = !slices.ContainsFunc(segs, func(s *segment) bool {
+			_, ok := s.intZones(c)
+			return s.nRows > 0 && !ok
+		})
+	}
+	for _, vals := range live {
+		for i, c := range plan.keyCols {
+			if c >= len(vals) {
+				return false
+			}
+			switch vals[c].Typ {
+			case Null, Blob:
+			case Int:
+				if !ints[i] {
+					return false
+				}
+			case Text:
+				if !equalFoldName(effectiveCollation(tbl.cols[c].Collation), "BINARY") {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // segRowsInRowidOrder reports whether segs' rows and then the log's live
