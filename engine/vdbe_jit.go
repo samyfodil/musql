@@ -3330,6 +3330,9 @@ func (jx *vmJIT) readOuter(m *vdbe, regs []Value) bool {
 func (jx *vmJIT) handCursor(m *vdbe, pc, c int) {
 	jc := &m.jcur[c]
 	resetVCursor(jc)
+	// Nothing takes the segment row back of a cursor native code closed
+	// (syncSeekOpen), and this entry may hand it over another way.
+	m.jsnap[c].segLive, m.jsnap[c].live = false, false
 	var cur *vdbeCursor
 	if c < len(m.cursors) {
 		cur = m.cursors[c]
