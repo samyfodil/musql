@@ -232,6 +232,12 @@ func (db *DB) findTableMeta(name string) *tableMeta {
 // an explicit index; a WITHOUT ROWID table's own PRIMARY KEY is the table
 // (isTablePK).
 func (db *DB) CreateTable(createSQL string) error {
+	return db.createTable(createSQL, nil)
+}
+
+// createTable is CreateTable with the statement's bound parameters, which only
+// the AS SELECT form can hold.
+func (db *DB) createTable(createSQL string, params []Value) error {
 	// CREATE TABLE ... AS SELECT (CTAS): a completely different table-shape
 	// (columns derived from the SELECT's own result, see createTableAsSelect)
 	// and population (the SELECT's rows, not a column-list-only DDL
@@ -243,7 +249,7 @@ func (db *DB) CreateTable(createSQL string) error {
 		return err
 	}
 	if isCTAS {
-		return db.createTableAsSelect(ctasName, ctasTemp, ctasSel, ctasIfNotExists)
+		return db.createTableAsSelect(ctasName, ctasTemp, ctasSel, ctasIfNotExists, params)
 	}
 
 	name, isTemp, ifNotExists, err := parseCreateTableName(createSQL)
@@ -881,13 +887,14 @@ func tryParseCreateTableAsSelect(createSQL string) (name string, isTemp bool, st
 // no PRIMARY KEY/UNIQUE/NOT NULL/DEFAULT, as in C, even when copying an INTEGER
 // PRIMARY KEY. It is filled by running the SELECT (execSelect) and feeding each
 // row through insertRowFromValues.
-func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifNotExists bool) error {
+func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifNotExists bool, params []Value) error {
 	if err := db.checkReservedObjectName(name); err != nil {
 		return err
 	}
 	scope := createScope(isTemp)
 	if db.findTableMetaIn(scope, name) != nil {
 		if ifNotExists {
+			db.journalCTAS(params, "")
 			return nil // sqlite3StartTable: IF NOT EXISTS over an existing table makes no table and runs no SELECT
 		}
 		return fmt.Errorf("engine: table %s already exists", name)
@@ -1094,7 +1101,7 @@ func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifN
 	// A projection over generate_series is cut into segments column by
 	// column (ctas_series.go), and anything else selects its rows below.
 	if db.ctasDirect(tbl) && len(flexnumCols) == 0 {
-		if segs, n, ok := pager.ctasSeriesSegments(sel, tbl.cols); ok {
+		if segs, n, ok := pager.ctasSeriesSegments(sel, tbl.cols, params); ok {
 			bl := newSegBulkLoad(tbl)
 			bl.segs, bl.rows, bl.last, bl.any = segs, int(n), n, n > 0
 			tbl.bulk, tbl.rowsWrittenSinceCommit = bl, true
@@ -1107,7 +1114,7 @@ func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifN
 	// Populate before registering the table (db.tables/db.schemaCookie), so a
 	// SELECT error leaves db.tables untouched.
 	// The rows go to a co-routine (sqlite3EndTable's SRT_Coroutine).
-	selCols, selRows, err := pager.execSelect(deferredRows(sel), nil, nil, "")
+	selCols, selRows, err := pager.execSelect(deferredRows(sel), nil, params, "")
 	if err != nil {
 		return err
 	}
@@ -1160,6 +1167,7 @@ func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifN
 
 	db.tables = append(db.tables, tbl)
 	db.bumpSchema(isTemp)
+	db.journalCTAS(params, tbl.sql)
 	return nil
 }
 
