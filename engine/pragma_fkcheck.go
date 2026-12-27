@@ -401,10 +401,10 @@ func fkCheckUniquelyIndexed(schemaRows []SchemaRow, pr *SchemaRow, pdef *pragmaT
 // has none -- verified directly) and the row's full column list, positionally
 // matching def.cols.
 //
-// The rows come back through this engine's ordinary read path (QueryArgs), so
-// a WITHOUT ROWID table is scanned in its own PRIMARY KEY order and an
-// ordinary table in rowid order -- exactly the order the pragma's own
-// row-major output uses. (Only the FETCH goes through SQL; the comparison
+// The rows come back through this engine's ordinary read path (QueryArgs), an
+// ordinary table's in rowid order. C walks the table itself, so a WITHOUT
+// ROWID table's are asked for in PRIMARY KEY order: a plain read may walk an
+// index that covers it. (Only the FETCH goes through SQL; the comparison
 // deliberately does not -- see fkCheckParentHas.)
 func (p *ReadOnlyPager) fkCheckChildRows(tr *SchemaRow, def *pragmaTableDef) (rowidVals []Value, rows [][]Value, err error) {
 	withoutRowid := sqlTextTableIsWithoutRowid(tr.SQL)
@@ -426,6 +426,28 @@ func (p *ReadOnlyPager) fkCheckChildRows(tr *SchemaRow, def *pragmaTableDef) (ro
 	}
 	sb.WriteString(" FROM ")
 	sb.WriteString(p.fkCheckTableName(tr))
+	if withoutRowid {
+		scope := scopeMain
+		if tr.Temp {
+			scope = scopeTemp
+		}
+		tbl, err := p.resolveTableIn(scope, tr.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if key := tbl.pkOrderKey(); key != nil {
+			for i, c := range key.cols {
+				sep, dir := ",", ""
+				if i == 0 {
+					sep = " ORDER BY"
+				}
+				if key.desc[i] {
+					dir = " DESC"
+				}
+				fmt.Fprintf(&sb, "%s %d COLLATE %s%s", sep, c+1, quoteIdent(effectiveCollation(key.colls[i])), dir)
+			}
+		}
+	}
 	_, raw, err := p.QueryArgs(sb.String(), nil)
 	if err != nil {
 		return nil, nil, err
