@@ -731,6 +731,9 @@ const (
 	// rows. codeOffset (select.c:879-888) at select.c:2809: OP_IfPos on the
 	// OFFSET counter, so a skipped row is still EXPANDED.
 	OpRecQueueOffset
+	// OpRecQueueBounds: P1/P2: registers holding the LIMIT and OFFSET
+	// expressions' values, -1 for none. Loads them into the open queue.
+	OpRecQueueBounds
 	// OpRecQueueLimit: P2: jump target once the LIMIT is reached.
 	// select.c:2812-2815's OP_DecrJumpZero, BEFORE the recursive step: it jumps
 	// only when the counter reaches exactly zero (vdbe.c:7788-7794), so a
