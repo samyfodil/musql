@@ -1613,6 +1613,9 @@ func (cur *vdbeCursor) rewind() error {
 				return nil
 			}
 			cur.idxListReady = false
+			if cur.idxListOnce && cur.tbl.withoutRowid && cur.pager.segPKMixSeek(cur) {
+				return nil
+			}
 			// A prefix of the PRIMARY KEY is sought in the key's own order,
 			// which needs no sort after it.
 			if cur.pkList && !cur.keyOrders && !cur.ordering && cur.pager.segPKSeek(cur, true) {

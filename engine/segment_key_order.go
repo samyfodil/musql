@@ -580,6 +580,9 @@ type segKeyMerge struct {
 	// ROWID table's rows by its PRIMARY KEY, the next of them left from its
 	// end (fillPK).
 	pk *segPKOrder
+	// mix, when set, lists the rows instead: a run of such an order merged
+	// with the rows written since.
+	mix *segPKMix
 }
 
 // segKeyOrd is a run's next row as the loser tree compares it: (h, t) is
@@ -709,6 +712,10 @@ func (m *segKeyMerge) skip(k int) int {
 	}
 	switch {
 	case m.pk != nil:
+	case m.mix != nil:
+		for range k {
+			m.mix.next()
+		}
 	case !m.merge:
 		for left := k; left > 0; {
 			i := m.heap[0]
@@ -865,6 +872,17 @@ func (m *segKeyMerge) cut(k int) {
 func (m *segKeyMerge) fill(src *segRowSource) {
 	if m.pk != nil {
 		m.fillPK(src)
+		return
+	}
+	if m.mix != nil {
+		n := min(m.chunk, m.left)
+		m.chunk = min(2*m.chunk, segKeyMergeMax)
+		if m.left -= n; m.left == 0 {
+			src.listMore = nil
+		}
+		if had := len(src.listRows); !m.mix.fill(src, n) {
+			src.listSegs, src.listRows, src.listMore = src.listSegs[:had], src.listRows[:had], nil
+		}
 		return
 	}
 	segs, rows := src.listSegs, src.listRows

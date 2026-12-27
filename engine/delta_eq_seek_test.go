@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -148,5 +149,69 @@ func TestDeltaEqCandidatesMatchWalk(t *testing.T) {
 		if got := exact(x.candidates(rows, 1, p, nil)); !slices.Equal(got, want) {
 			t.Fatalf("index, probe %v: got %d rows %v, want %d rows %v", p, len(got), got, len(want), want)
 		}
+	}
+}
+
+// TestDeltaEqIndexFollowsWrites: an index built over the log answers as the
+// walk does after puts, rewrites and kills, without being built again for each.
+func TestDeltaEqIndexFollowsWrites(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	val := func() Value {
+		switch rng.IntN(5) {
+		case 0:
+			return Value{Typ: Int, I: int64(rng.IntN(6))}
+		case 1:
+			return Value{Typ: Float, F: float64(rng.IntN(6))}
+		case 2:
+			return Value{Typ: Blob, S: []byte{byte('a' + rng.IntN(3))}}
+		case 3:
+			return Value{Typ: Null}
+		}
+		return Value{Typ: Text, S: []byte([]string{"a", "A ", "3", "b", "c"}[rng.IntN(5)])}
+	}
+	rows := newDeltaRows(nil)
+	st := &segDeltaState{live: map[int]*deltaRows{0: rows}, dead: map[int]map[int64]bool{}}
+	live := map[int64][]Value{}
+	put := func(rid int64) {
+		live[rid] = []Value{{Typ: Int, I: rid}, val()}
+		if rng.IntN(20) == 0 {
+			live[rid] = live[rid][:1]
+		}
+		rows.putVals(rid, live[rid])
+	}
+	for rid := range int64(300) {
+		put(rid)
+	}
+	builds, last := 0, (*deltaEqIndex)(nil)
+	for i := range 6000 {
+		if rid := rng.Int64N(500); rng.IntN(4) == 0 {
+			st.kill(0, rid)
+			delete(live, rid)
+		} else {
+			put(rid)
+		}
+		p := val()
+		var want []int64
+		for rid, v := range live {
+			if 1 >= len(v) || !certainlyUnequal(v[1], p) {
+				want = append(want, rid)
+			}
+		}
+		got := st.eqCandidates(0, 1, p, []int64{-7})
+		if got[0] != -7 {
+			t.Fatal("what out held is gone")
+		}
+		got = got[1:]
+		slices.Sort(want)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("write %d, probe %v: got %d rows, want %d", i, p, len(got), len(want))
+		}
+		if x := st.eqCache[[2]int{0, 1}].idx; x != last {
+			builds, last = builds+1, x
+		}
+	}
+	if builds == 0 || builds > 40 {
+		t.Fatalf("%d builds for 6,000 writes", builds)
 	}
 }

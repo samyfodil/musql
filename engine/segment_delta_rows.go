@@ -36,6 +36,14 @@ type deltaRows struct {
 	// every record was a cache miss, half of a scan over 700,000 rows.
 	walk   []segOverlayRow
 	walkMu sync.Mutex // readers of one view build it
+	// writes counts the puts and kills, and changed is their rowids, in order,
+	// since the first index over these rows was built (deltaEqEntry,
+	// deltaPKRun). rewrote is where in changed the last one of a row that was
+	// here already ends.
+	writes  int
+	indexed bool
+	changed []int64
+	rewrote int
 }
 
 const (
@@ -218,9 +226,16 @@ func (d *deltaRows) kill(rid int64) {
 // forget is what a put or kill of rid does to what is kept about its last row.
 func (d *deltaRows) forget(rid int64) {
 	d.sorted = nil
+	d.writes++
 	ref, ok := d.at[rid]
 	if ok {
 		d.walk = nil
+	}
+	if d.indexed {
+		d.changed = append(d.changed, rid)
+		if ok {
+			d.rewrote = len(d.changed)
+		}
 	}
 	if ok && ref&deltaOwn != 0 {
 		n := 4 + len(d.record(ref))

@@ -292,6 +292,9 @@ type segDeltaState struct {
 	posCache *namedPosCache
 	// eqCache is eqIndexOf's seeks and kept buckets per (table, column), also under posMu.
 	eqCache map[[2]int]*deltaEqEntry
+	// pkRuns is, per WITHOUT ROWID table, its log rows in key order
+	// (segment_pk_mix.go), under posMu like eqCache.
+	pkRuns map[int]*deltaPKRun
 
 	// top is each table's largest live rowid where known; topMu guards
 	// maxLive's fill, which parallel scans may reach together.
