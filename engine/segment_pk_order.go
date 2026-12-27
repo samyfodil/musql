@@ -570,7 +570,8 @@ func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n 
 				if k.col != c || k.set != nil || (k.rng != nil) != isRange {
 					continue
 				}
-				if isRange && k.rng.numeric() || equalFoldName(effectiveCollation(k.coll), coll) && (isRange || k.probe.Typ != Null) {
+				if isRange && k.rng.numeric() || equalFoldName(effectiveCollation(k.coll), coll) &&
+					(isRange || k.probe.Typ != Null && !k.convertsStored(cur.tbl.cols[c].Aff)) {
 					return k
 				}
 			}
@@ -667,6 +668,15 @@ func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n 
 		lo = from
 	}
 	return o, lo, hi, true
+}
+
+// convertsStored reports whether k's comparison may convert a value its column,
+// of affinity aff, stores: a TEXT one to the number a numeric column gives, or
+// one of a column with no type to either. The order holds the values as they
+// are stored, so no run of it is k's (sqlite3IndexAffinityOk, expr.c).
+func (k *idxSeekKey) convertsStored(aff affinity) bool {
+	number := k.probe.Typ == Int || k.probe.Typ == Float
+	return !k.strict && !isNumericAffinity(aff) && (number || aff != affText && k.probe.Typ != Blob)
 }
 
 // segPicked is the rows a seek of a WITHOUT ROWID table's PRIMARY KEY lists,
