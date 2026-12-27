@@ -798,23 +798,19 @@ func TestLimitPromotionWithheldFromASchemaQualifiedReference(t *testing.T) {
 	}
 }
 
-// TestLimitPromotionWithheldWhenTheFromShadowsIt pins the shadowing bound on the
-// coded LIMIT. See limitOffsetNamesFiringRow (vdbe_codegen.go) for the C and for
-// the PRE-EXISTING wrong answer this deliberately does not fix.
-func TestLimitPromotionWithheldWhenTheFromShadowsIt(t *testing.T) {
+// TestLimitIsCodedBesideATableNamedNew: LIMIT names no FROM item (select.c,
+// "pass an empty NameContext"), so new.a there is the firing row's even beside a
+// table named new, and is coded.
+func TestLimitIsCodedBesideATableNamedNew(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		body     string
-		wantCode bool
+		name string
+		body string
 	}{
-		{"nothing shadows it", `INSERT INTO dst SELECT b FROM u LIMIT new.a`, true},
-		{"a table named new", `INSERT INTO dst SELECT b FROM new LIMIT new.a`, false},
-		{"a table named old", `INSERT INTO dst SELECT b FROM old LIMIT new.a`, false},
-		{"an item ALIASED new", `INSERT INTO dst SELECT x.b FROM u AS new, u AS x LIMIT new.a`, false},
-		// An alias REPLACES the table name for a qualified reference, so a
-		// table named "new" under another alias no longer answers "new." and
-		// the promotion holds.
-		{"the table named new is aliased away", `INSERT INTO dst SELECT z.b FROM new AS z LIMIT new.a`, true},
+		{"nothing shadows it", `INSERT INTO dst SELECT b FROM u LIMIT new.a`},
+		{"a table named new", `INSERT INTO dst SELECT b FROM new LIMIT new.a`},
+		{"a table named old", `INSERT INTO dst SELECT b FROM old LIMIT new.a`},
+		{"an item ALIASED new", `INSERT INTO dst SELECT x.b FROM u AS new, u AS x ORDER BY x.b LIMIT new.a`},
+		{"the table named new is aliased away", `INSERT INTO dst SELECT z.b FROM new AS z LIMIT new.a`},
 	} {
 		db, err := Create(t.TempDir() + "/x.musq")
 		if err != nil {
@@ -834,19 +830,10 @@ func TestLimitPromotionWithheldWhenTheFromShadowsIt(t *testing.T) {
 			}
 		}
 		prog, cerr := db.compileWrite(`INSERT INTO t VALUES(2,0)`)
-		switch {
-		case tc.wantCode && cerr != nil:
+		if cerr != nil {
 			t.Errorf("[%s] %s: declined: %v", tc.name, tc.body, cerr)
-		case tc.wantCode:
-			if !progHas(prog, func(in Instruction) bool { return in.Op == OpLimitCounter }) {
-				t.Errorf("[%s] %s: no OpLimitCounter", tc.name, tc.body)
-			}
-		case cerr == nil:
-			t.Errorf("[%s] %s: COMPILED. A FROM item named new/old WINS the name in 3.53.3 (resolve.c:521's\n"+
-				"  cnt==0 gate), which compileColumn's arm order inverts, so serving the clause answers the\n"+
-				"  FIRING row where the oracle answers the table. Fix compileColumn's order before promoting.", tc.name, tc.body)
-		case !errors.Is(cerr, errVDBEUnsupported) && !errors.Is(cerr, errVDBESemantic):
-			t.Errorf("[%s] %s: refusal is neither a decline nor a semantic error: %v", tc.name, tc.body, cerr)
+		} else if !progHas(prog, func(in Instruction) bool { return in.Op == OpLimitCounter }) {
+			t.Errorf("[%s] %s: no OpLimitCounter", tc.name, tc.body)
 		}
 		db.Discard()
 	}

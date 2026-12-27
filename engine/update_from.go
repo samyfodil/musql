@@ -107,7 +107,8 @@ func buildUpdateFromSelect(stmt *updateStmt, tbl *tableMeta, lookup func(FromIte
 	// ambiguous when the rewrite names its columns, so C rejects the statement
 	// even though a plain SELECT over the same list is fine.
 	seenNames := map[string]bool{}
-	pinKey := false
+	// In a trigger "new.rowid" and "old.rowid" are the firing row's.
+	pinKey := equalFoldName(targetName, "new") || equalFoldName(targetName, "old")
 	for _, it := range from {
 		name := it.Alias
 		if name == "" && it.Subquery == nil {
