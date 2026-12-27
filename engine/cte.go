@@ -709,9 +709,12 @@ func recursiveOrderColumn(e Expr, core *SelectStmt, nOut int) (idx int, collatio
 		if x.Qualifier != "" {
 			return -1, ""
 		}
-		lists := [][]SelectColumn{core.Columns}
+		var lists [][]SelectColumn
+		if !core.valuesUnnamed {
+			lists = append(lists, core.Columns)
+		}
 		for _, arm := range core.Compound {
-			if arm.Stmt != nil {
+			if arm.Stmt != nil && !arm.Stmt.valuesUnnamed {
 				lists = append(lists, arm.Stmt.Columns)
 			}
 		}
