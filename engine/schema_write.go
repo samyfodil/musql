@@ -284,12 +284,7 @@ func (db *DB) createTable(createSQL string, params []Value) error {
 	if err != nil {
 		return err
 	}
-	// Ahead of the parse, which reads a key constraint's names only; C resolves
-	// each as index expressions while it parses the statement.
-	if keyConstraintHasParam(createSQL) {
-		return fmt.Errorf("engine: parameters prohibited in index expressions")
-	}
-	cols, checks, specs, err := parseCreateTableColumnsAndAutoIndexes(createSQL, withoutRowid)
+	cols, checks, specs, err := parseCreateTableDDL(createSQL, withoutRowid)
 	if err != nil {
 		return err
 	}
@@ -1863,26 +1858,6 @@ var (
 // dropping the parameters it holds before anything can refuse them.
 func foldsParamsAway(x BinaryExpr) bool {
 	return x.Op == "AND" && isFalseOperand(x) && exprHasParam(x)
-}
-
-// keyConstraintHasParam reports a parameter inside a "PRIMARY KEY(...)" or
-// "UNIQUE(...)" list.
-func keyConstraintHasParam(createSQL string) bool {
-	toks, err := lex(createSQL)
-	if err != nil {
-		return false
-	}
-	for i := 1; i+1 < len(toks); i++ {
-		t := toks[i]
-		if t.kind != tkIdent || toks[i+1].text != "(" ||
-			!(t.isKw("UNIQUE") || t.isKw("KEY") && toks[i-1].kind == tkIdent && toks[i-1].isKw("PRIMARY")) {
-			continue
-		}
-		if end := matchParen(toks, i+1); end > 0 && paramSyntaxError(toks[i+1:end]) != nil {
-			return true
-		}
-	}
-	return false
 }
 
 // validateCheckExpr confirms e is a CHECK this write path can enforce exactly:

@@ -21,13 +21,10 @@ func TestAutoincTableConstraintBoundary(t *testing.T) {
 			t.Errorf("%q: want the unpinned-semantics decline, got %v", s, err)
 		}
 	}
-	// A quoted "autoincrement" is a NAME, not the keyword: the constraint
-	// then refers to a (nonexistent) column, an error either way, but it
-	// must not be treated as the autoinc marker.
-	// "no such column: autoincrement" is C's own wording for it (resolve.c:785,
-	// which resolves a table constraint's column list like any other name).
+	// A quoted "autoincrement" is no keyword: naming no column it is a string
+	// (the double-quoted-string rule), which a key constraint refuses.
 	if err := db.Exec(`CREATE TABLE q(x INTEGER, PRIMARY KEY(x, "autoincrement"))`); err == nil ||
-		!strings.Contains(err.Error(), "no such column: autoincrement") {
-		t.Errorf("quoted autoincrement: want the no-such-column error, got %v", err)
+		!strings.Contains(err.Error(), "expressions prohibited") {
+		t.Errorf("quoted autoincrement: want the expressions-prohibited error, got %v", err)
 	}
 }
