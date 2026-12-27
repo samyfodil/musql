@@ -407,7 +407,8 @@ func TestSchemaCTAS(t *testing.T) {
 }
 
 // TestSchemaCTASParams: a CTAS with bound parameters replicates as the table
-// and rows it made, not as a statement to run again without the values.
+// and rows it made, not as a statement to run again without the values, and a
+// TEMP one as nothing.
 func TestSchemaCTASParams(t *testing.T) {
 	c := newCluster(t)
 	c.open("a", `CREATE TABLE src(id TEXT PRIMARY KEY, v TEXT)`, `INSERT INTO src VALUES('1', 'x'), ('2', 'y')`)
@@ -419,6 +420,7 @@ func TestSchemaCTASParams(t *testing.T) {
 	}{
 		{`CREATE TABLE copy AS SELECT v, ? AS k FROM src ORDER BY id LIMIT ?`, []any{5, 1}},
 		{`CREATE TABLE IF NOT EXISTS copy AS SELECT ? AS v`, []any{1}},
+		{`CREATE TEMP TABLE tcopy AS SELECT ? AS v`, []any{7}},
 	} {
 		if _, err := c.dbs["a"].Exec(st.q, st.args...); err != nil {
 			t.Fatalf("%s: %v", st.q, err)

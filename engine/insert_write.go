@@ -2308,6 +2308,8 @@ func (db *DB) execArgsFull(sqlText string, args []Value) (rowsAffected int64, la
 		if err == nil {
 			db.journalDDL(sqlText, logMark)
 		}
+		// A CTAS that failed after it ran must not rename the next statement.
+		db.ctasJournal = nil
 	}()
 	// One return here and the statement's own in execArgsBody: a function
 	// whose returns times defers stays small gets its defers compiled inline,
