@@ -2237,7 +2237,14 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// key order, descending in the keys the ORDER BY pushed DESC onto
 	// (groupDesc), so the emission ordinals that break its ties are the same.
 	ordered := hasOrder && (!orderIsGroupKeyOrder(stmt, gp) || cGroupOrderSorts(srcs) && c.pager.mayHoldIntReal())
-	if anchorChk == nil && groupsStreamToLimit(stmt, srcs, gp, hasOrder && cOrderSorts) && (stmt.Distinct || groupRowsMayRaise(stmt, gp, scopes)) {
+	hashed := !useDistinctBatch && !gp.selectHasSubquery &&
+		!joinHasCoalescedColumns(plan.scopes) &&
+		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt))
+	// A LIMIT that stops the loop before rows that may raise: the hash path
+	// takes its groups a batch at a time, stopping where C's loop does, and
+	// any other shape runs C's loop itself.
+	stops := anchorChk == nil && groupsStreamToLimit(stmt, srcs, gp, hasOrder && cOrderSorts) && (stmt.Distinct || groupRowsMayRaise(stmt, gp, scopes))
+	if stops && (!hashed || ordered) {
 		planVirtualReads(c, stmt, srcs, scopes, plan)
 		prog, err := compileScanGroupByStream(c, stmt, srcs, gp, plan, savedNQueryLoopKnown)
 		if prog != nil {
@@ -2247,11 +2254,9 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 		}
 		return prog, err
 	}
-	if !useDistinctBatch && !gp.selectHasSubquery &&
-		!joinHasCoalescedColumns(plan.scopes) &&
-		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt)) {
+	if hashed {
 		planVirtualReads(c, stmt, srcs, scopes, plan)
-		prog, err := compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree)
+		prog, err := compileScanGroupByHash(c, stmt, srcs, gp, plan, aggs, savedNQueryLoopKnown, ordered, scanOrderGroups, rowFree, stops)
 		if prog != nil {
 			prog.groupsSortedAsC = sortedAsC
 			prog.groupsUnsorted = !hasOrder && cGroupsDelivered(srcs)
@@ -2845,6 +2850,43 @@ func groupsStreamToLimit(stmt *SelectStmt, srcs []joinSource, gp *groupByPlan, o
 	return s.idxOrderKey != nil || !slices.Contains(groupDescOf(gp, srcs), true)
 }
 
+// groupCutOf is the OpGroupBound of a hashed GROUP BY over srcs' one table
+// whose loop walks, whole, one column's order or, with the rowid among the
+// keys, the rowid's: nil where it walks another or seeks, which OpGroupBound
+// cannot weigh, and where a WHERE, a HAVING or a DISTINCT can leave the cap
+// unmet up to the last row. The batched loop would then read every row at a
+// key compare a row more than the plain loop (0.5% more instructions,
+// measured), so the plain loop reads them.
+func groupCutOf(c *compiler, stmt *SelectStmt, srcs []joinSource, gp *groupByPlan) *groupCut {
+	if stmt.Where != nil || stmt.Having != nil || stmt.Distinct || len(srcs) != 1 || srcs[0].tbl == nil {
+		return nil
+	}
+	s := &srcs[0]
+	k, tbl := s.idxOrderKey, s.tbl
+	if s.seekKeyExpr != nil || s.seekSet != nil || s.rowidRange != nil || s.idxSeek != nil || s.orSeek != nil ||
+		s.joinSeekKeyExpr != nil || s.joinIdxSeek != nil || s.joinSortedSeek != nil ||
+		k != nil && (k.multiOr != nil || k.scanOrder || k.nEq != 0 || len(k.exprs) > 0 && k.exprs[0] != nil) {
+		return nil
+	}
+	if k == nil || len(k.cols) == 1 && k.cols[0] == xnRowid && len(k.desc) == 1 {
+		if tbl.withoutRowid || !slices.ContainsFunc(gp.groupExprs, func(e Expr) bool { return isScopeRowidRef(c, *s, e) }) {
+			return nil
+		}
+		return &groupCut{col: xnRowid, desc: k != nil && k.desc[0]}
+	}
+	// An order on more columns than the first is weighed by the first: its
+	// groups are at least those of the first's values.
+	n := len(k.cols) - 1
+	if n < 1 || len(k.desc) != n+1 || k.cols[n] != xnRowid || slices.ContainsFunc(k.desc, func(d bool) bool { return d != k.desc[0] }) {
+		return nil
+	}
+	col := k.cols[0]
+	if col < 0 || col >= len(tbl.cols) || col == tbl.ipkIndex || tbl.cols[col].IsGenerated() {
+		return nil
+	}
+	return &groupCut{col: col, desc: k.desc[0]}
+}
+
 // stepSafeAggs never raise while they step. sum() raises at its finalize, which
 // the drain reaches only for groups its LIMIT lets out.
 var stepSafeAggs = map[string]bool{
@@ -3169,7 +3211,7 @@ func rowOrderFreeGroups(c *compiler, stmt *SelectStmt, srcs []joinSource, jplan 
 		})
 }
 
-func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp *groupByPlan, plan *aggPlan, aggs []*aggItem, preNQLKnown, ordered, scanOrder, rowFree bool) (*Program, error) {
+func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp *groupByPlan, plan *aggPlan, aggs []*aggItem, preNQLKnown, ordered, scanOrder, rowFree, stops bool) (*Program, error) {
 	nGroup := len(gp.groupExprs)
 	nOut := len(gp.outCols)
 
@@ -3206,6 +3248,56 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 		return nil, argsErr
 	}
 
+	// stops: the groups arrive in the order they go out, and a LIMIT stops
+	// C's loop (groupsStreamToLimit). Where that leaves rows unread
+	// (OpGroupBound), a second loop over the table takes the groups a batch
+	// at a time: it leaves at the first row of the group past the cap, the
+	// LIMIT and OFFSET still to meet, having computed that row's key, as C
+	// does to see its last group end, and no more of it. The drain, a
+	// subroutine, lets those groups out and drops them; where they leave the
+	// LIMIT unmet, the loop goes on from that row. A row of the last
+	// row's group falls through the key's register compare, in the place of
+	// the plain loop's OpMakeRecord; any other jumps out of the loop to
+	// OpGroupCap, which native code leaves to the VDBE, so no native run
+	// reaches the jumps back into the loop and the JIT enters it where it
+	// enters the plain hash loop. Elsewhere the plain loop reads every row,
+	// as it does without a LIMIT, and the same drain lets its groups out. The
+	// drain sits past the program's Halt and only a Gosub to its sort crosses
+	// it, so native code still gathers the steps (gatherAggStep).
+	//
+	// The cut is weighed once the seeks are planned, and its registers come
+	// after the arguments', which native code gathers with the key's from
+	// the lowest to the highest (gatherRegs).
+	var bound *groupCut
+	if stops {
+		bound = groupCutOf(c, stmt, srcs, gp)
+	}
+	batched := bound != nil
+	var offsetReg, limitReg, oneReg int
+	var haveOffset, haveLimit bool
+	var lastBase, retReg, sameAt int
+	var endJumps, capJumps, sortCalls []int
+	if batched {
+		offsetReg, limitReg, oneReg, haveOffset, haveLimit = c.emitLimitOffsetCounters(streamLimit(stmt), stmt.Offset)
+		if !haveLimit {
+			return nil, fmt.Errorf("%w: a batched GROUP BY without a LIMIT", errVDBEUnsupported)
+		}
+		endJumps = append(endJumps, c.emit(Instruction{Op: OpIfNot, P1: limitReg}))
+		lastBase, retReg = c.allocN(nGroup+1), c.alloc()
+		for i := range nGroup {
+			c.emit(Instruction{Op: OpNull, P2: lastBase + i})
+		}
+		// A first key of NULLs compares equal to these: its group is counted
+		// before it starts, and a first key of anything else starts a batch
+		// one group short, which only stops it sooner.
+		c.emit(Instruction{Op: OpInteger, P1: 1, P2: lastBase + nGroup})
+		// The record is a view of the key's registers, the same on every row:
+		// made once, where the plain loop makes it a row.
+		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: nGroup, P3: keyRec, P4: recView{}})
+	}
+
+	// inBatch: the body is the second loop's.
+	inBatch := false
 	body := func() error {
 		var whereJumps []int
 		if deferredWhere != nil {
@@ -3226,9 +3318,20 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 			}
 			c.emit(Instruction{Op: OpSCopy, P1: r, P2: keyBase + i})
 		}
-		// A view: the steps read the key before anything writes those
-		// registers, and a new group copies it (aggSlab.cloneValues).
-		c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: nGroup, P3: keyRec, P4: recView{}})
+		if inBatch {
+			if capJumps != nil {
+				// One table's loop emits its body once (groupsStreamToLimit).
+				return fmt.Errorf("%w: a batched GROUP BY body emitted twice", errVDBEUnsupported)
+			}
+			for i := range nGroup {
+				capJumps = append(capJumps, c.emit(Instruction{Op: OpNe, P1: keyBase + i, P3: lastBase + i, P5: p5NullEq}))
+			}
+			sameAt = c.here()
+		} else {
+			// A view: the steps read the key before anything writes those
+			// registers, and a new group copies it (aggSlab.cloneValues).
+			c.emit(Instruction{Op: OpMakeRecord, P1: keyBase, P2: nGroup, P3: keyRec, P4: recView{}})
+		}
 		if err := emitAggSteps(c, loweredArgs, func(seg int) {
 			c.emit(Instruction{Op: OpHashAggStep, P1: keyRec, P2: seg, P4: plan})
 		}); err != nil {
@@ -3246,11 +3349,45 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	// row-live.
 	savedRowLive, savedOrderFree := c.rowLive, c.rowOrderFree
 	c.rowLive = true
-	c.rowOrderFree = rowOrderFreeGroups(c, stmt, srcs, jplan, aggs, rowFree)
+	c.rowOrderFree = !batched && rowOrderFreeGroups(c, stmt, srcs, jplan, aggs, rowFree)
+	var cap groupCap
+	if batched {
+		cap = groupCap{limit: limitReg, offset: -1}
+		if haveOffset {
+			cap.offset = offsetReg
+		}
+		b := *bound
+		b.cap = cap
+		c.joinAlt = &joinAltLoop{decide: Instruction{Op: OpGroupBound, P1: srcs[0].scope.cursor, P4: &b}, body: func() error {
+			inBatch = true
+			defer func() { inBatch = false }()
+			return body()
+		}}
+	}
 	err := aggLoopNQueryLoop(c, preNQLKnown, func() error { return emitJoinLoops(c, srcs, jplan, body) })
-	c.rowLive, c.rowOrderFree = savedRowLive, savedOrderFree
+	c.rowLive, c.rowOrderFree, c.joinAlt = savedRowLive, savedOrderFree, nil
 	if err != nil {
 		return nil, err
+	}
+	if batched {
+		// The last batch, or the plain loop's groups; then a row unlike the
+		// last: counted, or, past the cap, its batch drained and the loop
+		// gone on from it while the LIMIT is unmet.
+		sortCalls = append(sortCalls, c.emit(Instruction{Op: OpGosub, P1: retReg}))
+		endJumps = append(endJumps, c.emit(Instruction{Op: OpGoto}))
+		capAt := c.emit(Instruction{Op: OpGroupCap, P1: keyBase, P3: lastBase, P4: cap, P5: uint16(nGroup)})
+		for _, j := range capJumps {
+			c.patch(j, capAt)
+		}
+		c.emit(Instruction{Op: OpGoto, P2: sameAt})
+		c.patch(capAt, c.here())
+		sortCalls = append(sortCalls, c.emit(Instruction{Op: OpGosub, P1: retReg}))
+		c.emit(Instruction{Op: OpGoto, P2: capAt})
+		end := c.here()
+		for _, j := range endJumps {
+			c.patch(j, end)
+		}
+		c.emit(Instruction{Op: OpHalt})
 	}
 
 	// Drain phase: one bucket at a time, in group-key-ascending order.
@@ -3263,8 +3400,6 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	// [orderKeys.., ordinal, out..], as compileScanGroupBy lays it out.
 	nOrder := len(gp.orderPlans)
 	var outBase, sort2Base, seqReg, oneSeq, rec2Reg, finalRec, finalBase int
-	var offsetReg, limitReg, oneReg int
-	var haveOffset, haveLimit bool
 	if ordered {
 		sort2Base = c.allocN(nOrder + 1 + nOut)
 		outBase = sort2Base + nOrder + 1
@@ -3274,7 +3409,9 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 		c.emit(Instruction{Op: OpInteger, P1: 1, P2: oneSeq})
 	} else {
 		outBase = c.allocN(nOut)
-		offsetReg, limitReg, oneReg, haveOffset, haveLimit = c.emitLimitOffsetCounters(streamLimit(stmt), stmt.Offset)
+		if !batched {
+			offsetReg, limitReg, oneReg, haveOffset, haveLimit = c.emitLimitOffsetCounters(streamLimit(stmt), stmt.Offset)
+		}
 	}
 
 	var desc any
@@ -3291,10 +3428,14 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 	if !scanOrder && !cGroupsDelivered(srcs) {
 		tempBTree = p5TempBTree
 	}
+	sortAt := c.here()
+	for _, j := range sortCalls {
+		c.patch(j, sortAt)
+	}
 	sortJump := c.emit(Instruction{Op: OpHashAggSort, P3: madeOrder, P4: desc, P5: tempBTree})
 	// The counters stay next to the sort, where segGroupPeephole looks for them.
 	var exhausted []int
-	if haveLimit {
+	if haveLimit && !batched {
 		exhausted = append(exhausted, c.emit(Instruction{Op: OpIfNot, P1: limitReg}))
 	}
 	drainLoop := c.here()
@@ -3327,6 +3468,15 @@ func compileScanGroupByHash(c *compiler, stmt *SelectStmt, srcs []joinSource, gp
 		c.emitOrderedDrain(stmt, sorter2, finalRec, finalBase, nOut)
 	}
 
+	if batched {
+		// A met LIMIT halts here: a jump back across the sort would keep
+		// native code from gathering the steps.
+		met := c.emit(Instruction{Op: OpIfNot, P1: limitReg})
+		c.emit(Instruction{Op: OpHashAggClear})
+		c.emit(Instruction{Op: OpReturn, P1: retReg})
+		c.patch(met, c.here())
+		c.emit(Instruction{Op: OpHashAggClear, P3: 1})
+	}
 	c.emit(Instruction{Op: OpHalt})
 
 	return &Program{
