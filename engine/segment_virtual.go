@@ -17,9 +17,10 @@ import (
 //     as they are; and a row whose expression raises holds NULL, where a read
 //     must raise;
 //   - any cell of a row a segment holds short: a table with a VIRTUAL column
-//     reads a short row by its stored slots (expandStoredRow), which a
-//     conversion from C's format writes, so the cells of the columns from the
-//     first VIRTUAL one on are not in their places;
+//     reads a short row by its stored slots (expandStoredRow), as a
+//     conversion from C's format wrote it in builds before it computed the
+//     cells, so the cells of the columns from the first VIRTUAL one on are
+//     not in their places;
 //   - the error of the column's new parse, which a delta row of a file an old
 //     build wrote holds (legacy_concat.go).
 //

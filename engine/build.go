@@ -61,13 +61,18 @@ type KeyColumn struct {
 
 // TableShapeOf parses a CREATE TABLE statement into its shape.
 func TableShapeOf(createSQL string) (TableShape, error) {
+	sh, _, err := tableShapeOf(createSQL)
+	return sh, err
+}
+
+func tableShapeOf(createSQL string) (TableShape, []columnInfo, error) {
 	withoutRowid, _, err := parseTableTailClauses(createSQL)
 	if err != nil {
-		return TableShape{}, err
+		return TableShape{}, nil, err
 	}
 	cols, _, specs, err := parseCreateTableColumnsAndAutoIndexes(createSQL, withoutRowid)
 	if err != nil {
-		return TableShape{}, err
+		return TableShape{}, nil, err
 	}
 	sh := TableShape{IPK: -1, WithoutRowid: withoutRowid}
 	for i, c := range cols {
@@ -80,17 +85,17 @@ func TableShapeOf(createSQL string) (TableShape, error) {
 	if withoutRowid {
 		_, bySpec, err := buildAutoIndexes("", cols, specs)
 		if err != nil {
-			return TableShape{}, err
+			return TableShape{}, nil, err
 		}
 		pk, err := finalizeWithoutRowidPK("", true, cols, specs, bySpec)
 		if err != nil {
-			return TableShape{}, err
+			return TableShape{}, nil, err
 		}
 		for i, ci := range pk.colIdx {
 			sh.PrimaryKey = append(sh.PrimaryKey, KeyColumn{Column: ci, Collation: pk.colCollation[i], Desc: pk.colDesc[i]})
 		}
 	}
-	return sh, nil
+	return sh, cols, nil
 }
 
 // Builder writes a new database file, a table at a time. Nothing exists at
@@ -126,7 +131,7 @@ func (b *Builder) Table(name, createSQL string, catalogRowid int64) (*BuildTable
 	if err := b.closeTable(); err != nil {
 		return nil, err
 	}
-	sh, err := TableShapeOf(createSQL)
+	sh, tcols, err := tableShapeOf(createSQL)
 	if err != nil {
 		return nil, fmt.Errorf("engine: table %s: %w", name, err)
 	}
@@ -137,6 +142,14 @@ func (b *Builder) Table(name, createSQL string, catalogRowid int64) (*BuildTable
 		cols[i].Name = n
 	}
 	t := &BuildTable{shape: sh, cut: &segCutter{cols: cols, what: name, emit: func(raw []byte) error { return b.w.addSegment(ti, raw) }}}
+	if hasVirtualCols(tcols) {
+		t.name, t.cols = name, tcols
+		for _, v := range sh.Virtual {
+			if !v {
+				t.nStored++
+			}
+		}
+	}
 	b.open = t
 	return t, nil
 }
@@ -193,6 +206,14 @@ type BuildTable struct {
 	shape TableShape
 	cut   *segCutter
 	n     uint64
+
+	// cols is set for a table with a VIRTUAL generated column, whose rows Add
+	// writes at full width (fullRow); nStored is how many columns a stored
+	// row holds.
+	name    string
+	cols    []columnInfo
+	nStored int
+	calc    []Value
 }
 
 // Shape is the table's shape, as its CREATE TABLE text gives it.
@@ -208,7 +229,32 @@ func (t *BuildTable) Add(rowid int64, row []Value) error {
 		t.n++
 		rowid = int64(t.n)
 	}
+	if t.cols != nil {
+		row = t.fullRow(rowid, row)
+	}
 	return t.cut.add(uint64(rowid), row)
+}
+
+// fullRow widens a stored row to a cell per declared column, as an INSERT
+// writes one: each VIRTUAL cell is the column's value, or NULL where its
+// expression raises. The columnar paths read the cells (segment_virtual.go),
+// where a read of the row computes them.
+func (t *BuildTable) fullRow(rowid int64, stored []Value) []Value {
+	row := expandStoredRow(t.cols, stored[:min(len(stored), t.nStored)])
+	t.calc = append(t.calc[:0], row...)
+	normalizeRowInto(t.calc, t.cols, t.shape.IPK, uint64(rowid))
+	computeGeneratedOnRead(t.name, t.cols, t.calc)
+	for c, virtual := range t.shape.Virtual {
+		if !virtual {
+			continue
+		}
+		if v := t.calc[c]; v.Typ != valueGenErr {
+			row[c] = v
+		} else {
+			row[c] = Value{Typ: Null}
+		}
+	}
+	return row
 }
 
 // IntegrityCheckOptions tunes IntegrityCheck.
