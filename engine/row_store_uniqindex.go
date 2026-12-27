@@ -9,7 +9,9 @@ import (
 // Package engine implements a UNIQUE INDEX conflict probe for row store writes.
 // A key maps to candidate rowids that may conflict; a comparator re-checks each.
 // Supports BINARY, NOCASE, and RTRIM collations. Null keys are excluded.
-// The index is maintained by put/drop/clear and rebuilt if schema changes.
+// The index is maintained by put/drop/clear. It is found by the key it is over
+// (uniqIndexOn), not by the indexMeta that asked for it: a ROLLBACK puts a copy
+// in place of each indexMeta and leaves the store, whose rows it undoes.
 type rsUniqIndex struct {
 	cols  []int
 	colls []uint8 // uqBinary, uqNocase or uqRtrim, per key column
@@ -36,9 +38,9 @@ func (s *rowStore) uniqConflictCandidates(tbl *tableMeta, idx *indexMeta, cand [
 	if !ok {
 		return nil, false
 	}
-	ix := s.uqIdx[idx]
-	if ix == nil || ix.ipk != tbl.ipkIndex || !slices.Equal(ix.cols, idx.colIdx) || !slices.Equal(ix.colls, colls) {
-		ix = s.buildUniqIndex(tbl, idx, colls)
+	ix := s.uniqIndexOn(idx.colIdx, colls, tbl.ipkIndex)
+	if ix == nil {
+		ix = s.buildUniqIndex(idx.colIdx, colls, tbl.ipkIndex)
 	}
 	key, keyed := ix.keyOf(cand)
 	if !keyed {
@@ -72,20 +74,46 @@ func uniqCollations(idx *indexMeta) ([]uint8, bool) {
 	return colls, true
 }
 
-func (s *rowStore) buildUniqIndex(tbl *tableMeta, idx *indexMeta, colls []uint8) *rsUniqIndex {
+// uniqIndexOn is the conflict index s holds over cols under colls, in a table
+// whose INTEGER PRIMARY KEY is column ipk, or nil.
+func (s *rowStore) uniqIndexOn(cols []int, colls []uint8, ipk int) *rsUniqIndex {
+	for _, ix := range s.uqIdx {
+		if ix.ipk == ipk && slices.Equal(ix.cols, cols) && slices.Equal(ix.colls, colls) {
+			return ix
+		}
+	}
+	return nil
+}
+
+// dropUnaskedUniqIndexes drops the conflict indexes of tbl's store that no
+// UNIQUE index finds its conflicts in, after a change of the schema: they would
+// stay, and every write maintain them.
+func (db *DB) dropUnaskedUniqIndexes(tbl *tableMeta) {
+	if tbl.rows == nil {
+		return
+	}
+	tbl.rows.uqIdx = slices.DeleteFunc(tbl.rows.uqIdx, func(ix *rsUniqIndex) bool {
+		return ix.ipk != tbl.ipkIndex || !slices.ContainsFunc(db.indexes, func(idx *indexMeta) bool {
+			if !idx.unique || idx.exprOrPartial || !slices.Equal(idx.colIdx, ix.cols) || !indexBelongsTo(idx, tbl) {
+				return false
+			}
+			colls, ok := uniqCollations(idx)
+			return ok && slices.Equal(colls, ix.colls)
+		})
+	})
+}
+
+func (s *rowStore) buildUniqIndex(cols []int, colls []uint8, ipk int) *rsUniqIndex {
 	ix := &rsUniqIndex{
-		cols:  slices.Clone(idx.colIdx),
+		cols:  slices.Clone(cols),
 		colls: colls,
-		ipk:   tbl.ipkIndex,
+		ipk:   ipk,
 		keys:  make(map[string][]uint64, len(s.m)),
 	}
 	for rid, vals := range s.all() {
 		ix.add(rid, vals)
 	}
-	if s.uqIdx == nil {
-		s.uqIdx = map[*indexMeta]*rsUniqIndex{}
-	}
-	s.uqIdx[idx] = ix
+	s.uqIdx = append(s.uqIdx, ix)
 	return ix
 }
 

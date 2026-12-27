@@ -329,7 +329,7 @@ func batchTouched(body []byte, rows map[int][]int64, segs map[int]bool) bool {
 type carriedTable struct {
 	t    *tableMeta
 	ti   int
-	uq   map[*indexMeta]*rsUniqIndex
+	uq   []*rsUniqIndex
 	eq   map[int]*rsEqIndex
 	rids []int64
 	was  [][]Value
@@ -466,20 +466,11 @@ func (n *Session) carryIn(carried []carriedTable) {
 			ft.rootPage != c.t.rootPage || ft.ipkIndex != c.t.ipkIndex || len(ft.cols) != len(c.t.cols) {
 			continue
 		}
-		uq := map[*indexMeta]*rsUniqIndex{}
-		for idx, ix := range c.uq {
-			if fi := n.DB.uniqueIndexLike(idx, ft); fi != nil {
-				uq[fi] = ix
-			}
-		}
-		if len(uq) == 0 && len(c.eq) == 0 {
-			continue
-		}
 		if err := n.DB.ensureTableLoaded(ft); err != nil || ft.rows == nil {
 			continue
 		}
 		fs := ft.rows
-		fs.uqIdx, fs.eqIdx = uq, c.eq
+		fs.uqIdx, fs.eqIdx = c.uq, c.eq
 		for i, r := range c.rids {
 			now := fs.row(uint64(r))
 			fs.noteWrite(uint64(r), c.was[i], now)
@@ -493,18 +484,6 @@ func (db *DB) tableNamed(name string) *tableMeta {
 	for _, t := range db.tables {
 		if !t.isTemp && equalFoldName(t.name, name) {
 			return t
-		}
-	}
-	return nil
-}
-
-// uniqueIndexLike is db's UNIQUE index on tbl with idx's name and key columns,
-// or nil.
-func (db *DB) uniqueIndexLike(idx *indexMeta, tbl *tableMeta) *indexMeta {
-	for _, fi := range db.indexes {
-		if fi.unique && !fi.exprOrPartial && equalFoldName(fi.name, idx.name) && indexBelongsTo(fi, tbl) &&
-			slices.Equal(fi.colIdx, idx.colIdx) && slices.Equal(fi.colCollation, idx.colCollation) {
-			return fi
 		}
 	}
 	return nil
