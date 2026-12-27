@@ -694,6 +694,15 @@ func oneRowSubquery(sub *SelectStmt) *SelectStmt {
 // LimitParam expression evaluated when the statement runs, as is a bound
 // "LIMIT ?". Exactly one of lit/param is non-nil on success.
 func (p *parser) parseLimitTerm() (lit *int64, param Expr, err error) {
+	// A bare "?" that ends the term, without the expression parser: a prepared
+	// statement is parsed on the query's hot path.
+	if p.peek().kind == tkParam && p.peekEndsLimitTerm(1) {
+		e, err := p.makeParamExpr(p.next().text)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, e, nil
+	}
 	save := p.pos
 	if n, lerr := p.parseSignedIntLiteral(); lerr == nil {
 		// ...but only when the literal IS the whole term: "LIMIT 1+1" starts
@@ -710,6 +719,20 @@ func (p *parser) parseLimitTerm() (lit *int64, param Expr, err error) {
 	return nil, e, nil
 }
 
+// peekEndsLimitTerm reports whether the token n ahead closes a LIMIT or OFFSET
+// term.
+func (p *parser) peekEndsLimitTerm(n int) bool {
+	switch t := p.peekAt(n); t.kind {
+	case tkEOF:
+		return true
+	case tkPunct:
+		return t.text == ")" || t.text == "," || t.text == ";"
+	case tkIdent:
+		return t.upper() == "OFFSET"
+	}
+	return false
+}
+
 // peekStartsExprContinuation reports whether the parser sits on a token that
 // would continue an expression -- a binary operator or a "(" -- which is how
 // parseLimitTerm tells "LIMIT 1" from "LIMIT 1+1" after the literal fast path
@@ -722,7 +745,7 @@ func (p *parser) peekStartsExprContinuation() bool {
 	switch t.kind {
 	case tkPunct:
 		switch t.text {
-		case "+", "-", "*", "/", "%", "|", "&", "<", ">", "=", "!", "~", "(", "<<", ">>", "<=", ">=", "==", "!=", "<>", "||":
+		case "+", "-", "*", "/", "%", "|", "&", "<", ">", "=", "!", "~", "(", "<<", ">>", "<=", ">=", "==", "!=", "<>", "||", "->", "->>":
 			return true
 		}
 	case tkIdent:

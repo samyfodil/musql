@@ -167,3 +167,25 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		t.Errorf("%d diverged", n)
 	}
 }
+
+// TestLimitTermEndings holds what may follow a LIMIT or OFFSET operand.
+func TestLimitTermEndings(t *testing.T) {
+	c, m := boundPair(t, []string{`CREATE TABLE u(a)`, `INSERT INTO u VALUES(1),(2),(3),(4)`})
+	for _, q := range []string{
+		`SELECT a FROM u LIMIT ?;`,
+		`SELECT a FROM u LIMIT ? -- c`,
+		`SELECT a FROM u LIMIT ? OFFSET ?;`,
+		`SELECT a FROM u LIMIT ?, ?`,
+		`SELECT * FROM (SELECT a FROM u LIMIT ?)`,
+		`SELECT a FROM u LIMIT ? IS NOT NULL`,
+		`SELECT a FROM u LIMIT ? COLLATE nocase`,
+		`SELECT a FROM u LIMIT ? BETWEEN 0 AND 9`,
+		`SELECT a FROM u LIMIT ? ->> '$'`,
+		`SELECT a FROM u LIMIT 2 ->> '$'`,
+	} {
+		args := []any{2, 1}[:strings.Count(q, "?")]
+		if cv, mv := boundRows(c, q, args...), boundRows(m, q, args...); cv != mv {
+			t.Errorf("%s\n  cgo:    %s\n  musql: %s", q, cv, mv)
+		}
+	}
+}
