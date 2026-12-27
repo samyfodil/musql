@@ -1113,7 +1113,8 @@ func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifN
 
 	// Populate before registering the table (db.tables/db.schemaCookie), so a
 	// SELECT error leaves db.tables untouched.
-	selCols, selRows, err := pager.execSelect(sel, nil, params, "")
+	// The rows go to a co-routine (sqlite3EndTable's SRT_Coroutine).
+	selCols, selRows, err := pager.execSelect(deferredRows(sel), nil, params, "")
 	if err != nil {
 		return err
 	}

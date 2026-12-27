@@ -560,4 +560,7 @@ var pragmaRoutableToAttached = map[string]bool{
 	"index_info":        true,
 	"index_xinfo":       true,
 	"foreign_key_list":  true,
+	// Under the ignore_check_constraints guard at the routing site.
+	"integrity_check": true,
+	"quick_check":     true,
 }

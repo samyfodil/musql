@@ -1290,6 +1290,11 @@ type SelectStmt struct {
 	// rowsOut marks the statement whose rows are the caller's result
 	// (QueryArgs), which C codes with SRT_Output. windowLayoutOf.
 	rowsOut bool
+	// deferDest marks a statement whose rows C hands to a co-routine (a FROM
+	// item it runs as one, CREATE TABLE AS, an INSERT whose columns it moves)
+	// or an IN list (SRT_Coroutine, SRT_Set): there, as for rowsOut,
+	// selectInnerLoop loads a sorted row only past the LIMIT test.
+	deferDest bool
 	// winReadByPosition marks a window query in a FROM clause of which the
 	// enclosing query reads only row_number() columns (windowReadByPosition).
 	winReadByPosition bool

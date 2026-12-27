@@ -4806,6 +4806,22 @@ func xferShapedSelect(sel *SelectStmt) bool {
 		sel.Columns[0].StarQualifier == ""
 }
 
+// cMovesInsertColumns is sqlite3Insert's !bIdListInOrder (insert.c:1076):
+// the table has a STORED column, or names lists a column out of its place or
+// a rowid. The SELECT's co-routine then codes its row into registers of its
+// own (dest.iSdst 0), which leaves selectInnerLoop free to defer its load.
+func cMovesInsertColumns(tbl *tableMeta, names []string) bool {
+	if slices.ContainsFunc(tbl.cols, func(c columnInfo) bool { return c.IsGenerated() && c.GeneratedStored }) {
+		return true
+	}
+	for i, n := range names {
+		if slices.IndexFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, n) }) != i {
+			return true
+		}
+	}
+	return false
+}
+
 // compileInsertSelectWrite compiles "INSERT INTO t [(cols)] SELECT ...": the
 // source compiles to a sub-Program opened as a row source (OpOpenDerived) and
 // each row goes through the same per-row sequence as a VALUES tuple. Source
@@ -4866,6 +4882,9 @@ func (db *DB) compileInsertSelectWrite(stmt *insertStmt, tbl *tableMeta, colIdx 
 	}
 	if xferShapedSelect(srcSel) && pager != nil {
 		leave = pager.enterFromBody()
+	}
+	if cMovesInsertColumns(tbl, stmt.cols) {
+		srcSel = deferredRows(srcSel)
 	}
 	prog, cerr := compileSubProgram(pager, srcSel, srcOuter)
 	leave()
