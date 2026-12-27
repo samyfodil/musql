@@ -237,6 +237,11 @@ func (t pragmaVtabTable) BestIndex(info *VtabIndexInfo) error {
 	argv := 0
 	idxNum := 0
 	for _, target := range targets {
+		// pragmaVtabBestIndex takes nothing when the first hidden column is
+		// unconstrained, so "WHERE schema='x'" alone filters the NULL column.
+		if target.bit == pragmaVtabHasSchema && !t.schemaOnly && idxNum&pragmaVtabHasArg == 0 {
+			break
+		}
 		for i, c := range info.Constraints {
 			if c.Usable && c.Op == VtabEQ && c.Column == target.col && info.Usage[i].ArgvIndex == 0 {
 				argv++

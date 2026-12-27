@@ -231,7 +231,11 @@ func (db *DB) writeIndexedByNoSolution(tbl *tableMeta, schema, alias, indexedBy 
 // selectIndexedByNoSolution; the returned func ends it.
 func (p *ReadOnlyPager) enterFromBody() func() {
 	p.fromBodyDepth++
-	return func() { p.fromBodyDepth-- }
+	p.cSeparate = append(p.cSeparate, false)
+	return func() {
+		p.fromBodyDepth--
+		p.cSeparate = p.cSeparate[:len(p.cSeparate)-1]
+	}
 }
 
 // rightJoinExprIndexUnusable: whereLoopAddBtree never offers a full scan of an
