@@ -196,6 +196,37 @@ func TestDriverVacuumAttached(t *testing.T) {
 			"a VACUUM",
 			"a PRAGMA main.page_size",
 		},
+		// So is the auto_vacuum request (db->nextAutovac), which no VACUUM
+		// clears.
+		"auto_vacuum named for an attachment": {
+			"a PRAGMA aux.auto_vacuum=full",
+			"a PRAGMA aux.auto_vacuum",
+			"a VACUUM",
+			"a PRAGMA main.auto_vacuum",
+			"a PRAGMA aux.auto_vacuum",
+			"a VACUUM aux",
+			"a PRAGMA aux.auto_vacuum",
+		},
+		"auto_vacuum for main, then an attachment's vacuum": {
+			"a PRAGMA auto_vacuum=incremental",
+			"a VACUUM aux",
+			"a PRAGMA aux.auto_vacuum",
+			"a PRAGMA main.auto_vacuum",
+			"a PRAGMA aux.auto_vacuum=none",
+			"a VACUUM",
+			"a PRAGMA main.auto_vacuum",
+			"a VACUUM aux",
+			"a PRAGMA aux.auto_vacuum",
+		},
+		"auto_vacuum in a transaction": {
+			"a BEGIN",
+			"a INSERT INTO aux.t VALUES(60)",
+			"a PRAGMA aux.auto_vacuum=full",
+			"a INSERT INTO m VALUES(8)",
+			"a COMMIT",
+			"a VACUUM",
+			"a PRAGMA main.auto_vacuum",
+		},
 		"two connections": {
 			"b ATTACH '{d}/aux.db' AS aux",
 			"b SELECT rowid, a FROM aux.t ORDER BY rowid",

@@ -50,10 +50,9 @@ type attachedDB struct {
 	// cleared when the transaction ends (clearTouched).
 	touchedInTxn bool
 
-	// journalMode and autoVacuumPending are Conn's fields of the same names
-	// for this database: C keeps both per database.
-	journalMode       string
-	autoVacuumPending int
+	// journalMode is Conn's field of the same name for this database: C keeps
+	// it per database.
+	journalMode string
 }
 
 // attachmentAt is the ATTACHed database whose file is path, nil for main's.
@@ -70,12 +69,13 @@ func (c *Conn) attachmentAt(path string) *attachedDB {
 
 // keepFileModes reads back from path's session what it holds per database.
 func (c *Conn) keepFileModes(path string, db *engine.DB) {
-	c.pageSizeRequest = db.PageSizeRequest() // the connection's; see Conn.pageSizeRequest
+	// The deferred VACUUM requests are the connection's, whichever database.
+	c.pageSizeRequest, c.autoVacuumPendingPlus1 = db.PageSizeRequest(), db.AutoVacuumPending()
 	if a := c.attachmentAt(path); a != nil {
-		a.autoVacuumPending, a.journalMode = db.AutoVacuumPending(), db.JournalMode()
+		a.journalMode = db.JournalMode()
 		return
 	}
-	c.autoVacuumPendingPlus1, c.journalMode = db.AutoVacuumPending(), db.JournalMode()
+	c.journalMode = db.JournalMode()
 }
 
 // journalModeOfAttached applies an unqualified "PRAGMA journal_mode = <mode>"

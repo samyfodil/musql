@@ -532,16 +532,16 @@ type DB struct {
 	// between full and incremental on one that is already auto-vacuum.
 	autoVacuum int
 
-	// autoVacuumPendingPlus1 is the DEFERRED "PRAGMA auto_vacuum = MODE"
-	// request: the mode C SQLite remembered but did not apply, because the
-	// flag cannot change on a database that already has a page 1
-	// (execAutoVacuum's case 3). The next VACUUM is where it CONVERTS the file,
-	// which execVacuum does. Stored plus one -- exactly like
-	// walAutoCheckpointPlus1 -- because 0 has to mean "no request at all" and
-	// still leave "= 0", a request to turn auto-vacuum OFF, expressible. It is
-	// per CONNECTION, so a driver whose autocommit model throws the session away
-	// after one statement carries it across (SetAutoVacuumPending/
-	// AutoVacuumPending, exactly like SetForeignKeys and SetWalAutoCheckpoint).
+	// autoVacuumPendingPlus1 is the last "PRAGMA [schema.]auto_vacuum = MODE"
+	// (C's db->nextAutovac): every VACUUM, of whichever database and INTO or
+	// not, gives its result this mode, and none clears it. Whether the setter
+	// also changed a database at once is that database's own autoVacuum
+	// (execAutoVacuum). Stored plus one -- exactly like walAutoCheckpointPlus1
+	// -- because 0 has to mean "no request at all" and still leave "= 0", a
+	// request to turn auto-vacuum OFF, expressible. It is per CONNECTION, so a
+	// driver whose autocommit model throws the session away after one
+	// statement carries it across (SetAutoVacuumPending/AutoVacuumPending,
+	// exactly like SetForeignKeys and SetWalAutoCheckpoint).
 	autoVacuumPendingPlus1 int
 
 	// secureDelete is this connection's "PRAGMA secure_delete" setting: 0 (off),

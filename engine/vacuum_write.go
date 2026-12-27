@@ -254,11 +254,6 @@ func (db *DB) execVacuum(sqlText string) error {
 	// See DB.autoVacuumPendingPlus1.
 	if db.autoVacuumPendingPlus1 != 0 {
 		db.autoVacuum = db.autoVacuumPendingPlus1 - 1
-		// The request is the connection's (db->nextAutovac), so vacuuming an
-		// attachment through its own session leaves it for main.
-		if schema == "" || equalFoldName(schema, "main") {
-			db.autoVacuumPendingPlus1 = 0
-		}
 	}
 	return db.vacuumInPlace()
 }
@@ -301,10 +296,6 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 	// "VACUUM <attached>" always genuinely compacts and renumbers that
 	// database's own file -- see attachedDB.wroteData's own doc comment.
 	ad.wroteData = true
-	if w.autoVacuumPendingPlus1 != 0 {
-		w.autoVacuum = w.autoVacuumPendingPlus1 - 1
-		w.autoVacuumPendingPlus1 = 0
-	}
 	// The connection's own deferred requests apply to whichever database is
 	// vacuumed.
 	if db.autoVacuumPendingPlus1 != 0 {
