@@ -2124,17 +2124,41 @@ func collectTableRefs(e Expr, scopes []tableScope, out map[int]bool) {
 			}
 			return
 		}
-		for i, ts := range scopes {
-			if x.Qualifier != "" {
-				if equalFoldName(ts.name, x.Qualifier) {
-					out[i] = true
-					if x.UsingRepr {
-						markFallback(ts, lname)
-					}
-					return
+		if x.Qualifier != "" {
+			// Of two items of one name, the one that has the column (resolve.c:410-450),
+			// or the rowid where none does: the other's loop may run before it is open.
+			owner := -1
+			for i, ts := range scopes {
+				if !equalFoldName(ts.name, x.Qualifier) {
+					continue
 				}
-				continue
+				if _, ok := ts.colIndex[lname]; ok {
+					owner = i
+					break
+				}
+				if owner < 0 || scopes[owner].noRowid && !ts.noRowid {
+					owner = i
+				}
 			}
+			if owner >= 0 {
+				out[owner] = true
+				if x.UsingRepr {
+					markFallback(scopes[owner], lname)
+				}
+				return
+			}
+			// The qualifier names no FROM item; it may be a join group's alias
+			// (tableScope.groupAlias), which names every member. Depend on all of
+			// them: reporting none pushed the conjunct before the loop, where it
+			// read an unopened cursor. Over-reporting can only delay a conjunct.
+			for i, ts := range scopes {
+				if equalFoldName(ts.groupAlias, x.Qualifier) {
+					out[i] = true
+				}
+			}
+			return
+		}
+		for i, ts := range scopes {
 			// lookupName (resolve.c) skips a column named in the item's own USING
 			// clause, so an unqualified reference to a common column depends only
 			// on the representative. Over-reporting it changed the planner's loop
@@ -2145,18 +2169,6 @@ func collectTableRefs(e Expr, scopes []tableScope, out map[int]bool) {
 			if _, ok := ts.colIndex[lname]; ok {
 				out[i] = true
 				markFallback(ts, lname)
-			}
-		}
-		if x.Qualifier == "" {
-			return
-		}
-		// The qualifier names no FROM item; it may be a join group's alias
-		// (tableScope.groupAlias), which names every member. Depend on all of
-		// them: reporting none pushed the conjunct before the loop, where it
-		// read an unopened cursor. Over-reporting can only delay a conjunct.
-		for i, ts := range scopes {
-			if equalFoldName(ts.groupAlias, x.Qualifier) {
-				out[i] = true
 			}
 		}
 	}
