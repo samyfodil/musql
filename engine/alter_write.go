@@ -3775,6 +3775,16 @@ type addColumnDef struct {
 	rawText  string // verbatim source text of the coldef, filled in by AlterTable once parsing finishes (needs the position of the LAST consumed token, which parseAddColumnDef alone doesn't have easy access to)
 }
 
+// addColumnReloadErr words the errors of re-reading the altered schema.
+func addColumnReloadErr(tbl *tableMeta, err error) error {
+	if errors.Is(err, errCheckParams) || errors.Is(err, errGenParams) {
+		return fmt.Errorf("engine: error in table %s after add column: %s", tbl.name, strings.TrimPrefix(err.Error(), "engine: "))
+	}
+	return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", err)
+}
+
+var errDefaultParam = errors.New("engine: ADD COLUMN DEFAULT holds a parameter")
+
 // parseAddColumnDefaultValue parses the expression after DEFAULT in ADD COLUMN.
 // ok is true for a value computable once to back-fill rows and serve as
 // columnInfo.DefaultValue: NULL, TRUE, FALSE, a signed number, a string, a blob,
@@ -3801,6 +3811,8 @@ func parseAddColumnDefaultValue(p *parser) (val Value, ok bool, err error) {
 		p.next()
 		termTok := p.peek()
 		switch termTok.kind {
+		case tkParam:
+			return Value{}, false, paramSyntaxError([]token{termTok})
 		case tkNumber:
 			p.next()
 			v, nerr := signedLiteralNumber(sign, termTok.text)
@@ -3852,9 +3864,14 @@ func parseAddColumnDefaultValue(p *parser) (val Value, ok bool, err error) {
 		}
 		v, ok := constantDefaultValue(e, UTF8)
 		if !ok {
+			if exprHasParam(e) && !isFalseOperand(e) {
+				return Value{}, false, errDefaultParam
+			}
 			return Value{}, false, nil
 		}
 		return v, true, nil
+	case t.kind == tkParam:
+		return Value{}, false, paramSyntaxError([]token{t})
 	default:
 		return Value{}, false, fmt.Errorf("engine: ALTER TABLE ADD COLUMN: unexpected DEFAULT value near %q", p.tokenDesc(t))
 	}
@@ -3991,6 +4008,9 @@ func parseAddColumnDef(p *parser) (*addColumnDef, error) {
 			p.next()
 			def.hasDefault = true
 			val, isLit, derr := parseAddColumnDefaultValue(p)
+			if errors.Is(derr, errDefaultParam) {
+				return nil, fmt.Errorf("engine: default value of column [%s] is not constant", def.name)
+			}
 			if derr != nil {
 				return nil, derr
 			}
@@ -4298,7 +4318,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 				// directly against 3.53.3).
 				return fmt.Errorf("engine: error in table %s after add column: %s", tbl.name, strings.TrimPrefix(perr.Error(), "engine: "))
 			}
-			return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", perr)
+			return addColumnReloadErr(tbl, perr)
 		}
 		if len(reparsedCols) != len(tbl.cols)+1 {
 			return fmt.Errorf("engine: unsupported: ALTER TABLE ADD COLUMN: this write path cannot re-derive column %s from the altered schema text", def.name)
@@ -4312,6 +4332,9 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 			// isPK check above refuses that outright) and the table's
 			// existing constraints were validated when it was created.
 			if verr := validateGeneratedColumns(tbl.name, reparsedCols, nil, false); verr != nil {
+				if errors.Is(verr, errGenParams) {
+					return addColumnReloadErr(tbl, verr)
+				}
 				return verr
 			}
 			// The generated column is taken WHOLE from the re-parse, for the
@@ -4347,7 +4370,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 		if def.hasCheck {
 			finalized, cerr := finalizeCheckConstraints(tbl.name, reparsedCols, reparsedChecks, tbl.withoutRowid)
 			if cerr != nil {
-				return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", cerr)
+				return addColumnReloadErr(tbl, cerr)
 			}
 			checks = finalized
 		}
@@ -4894,7 +4917,9 @@ func (db *DB) alterAddCheck(tbl *tableMeta, name, exprText, cons string) error {
 	probe := *tbl
 	probe.cols = slices.Clone(tbl.cols)
 	probe.sql = newSQL
-	if err := refreshTableChecks(&probe); err != nil {
+	if err := refreshTableChecks(&probe); errors.Is(err, errCheckParams) {
+		return errCheckParams
+	} else if err != nil {
 		return err
 	}
 	if name != "" && sqliteFindConstraint(tbl.sql, name) {
@@ -6418,7 +6443,7 @@ func r32nReparseTriggerDQ(tr *triggerMeta) (when Expr, body []triggerBodyStmt, o
 		}
 	}
 	p.pos = beginIdx + 1
-	body, err = parseTriggerBody(p, tr.event)
+	body, err = parseTriggerBody(p)
 	if err != nil {
 		return nil, nil, false
 	}

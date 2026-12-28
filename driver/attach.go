@@ -159,8 +159,8 @@ func (c *Conn) clearTouched() {
 // permitted while a transaction is open (matching modern SQLite, which no
 // longer restricts them) -- they touch only the connection-level registry, not
 // the held transaction session.
-func (c *Conn) handleAttachDetach(sqlText string) (res driver.Result, handled bool, err error) {
-	if path, name, ok, perr := engine.ParseAttachStmt(sqlText); ok {
+func (c *Conn) handleAttachDetach(sqlText string, args []engine.Value) (res driver.Result, handled bool, err error) {
+	if path, name, ok, perr := engine.ParseAttachStmt(sqlText, args); ok {
 		if c.confined {
 			return nil, true, engine.ErrConfined
 		}
@@ -197,7 +197,7 @@ func (c *Conn) handleAttachDetach(sqlText string) (res driver.Result, handled bo
 		}
 		return &execResult{lastInsertID: c.lastInsertRowid}, true, nil
 	}
-	if name, ok, perr := engine.ParseDetachStmt(sqlText); ok {
+	if name, ok, perr := engine.ParseDetachStmt(sqlText, args); ok {
 		if perr != nil {
 			return nil, true, perr
 		}

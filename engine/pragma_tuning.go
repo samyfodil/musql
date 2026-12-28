@@ -191,6 +191,9 @@ type PragmaConnState struct {
 	// Values are the per-database tuning values, keyed "schema.name".
 	Values map[string]int64
 
+	// See temp_schema_reload.go.
+	tempUnloaded, tempStaleCookie bool
+
 	// TempStoreDirectory is "PRAGMA temp_store_directory". Empty means unset,
 	// which is what the getter reports as ZERO ROWS rather than as "".
 	TempStoreDirectory string

@@ -4788,11 +4788,11 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 	case ddlReindex:
 		return m.wctx.db.execReindex(plan.sql)
 	case ddlVacuum:
-		return m.wctx.db.execVacuum(plan.sql)
+		return m.wctx.db.execVacuum(plan.sql, m.params)
 	case ddlAttach:
-		return m.wctx.db.execAttach(plan.sql)
+		return m.wctx.db.execAttach(plan.sql, m.params)
 	case ddlDetach:
-		return m.wctx.db.execDetach(plan.sql)
+		return m.wctx.db.execDetach(plan.sql, m.params)
 	}
 	return fmt.Errorf("engine: vdbe: unknown DDL kind %d", plan.kind)
 }
@@ -4950,7 +4950,9 @@ func (db *DB) compileInsertSelectWrite(stmt *insertStmt, tbl *tableMeta, colIdx 
 		return nil, derr
 	}
 
-	c := &compiler{}
+	// trig: a DO UPDATE clause in a trigger body reads NEW and OLD as the
+	// VALUES form does.
+	c := &compiler{trig: trig}
 	c.retWith = insertReturningWith(stmt)
 	initAddr := c.emit(Instruction{Op: OpInit})
 	c.patch(initAddr, 1)
