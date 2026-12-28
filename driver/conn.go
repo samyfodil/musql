@@ -681,7 +681,7 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 // it again, as C's does: its transaction has not started either.
 func (c *Conn) lockFreshTx(sqlText string) error {
 	// A TEMP database is in play: the write may be to it, which locks nothing.
-	if c.tx == nil || c.txSavepoint != "" || len(c.attached) != 0 || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
+	if c.tx == nil || c.txSavepoint != "" || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
 		c.txFresh = false
 		return nil
 	}
@@ -695,6 +695,13 @@ func (c *Conn) lockFreshTx(sqlText string) error {
 	default:
 		c.txFresh = false
 		return nil
+	}
+	if len(c.attached) != 0 {
+		// A write to an attachment locks that file when it joins (auxTxnDB).
+		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+			c.txFresh = false
+			return nil
+		}
 	}
 	nw, err := c.session()
 	if err != nil {
@@ -1269,6 +1276,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			return err
 		}
 		db.SetLocalSchema(targetSchema)
+		if targetPath == c.path && targetSchema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		// Same unconditional wiring the read path does, for the same reason --
 		// see withAttachedReaders. Only when MAIN is the primary: a statement
 		// route sent to an attachment already runs against its owning file.
@@ -2760,6 +2770,9 @@ func (c *Conn) queryReturningArgs(sqlText string, args []engine.Value, targetPat
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
@@ -2804,6 +2817,9 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		// Wired BEFORE the snapshot, so SnapshotPager carries the attachments
 		// onto the pager the query actually runs on -- see execArgs' identical
@@ -2886,6 +2902,9 @@ func (c *Conn) walCheckpointQueryArgs(stmt *engine.PragmaStmt) (driver.Rows, err
 			return oerr
 		}
 		db.SetLocalSchema(schema)
+		if path == c.path && schema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
 			c.discardSession(db)
@@ -2973,9 +2992,15 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		if write {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
 			// database attached at that moment (sqlite3BeginTransaction), so
-			// none of them can be detached until it ends.
+			// none of them can be detached until it ends, and one that is busy
+			// fails the BEGIN. EXCLUSIVE takes only the write lock on an
+			// attachment, so it does not lock out the attachment's readers.
 			for _, a := range c.attached {
 				a.touchedInTxn = true
+				if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+					c.abandonTxn()
+					return nil, err
+				}
 			}
 		}
 		return &execResult{lastInsertID: c.lastInsertRowid}, nil
