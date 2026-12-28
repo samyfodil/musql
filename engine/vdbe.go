@@ -2469,6 +2469,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.holder.countHeld = true
 			}
 
+		case OpRecQueueBounds:
+			if err := m.recQueueBounds(op); err != nil {
+				return nil, err
+			}
+
 		case OpRecQueueFill:
 			if ferr := m.recQueueFill(op); ferr != nil {
 				return nil, ferr

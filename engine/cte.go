@@ -905,17 +905,8 @@ func detectRecursiveShape(name string, core *SelectStmt) *recursiveCTEShape {
 		if selectReferencesTableExcludingTopFrom(recursiveArm, name) {
 			return nil // a second reference hiding in a nested subquery/WHERE/ON -- decline
 		}
-		// A LIMIT/OFFSET written as a bound PARAMETER inside the CTE is
-		// declined: compileRecursiveCTE bakes the bound into the queue's spec
-		// at prepare time, and a parameter's value is not known then.
-		if recursiveArm.LimitParam != nil || recursiveArm.OffsetParam != nil {
-			return nil
-		}
 	}
 	lastArm := recursiveArms[len(recursiveArms)-1]
-	if exprHasParam(core.LimitParam) || exprHasParam(core.OffsetParam) {
-		return nil
-	}
 	// An ORDER BY inside the CTE selects the recursion's queue discipline
 	// (see recursiveCTEShape.orderCols). Only ordinals and bare CTE column
 	// names are recognized -- an arbitrary expression would have to be
@@ -962,6 +953,7 @@ func detectRecursiveShape(name string, core *SelectStmt) *recursiveCTEShape {
 	limitExpr, offsetExpr := core.LimitParam, core.OffsetParam
 	if limit == nil && offset == nil && limitExpr == nil && offsetExpr == nil {
 		limit, offset = lastArm.Limit, lastArm.Offset
+		limitExpr, offsetExpr = lastArm.LimitParam, lastArm.OffsetParam
 	}
 	return &recursiveCTEShape{
 		initial:       initial,
