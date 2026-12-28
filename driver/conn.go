@@ -360,12 +360,19 @@ type Conn struct {
 	// session and read snapshot.
 	walAutoCheckpointPlus1 int
 
-	// autoVacuumPendingPlus1 is the mode a "PRAGMA auto_vacuum = MODE" asked for
-	// C SQLite REMEMBERED without applying (engine's execAutoVacuum, which
-	// owns the rule). It lives here because that memory is per CONNECTION --
-	// verified: a second connection's VACUUM on the same file does not convert
-	// it. execArgs pushes it into every session and reads it back.
+	// autoVacuumPendingPlus1 is the mode the last "PRAGMA [schema.]auto_vacuum
+	// = MODE" asked for (C's db->nextAutovac), which the next VACUUM of any
+	// database applies (engine's execAutoVacuum, which owns the rule). It lives
+	// here because that memory is per CONNECTION -- verified: a second
+	// connection's VACUUM on the same file does not convert it. execArgs pushes
+	// it into every session and reads it back.
 	autoVacuumPendingPlus1 int
+
+	// pageSizeRequest is what the last "PRAGMA [schema.]page_size = N" asked
+	// for (C's db->nextPagesize). It is the connection's, whichever database
+	// the PRAGMA names, and the next VACUUM of any of them takes it, so every
+	// session is given it before a statement and read back after.
+	pageSizeRequest int
 
 	// secureDelete is this connection's "PRAGMA secure_delete" setting: 0 (off),
 	// 1 (on) or 2 ("fast"). Connection state, not file state -- verified: a
@@ -801,12 +808,12 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetTextEncoding(c.textEncoding) // no-op once the file exists
 	}
 	db.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
+	db.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
 	db.SetSecureDelete(c.secureDelete)                // see Conn.secureDelete
 	db.SetJournalMode(c.journalMode)                  // see Conn.journalMode
 	db.SetTempJournalMode(c.tempJournalMode)          // see Conn.tempJournalMode
 	db.SetTempStore(c.tempStore)                      // see Conn.tempStore
 	if a := c.attachmentAt(path); a != nil {
-		db.SetAutoVacuumPending(a.autoVacuumPending)
 		db.SetJournalMode(a.journalMode)
 	}
 	// Seed the session with this CONNECTION's changes()/total_changes()/
@@ -1329,6 +1336,8 @@ func (c *Conn) execHeldTxn(sqlText string, args []engine.Value) (driver.Result, 
 	// trigger body's qualified reference -- and used to see zero rows.
 	var n int64
 	var err error
+	c.tx.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
+	c.tx.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
 	if len(c.attached) == 0 && c.temp == nil {
 		// withAttachedReaders' own no-op case, without the call and its release:
 		// a load runs one statement per row through here.
@@ -1365,6 +1374,7 @@ func (c *Conn) execHeldTxn(sqlText string, args []engine.Value) (driver.Result, 
 		return nil, err
 	}
 	c.autoVacuumPendingPlus1 = c.tx.AutoVacuumPending() // see Conn.autoVacuumPendingPlus1
+	c.pageSizeRequest = c.tx.PageSizeRequest()          // see Conn.pageSizeRequest
 	c.journalMode = c.tx.JournalMode()                  // see Conn.journalMode
 	c.tempStore = c.tx.TempStore()                      // see Conn.tempStore
 	c.tempJournalMode = c.tx.TempJournalMode()          // see Conn.tempJournalMode
@@ -1391,6 +1401,8 @@ func (c *Conn) execAuxTxn(path, schema, sqlText string, args []engine.Value) (dr
 	if err != nil {
 		return nil, err
 	}
+	db.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
+	db.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
 	n, _, err := db.ExecArgsOwned(sqlText, args)
 	release()
 	c.noteConnState(db)

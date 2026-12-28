@@ -4343,9 +4343,11 @@ func TextEncodingByName(text string) (TextEncoding, bool) { return textEncodingB
 //  1. no page 1 yet: converts now;
 //  2. already auto-vacuum and mode non-zero: full <-> incremental switches in
 //     place;
-//  3. otherwise a change is ignored but remembered for the next VACUUM (setting
-//     it back to the current mode clears the request);
+//  3. otherwise a change is ignored until the next VACUUM;
 //  4. mode 0 on a non-auto-vacuum database: nothing.
+//
+// In every case the mode is also the connection's request for the next VACUUM
+// of any database (DB.autoVacuumPendingPlus1).
 func (db *DB) execAutoVacuum(stmt *PragmaStmt) error {
 	if !stmt.HasValue {
 		return nil // the getter; its row is queryPragma's
@@ -4356,24 +4358,18 @@ func (db *DB) execAutoVacuum(stmt *PragmaStmt) error {
 	// have written page 1 in C). The mode is a catalog field
 	// (ConvertedCatalog.AutoVacuumPlus1).
 	fresh := !db.hasSchemaObjects() && db.userVersion == 0 && db.applicationID == 0 && !db.segWAL
+	db.autoVacuumPendingPlus1 = mode + 1
 	switch {
 	case db.autoVacuum != 0 && mode != 0:
-		db.autoVacuum = mode          // case 2: switch full<->incremental in place
-		db.autoVacuumPendingPlus1 = 0 // ...and drop any deferred request
+		db.autoVacuum = mode // case 2: switch full<->incremental in place
 	case db.autoVacuum != 0:
-		// Turning it OFF is never immediate and never ambiguous: a database can
-		// only BE auto-vacuum if it already has a page 1, so BTS_PAGESIZE_FIXED
-		// is necessarily set and the setter is necessarily the remembered kind.
-		db.autoVacuumPendingPlus1 = mode + 1 // case 3
+		// Turning it OFF is never immediate: a database can only BE auto-vacuum
+		// if it already has a page 1, so BTS_PAGESIZE_FIXED is necessarily set
+		// (case 3).
 	case mode == 0:
-		db.autoVacuumPendingPlus1 = 0 // case 4
+		// case 4
 	case fresh:
 		db.autoVacuum = mode // case 1: this session creates page 1
-		db.autoVacuumPendingPlus1 = 0
-	default:
-		// Page 1 exists in C terms, so the setter is remembered for the next VACUUM
-		// (case 3).
-		db.autoVacuumPendingPlus1 = mode + 1 // case 3
 	}
 	return nil
 }

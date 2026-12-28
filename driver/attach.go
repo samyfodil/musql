@@ -50,10 +50,9 @@ type attachedDB struct {
 	// cleared when the transaction ends (clearTouched).
 	touchedInTxn bool
 
-	// journalMode and autoVacuumPending are Conn's fields of the same names
-	// for this database: C keeps both per database.
-	journalMode       string
-	autoVacuumPending int
+	// journalMode is Conn's field of the same name for this database: C keeps
+	// it per database.
+	journalMode string
 }
 
 // attachmentAt is the ATTACHed database whose file is path, nil for main's.
@@ -70,11 +69,13 @@ func (c *Conn) attachmentAt(path string) *attachedDB {
 
 // keepFileModes reads back from path's session what it holds per database.
 func (c *Conn) keepFileModes(path string, db *engine.DB) {
+	// The deferred VACUUM requests are the connection's, whichever database.
+	c.pageSizeRequest, c.autoVacuumPendingPlus1 = db.PageSizeRequest(), db.AutoVacuumPending()
 	if a := c.attachmentAt(path); a != nil {
-		a.autoVacuumPending, a.journalMode = db.AutoVacuumPending(), db.JournalMode()
+		a.journalMode = db.JournalMode()
 		return
 	}
-	c.autoVacuumPendingPlus1, c.journalMode = db.AutoVacuumPending(), db.JournalMode()
+	c.journalMode = db.JournalMode()
 }
 
 // journalModeOfAttached applies an unqualified "PRAGMA journal_mode = <mode>"
@@ -358,6 +359,15 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 		}
 		seen[key] = true
 		targets = append(targets, target{p, s})
+	}
+
+	// VACUUM <attached> runs on that database's session, which answers to the
+	// name. Inside a transaction it stays on main, whose engine refuses it, so
+	// that nothing joins the transaction.
+	if name, ok := engine.VacuumInPlaceSchema(sqlText); ok && c.tx == nil {
+		if p, s, ok := c.dbForSchema(name); ok {
+			return p, s, sqlText, "", nil
+		}
 	}
 
 	execSQL = sqlText

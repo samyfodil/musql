@@ -1625,7 +1625,11 @@ func (db *DB) execRoutedToAttachedSlow(sqlText string, args []Value) (rowsAffect
 		defer w.beginStatementSnapshot(&err)()
 		defer db.beginStatementSnapshot(&err)()
 	}
+	// The deferred VACUUM requests are the connection's (db->nextAutovac,
+	// db->nextPagesize), whichever database a PRAGMA names.
+	w.autoVacuumPendingPlus1, w.pageSizeRequest = db.autoVacuumPendingPlus1, db.pageSizeRequest
 	ra, li, aerr := w.ExecArgs(routed, args)
+	db.autoVacuumPendingPlus1, db.pageSizeRequest = w.autoVacuumPendingPlus1, w.pageSizeRequest
 	unwire()
 	var touched []RowChange
 	if capture != nil {
