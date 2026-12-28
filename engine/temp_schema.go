@@ -251,6 +251,9 @@ func declineFileScopedTempPragma(qualifier, name string) error {
 		// -- "PRAGMA temp.ignore_check_constraints=OFF" clears the flag a bare
 		// "= ON" set.
 		return nil
+	case "synchronous", "journal_size_limit", "cache_spill":
+		// Connection state keyed by the qualifier (pragma_tuning.go).
+		return nil
 	case "locking_mode":
 		// Per-database, but a temp database's answer is a CONSTANT rather than
 		// state: C SQLite's temp database is a tempFile pager, which
