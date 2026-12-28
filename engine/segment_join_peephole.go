@@ -1640,7 +1640,7 @@ func segJoinIsRecheck(in []Instruction, pc int) bool {
 // segJoinJumpsP2 reports whether op's P2 is a jump target.
 func segJoinJumpsP2(op OpCode) bool {
 	switch op {
-	case OpGroupSame, OpGosub, OpSorterSort, OpSorterNext, OpIfEmpty, OpHashAggSort, OpHashAggNext, OpSorterCheck:
+	case OpGroupSame, OpGroupCap, OpGroupBound, OpGosub, OpSorterSort, OpSorterNext, OpIfEmpty, OpHashAggSort, OpHashAggNext, OpSorterCheck:
 		return true
 	}
 	return segJumpsP2(op)

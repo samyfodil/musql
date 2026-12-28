@@ -5165,6 +5165,13 @@ func alterColumnShadowed(db *DB, tbl *tableMeta) bool {
 // "!sqlite3WritableSchema(db)" (alter.c:2101). C also ANDs in defensive mode
 // (build.c:1009), which this engine does not have.
 func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
+	// Ahead of writable_schema: C then leaves such a trigger's text unrewritten,
+	// which this engine's cascade does not.
+	for _, tr := range db.triggers {
+		if tr.hasVars && !alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
+			return fmt.Errorf("engine: error in trigger %s: trigger cannot use variables", tr.name)
+		}
+	}
 	if db.writableSchema {
 		return nil
 	}

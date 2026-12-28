@@ -832,6 +832,30 @@ const (
 	// (pushOntoSorter's OP_IfNot on iLimit, select.c:825).
 	OpSorterDone
 
+	// OpHashAggClear drops the hash aggregate's buckets, drained, so the
+	// steps after it start the next batch of groups (compileScanGroupByHash).
+	// A stream's (aggPlan.cStreams) rows are counted read first: every row
+	// stepped, or with P3 set, where the LIMIT stopped the drain, those
+	// streamReads counts and the row past the batch the loop stopped at
+	// (OpGroupCap).
+	OpHashAggClear
+
+	// OpGroupCap counts the groups of rows arriving in group order, up to a
+	// cap: P1..P1+P5-1 is the row's key, P3..P3+P5-1 the key of the last
+	// group counted and P3+P5 how many were, P4 (groupCap) the registers
+	// whose sum is the cap. A key the last one does not equal (keysEqual:
+	// NULLs equal), or the first, starts a group: at the cap the count is
+	// reset and it jumps to P2; else it is counted and becomes the last.
+	OpGroupCap
+
+	// OpGroupBound jumps to P2, to a loop over cursor P1 that takes its
+	// groups a batch at a time (OpGroupCap), where the rows that loop reads,
+	// in P4's (groupCut) order up to the first group past its cap, are
+	// clearly fewer than the table's (segGroupsCut); else it falls through to
+	// a loop that reads them all. It runs once the cursor is open and
+	// ordered, before either loop.
+	OpGroupBound
+
 	numOpCodes // sentinel: count of opcodes, for the disassembler's name table.
 )
 

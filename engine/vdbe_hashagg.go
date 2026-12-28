@@ -82,6 +82,9 @@ type hashAggState struct {
 	rows    int64
 	emitted int
 	billed  int64
+	// past is set where the loop read the first row of the group after
+	// these, a batch of them (OpGroupCap).
+	past bool
 }
 
 // denseChunk is how many groups the first of dense's chunks holds; each
