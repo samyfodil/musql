@@ -1381,8 +1381,16 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	if err := db.checkReservedObjectName(newName); err != nil {
 		return err
 	}
-	if db.findTableMeta(newName) != nil || db.findViewMeta(newName) != nil || db.findIndexMeta(newName) != nil {
+	// C looks for the new name only in the renamed table's own database
+	// (sqlite3FindTable and sqlite3FindIndex with zDb, alter.c), so main and temp
+	// may each hold it.
+	scope := createScope(tbl.isTemp)
+	if db.findTableMetaIn(scope, newName) != nil || db.findVtabMetaIn(scope, newName) != nil ||
+		db.findViewMetaIn(scope, newName) != nil || db.findIndexMetaIn(scope, newName) != nil {
 		return fmt.Errorf("engine: there is already another table or index with this name: %s", newName)
+	}
+	if err := db.checkRenameUnderTempName(tbl, newName); err != nil {
+		return err
 	}
 	// See checkViewRenameSafe's doc comment: unlike the old blanket "any view
 	// mentioning this table declines" rule, this only declines when a
@@ -1591,6 +1599,52 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	}
 
 	db.bumpSchema(tbl.isTemp)
+	return nil
+}
+
+// checkRenameUnderTempName declines renaming a main table to a name a temp table
+// or view holds when something that names the table is re-checked by C. After the
+// rewrite C re-parses the table's indexes, its triggers and every temp object
+// (renameTestSchema, alter.c:53), and there the bare new name finds the temp
+// object first:
+//
+//	CREATE TABLE m(x); CREATE INDEX mi ON m(x); CREATE TEMP TABLE x(a);
+//	ALTER TABLE m RENAME TO x;   -- error in index mi after rename: no such column: x
+//
+// A temp table that has all of the renamed table's columns resolves them as well,
+// and C accepts the rename. Triggers are declined even then: a main trigger's body
+// reads the temp table here, where C reads main's.
+func (db *DB) checkRenameUnderTempName(tbl *tableMeta, newName string) error {
+	if tbl.isTemp {
+		return nil
+	}
+	shadow := db.findTableMetaIn(scopeTemp, newName)
+	if shadow == nil && db.findViewMetaIn(scopeTemp, newName) == nil && db.findVtabMetaIn(scopeTemp, newName) == nil {
+		return nil
+	}
+	decline := func(kind, name string) error {
+		return fmt.Errorf("%w: ALTER TABLE RENAME TO: %s %s names %s, and a temp object is already called %s", errVDBEUnsupported, kind, name, tbl.name, newName)
+	}
+	for _, tr := range db.triggers {
+		if tr.tableAttachName == "" && sqlMentionsIdent(tr.sql, tbl.name) {
+			return decline("trigger", tr.name)
+		}
+	}
+	if shadow != nil && !slices.ContainsFunc(tbl.cols, func(c columnInfo) bool {
+		return !slices.ContainsFunc(shadow.cols, func(s columnInfo) bool { return equalFoldName(s.Name, c.Name) })
+	}) {
+		return nil
+	}
+	for _, ix := range db.indexes {
+		if !ix.isTemp && ix.sql != "" && equalFoldName(ix.table, tbl.name) {
+			return decline("index", ix.name)
+		}
+	}
+	for _, v := range db.views {
+		if v.isTemp && sqlMentionsIdent(v.sql, tbl.name) {
+			return decline("view", v.name)
+		}
+	}
 	return nil
 }
 
