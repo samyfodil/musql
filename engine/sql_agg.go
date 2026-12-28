@@ -94,6 +94,8 @@ func containsAggregate(e Expr) bool {
 		return containsAggregate(x.X)
 	case CastExpr:
 		return containsAggregate(x.X)
+	case RaiseExpr:
+		return containsAggregate(x.Msg)
 	case CaseExpr:
 		if x.Base != nil && containsAggregate(x.Base) {
 			return true

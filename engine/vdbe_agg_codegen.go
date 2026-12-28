@@ -1029,8 +1029,7 @@ func (d *aggDrainRow) pop(c *compiler) {
 // query's own cursor becomes an AggInfo column read from the sorter record
 // (expr.c:7454, 4996). Here compileColumn emits OpOuterAggReg into this block;
 // a sub-program still reading this frame's cursors is refused
-// (aggDrainInsnForbidden). RaiseExpr is absent: it cannot occur in a SELECT
-// aggregate argument.
+// (aggDrainInsnForbidden).
 func (d *aggDrainRow) lowerable(c *compiler, e Expr) bool {
 	switch x := e.(type) {
 	case nil:
@@ -1069,7 +1068,7 @@ func (d *aggDrainRow) lowerable(c *compiler, e Expr) bool {
 			return false
 		}
 	case UnaryExpr, BinaryExpr, IsNullExpr, BetweenExpr, LikeExpr, GlobExpr,
-		CollateExpr, CastExpr, CaseExpr, RowExpr:
+		CollateExpr, CastExpr, CaseExpr, RowExpr, RaiseExpr:
 	default:
 		return false
 	}
@@ -1605,6 +1604,8 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 			walk(x.X)
 		case CastExpr:
 			walk(x.X)
+		case RaiseExpr:
+			walk(x.Msg)
 		case CaseExpr:
 			if x.Base != nil {
 				walk(x.Base)
