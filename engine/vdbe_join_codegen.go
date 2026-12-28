@@ -2322,18 +2322,95 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 // substExpr copies the body's expressions into the reference (select.c:3797),
 // which no run of the body reproduces once a random() call moves, or once a
 // second reference gets a copy of its own. Unflattened, C codes it from one
-// run, materialized and shared or a co-routine (runFiringCTE).
+// run, materialized and shared or a co-routine (runFiringCTE). A body read
+// once whose flattening moves no call answers alike either way.
 func (p *ReadOnlyPager) firingCTEPlaced(c *compiler, items []FromItem, i int, b *cteBinding) error {
 	if !p.cVolatile(b.core) {
 		return nil
 	}
 	if !c.groupSpanRecursion && c.flatOuter != nil && len(c.flatOuter.From) == len(items) {
-		flat, certain := p.cFlattens(c.flatOuter, items, i)
-		if certain && (!flat || b.declUse == 1 && b.uses() == 1 && p.cFlattenKeepsAnswer(b.core)) {
+		if b.declUse == 1 && b.uses() == 1 && (p.cFlattenKeepsAnswer(b.core) || p.cFlattenReadsOnce(c.flatOuter, b)) {
+			return nil
+		}
+		if flat, certain := p.cFlattens(c.flatOuter, items, i); certain && !flat {
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: CTE %s reads the firing row and is not deterministic", errVDBEUnsupported, b.name)
+}
+
+// cFlattenReadsOnce reports that flattening b's body into parent, its only
+// FROM item, copies each random() call once: only result columns call one,
+// and parent reads each such column at most once, outside any subquery or
+// window. Each row then evaluates every call once, as one run of the body
+// does.
+func (p *ReadOnlyPager) cFlattenReadsOnce(parent *SelectStmt, b *cteBinding) bool {
+	body := b.core
+	if parent == nil || body == nil || len(parent.From) != 1 || len(parent.Compound) != 0 || len(body.Compound) != 0 || cHasWindow(parent) {
+		return false
+	}
+	rest := *body
+	rest.Columns = nil
+	if p.cVolatile(&rest) {
+		return false
+	}
+	volatile, aliases := map[string]bool{}, map[string]bool{}
+	for k, col := range body.Columns {
+		if col.Star || !exprCallsNondeterministicFunc(col.Expr) {
+			continue
+		}
+		name := col.Alias
+		if name != "" {
+			aliases[r33sFoldIdent(name)] = true
+		}
+		if k < len(b.colNames) {
+			name = b.colNames[k]
+		} else if ce, ok := col.Expr.(ColumnExpr); ok && name == "" {
+			name = ce.Name
+		}
+		volatile[r33sFoldIdent(name)] = true
+	}
+	// The body's own clauses may name such a column by its alias: another
+	// copy once flattened.
+	aliased := false
+	for _, e := range append([]Expr{body.Where, body.Having}, body.GroupBy...) {
+		forEachColumnRef(e, func(x ColumnExpr) { aliased = aliased || aliases[r33sFoldIdent(x.Name)] })
+	}
+	for _, o := range body.OrderBy {
+		forEachColumnRef(o.Expr, func(x ColumnExpr) { aliased = aliased || aliases[r33sFoldIdent(x.Name)] })
+	}
+	if aliased {
+		return false
+	}
+	reads, stars, nested := map[string]int{}, 0, false
+	read := func(e Expr) {
+		nested = nested || containsSubquery(e)
+		forEachColumnRef(e, func(x ColumnExpr) { reads[r33sFoldIdent(x.Name)]++ })
+	}
+	for _, col := range parent.Columns {
+		if col.Star {
+			stars++
+		} else {
+			read(col.Expr)
+		}
+	}
+	read(parent.Where)
+	read(parent.Having)
+	for _, g := range parent.GroupBy {
+		read(g)
+	}
+	for _, o := range parent.OrderBy {
+		read(o.Expr)
+	}
+	if nested {
+		return false
+	}
+	for name := range volatile {
+		if reads[name]+stars > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveOrderOmittedCTESource resolves a reference to a CTE whose ORDER BY C
