@@ -135,7 +135,11 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// Write beside the target and rename, so an interruption leaves the previous
 	// file intact rather than a half-written directory.
 	dir := filepath.Dir(n.segPath)
-	w, werr := newSegFileWriter(dir)
+	if n.commitF != nil && !db.inMemory && !n.swept {
+		n.swept = true // once a session: a small rewrite must not list a large directory each time
+		removeLeftovers(n.segPath)
+	}
+	w, werr := newSegFileWriterFor(n.segPath)
 	if werr != nil {
 		return werr
 	}
@@ -144,7 +148,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	if berr != nil {
 		return berr
 	}
-	tmp, terr := os.CreateTemp(dir, filepath.Base(n.segPath)+".ddl-*")
+	tmp, terr := os.CreateTemp(dir, filepath.Base(n.segPath)+rewriteDDL)
 	if terr != nil {
 		return terr
 	}
