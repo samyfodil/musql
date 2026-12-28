@@ -3497,7 +3497,20 @@ func joinSourceOneRow(s joinSource) bool {
 	return ci != nil && ci.queue == nil && ci.recSelf == nil && ci.binding != nil && selectAtMostOneRow(ci.binding.core)
 }
 
+// joinAltLoop is a second loop over a lone table: decide, run where the
+// table's loop starts, jumps to it, which runs body in place of the first's.
+// The two share the cursor, opened and ordered once.
+type joinAltLoop struct {
+	decide Instruction
+	body   func() error
+}
+
 func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() error) error {
+	alt := c.joinAlt
+	c.joinAlt = nil
+	if alt != nil && (len(srcs) != 1 || srcs[0].rightOuter) {
+		return fmt.Errorf("%w: a second loop over more than one table", errVDBEUnsupported)
+	}
 	// A virtual-table source whose constraint names a table bound earlier in
 	// this nesting is driven from INSIDE the join instead of above it -- the
 	// open below is skipped for it and emitJoinLevel emits its own. Decided
@@ -3816,7 +3829,17 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	savedHalt, savedScopes := c.joinHalt, c.joinScopes
 	c.joinHalt, c.joinScopes = halt, &joinPrefixScopes{srcs: srcs, order: plan.execOrder}
+	altAt := -1
+	if alt != nil {
+		altAt = c.emit(alt.decide)
+	}
 	err := c.emitJoinLevel(srcs, plan, 0, body)
+	if err == nil && altAt >= 0 {
+		past := c.emit(Instruction{Op: OpGoto})
+		c.patch(altAt, c.here())
+		err = c.emitJoinLevel(srcs, plan, 0, alt.body)
+		c.patch(past, c.here())
+	}
 	c.joinHalt, c.joinScopes = savedHalt, savedScopes
 	if err != nil {
 		return err

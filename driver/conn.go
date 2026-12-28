@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -360,12 +361,19 @@ type Conn struct {
 	// session and read snapshot.
 	walAutoCheckpointPlus1 int
 
-	// autoVacuumPendingPlus1 is the mode a "PRAGMA auto_vacuum = MODE" asked for
-	// C SQLite REMEMBERED without applying (engine's execAutoVacuum, which
-	// owns the rule). It lives here because that memory is per CONNECTION --
-	// verified: a second connection's VACUUM on the same file does not convert
-	// it. execArgs pushes it into every session and reads it back.
+	// autoVacuumPendingPlus1 is the mode the last "PRAGMA [schema.]auto_vacuum
+	// = MODE" asked for (C's db->nextAutovac), which the next VACUUM of any
+	// database applies (engine's execAutoVacuum, which owns the rule). It lives
+	// here because that memory is per CONNECTION -- verified: a second
+	// connection's VACUUM on the same file does not convert it. execArgs pushes
+	// it into every session and reads it back.
 	autoVacuumPendingPlus1 int
+
+	// pageSizeRequest is what the last "PRAGMA [schema.]page_size = N" asked
+	// for (C's db->nextPagesize). It is the connection's, whichever database
+	// the PRAGMA names, and the next VACUUM of any of them takes it, so every
+	// session is given it before a statement and read back after.
+	pageSizeRequest int
 
 	// secureDelete is this connection's "PRAGMA secure_delete" setting: 0 (off),
 	// 1 (on) or 2 ("fast"). Connection state, not file state -- verified: a
@@ -801,12 +809,12 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 		db.SetTextEncoding(c.textEncoding) // no-op once the file exists
 	}
 	db.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
+	db.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
 	db.SetSecureDelete(c.secureDelete)                // see Conn.secureDelete
 	db.SetJournalMode(c.journalMode)                  // see Conn.journalMode
 	db.SetTempJournalMode(c.tempJournalMode)          // see Conn.tempJournalMode
 	db.SetTempStore(c.tempStore)                      // see Conn.tempStore
 	if a := c.attachmentAt(path); a != nil {
-		db.SetAutoVacuumPending(a.autoVacuumPending)
 		db.SetJournalMode(a.journalMode)
 	}
 	// Seed the session with this CONNECTION's changes()/total_changes()/
@@ -1102,6 +1110,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			if serr := engine.PragmaValueSpellingError(sqlText); serr != nil {
 				return nil, serr
 			}
+			if lerr := c.walLockedByAlias(sqlText); lerr != nil {
+				return nil, lerr
+			}
 			defer func() {
 				if err == nil {
 					err = c.journalModeOfAttached(sqlText)
@@ -1329,6 +1340,8 @@ func (c *Conn) execHeldTxn(sqlText string, args []engine.Value) (driver.Result, 
 	// trigger body's qualified reference -- and used to see zero rows.
 	var n int64
 	var err error
+	c.tx.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
+	c.tx.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
 	if len(c.attached) == 0 && c.temp == nil {
 		// withAttachedReaders' own no-op case, without the call and its release:
 		// a load runs one statement per row through here.
@@ -1365,6 +1378,7 @@ func (c *Conn) execHeldTxn(sqlText string, args []engine.Value) (driver.Result, 
 		return nil, err
 	}
 	c.autoVacuumPendingPlus1 = c.tx.AutoVacuumPending() // see Conn.autoVacuumPendingPlus1
+	c.pageSizeRequest = c.tx.PageSizeRequest()          // see Conn.pageSizeRequest
 	c.journalMode = c.tx.JournalMode()                  // see Conn.journalMode
 	c.tempStore = c.tx.TempStore()                      // see Conn.tempStore
 	c.tempJournalMode = c.tx.TempJournalMode()          // see Conn.tempJournalMode
@@ -1391,6 +1405,8 @@ func (c *Conn) execAuxTxn(path, schema, sqlText string, args []engine.Value) (dr
 	if err != nil {
 		return nil, err
 	}
+	db.SetPageSizeRequest(c.pageSizeRequest)          // see Conn.pageSizeRequest
+	db.SetAutoVacuumPending(c.autoVacuumPendingPlus1) // see Conn.autoVacuumPendingPlus1
 	n, _, err := db.ExecArgsOwned(sqlText, args)
 	release()
 	c.noteConnState(db)
@@ -1989,10 +2005,11 @@ func (c *Conn) schemaCorruptRefuses(sqlText string) error {
 // Leaving takes effect in the getter at once and the lock survives until the
 // next access ends.
 //
-// Entering the mode with a database attached is declined, as the engine
-// declines it: C's unqualified setter locks every attached file too.
+// The unqualified setter entering the mode with a database attached is
+// declined, as the engine declines it: C's locks every attached file too. The
+// exception is attachments already exclusive, which took it from the default.
 func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
-	if exclusive && !c.lockingMain && len(c.attached) > 0 {
+	if exclusive && bare && slices.ContainsFunc(c.attached, func(a *attachedDB) bool { return !a.lockingExclusive }) {
 		return false, fmt.Errorf("driver: unsupported PRAGMA locking_mode=exclusive while databases are ATTACHed (C SQLite's unqualified setter locks every attached file as well, which this connection would have to hold a descriptor on each of)")
 	}
 	walMode := engine.SegmentFileJournalWAL(c.path)
@@ -2001,6 +2018,12 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 	}
 	if bare {
 		c.lockingDefault = exclusive
+		// The unqualified setter reaches every attachment (pragma.c,
+		// PragTyp_LOCKING_MODE). One in WAL stays exclusive: its wal-index is
+		// on the heap (sqlite3PagerLockingMode).
+		for _, a := range c.attached {
+			a.lockingExclusive = exclusive || a.lockingExclusive && engine.SegmentFileJournalWAL(a.path)
+		}
 	}
 	// LEAVING is refused while the wal-index is heap-backed -- the Wal was
 	// opened while this connection was already exclusive. The DEFAULT above
@@ -2012,6 +2035,28 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 	}
 	c.lockingMain = exclusive
 	return false, nil
+}
+
+// attachedLockingMode answers "PRAGMA <attached>.locking_mode [= <mode>]" from
+// that database's own mode. An attachment is exclusive only by taking the
+// connection default; no lock is held on it, so entering here is declined.
+func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driver.Rows, error) {
+	if a.isMem {
+		return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode on a memory-backed database", a.name)
+	}
+	if want, ok := engine.LockingModeRequested(stmt); ok {
+		if want && !a.lockingExclusive {
+			return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode=exclusive (the lock is held on the main database only)", a.name)
+		}
+		if !want && !engine.SegmentFileJournalWAL(a.path) {
+			a.lockingExclusive = false
+		}
+	}
+	mode := "normal"
+	if a.lockingExclusive {
+		mode = "exclusive"
+	}
+	return &Rows{cols: []string{"locking_mode"}, rows: [][]engine.Value{{{Typ: engine.Text, S: []byte(mode)}}}}, nil
 }
 
 // lockingModePragma answers "PRAGMA [schema.]locking_mode [= <mode>]" on the
@@ -2045,6 +2090,12 @@ func (c *Conn) lockingModePragma(sqlText string) (driver.Rows, bool, error) {
 	}
 	if !c.pragmaSchemaResolves(stmt.Schema) {
 		return nil, true, fmt.Errorf("driver: unknown database %s", stmt.Schema)
+	}
+	for _, a := range c.attached {
+		if r33sIdentEq(a.name, stmt.Schema) {
+			rows, aerr := c.attachedLockingMode(stmt, a)
+			return rows, true, aerr
+		}
 	}
 	// A real mode CHANGE is recorded HERE, on the connection, and takes no
 	// lock yet: C SQLite's own "the change does not actually take effect
