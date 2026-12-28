@@ -4950,7 +4950,9 @@ func (db *DB) compileInsertSelectWrite(stmt *insertStmt, tbl *tableMeta, colIdx 
 		return nil, derr
 	}
 
-	c := &compiler{}
+	// trig: a DO UPDATE clause in a trigger body reads NEW and OLD as the
+	// VALUES form does.
+	c := &compiler{trig: trig}
 	c.retWith = insertReturningWith(stmt)
 	initAddr := c.emit(Instruction{Op: OpInit})
 	c.patch(initAddr, 1)

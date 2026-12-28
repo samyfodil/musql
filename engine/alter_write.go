@@ -6266,7 +6266,7 @@ func r32nReparseTriggerDQ(tr *triggerMeta) (when Expr, body []triggerBodyStmt, o
 		}
 	}
 	p.pos = beginIdx + 1
-	body, err = parseTriggerBody(p, tr.event)
+	body, err = parseTriggerBody(p)
 	if err != nil {
 		return nil, nil, false
 	}
