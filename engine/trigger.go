@@ -593,18 +593,19 @@ func isCreateTriggerStmt(toks []token) bool {
 // definition and its materialized-then-reread definition can never disagree
 // (mirrors view.go's parseCreateViewStmt).
 func parseCreateTriggerStmt(sqlText string) (*parsedCreateTrigger, error) {
-	return parseCreateTriggerSpans(sqlText, nil)
+	return parseCreateTriggerSpans(sqlText, nil, nil)
 }
 
-// parseCreateTriggerSpans is parseCreateTriggerStmt recording each column
-// reference's span in spans when it is not nil (parser.authSpans).
-func parseCreateTriggerSpans(sqlText string, spans *[]byteSpan) (*parsedCreateTrigger, error) {
+// parseCreateTriggerSpans is parseCreateTriggerStmt recording, where not nil,
+// each column reference's span in spans (parser.authSpans) and each alias's in
+// aliases (parser.aliasSpans).
+func parseCreateTriggerSpans(sqlText string, spans, aliases *[]byteSpan) (*parsedCreateTrigger, error) {
 	toks, err := lex(sqlText)
 	if err != nil {
 		return nil, err
 	}
 	p := newParser(sqlText, toks)
-	p.authSpans = spans
+	p.authSpans, p.aliasSpans = spans, aliases
 	if !p.consumeKeyword("CREATE") {
 		return nil, fmt.Errorf("engine: CREATE TRIGGER: expected CREATE, got %q", p.tokenDesc(p.peek()))
 	}
@@ -1776,6 +1777,8 @@ func r34vNamesOutputAlias(e Expr, cols []SelectColumn) bool {
 // qualified reference) resolves against the FROM scopes like any other
 // expression.
 func orderTermNamesOutputColumn(e Expr, cols []SelectColumn, out []outputColumn) bool {
+	// A COLLATE is peeled before the alias is matched (resolveOrderGroupBy).
+	e, _ = skipCollateOnly(e)
 	switch x := e.(type) {
 	case LiteralExpr:
 		return x.Val.Typ == Int

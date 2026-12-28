@@ -69,8 +69,8 @@ type drWalk struct {
 	insteadOf bool
 	hasCol    func(table, col string) bool
 	spans     []byteSpan
+	aliases   []byteSpan   // parser.aliasSpans: names the rewrite never edits
 	ends      map[int]bool // where each attributed reference ends
-	aliases   int          // result-column and FROM aliases spelling the name
 	res       derivedRename
 }
 
@@ -86,13 +86,13 @@ func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string
 	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, ends: map[int]bool{}}
 	d.res.ok = true
 	if view {
-		st, err := parseCreateViewSpans(sqlText, &d.spans)
+		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
 		if err != nil || st.selectStmt == nil {
 			return derivedRename{}
 		}
 		d.selectStmt(st.selectStmt, nil, nil)
 	} else {
-		st, err := parseCreateTriggerSpans(sqlText, &d.spans)
+		st, err := parseCreateTriggerSpans(sqlText, &d.spans, &d.aliases)
 		if err != nil {
 			return derivedRename{}
 		}
@@ -146,7 +146,6 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		if !equalFoldName(st.table, d.tbl) && (containsFoldName(st.cols, d.old) || upsertNamesColumn(st.upsert, d.old)) {
 			d.res.ok = false
 		}
-		d.noteAlias(st.alias)
 		w := d.with(st.ctes, nil)
 		for _, row := range st.rows {
 			for _, e := range row {
@@ -165,7 +164,6 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		}
 		w := d.with(st.ctes, nil)
 		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias)}}
-		d.noteAlias(st.alias)
 		sc.items = append(sc.items, d.fromItems(st.from, nil, w)...)
 		for _, it := range st.from {
 			d.expr(it.On, sc, w)
@@ -177,7 +175,6 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 	case bs.delete != nil:
 		st := bs.delete
 		w := d.with(st.ctes, nil)
-		d.noteAlias(st.alias)
 		d.expr(st.where, &drScope{items: []drItem{d.tableItem(st.table, st.alias)}}, w)
 	case bs.sel != nil:
 		d.selectStmt(bs.sel, nil, nil)
@@ -196,12 +193,6 @@ func upsertNamesColumn(u *upsertClause, name string) bool {
 		}
 	}
 	return false
-}
-
-func (d *drWalk) noteAlias(alias string) {
-	if equalFoldName(alias, d.old) {
-		d.aliases++
-	}
 }
 
 // with pushes a WITH clause and resolves each CTE body as renameWalkWith
@@ -252,9 +243,6 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
 	}
 	sc := &drScope{sel: s, outer: outer, items: d.fromItems(s.From, outer, w)}
 	for _, c := range s.Columns {
-		if c.HasAlias {
-			d.noteAlias(c.Alias)
-		}
 		if !c.Star {
 			d.expr(c.Expr, sc, w)
 		}
@@ -279,8 +267,10 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
 	}
 	for _, o := range s.OrderBy {
 		// An ORDER BY term that is a result alias binds to it first
-		// (resolveOrderGroupBy's resolveAsName).
-		if c, ok := skipCollateAndLikely(o.Expr).(ColumnExpr); ok && c.Qualifier == "" && equalFoldName(c.Name, d.old) && resultAliases(s, d.old) {
+		// (resolveOrderGroupBy's resolveAsName, under a COLLATE only: a
+		// likely() is not peeled until it is resolved).
+		inner, _ := skipCollateOnly(o.Expr)
+		if c, ok := inner.(ColumnExpr); ok && c.Qualifier == "" && equalFoldName(c.Name, d.old) && resultAliases(s, d.old) {
 			d.attribute(c, func() (bool, bool) { return false, true })
 			continue
 		}
@@ -291,7 +281,6 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
 func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem {
 	var items []drItem
 	for _, it := range from {
-		d.noteAlias(it.Alias)
 		// The text rewrite renames a USING list's names, which C leaves alone.
 		if containsFoldName(it.Using, d.old) {
 			d.res.ok = false
@@ -547,20 +536,16 @@ func (d *drWalk) bind(it drItem) (rename, ok bool) {
 
 // complete fails the attribution when a reference it did not reach could still
 // be rewritten: a name inside any recorded expression span that it did not
-// attribute, or an alias the text rewrite would not recognise as one.
+// attribute and that is not an alias.
 func (d *drWalk) complete(sqlText string) {
 	toks, err := lex(sqlText)
 	if err != nil {
 		d.res.ok = false
 		return
 	}
-	asAliases := 0
 	for i, t := range toks {
-		if t.kind != tkIdent || !equalFoldName(t.text, d.old) {
+		if t.kind != tkIdent || !equalFoldName(t.text, d.old) || spansContain(d.aliases, t.Start) {
 			continue
-		}
-		if i > 0 && r33rAfterAS(toks, i) {
-			asAliases++
 		}
 		if i+1 < len(toks) && toks[i+1].kind == tkPunct && toks[i+1].text == "." {
 			continue
@@ -568,9 +553,5 @@ func (d *drWalk) complete(sqlText string) {
 		if !d.ends[t.End] && spansContain(d.spans, t.Start) {
 			d.res.ok = false
 		}
-	}
-	// An alias written without AS is rewritten as if it were a reference.
-	if asAliases != d.aliases {
-		d.res.ok = false
 	}
 }
