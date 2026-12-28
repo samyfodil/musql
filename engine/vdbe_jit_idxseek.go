@@ -1563,7 +1563,15 @@ func (m *vdbe) syncIdxSeek(jx *vmJIT, c int, jc *jit.VCursor, spec *idxSeekSpec)
 	if err := m.applyPendingOrder(cur); err != nil {
 		return err
 	}
-	if err := cur.rewind(); err != nil {
+	// Native code walked the index seek's rows alone. A rowid hint the cursor
+	// has as well wins the VDBE's rewind, or bounds the scan its seek falls
+	// back to, and may skip the row native code is on: it waits for the next
+	// rewind. The WHERE drops the rows it would have skipped.
+	key, set, ranged := cur.seekConfigured, cur.seekSetConfigured, cur.ranged
+	cur.seekConfigured, cur.seekSetConfigured, cur.ranged = false, false, false
+	err = cur.rewind()
+	cur.seekConfigured, cur.seekSetConfigured, cur.ranged = key, set, ranged
+	if err != nil {
 		return err
 	}
 	if jc.State == 3 {
