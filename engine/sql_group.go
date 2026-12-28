@@ -1896,8 +1896,9 @@ type orderPlan struct {
 // ORDER BY term of a GROUP BY query ("" is BINARY). raw is the term as written,
 // stripped without a trailing COLLATE. An explicit COLLATE anywhere in the term
 // wins (it propagates through function calls: "ORDER BY max(b COLLATE
-// nocase)||''" is NOCASE); otherwise the declared collation of the column the term
-// resolves to, through the same ordinal/alias shortcuts.
+// nocase)||''" is NOCASE); otherwise the term is a copy of the result column an
+// ordinal or alias names (resolveAlias, resolve.c), whose own COLLATE counts, or
+// else its declared collation.
 func r35dOrderTermCollation(planCtx *evalCtx, raw, stripped Expr, outCols []outputColumn) string {
 	if n, ok := exprCollation(raw); ok {
 		return n
@@ -1912,7 +1913,7 @@ func r35dOrderTermCollation(planCtx *evalCtx, raw, stripped Expr, outCols []outp
 			target = outCols[idx].expr
 		}
 	}
-	if n, ok := declaredColumnCollation(planCtx, target); ok {
+	if n, ok := topExprCollation(planCtx, target); ok {
 		return n
 	}
 	return ""
