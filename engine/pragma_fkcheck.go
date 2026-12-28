@@ -216,15 +216,6 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 	if isCreateVirtualTableSQL(tr.SQL) {
 		return cols, rows, nil
 	}
-	// See pragmaIndexList's identical guard: with a temp AND a main table of
-	// this name, an index row's tbl_name no longer says which of the two it
-	// belongs to, so the parent-side uniqueness search below could attribute
-	// the other catalog's index here -- turning a genuine "foreign key
-	// mismatch" into silently-reported rows.
-	if findSchemaRowIn(schemaRows, scopeMain, "table", tableName) != nil &&
-		findSchemaRowIn(schemaRows, scopeTemp, "table", tableName) != nil {
-		return nil, nil, fmt.Errorf("engine: unsupported: PRAGMA foreign_key_check(%s): a temp and a main table share this name, and an index row records only its tbl_name -- which of the two it belongs to is not recoverable", tableName)
-	}
 	def, err := parsePragmaTableDef(tr.SQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("engine: PRAGMA foreign_key_check: %w", err)
@@ -354,7 +345,7 @@ func (p *ReadOnlyPager) fkCheckPlans(schemaRows []SchemaRow, tr *SchemaRow, def 
 			pl.affs = append(pl.affs, typeAffinity(pc.declType))
 			pl.colls = append(pl.colls, fkCheckCollation(pc.collate))
 		}
-		if pl.parentRows, err = p.fkCheckFetch(pr.Name, keyNames); err != nil {
+		if pl.parentRows, err = p.fkCheckFetch(pr, keyNames); err != nil {
 			return nil, err
 		}
 		plans = append(plans, pl)
@@ -473,7 +464,7 @@ func (p *ReadOnlyPager) fkCheckChildRows(tr *SchemaRow, def *pragmaTableDef) (ro
 		sb.WriteString(quoteIdent(c.name))
 	}
 	sb.WriteString(" FROM ")
-	sb.WriteString(quoteIdent(tr.Name))
+	sb.WriteString(p.fkCheckTableName(tr))
 	_, raw, err := p.QueryArgs(sb.String(), nil)
 	if err != nil {
 		return nil, nil, err
@@ -494,7 +485,7 @@ func (p *ReadOnlyPager) fkCheckChildRows(tr *SchemaRow, def *pragmaTableDef) (ro
 
 // fkCheckFetch reads the named columns of every row of one table -- the
 // parent-side key tuples fkCheckParentHas probes.
-func (p *ReadOnlyPager) fkCheckFetch(tableName string, colNames []string) ([][]Value, error) {
+func (p *ReadOnlyPager) fkCheckFetch(tr *SchemaRow, colNames []string) ([][]Value, error) {
 	var sb strings.Builder
 	sb.WriteString("SELECT ")
 	for i, c := range colNames {
@@ -504,9 +495,19 @@ func (p *ReadOnlyPager) fkCheckFetch(tableName string, colNames []string) ([][]V
 		sb.WriteString(quoteIdent(c))
 	}
 	sb.WriteString(" FROM ")
-	sb.WriteString(quoteIdent(tableName))
+	sb.WriteString(p.fkCheckTableName(tr))
 	_, rows, err := p.QueryArgs(sb.String(), nil)
 	return rows, err
+}
+
+// fkCheckTableName names tr in its own catalog: a TEMP table hides main's of the
+// same name.
+func (p *ReadOnlyPager) fkCheckTableName(tr *SchemaRow) string {
+	db := localSchemaOr(p.localSchema)
+	if tr.Temp {
+		db = "temp"
+	}
+	return quoteIdent(db) + "." + quoteIdent(tr.Name)
 }
 
 // fkCheckRowidAlias picks the rowid spelling that is NOT shadowed by a
