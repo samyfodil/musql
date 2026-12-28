@@ -35,10 +35,8 @@ func (st *PragmaConnState) PrepareTempSchema(sqlText string, tempOpen bool) {
 		}
 		return
 	}
+	// CREATE TEMP reads the schema before it opens temp, like any other.
 	switch {
-	case createsTempObject(text):
-		st.verifyTempSchema()
-		st.loadTempSchema(true)
 	case st.tempStaleCookie && r35aStatementOpensTempDatabase(text):
 		st.verifyTempSchema()
 	case statementReadsSchema(text):
@@ -79,18 +77,6 @@ var pragmaNeedsSchema = map[string]bool{
 	"optimize": true, "page_count": true, "quick_check": true, "stats": true,
 	"synchronous": true, "table_info": true, "table_list": true,
 	"table_xinfo": true, "wal_checkpoint": true,
-}
-
-func createsTempObject(sqlText string) bool {
-	toks, err := lex(sqlText)
-	if err != nil || len(toks) < 2 || !toks[0].isKw("CREATE") {
-		return false
-	}
-	if toks[1].isKw("TEMP") || toks[1].isKw("TEMPORARY") {
-		return true
-	}
-	schema, _ := StatementTargetSchema(sqlText)
-	return isTempSchemaQualifier(schema)
 }
 
 // statementReadsSchema reports whether preparing sqlText, not a PRAGMA, calls

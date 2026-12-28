@@ -26,6 +26,7 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 		"PRAGMA temp_store=2; " + table + "PRAGMA temp_store=0; " + size,
 		opened + "PRAGMA temp_store=2; " + size,
 		opened + "PRAGMA temp_store=2; " + table + size + "; " + tvf,
+		opened + "PRAGMA temp_store=2; " + size + "; " + table + size + "; " + tvf,
 		opened + "PRAGMA temp_store=2; SELECT count(*) FROM sqlite_master; " + table + size,
 		"PRAGMA temp.user_version; PRAGMA temp_store=2; SELECT count(*) FROM sqlite_master; " + opened + size,
 		"PRAGMA temp.page_count; PRAGMA temp_store=2; " + size,
@@ -67,7 +68,7 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 		reset + "PRAGMA integrity_check; " + size,
 		reset + "PRAGMA user_version; " + size,
 		reset + "PRAGMA foreign_keys; " + size,
-		reset + "PRAGMA database_list; " + size,
+		reset + "SELECT name FROM pragma_database_list; " + size,
 
 		reset + "BEGIN; " + size + "; COMMIT",
 		reset + "BEGIN; COMMIT; " + size,
@@ -77,6 +78,7 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 		table + "BEGIN; PRAGMA temp_store=2; " + size + "; COMMIT; " + size,
 		"BEGIN; " + table + "COMMIT; PRAGMA temp_store=2; " + size,
 		reset + "SELECT name FROM pragma_database_list",
+		reset + "PRAGMA database_list; " + size,
 	}
 	for _, c := range cases {
 		t.Run("", func(t *testing.T) {
@@ -94,6 +96,12 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 				var got [2]string
 				for i, db := range dbs {
 					_, rows, err := queryAll(db, stmt)
+					// Each engine has its own file.
+					if stmt == "PRAGMA database_list" {
+						for _, r := range rows {
+							r[2] = ""
+						}
+					}
 					got[i] = fmt.Sprint(rows, err != nil)
 				}
 				if got[0] != got[1] {
