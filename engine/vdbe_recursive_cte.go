@@ -41,10 +41,11 @@ type recQueueSpec struct {
 	// column). nil for UNION ALL.
 	dedupColls []string
 
-	// hasLimit/limit/offset are the LIMIT and OFFSET counters
-	// computeLimitRegisters (select.c:2703) loads, with the consuming
-	// reference's own exact bound (cteRef.outerRowCapPlus1) folded into limit
-	// the way the consumer's co-routine would have stopped pulling.
+	// hasLimit/limit/offset are the LIMIT and OFFSET counters known at
+	// compile time: integer literals, with the consuming reference's own exact
+	// bound (cteRef.outerRowCapPlus1) folded into limit the way the consumer's
+	// co-routine would have stopped pulling. An expression is evaluated per run
+	// and loaded by OpRecQueueBounds.
 	hasLimit bool
 	limit    int64
 	offset   int64
@@ -59,12 +60,17 @@ type recQueueOrderKey struct {
 	coll string
 }
 
+// unbounded reports whether spec alone sets no bound; see recQueue.unbounded.
+func (s *recQueueSpec) unbounded() bool {
+	return !s.hasLimit || s.limit < 0
+}
+
 // unbounded reports whether nothing but the recursion itself stops this
 // queue: no LIMIT, or a negative one (vdbe.c:7788-7794's OP_DecrJumpZero never
 // reaches zero from below). Only then do the safety caps apply -- see
 // cteRecursionRowCap.
-func (s *recQueueSpec) unbounded() bool {
-	return !s.hasLimit || s.limit < 0
+func (q *recQueue) unbounded() bool {
+	return !q.hasLimit || q.limit < 0
 }
 
 // recSelfRef is the COMPILE-TIME binding of a recursive CTE's own name while
@@ -136,7 +142,9 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 	// whose parent is the queue's, and the queue's parent is the statement's
 	// (execWithParent), so outer stands for the statement's frame with its own
 	// FROM hidden (derivedOuterBarrier), exactly as for a correlated CTE.
-	c := &compiler{pager: p, outer: outer}
+	// trig: the LIMIT and OFFSET are coded here, and a trigger body's NEW/OLD
+	// resolve in them as in any other scope (resolve.c:525).
+	c := &compiler{pager: p, outer: outer, trig: enclosingTriggerCtx(outer)}
 	rs := b.recursive
 	if b.multiSelfRef {
 		// select.c:5786-5792 -- see cteBinding.multiSelfRef. Checked before the
@@ -197,20 +205,6 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 			coll: coll,
 		})
 	}
-	if rs.limitExpr != nil {
-		n, ferr := foldLimitOffsetExpr(p, rs.limitExpr, nil)
-		if ferr != nil {
-			return nil, ferr
-		}
-		spec.hasLimit, spec.limit = true, n
-	}
-	if rs.offsetExpr != nil {
-		n, ferr := foldLimitOffsetExpr(p, rs.offsetExpr, nil)
-		if ferr != nil {
-			return nil, ferr
-		}
-		spec.offset = n
-	}
 	if rs.limit != nil {
 		spec.hasLimit, spec.limit = true, *rs.limit
 	}
@@ -261,18 +255,31 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 		toBreak = append(toBreak, c.emit(Instruction{Op: OpGoto}))
 	}
 	c.emit(Instruction{Op: OpRecQueueOpen, P4: spec})
+	// computeLimitRegisters (select.c:2703) runs ahead of the setup query, so a
+	// LIMIT of 0 runs nothing and a "datatype mismatch" comes first.
+	limitReg, offsetReg, err := c.emitLimitOffsetRegs(&SelectStmt{LimitParam: rs.limitExpr, OffsetParam: rs.offsetExpr})
+	if err != nil {
+		return nil, err
+	}
+	if limitReg >= 0 {
+		toBreak = append(toBreak, c.emit(Instruction{Op: OpIfNot, P1: limitReg}))
+	}
+	if limitReg >= 0 || offsetReg >= 0 {
+		c.emit(Instruction{Op: OpRecQueueBounds, P1: limitReg, P2: offsetReg})
+	}
 	c.emit(Instruction{Op: OpRecQueueFill, P1: 0, P4: seed})
 	top := c.here()
 	pop, toCont := Instruction{Op: OpRecQueuePop, P3: regCur}, -1
-	if spec.offset <= 0 {
+	skips := spec.offset > 0 || offsetReg >= 0
+	if !skips {
 		pop.P5 = 1 // no OFFSET to skip rows: the pop counts each one out itself
 	}
 	toBreak = append(toBreak, c.emit(pop))
-	if spec.offset > 0 {
+	if skips {
 		toCont = c.emit(Instruction{Op: OpRecQueueOffset})
 	}
 	c.emit(Instruction{Op: OpResultRow, P1: regCur, P2: nCol})
-	if spec.hasLimit {
+	if spec.hasLimit || limitReg >= 0 {
 		toBreak = append(toBreak, c.emit(Instruction{Op: OpRecQueueLimit}))
 	}
 	if toCont >= 0 {
@@ -295,6 +302,11 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 		Correlated:       c.correlated,
 		Insns:            c.insns,
 		NReg:             c.nReg,
+		NCursors:         c.nCursor,
+		NRecRegs:         c.nRec,
+		NSorters:         c.nSorter,
+		NSubCache:        c.nSub,
+		NDistinct:        c.nDistinct,
 		NResultCol:       nCol,
 		ColNames:         names,
 		CTEScopeSnapshot: p.snapshotCTEScopes(),
@@ -370,6 +382,7 @@ type recQueue struct {
 	// keeps its queue in an ephemeral table that spills (select.c:2740).
 	disk *recQueueDisk
 
+	hasLimit      bool
 	limit, offset int64
 	emitted       int64
 	producedBytes int64
@@ -390,7 +403,7 @@ func (q *recQueue) residentBytes() int64 {
 
 // newRecQueue builds OpRecQueueOpen's state.
 func newRecQueue(spec *recQueueSpec, enc TextEncoding) *recQueue {
-	q := &recQueue{spec: spec, enc: enc, limit: spec.limit, offset: spec.offset}
+	q := &recQueue{spec: spec, enc: enc, hasLimit: spec.hasLimit, limit: spec.limit, offset: spec.offset}
 	q.cur.spec = spec
 	q.pq.spec, q.pq.enc = spec, enc
 	if !spec.unionAll {
@@ -579,7 +592,7 @@ func (m *vdbe) recQueueFill(op *Instruction) error {
 // OpRecQueueFill runs it after a step's sub-program, and OpRecQueueCheck after
 // an inlined step (rec_inline.go).
 func (m *vdbe) recQueueCaps(q *recQueue) error {
-	if !q.spec.unbounded() {
+	if !q.unbounded() {
 		return nil
 	}
 	if m.sink != nil && m.sink.bounded {
@@ -695,6 +708,25 @@ func (m *vdbe) recQueueOffset() (bool, error) {
 	}
 	m.recq.emitted++
 	return false, nil
+}
+
+// recQueueBounds is OpRecQueueBounds: the counters OpLimitCounter left in
+// registers P1 (LIMIT) and P2 (OFFSET), -1 for one the CTE does not have. A
+// bound the consumer set (spec.limit) only tightens the LIMIT.
+func (m *vdbe) recQueueBounds(op *Instruction) error {
+	q := m.recq
+	if q == nil {
+		return fmt.Errorf("vdbe: recursive CTE bounds with no open queue")
+	}
+	if op.P1 >= 0 {
+		if n := m.regs[op.P1].I; !q.hasLimit || n >= 0 && n < q.limit {
+			q.hasLimit, q.limit = true, n
+		}
+	}
+	if op.P2 >= 0 {
+		q.offset = m.regs[op.P2].I
+	}
+	return nil
 }
 
 // recQueueLimit is OpRecQueueLimit: OP_DecrJumpZero (vdbe.c:7788-7794), which

@@ -2469,6 +2469,11 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.holder.countHeld = true
 			}
 
+		case OpRecQueueBounds:
+			if err := m.recQueueBounds(op); err != nil {
+				return nil, err
+			}
+
 		case OpRecQueueFill:
 			if ferr := m.recQueueFill(op); ferr != nil {
 				return nil, ferr
@@ -4192,6 +4197,21 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				continue
 			}
 			m.recRegs[op.P2] = m.hashAggData()
+
+		case OpHashAggClear:
+			m.hashAggClear(op)
+
+		case OpGroupCap:
+			if m.groupCapPast(op) {
+				pc = op.P2
+				continue
+			}
+
+		case OpGroupBound:
+			if m.groupsBatch(op) {
+				pc = op.P2
+				continue
+			}
 
 		case OpHashAggNext:
 			if m.hashAggNext() {

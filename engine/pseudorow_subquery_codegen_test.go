@@ -241,18 +241,13 @@ func TestTriggerBodyLimitIsCodedNotFolded(t *testing.T) {
 // shapes that unlocked are verified against 3.53.3 in
 // compat-harness/pseudorow_subquery_test.go ("sorted ..." cases) -- including
 // the sorter-bound trap that only shows when the LIMIT is a literal and the
-// OFFSET is the coded half.
+// OFFSET is the coded half. Nor is the COMPOUND body: its clause is coded into
+// compoundProgram.bounds ("compound ..." cases there).
 func TestTriggerBodyLimitDeclinesWhereItCannotBeCoded(t *testing.T) {
 	for _, body := range []string{
 		// Grouped, and aggregate: separate codegen bodies with their own bounds.
 		`INSERT INTO dst SELECT count(*) FROM u GROUP BY b LIMIT new.a`,
 		`INSERT INTO dst SELECT count(*) FROM u LIMIT new.a`,
-		// Compound: a Program whose arms ARE the frames has no instructions of
-		// its own for a counter to live in. Refused BEFORE the compile, at
-		// compileSubProgram's own compound arm, because that arm returns early
-		// and the post-condition never runs -- measured, with the check
-		// missing this wrote THREE rows where 3.53.3 writes two.
-		`INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT new.a`,
 	} {
 		db, err := Create(t.TempDir() + "/x.musq")
 		if err != nil {

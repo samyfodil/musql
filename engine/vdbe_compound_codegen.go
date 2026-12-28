@@ -89,6 +89,35 @@ type compoundProgram struct {
 	// makes the caller re-run the whole compound per enclosing row instead of
 	// caching one materialization -- see compileSubProgramCompound.
 	correlated bool
+	// bounds, when set, returns one row: the LIMIT and OFFSET counters of a
+	// clause that is only known at run time (compoundBounds). boundLimit and
+	// boundOffset say which of the two it codes; the other is limit/offset.
+	bounds                  *Program
+	boundLimit, boundOffset bool
+}
+
+// compoundBounds codes stmt's LIMIT/OFFSET expressions into cp.bounds, which
+// execFrom runs ahead of the arms as computeLimitRegisters (select.c:2517) runs
+// ahead of multiSelect's: a LIMIT naming a trigger's NEW/OLD, or a bound
+// parameter, has no value until then.
+func compoundBounds(pager *ReadOnlyPager, cp *compoundProgram, stmt *SelectStmt, outer *compiler) error {
+	c := &compiler{pager: pager, outer: outer, trig: enclosingTriggerCtx(outer)}
+	limitReg, offsetReg, err := c.emitLimitOffsetRegs(stmt)
+	if err != nil {
+		return err
+	}
+	out := c.allocN(2)
+	for i, r := range [2]int{limitReg, offsetReg} {
+		if r >= 0 {
+			c.emit(Instruction{Op: OpSCopy, P1: r, P2: out + i})
+		}
+	}
+	c.emit(Instruction{Op: OpResultRow, P1: out, P2: 2})
+	c.emit(Instruction{Op: OpHalt})
+	cp.bounds = &Program{Insns: c.insns, NReg: c.nReg, NCursors: c.nCursor, NRecRegs: c.nRec, NSorters: c.nSorter,
+		NSubCache: c.nSub, NDistinct: c.nDistinct, NResultCol: 2, ColNames: []string{"limit", "offset"}}
+	cp.boundLimit, cp.boundOffset = limitReg >= 0, offsetReg >= 0
+	return nil
 }
 
 // compoundSeqFrom is compoundProgram.seqFrom for stmt: the first arm after the
@@ -111,7 +140,7 @@ func compoundSeqFrom(stmt *SelectStmt) int {
 // compound-level ORDER BY/LIMIT/OFFSET, and arms that are uncorrelated,
 // ordinary programs.
 func (cp *compoundProgram) streamable() bool {
-	if cp.correlated || len(cp.orderBy) != 0 || cp.limit != nil || cp.offset != nil {
+	if cp.correlated || len(cp.orderBy) != 0 || cp.limit != nil || cp.offset != nil || cp.bounds != nil {
 		return false
 	}
 	for _, op := range cp.ops {
@@ -156,6 +185,8 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	firstCore.OrderBy = nil
 	firstCore.Limit = nil
 	firstCore.Offset = nil
+	firstCore.LimitParam = nil
+	firstCore.OffsetParam = nil
 	// The compound's WITH is in scope already (execSelect, compileSubProgram):
 	// pushed again for the first arm, its references there would bind to
 	// bindings of their own, counted and run apart from the other arms'.
@@ -511,6 +542,22 @@ func (cp *compoundProgram) execFrom(pager *ReadOnlyPager, params []Value, parent
 		return arm.execOuterTrigCap(pager, outer, params, from, maxRows)
 	}
 	cols = cp.arms[0].ColNames
+
+	if cp.bounds != nil && (cp.limit == nil || *cp.limit != 0) {
+		b, err := runArm(cp.bounds, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		run := *cp
+		run.bounds = nil
+		if cp.boundLimit {
+			run.limit = &b[0][0].I
+		}
+		if cp.boundOffset && (run.limit == nil || *run.limit != 0) {
+			run.offset = &b[0][1].I
+		}
+		return run.execFrom(pager, params, parent, outer, from)
+	}
 
 	// computeLimitRegisters: a LIMIT of 0 leaves before any arm runs, and a
 	// positive one bounds the rows the sequential arms may still produce

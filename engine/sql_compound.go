@@ -378,7 +378,7 @@ func resolveCompoundOrderIndex(e Expr, cols []string, arms []armOutput, term int
 		// (a) resolveAsName: bare name against this arm's own output names/
 		// aliases (alias-first, so an alias beats an underlying-expression
 		// match at a different position, exactly like SQLite).
-		if isBare {
+		if isBare && !arm.unnamed {
 			for i := 0; i < ncols && i < len(arm.outCols); i++ {
 				if equalFoldName(arm.outCols[i].name, bareName) {
 					return i, nil
@@ -426,6 +426,11 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, bool) {
 	if ce, ok := term.(ColumnExpr); ok {
 		id, ok := armColumnIdentity(scopes, ce)
 		if !ok {
+			// A double-quoted name this arm cannot resolve is a string here
+			// too, and can equal a result expression.
+			if ce.Qualifier == "" && ce.FallbackLiteral != nil {
+				return matchArmSelectExpr(LiteralExpr{Val: *ce.FallbackLiteral}, arm, ncols)
+			}
 			return 0, false
 		}
 		for i := 0; i < ncols && i < len(arm.outCols); i++ {
@@ -498,6 +503,7 @@ type armOutput struct {
 	ctx     *evalCtx
 	outCols []outputColumn
 	ok      bool
+	unnamed bool // SelectStmt.valuesUnnamed
 }
 
 // scopes is the arm's schema-only FROM scope (one tableScope per FROM item),
@@ -585,7 +591,7 @@ func (p *ReadOnlyPager) resolveArmOutputsOuter(sel *SelectStmt, outer *evalCtx) 
 	if err != nil {
 		return armOutput{}
 	}
-	return armOutput{ctx: ctx, outCols: outCols, ok: true}
+	return armOutput{ctx: ctx, outCols: outCols, ok: true, unnamed: sel.valuesUnnamed}
 }
 
 // compoundColumnCollations returns the collation combineCompound's dedup uses
