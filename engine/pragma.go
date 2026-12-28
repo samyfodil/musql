@@ -1576,7 +1576,8 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			if pragmaRoutableToAttached[stmt.Name] {
 				// The integrity checks read a connection flag an attached
 				// pager may not mirror.
-				if owner, found := p.attachedReaderNamed(stmt.Schema); found && owner.IgnoreCheckConstraints() == p.IgnoreCheckConstraints() {
+				checks := stmt.Name == "integrity_check" || stmt.Name == "quick_check"
+				if owner, found := p.attachedReaderNamed(stmt.Schema); found && (!checks || owner.IgnoreCheckConstraints() == p.IgnoreCheckConstraints()) {
 					return owner.queryPragmaStmt(stmt)
 				}
 			}
