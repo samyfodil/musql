@@ -2,14 +2,15 @@ package engine
 
 import "slices"
 
-// triggerFixer is sqlite3FixTriggerStep and sqlite3FixExpr (attach.c:585-631)
-// for a trigger not in TEMP: every table its WHEN and steps name -- each step's
-// target, every FROM item of every SELECT, subquery and CTE body, the upsert's
-// -- is bound to the trigger's own database (fixSelectCb, attach.c:485-527), so
-// a TEMP table of the same name never shadows it. C pins the parsed steps at
-// CREATE and at every schema load (sqlite3FinishTrigger, trigger.c:346) and
-// keeps the text as written; tr.body is shared, so the pin is made on a copy
-// when the body compiles.
+// dbFixer is C's DbFixer (attach.c:466-631) for an object not in TEMP: every
+// table a trigger's WHEN and steps or a view's body names -- each step's target,
+// every FROM item of every SELECT, subquery and CTE body, the upsert's -- is
+// bound to the object's own database (fixSelectCb, attach.c:485-527), so a TEMP
+// table of the same name never shadows it. C pins the parsed tree at CREATE and
+// at every schema load (sqlite3FinishTrigger, trigger.c:346; sqlite3CreateView,
+// build.c:3032) and keeps the text as written. Here a trigger's body is pinned
+// on a copy when it compiles, tr.body being shared, and a view's when its text
+// is parsed (viewDefFromSchemaRow, CreateView).
 //
 // Two kinds of name are left unqualified, as each already resolves the way the
 // pin would have it:
@@ -18,9 +19,9 @@ import "slices"
 //     here a qualified name never does;
 //   - a table-valued function or eponymous table, which sqlite3LocateTable finds
 //     whatever the database (build.c:425-449) and itemOwner never sends to TEMP.
-type triggerFixer struct{ schema string }
+type dbFixer struct{ schema string }
 
-func (f triggerFixer) step(bs triggerBodyStmt) triggerBodyStmt {
+func (f dbFixer) step(bs triggerBodyStmt) triggerBodyStmt {
 	switch {
 	case bs.insert != nil:
 		s := *bs.insert
@@ -60,7 +61,7 @@ func (f triggerFixer) step(bs triggerBodyStmt) triggerBodyStmt {
 }
 
 // with returns ctes plus the names defs binds; ctes itself is not changed.
-func (f triggerFixer) with(ctes map[string]bool, defs []CTEDef) map[string]bool {
+func (f dbFixer) with(ctes map[string]bool, defs []CTEDef) map[string]bool {
 	if len(defs) == 0 {
 		return ctes
 	}
@@ -74,7 +75,7 @@ func (f triggerFixer) with(ctes map[string]bool, defs []CTEDef) map[string]bool 
 	return next
 }
 
-func (f triggerFixer) cteBodies(defs []CTEDef, ctes map[string]bool) []CTEDef {
+func (f dbFixer) cteBodies(defs []CTEDef, ctes map[string]bool) []CTEDef {
 	if defs == nil {
 		return nil
 	}
@@ -85,7 +86,7 @@ func (f triggerFixer) cteBodies(defs []CTEDef, ctes map[string]bool) []CTEDef {
 	return defs
 }
 
-func (f triggerFixer) sel(s *SelectStmt, ctes map[string]bool) *SelectStmt {
+func (f dbFixer) sel(s *SelectStmt, ctes map[string]bool) *SelectStmt {
 	if s == nil {
 		return nil
 	}
@@ -125,7 +126,7 @@ func (f triggerFixer) sel(s *SelectStmt, ctes map[string]bool) *SelectStmt {
 	return &c
 }
 
-func (f triggerFixer) from(items []FromItem, ctes map[string]bool) []FromItem {
+func (f dbFixer) from(items []FromItem, ctes map[string]bool) []FromItem {
 	if items == nil {
 		return nil
 	}
@@ -144,7 +145,7 @@ func (f triggerFixer) from(items []FromItem, ctes map[string]bool) []FromItem {
 	return items
 }
 
-func (f triggerFixer) upsert(u *upsertClause, ctes map[string]bool) *upsertClause {
+func (f dbFixer) upsert(u *upsertClause, ctes map[string]bool) *upsertClause {
 	if u == nil {
 		return nil
 	}
@@ -156,7 +157,7 @@ func (f triggerFixer) upsert(u *upsertClause, ctes map[string]bool) *upsertClaus
 	return &c
 }
 
-func (f triggerFixer) sets(as []assignment, ctes map[string]bool) []assignment {
+func (f dbFixer) sets(as []assignment, ctes map[string]bool) []assignment {
 	if as == nil {
 		return nil
 	}
@@ -167,7 +168,7 @@ func (f triggerFixer) sets(as []assignment, ctes map[string]bool) []assignment {
 	return as
 }
 
-func (f triggerFixer) orders(os []OrderTerm, ctes map[string]bool) []OrderTerm {
+func (f dbFixer) orders(os []OrderTerm, ctes map[string]bool) []OrderTerm {
 	if os == nil {
 		return nil
 	}
@@ -178,7 +179,7 @@ func (f triggerFixer) orders(os []OrderTerm, ctes map[string]bool) []OrderTerm {
 	return os
 }
 
-func (f triggerFixer) exprs(es []Expr, ctes map[string]bool) []Expr {
+func (f dbFixer) exprs(es []Expr, ctes map[string]bool) []Expr {
 	if es == nil {
 		return nil
 	}
@@ -189,7 +190,7 @@ func (f triggerFixer) exprs(es []Expr, ctes map[string]bool) []Expr {
 	return es
 }
 
-func (f triggerFixer) expr(e Expr, ctes map[string]bool) Expr {
+func (f dbFixer) expr(e Expr, ctes map[string]bool) Expr {
 	if e == nil {
 		return nil
 	}

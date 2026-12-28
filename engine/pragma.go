@@ -3580,6 +3580,9 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	if sel == nil {
 		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s", errVDBEUnsupported, vr.Name)
 	}
+	if !vr.Temp {
+		sel = dbFixer{localSchemaOr(p.localSchema)}.sel(sel, nil)
+	}
 	// The deferred half of parseCreateViewStmt's own permissiveness: an
 	// unrecognized COLLATE name anywhere in this view's body is retained,
 	// unresolved, until the view is genuinely referenced -- which naming its

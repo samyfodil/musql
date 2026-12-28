@@ -306,6 +306,11 @@ func (db *DB) CreateView(sqlText string) error {
 	if schema := selectForeignSchema(stmt.selectStmt, localSchemaOr(db.localSchema), stmt.isTemp); schema != "" && !stmt.isTemp {
 		return fmt.Errorf("engine: view %s cannot reference objects in database %s", stmt.name, schema)
 	}
+	if !stmt.isTemp {
+		// As viewDefFromSchemaRow pins it, so the INSTEAD OF paths that read
+		// viewMeta see the same body (viewMetaToParsed).
+		stmt.selectStmt = dbFixer{localSchemaOr(db.localSchema)}.sel(stmt.selectStmt, nil)
+	}
 
 	db.views = append(db.views, &viewMeta{
 		schemaSeq:  db.nextSchemaSeq(stmt.isTemp),
@@ -375,55 +380,12 @@ func viewDefFromSchemaRow(sr SchemaRow, localSchema string) (*parsedCreateView, 
 		// reference -- verified directly against mattn/go-sqlite3: with a main
 		// t1 and a temp t1 both holding a row, "CREATE VIEW v1 AS SELECT *
 		// FROM t1" reads MAIN's while "CREATE TEMP VIEW v2 AS SELECT * FROM
-		// t1" reads temp's (e_dropview.test). Pinning the body's own FROM
-		// items to main here is what makes that hold for every later
+		// t1" reads temp's (e_dropview.test). Pinning the body's tables, in
+		// subqueries too, to main here is what makes that hold for every later
 		// reference; the stored SQL text is untouched.
-		qualifyUnqualifiedFromItems(pcv.selectStmt, localSchemaOr(localSchema), nil)
+		pcv.selectStmt = dbFixer{localSchemaOr(localSchema)}.sel(pcv.selectStmt, nil)
 	}
 	return pcv, nil
-}
-
-// qualifyUnqualifiedFromItems marks every base-table FROM item in sel -- and
-// in every subquery, compound arm and CTE body it contains -- as belonging to
-// schema, skipping any name bound by a WITH clause in scope (a CTE reference is
-// not a schema object at all, and resolveFrom's CTE branch is itself gated on
-// the item being unqualified). cteNames carries the names bound by enclosing
-// WITH clauses.
-//
-// schema is the OWNING pager's own schema name, not the literal "main": a view
-// stored in an ATTACHed database binds its unqualified references within THAT
-// database (cross_db.go), so pinning them to "main" would send them to the
-// wrong file.
-func qualifyUnqualifiedFromItems(sel *SelectStmt, schema string, cteNames map[string]bool) {
-	if sel == nil {
-		return
-	}
-	if len(sel.CTEs) > 0 {
-		next := make(map[string]bool, len(cteNames)+len(sel.CTEs))
-		for k := range cteNames {
-			next[k] = true
-		}
-		for _, cte := range sel.CTEs {
-			next[r33sFoldIdent(cte.Name)] = true
-		}
-		cteNames = next
-	}
-	for _, cte := range sel.CTEs {
-		qualifyUnqualifiedFromItems(cte.Select, schema, cteNames)
-	}
-	for i := range sel.From {
-		it := &sel.From[i]
-		if it.Subquery != nil {
-			qualifyUnqualifiedFromItems(it.Subquery, schema, cteNames)
-			continue
-		}
-		if it.Schema == "" && it.Table != "" && !cteNames[r33sFoldIdent(it.Table)] {
-			it.Schema = schema
-		}
-	}
-	for _, arm := range sel.Compound {
-		qualifyUnqualifiedFromItems(arm.Stmt, schema, cteNames)
-	}
 }
 
 // resolveViewByName scans p's schema for a view named name (case-

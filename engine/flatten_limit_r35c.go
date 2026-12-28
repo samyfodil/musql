@@ -1076,7 +1076,7 @@ func (p *ReadOnlyPager) r37cOrdinaryBase(b FromItem) (*resolvedTable, bool) {
 	}
 	// A qualifier is carried through unchanged (a MAIN view's body has every
 	// unqualified FROM item pinned to the owning schema by
-	// qualifyUnqualifiedFromItems, view.go), but only one that resolves in THIS
+	// dbFixer, view.go), but only one that resolves in THIS
 	// file: a page number is file-local, so handing an ATTACHed database's
 	// table to this pager's planner would seek the wrong b-tree.
 	if b.Schema != "" {

@@ -5465,7 +5465,7 @@ func collectSelectTables(sel *SelectStmt, out *[]string) {
 }
 
 // collectSelectTablesScoped is collectSelectTables with the CTE names bound by
-// every enclosing WITH, as qualifyUnqualifiedFromItems threads them. C pushes a
+// every enclosing WITH, as dbFixer threads them. C pushes a
 // WITH's CTE list once before walking any body (sqlite3WithPush, select.c:5649)
 // and resolves names against the whole stack (searchWith, select.c:5610), so a
 // CTE body may name itself, an earlier sibling, or an outer WITH's CTE:
