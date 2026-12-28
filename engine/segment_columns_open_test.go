@@ -75,3 +75,51 @@ func TestColumnViewRendersNoCatalog(t *testing.T) {
 		t.Fatalf("after a commit: %s", got)
 	}
 }
+
+// TestReopenReleasesColumnView: a session that follows another connection's
+// compaction closes the column view it had of the replaced file. Left open, the
+// view kept that file mapped, and its disk space taken, until the process
+// exited: one more copy of the database for every compaction.
+func TestReopenReleasesColumnView(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.musq")
+	s, err := OpenOrCreateWait(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	execDB(t, path, "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)",
+		"INSERT INTO t VALUES(1,10),(2,20),(3,30)", "VACUUM")
+	if s, err = OpenOrCreateWait(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	read := func() string {
+		rp, err := s.ReadPager()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rows, err := rp.QueryArgs("SELECT count(*), sum(b) FROM t WHERE b > 10", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(rows[0][0].I, rows[0][1].I)
+	}
+	if got := read(); got != "2 50" {
+		t.Fatalf("got %s", got)
+	}
+	if s.DB.segColumns == nil {
+		t.Fatal("no column view was opened")
+	}
+	replaced := s.DB.segColumns.closer.(segFileCloser).f
+
+	execDB(t, path, "INSERT INTO t VALUES(4,40)", "VACUUM")
+	if _, err := s.RefreshIfStale(); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != "3 90" {
+		t.Fatalf("after the other connection's compaction: %s", got)
+	}
+	if !replaced.closed {
+		t.Fatal("the replaced file's column view is still open")
+	}
+}
