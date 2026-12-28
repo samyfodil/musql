@@ -129,6 +129,11 @@ type ReadOnlyPager struct {
 	// does not memoize them.
 	cteSelfRefLive int
 
+	// trigRowReads counts the NEW/OLD references compiled against this pager
+	// (resolveTriggerParam), so resolveCorrelatedCTESource can tell a CTE body
+	// that reads the firing row.
+	trigRowReads int
+
 	// lastThrowawayGroup is the source resolveNestedGroupConnectorCols last
 	// built, for checkGroupConnectorUsing to read its member scopes.
 	lastThrowawayGroup *joinSource

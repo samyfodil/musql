@@ -1275,6 +1275,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			return err
 		}
 		db.SetLocalSchema(targetSchema)
+		if targetPath == c.path && targetSchema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		// Same unconditional wiring the read path does, for the same reason --
 		// see withAttachedReaders. Only when MAIN is the primary: a statement
 		// route sent to an attachment already runs against its owning file.
@@ -2766,6 +2769,9 @@ func (c *Conn) queryReturningArgs(sqlText string, args []engine.Value, targetPat
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
@@ -2810,6 +2816,9 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		// Wired BEFORE the snapshot, so SnapshotPager carries the attachments
 		// onto the pager the query actually runs on -- see execArgs' identical
@@ -2892,6 +2901,9 @@ func (c *Conn) walCheckpointQueryArgs(stmt *engine.PragmaStmt) (driver.Rows, err
 			return oerr
 		}
 		db.SetLocalSchema(schema)
+		if path == c.path && schema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
 			c.discardSession(db)
