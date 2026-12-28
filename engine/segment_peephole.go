@@ -286,6 +286,23 @@ func segPeepholeBoundOp(op OpCode) bool {
 	return false
 }
 
+// segColumnConverted reports whether cmp may convert the value of column col of
+// cursor, and not its bound alone: a number wanted of a column that is not
+// declared one, as "s <= (SELECT i FROM a)" compares a TEXT s. The block path
+// reads the column as it is stored.
+func segColumnConverted(in []Instruction, cursor, col int, cmp Instruction) bool {
+	if !isNumericAffinity(affinity(cmp.P5 & p5AffMask)) {
+		return false
+	}
+	return slices.ContainsFunc(in, func(open Instruction) bool {
+		if open.Op != OpOpenRead || open.P1 != cursor {
+			return false
+		}
+		tbl, _ := open.P4.(*resolvedTable)
+		return tbl == nil || col < 0 || col >= len(tbl.cols) || !isNumericAffinity(tbl.cols[col].Aff)
+	})
+}
+
 // segPeepholeCompareOK reports whether a comparison is one the block path
 // implements (as segCompareLowerable does):
 //
@@ -378,6 +395,7 @@ func segParsePredTree(in []Instruction, pc, limit, cursor, nextAt int, leadRegs 
 			direct := ifnot.P3 == 1 && ifnot.P2 == nextAt
 			op, ok := segOpOfCompare(cmp.Op)
 			if col.P1 != cursor || !direct || falseAt >= 0 || !ok || cmp.P3 != col.P3 || ifnot.P1 != cmp.P2 || !segPeepholeCompareOK(cmp) ||
+				segColumnConverted(in, cursor, col.P2, cmp) ||
 				!slices.ContainsFunc(in[from+1:to-1], func(x Instruction) bool { return (x.Op == OpCopy || x.Op == OpSCopy) && x.P2 == cmp.P1 }) {
 				return nil, 0, false
 			}
@@ -425,7 +443,7 @@ func segParsePredTree(in []Instruction, pc, limit, cursor, nextAt int, leadRegs 
 			return nil, 0, false
 		}
 		// The comparison must be one the block path actually implements.
-		if !segPeepholeCompareOK(cmp) {
+		if !segPeepholeCompareOK(cmp) || segColumnConverted(in, cursor, col.P2, cmp) {
 			return nil, 0, false
 		}
 		pred := segPlanPred{Col: col.P2, Op: op, Aff: affinity(cmp.P5 & p5AffMask)}
@@ -644,7 +662,7 @@ func (m *vdbe) segPlanPreds(plan *segFilterPlan) ([]segPred, bool) {
 		// vdbe.go, porting OP_Lt's at vdbe.c:2349-2380): "x = '1'" over an INTEGER
 		// column compares 1, not '1'. Only the COLUMN side is a no-op here -- a
 		// filterable column carries no exception, so every value already has the
-		// affinity's type (segPeepholeCompareOK) -- and treating the bound the
+		// affinity's type (segColumnConverted) -- and treating the bound the
 		// same way was a wrong answer: count(*) WHERE x = '1' reported 0 rows
 		// where C reports 8, and WHERE x < '1' reported every row.
 		if p.Aff != affNone && !affinityIsIdentity(v.Typ, p.Aff) {
