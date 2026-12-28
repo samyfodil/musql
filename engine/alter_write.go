@@ -1381,7 +1381,11 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	if err := db.checkReservedObjectName(newName); err != nil {
 		return err
 	}
-	if db.findTableMeta(newName) != nil || db.findViewMeta(newName) != nil || db.findIndexMeta(newName) != nil {
+	// Only the altered table's own database is searched (alter.c's zDb): the
+	// other one may hold the name.
+	scope := createScope(tbl.isTemp)
+	if db.findTableMetaIn(scope, newName) != nil || db.findVtabMetaIn(scope, newName) != nil ||
+		db.findViewMetaIn(scope, newName) != nil || db.findIndexMetaIn(scope, newName) != nil {
 		return fmt.Errorf("engine: there is already another table or index with this name: %s", newName)
 	}
 	// See checkViewRenameSafe's doc comment: unlike the old blanket "any view
@@ -1519,7 +1523,14 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	for _, tr := range db.triggers {
 		savedTriggers[tr] = *tr
 	}
+	savedViews := make(map[*viewMeta]viewMeta, len(affectedViews))
+	for _, v := range affectedViews {
+		savedViews[v] = *v
+	}
 	rollback := func() {
+		for v, snap := range savedViews {
+			*v = snap
+		}
 		for t, sqlText := range savedTableSQL {
 			t.sql = sqlText
 		}
@@ -1580,6 +1591,16 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 		if rerr := refreshExprIndex(ix, tbl); rerr != nil {
 			rollback()
 			return rerr
+		}
+	}
+	// A TEMP object holding the new name is what C's re-parse of the renamed
+	// schema now finds first, so what depended on the table can fail there.
+	temp := createScope(true)
+	if !tbl.isTemp && (db.findTableMetaIn(temp, newName) != nil || db.findViewMetaIn(temp, newName) != nil ||
+		db.findVtabMetaIn(temp, newName) != nil) {
+		if verr := db.schemaObjectsResolveCompiled(tbl, "after rename", true); verr != nil {
+			rollback()
+			return verr
 		}
 	}
 	// sqlite_sequence's rows -- last, for the same reason the index-expression
@@ -3445,7 +3466,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	// r33rTriggersResolveAfter.
 	verr = db.r33rTriggersResolveAfter(tbl, "after rename")
 	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after rename")
+		verr = db.schemaObjectsResolveCompiled(tbl, "after rename", false)
 	}
 	if verr != nil {
 		if rerr := rollback(); rerr != nil {
@@ -4635,7 +4656,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 		verr = db.r33rTriggersResolveAfter(tbl, "after drop column")
 	}
 	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after drop column")
+		verr = db.schemaObjectsResolveCompiled(tbl, "after drop column", false)
 	}
 	if verr != nil {
 		tbl.sql, tbl.cols, tbl.ipkIndex = savedSQL, savedCols, savedIpk
@@ -5252,7 +5273,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 			return fmt.Errorf("engine: error in view %s: no such table: %s.%s", v.name, schema, n)
 		}
 	}
-	return db.schemaObjectsResolveCompiled(tbl, "")
+	return db.schemaObjectsResolveCompiled(tbl, "", false)
 }
 
 // r33rTriggersResolveAfter is the post-cascade half of renameTestSchema
@@ -5342,7 +5363,12 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // a subquery, a table alias or an UPDATE ... FROM is found the same way. Only
 // "no such column" and a circular view are promoted: any other complaint is this
 // engine's own decline, not C's reason.
-func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
+//
+// shadowed is for a RENAME TO of a main table onto a name TEMP holds. C's
+// re-parse looks up the table of a main index or trigger TEMP-first (build.c,
+// trigger.c: the lookup precedes the schema fix), so those on the renamed table
+// are checked against the TEMP object; a main view stays bound to main.
+func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
 	if db.writableSchema {
 		return nil
 	}
@@ -5384,6 +5410,32 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 			continue
 		}
 		trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
+		if shadowed && !tr.tableIsTemp && equalFoldName(tr.table, tbl.name) {
+			temp := createScope(true)
+			var bad string
+			if db.findViewMetaIn(temp, tbl.name) != nil {
+				// An INSTEAD OF trigger never sits on a table, so this one is
+				// BEFORE or AFTER.
+				timing := "AFTER"
+				if tr.timing == triggerBefore {
+					timing = "BEFORE"
+				}
+				bad = fmt.Sprintf("cannot create %s trigger on view: %s", timing, tbl.name)
+			} else if db.findVtabMetaIn(temp, tbl.name) != nil {
+				bad = "cannot create triggers on virtual tables"
+			}
+			if bad != "" {
+				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, bad))
+				continue
+			}
+			// The legacy re-parse looks the table up but resolves no body.
+			if db.LegacyAlterTable() {
+				continue
+			}
+			trTbl = db.findTableMetaIn(temp, tbl.name)
+		} else if shadowed && db.LegacyAlterTable() {
+			continue
+		}
 		if trTbl == nil {
 			continue
 		}
@@ -5394,7 +5446,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 	}
 	var pager *ReadOnlyPager
 	for _, v := range db.views {
-		if alterSkipsCatalog(tbl.isTemp, v.isTemp) {
+		if alterSkipsCatalog(tbl.isTemp, v.isTemp) || shadowed && (!v.isTemp || db.LegacyAlterTable()) {
 			continue
 		}
 		if pager == nil {
@@ -5429,7 +5481,39 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
 	}
+	for _, ix := range db.indexes {
+		if !shadowed || ix.isTemp || ix.sql == "" || !equalFoldName(ix.table, tbl.name) {
+			continue
+		}
+		if msg := db.indexOnTempShadow(ix, tbl.name); msg != "" {
+			note(false, ix.schemaSeq, fmt.Errorf("engine: error in index %s%s: %s", ix.name, suffix, msg))
+		}
+	}
 	return first
+}
+
+// indexOnTempShadow is why ix's CREATE INDEX no longer parses when its table
+// name finds the TEMP object first, or "".
+func (db *DB) indexOnTempShadow(ix *indexMeta, name string) string {
+	temp := createScope(true)
+	if db.findViewMetaIn(temp, name) != nil {
+		return "views may not be indexed"
+	}
+	if db.findVtabMetaIn(temp, name) != nil {
+		return "virtual tables may not be indexed"
+	}
+	shadow := db.findTableMetaIn(temp, name)
+	stmt, err := parseCreateIndexStmt(ix.sql)
+	if shadow == nil || err != nil {
+		return ""
+	}
+	demoteDoubleQuotedIndexColumns(stmt, shadow)
+	if _, err := buildExprIndexMeta(ix.name, shadow, stmt, ix.sql); err != nil {
+		if msg := err.Error(); strings.HasPrefix(msg, "no such column: ") {
+			return msg
+		}
+	}
+	return ""
 }
 
 // viewBodyText is the SELECT of a stored CREATE VIEW text: everything after the
