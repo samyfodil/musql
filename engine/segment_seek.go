@@ -39,7 +39,7 @@ func (src *segSource) seekRowidCols(rootPage uint32, rid int64, cols columnMask)
 			// PUT beats the segment's copy; a KILL removes it. Checked in that
 			// order because the replay already resolved a rowid that was both
 			// (segment_delta.go): it lands in exactly one of the two maps.
-			if v, live := src.delta.live[ti][rid]; live {
+			if v, live := src.delta.live[ti].getCols(rid, cols); live {
 				return v, true, true
 			}
 			if src.delta.dead[ti][rid] {
@@ -103,7 +103,7 @@ func (p *ReadOnlyPager) eachStoredRow(rootPage uint32, rids []int64, fn func(i i
 	if !ok {
 		return false
 	}
-	var dlive map[int64][]Value
+	var dlive *deltaRows
 	var dead map[int64]bool
 	if src.delta != nil {
 		if ti, known := src.tableOf[root]; known && !src.delta.emptyFor(ti) {
@@ -124,7 +124,7 @@ next:
 				continue
 			}
 		}
-		if row, ok := dlive[rid]; ok {
+		if row, ok := dlive.get(rid); ok {
 			r = storedRow{row: row}
 			if !fn(i, &r) {
 				return false
@@ -464,7 +464,7 @@ func (src *segSource) deltaIsSmallFor(rootPage uint32, segs []*segment) bool {
 	if !known {
 		return true
 	}
-	n := len(src.delta.live[ti])
+	n := src.delta.live[ti].len()
 	if n == 0 {
 		return true
 	}
@@ -745,14 +745,19 @@ type deltaEqIndex struct {
 	anyInt, anyFloat, anyText, short []int64
 }
 
-// deltaEqEntry is one (table, column)'s seeks over the log as it stands at
-// batches/nLive. The index is built only once walks have tested twice the log's
-// rows, so a log that moves between seeks (a commit per statement) never pays
-// for a build it does not earn back.
+// deltaEqEntry is one (table, column)'s seeks over the log's rows live. The
+// index is built only once walks have tested twice the log's rows. A later
+// write does not undo it: a commit between two seeks is the ordinary case, and
+// each would walk the whole log again. The rows put since are added to it
+// (live.changed from seen on), what they replaced stays in its old bucket, and a
+// seek tests what it finds (exact) once anything was written since the build.
 type deltaEqEntry struct {
-	batches, nLive int
-	walked         int
-	idx            *deltaEqIndex
+	live   *deltaRows
+	walked int
+	idx    *deltaEqIndex
+	writes int // live.writes when idx was built
+	seen   int // how much of live.changed idx holds
+	added  int
 }
 
 // equalFoldKey maps s to one representative per strings.EqualFold class, with
@@ -776,21 +781,25 @@ func equalFoldKey(s string) string {
 // certainlyUnequal does not rule out against probe.
 func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []int64 {
 	live := st.live[ti]
-	if len(live) >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
-		if x := st.eqIndexOf(ti, col, live); x != nil {
-			return x.candidates(live, col, probe, out)
+	if live.len() >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
+		if x, moved := st.eqIndexOf(ti, col, live); x != nil {
+			had := len(out)
+			if out = x.candidates(live, col, probe, out); moved {
+				out = exactOf(live, col, probe, out, had)
+			}
+			return out
 		}
 	}
-	for rid, vals := range live {
-		if col < len(vals) && certainlyUnequal(vals[col], probe) {
-			continue
+	live.each(columnMask(0).with(col), func(rid int64, vals []Value) bool {
+		if col >= len(vals) || !certainlyUnequal(vals[col], probe) {
+			out = append(out, rid)
 		}
-		out = append(out, rid)
-	}
+		return true
+	})
 	return out
 }
 
-func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, out []int64) []int64 {
+func (x *deltaEqIndex) candidates(live *deltaRows, col int, probe Value, out []int64) []int64 {
 	out = append(out, x.short...)
 	switch probe.Typ {
 	case Blob:
@@ -808,9 +817,9 @@ func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, 
 // keptOf appends the rowids of rids that certainlyUnequal keeps against probe:
 // another type's rows are tested, not all taken, so the buckets answer exactly
 // as the plain walk does (a number probe rules out a text that is no number).
-func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []int64 {
+func keptOf(live *deltaRows, col int, probe Value, out, rids []int64) []int64 {
 	for _, rid := range rids {
-		if vals := live[rid]; col >= len(vals) || !certainlyUnequal(vals[col], probe) {
+		if vals, _ := live.getCols(rid, columnMask(0).with(col)); col >= len(vals) || !certainlyUnequal(vals[col], probe) {
 			out = append(out, rid)
 		}
 	}
@@ -818,60 +827,87 @@ func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []i
 }
 
 // eqIndexOf is the kept deltaEqIndex for (ti, col), or nil while walking is
-// still the cheaper answer. A catch-up moves batches, so an index of an older
-// log is never read.
-func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEqIndex {
+// still the cheaper answer. moved says rows were written since it was built.
+func (st *segDeltaState) eqIndexOf(ti, col int, live *deltaRows) (x *deltaEqIndex, moved bool) {
 	st.posMu.Lock()
 	defer st.posMu.Unlock()
 	key := [2]int{ti, col}
 	e := st.eqCache[key]
-	if e == nil || e.batches != st.batches || e.nLive != len(live) {
+	if e == nil || e.live != live {
 		if st.eqCache == nil {
 			st.eqCache = map[[2]int]*deltaEqEntry{}
 		}
-		e = &deltaEqEntry{batches: st.batches, nLive: len(live)}
+		e = &deltaEqEntry{live: live}
 		st.eqCache[key] = e
 	}
 	if e.idx == nil {
-		if e.walked < 2*len(live) {
-			e.walked += len(live)
-			return nil
+		if e.walked < 2*live.len() {
+			e.walked += live.len()
+			return nil, false
 		}
-		e.idx = buildDeltaEqIndex(live, col)
+	} else if e.added+len(live.changed)-e.seen <= live.len() {
+		var buf []Value
+		for _, rid := range live.changed[e.seen:] {
+			if ref, ok := live.at[rid]; ok {
+				buf = live.decode(ref, buf, columnMask(0).with(col))
+				e.idx.add(rid, buf, col)
+			}
+		}
+		e.added += len(live.changed) - e.seen
+		e.seen = len(live.changed)
+		return e.idx, e.writes != live.writes
 	}
-	return e.idx
+	// The first build, or one for as many writes as there are rows.
+	live.indexed = true
+	*e = deltaEqEntry{live: live, idx: buildDeltaEqIndex(live, col), writes: live.writes, seen: len(live.changed)}
+	return e.idx, false
 }
 
-func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
+// exactOf drops from out[had:] the rows no longer live or no longer equal to
+// probe, and repeats.
+func exactOf(live *deltaRows, col int, probe Value, out []int64, had int) []int64 {
+	found := out[had:]
+	slices.Sort(found)
+	found = slices.Compact(found)
+	found = slices.DeleteFunc(found, func(rid int64) bool { return !live.has(rid) })
+	return keptOf(live, col, probe, out[:had], found)
+}
+
+func buildDeltaEqIndex(live *deltaRows, col int) *deltaEqIndex {
 	x := &deltaEqIndex{ints: map[int64][]int64{}, floats: map[float64][]int64{},
 		texts: map[string][]int64{}, blobs: map[string][]int64{}}
-	for rid, vals := range live {
-		if col >= len(vals) {
-			x.short = append(x.short, rid)
-			continue
-		}
-		v := vals[col]
-		switch v.Typ {
-		case Null:
-		case Int:
-			x.ints[v.I] = append(x.ints[v.I], rid)
-			x.anyInt = append(x.anyInt, rid)
-		case Float:
-			if math.IsNaN(v.F) {
-				x.short = append(x.short, rid)
-				continue
-			}
-			x.floats[v.F] = append(x.floats[v.F], rid)
-			x.anyFloat = append(x.anyFloat, rid)
-		case Text:
-			k := equalFoldKey(string(v.S))
-			x.texts[k] = append(x.texts[k], rid)
-			x.anyText = append(x.anyText, rid)
-		case Blob:
-			x.blobs[string(v.S)] = append(x.blobs[string(v.S)], rid)
-		default:
-			x.short = append(x.short, rid)
-		}
-	}
+	live.each(columnMask(0).with(col), func(rid int64, vals []Value) bool {
+		x.add(rid, vals, col)
+		return true
+	})
 	return x
+}
+
+func (x *deltaEqIndex) add(rid int64, vals []Value, col int) {
+	if col >= len(vals) {
+		x.short = append(x.short, rid)
+		return
+	}
+	v := vals[col]
+	switch v.Typ {
+	case Null:
+	case Int:
+		x.ints[v.I] = append(x.ints[v.I], rid)
+		x.anyInt = append(x.anyInt, rid)
+	case Float:
+		if math.IsNaN(v.F) {
+			x.short = append(x.short, rid)
+			return
+		}
+		x.floats[v.F] = append(x.floats[v.F], rid)
+		x.anyFloat = append(x.anyFloat, rid)
+	case Text:
+		k := equalFoldKey(string(v.S))
+		x.texts[k] = append(x.texts[k], rid)
+		x.anyText = append(x.anyText, rid)
+	case Blob:
+		x.blobs[string(v.S)] = append(x.blobs[string(v.S)], rid)
+	default:
+		x.short = append(x.short, rid)
+	}
 }

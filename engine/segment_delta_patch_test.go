@@ -53,7 +53,7 @@ func TestSegDeltaPatchRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = writeSegDeltaBatch(f, segDeltaHdrSize, segDeltaChecksum(version, hdr[:24], 0), version, recs, 9, 10, nil, nil)
+		_, _, err = writeSegDeltaBatch(f, segDeltaHdrSize, segDeltaChecksum(version, hdr[:24], 0), version, recs, 9, 10, nil)
 		f.Close()
 		if err != nil {
 			t.Fatalf("v%d: %v", version, err)
@@ -72,7 +72,7 @@ func TestSegDeltaPatchRoundTrip(t *testing.T) {
 			t.Errorf("v%d: %d patches read the committed row, want %d", version, patches, wantPatches)
 		}
 		for r, w := range want {
-			if got := st.live[0][r]; !reflect.DeepEqual(normalizeForCompare(got), normalizeForCompare(w)) {
+			if got := st.live[0].row(r); !reflect.DeepEqual(normalizeForCompare(got), normalizeForCompare(w)) {
 				t.Errorf("v%d: row %d = %v, want %v", version, r, got, w)
 			}
 		}
@@ -247,7 +247,7 @@ func TestSegDeltaBatchBoundCovers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			end, _, err := writeSegDeltaBatch(f, 0, 0, version, recs, 1, 1, nil, nil)
+			end, _, err := writeSegDeltaBatch(f, 0, 0, version, recs, 1, 1, nil)
 			f.Close()
 			if err != nil {
 				t.Fatal(err)

@@ -831,7 +831,17 @@ func (wc *writeCtx) aincEnd() {
 			rowid, _ = nextRowidForTable(seq)
 		}
 		old, existed := seq.rows.get(rowid)
-		seq.putRow(rowid, []Value{{Typ: Text, S: []byte(st.tbl.name)}, {Typ: Int, I: st.max}})
+		row := []Value{{Typ: Text, S: []byte(st.tbl.name)}, {Typ: Int, I: st.max}}
+		seq.putRow(rowid, row)
+		if wc.db.captureFull {
+			// Whoever reads the changes is not told of this one, as C calls no
+			// update hook for sqlite_sequence.
+			seq.rowsOutsideLog = true
+		} else if existed {
+			wc.db.noteRowChange(seq, RowUpdate, rowid, old, row)
+		} else {
+			wc.db.noteRowChange(seq, RowInsert, rowid, nil, row)
+		}
 		wc.undoFn(func() {
 			if existed {
 				seq.putRow(rowid, old)

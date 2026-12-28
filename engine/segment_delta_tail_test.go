@@ -145,7 +145,7 @@ func TestCarriedAppendPointRejectsAnotherWritersBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := replaySegDelta(data, baseCtr, basePages, nil)
+	st, err := replaySegDelta(data, baseCtr, basePages, func(int, int64) ([]Value, bool) { return nil, false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestCarriedAppendPointRejectsAnotherWritersBatch(t *testing.T) {
 		t.Fatalf("%d batches replay, want 3: the stale append point wrote over another writer's batch", st.batches)
 	}
 	for _, r := range []int64{901, 902, 903} {
-		if _, ok := st.live[0][r]; !ok {
+		if _, ok := st.live[0].get(r); !ok {
 			t.Errorf("row %d is not in the delta", r)
 		}
 	}
