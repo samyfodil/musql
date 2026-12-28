@@ -1,10 +1,16 @@
 package engine
 
-import "slices"
+import (
+	"slices"
+	"sync/atomic"
+)
 
 // Merging a delta into a columnar fast path: computing corrections for rows
 // the log superseded, removed, or added. The merge is O(delta log rows), not
 // O(rows), using binary search over segment rowids.
+
+// segDeltaRowsTested counts the log's rows segDeltaCorrection tested, for tests.
+var segDeltaRowsTested atomic.Int64
 
 // segDeltaCorrection returns the (subtract, add) pair for one table's log
 // under a predicate set: rows the log invalidated vs. rows it added that match.
@@ -33,6 +39,14 @@ func (src *segSource) segDeltaCorrection(rootPage uint32, segs []*segment, preds
 	// row again on every query was 15 ms a count once half a table had been
 	// deleted.
 	pos := src.delta.namedPositions(ti, segs)
+	if len(preds) == 0 {
+		// Every row matches. A seek asks for this once a statement
+		// (billScanAround), so the log is not walked for it.
+		for _, at := range pos {
+			sub += len(at)
+		}
+		return sub, len(live), true
+	}
 	for si, sg := range segs {
 		for _, i := range pos[si] {
 			matched, ok := segPosMatches(sg, i, preds)
@@ -46,6 +60,7 @@ func (src *segSource) segDeltaCorrection(rootPage uint32, segs []*segment, preds
 	}
 	// ADD: the log's own live rows, tested as ROWS rather than through a column
 	// block -- they are row-major and there is no block to read.
+	segDeltaRowsTested.Add(int64(len(live)))
 	for _, vals := range live {
 		matched, ok := rowMatchesPreds(vals, preds)
 		if !ok {
