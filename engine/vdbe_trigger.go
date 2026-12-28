@@ -257,6 +257,10 @@ func (db *DB) compileTriggerGuard(when Expr, trig *trigCompileCtx) (*Program, er
 	own := localSchemaOr(db.localSchema)
 	if trig.isTemp {
 		own = "temp"
+	} else {
+		// Its subqueries' tables are the trigger's own database's (sqlite3FixExpr,
+		// trigger.c:348).
+		when = triggerFixer{own}.expr(when, nil)
 	}
 	// ownSchema decides a schema-qualified reference ("WHEN main.t.b > 0") the way
 	// a write does: it names no pseudo-row, so it is "no such column", not a decline.
@@ -309,6 +313,11 @@ func (db *DB) compileTriggerGuard(when Expr, trig *trigCompileCtx) (*Program, er
 // write sub-programs, and a bare SELECT becomes a materialize-and-discard --
 // see compileTriggerBodyDiscardSelect for the TK_SELECT arm and what it drops.
 func (db *DB) compileTriggerBodyStmt(bs triggerBodyStmt, trig *trigCompileCtx) (*Program, error) {
+	if !trig.isTemp {
+		// A TEMP table does not shadow the tables this trigger's own database
+		// holds (sqlite3FixTriggerStep, trigger.c:347).
+		bs = triggerFixer{localSchemaOr(db.localSchema)}.step(bs)
+	}
 	prog, err := db.compileTriggerBodyStmtInner(bs, trig)
 	if err != nil {
 		return nil, err
