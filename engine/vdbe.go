@@ -3746,7 +3746,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					continue
 				}
 			}
-			if preds, okBounds := m.segPlanPreds(plan); okBounds && (len(plan.semis) > 0 || len(plan.ins) > 0 || len(plan.likes) > 0) {
+			if preds, okBounds := m.segPlanPreds(plan, cur.tbl.cols); okBounds && (len(plan.semis) > 0 || len(plan.ins) > 0 || len(plan.likes) > 0) {
 				semis, okSemi := m.segSemis(plan.semis)
 				ins, okIn := m.segIns(plan.ins)
 				likes, okLike := m.segLikes(plan.likes)

@@ -1048,6 +1048,30 @@ func (p *ReadOnlyPager) compoundArmSignals(sub *SelectStmt) ([][]armColSig, bool
 	return sigs, true
 }
 
+// rightmostArmSignal is the armColSig of the first column of sub's rightmost
+// compound arm, the arm a compound used as a value is typed by. A multi-row
+// VALUES written last is one arm, typed as compoundArmSignal types it; a bare
+// one either is a co-routine or splices its rows into the chain, so its last
+// row is the arm.
+func (p *ReadOnlyPager) rightmostArmSignal(sub *SelectStmt) (armColSig, bool) {
+	var sig []armColSig
+	ok := false
+	last := sub.Compound[len(sub.Compound)-1].Stmt
+	switch {
+	case last == nil:
+	case len(sub.Compound) > sub.ValuesArms:
+		sig, ok = p.compoundArmSignal(last)
+	case sub.ValuesFold == valuesFoldCoroutine:
+		sig, ok = coroutineValuesSig(len(sub.Columns)), true
+	case sub.ValuesFold == valuesFoldUnionAll:
+		sig, ok = p.armColumnSignals(last)
+	}
+	if !ok || len(sig) == 0 {
+		return armColSig{}, false
+	}
+	return sig[0], true
+}
+
 // multiRowValuesRows splits a core that starts a multi-row VALUES clause into
 // the cores holding its rows and the ordinary compound arms written after it.
 func multiRowValuesRows(head *SelectStmt) (rows []*SelectStmt, rest []CompoundArm, ok bool) {
