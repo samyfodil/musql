@@ -563,13 +563,28 @@ func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Joining takes the database's write lock, waiting up to busy_timeout, as
+	// the first write to a Btree takes RESERVED on its file
+	// (sqlite3BtreeBeginTrans), and holds it until the transaction ends. The
+	// session re-reads under it, which loses nothing: reads of an attachment
+	// before it joins are not pinned to a snapshot.
+	nw := c.sessionOwning(db)
+	if err := nw.BeginWriteTxn(false); err != nil {
+		return nil, err
+	}
+	if db, err = c.openWriteOrCreatePath(path); err != nil {
+		nw.EndWriteTxn()
+		return nil, err
+	}
 	db.SetLocalSchema(schema)
 	if err := db.Exec(`BEGIN`); err != nil {
+		nw.EndWriteTxn()
 		return nil, err
 	}
 	for _, sp := range c.tx.SavepointNames() {
 		if err := db.Exec(`SAVEPOINT "` + strings.ReplaceAll(sp, `"`, `""`) + `"`); err != nil {
 			db.Exec(`ROLLBACK`) // the session joined nothing yet; its BEGIN goes
+			nw.EndWriteTxn()
 			return nil, err
 		}
 	}
