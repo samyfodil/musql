@@ -1354,12 +1354,16 @@ func loopPinnedCols(insns []Instruction, pc, c int) []int {
 }
 
 // pinnedToRowid reports whether spec's seek and loop hold equal every column
-// of its order but the trailing rowid: the rows the loop keeps then run in
-// rowid order, as the index lists each value's rows.
+// of its order but a trailing ascending rowid: the rows the loop keeps then
+// run in rowid order, as the index lists each value's rows.
 func pinnedToRowid(spec *idxSeekSpec) bool {
-	cols := spec.order.cols
+	key := spec.order
+	cols := key.cols
 	n := len(cols)
 	if n > 0 && cols[n-1] == -1 {
+		if n-1 < len(key.desc) && key.desc[n-1] {
+			return false
+		}
 		n--
 	}
 	for _, col := range cols[:n] {
