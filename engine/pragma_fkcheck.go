@@ -8,6 +8,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -30,9 +31,9 @@ type fkCheckPlan struct {
 	// it, naming the absent table in the "parent" column. Verified directly.
 	missingParent bool
 
-	// parentRows holds the parent key tuple of every parent row, and
-	// affs/colls the parent key COLUMNS' affinity and collating sequence.
-	// All three are empty when missingParent.
+	// parentRows holds the parent key tuple of every parent row, in the order
+	// fkCheckParentCompare gives them, and affs/colls the parent key COLUMNS'
+	// affinity and collating sequence. All three are empty when missingParent.
 	parentRows [][]Value
 	affs       []affinity
 	colls      []string
@@ -240,14 +241,6 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 	if err != nil {
 		return nil, nil, err
 	}
-	// A deliberate simplification: O(child rows x parent rows x foreign keys) -- a full parent
-	// scan per candidate, not the index SEEK C SQLite performs. Fine for
-	// the fixtures this pragma is exercised on; the upgrade path is
-	// index_seek_candidates.go's secondaryIndexSeekCandidates, which already
-	// resolves an equality probe against a unique index (with the rowid-alias
-	// case going through a rowid seek instead) -- the
-	// parent key here is by construction exactly such an index, so plugging it
-	// in only needs the index NAME threaded through fkCheckParentKey.
 	key := make([]Value, 0, 4)
 	for ri, crow := range childRows {
 		for fkid, pl := range plans {
@@ -276,7 +269,7 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 }
 
 // fkCheckParentHas reports whether any parent row's key tuple equals the
-// child's key.
+// child's key, which it converts in place.
 //
 // This is deliberately NOT expressed as generated SQL ("NOT EXISTS (SELECT 1
 // FROM parent WHERE p.k = c.v)"): C SQLite performs an INDEX SEEK, which
@@ -296,19 +289,23 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 // had that same affinity applied when they were written, which is precisely
 // why the index entries a real seek probes are already in that form.
 func fkCheckParentHas(pl fkCheckPlan, key []Value, enc TextEncoding) bool {
-	for _, prow := range pl.parentRows {
-		match := true
-		for i, v := range key {
-			if compareValuesCollatedEnc(applyAffinityToValue(v, pl.affs[i]), prow[i], pl.colls[i], enc) != 0 {
-				match = false
-				break
+	for i, v := range key {
+		key[i] = applyAffinityToValue(v, pl.affs[i])
+	}
+	_, found := slices.BinarySearchFunc(pl.parentRows, key, fkCheckParentCompare(pl.colls, enc))
+	return found
+}
+
+// fkCheckParentCompare orders two parent key tuples, the first column first.
+func fkCheckParentCompare(colls []string, enc TextEncoding) func(a, b []Value) int {
+	return func(a, b []Value) int {
+		for i, coll := range colls {
+			if c := compareValuesCollatedEnc(a[i], b[i], coll, enc); c != 0 {
+				return c
 			}
 		}
-		if match {
-			return true
-		}
+		return 0
 	}
-	return false
 }
 
 // fkCheckPlans resolves every foreign key of def against its parent, in fkid
@@ -357,6 +354,7 @@ func (p *ReadOnlyPager) fkCheckPlans(schemaRows []SchemaRow, tr *SchemaRow, def 
 		if pl.parentRows, err = p.fkCheckFetch(pr.Name, keyNames); err != nil {
 			return nil, err
 		}
+		slices.SortFunc(pl.parentRows, fkCheckParentCompare(pl.colls, p.encoding()))
 		plans = append(plans, pl)
 	}
 	return plans, nil
