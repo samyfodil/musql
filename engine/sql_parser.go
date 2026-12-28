@@ -573,37 +573,39 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 			return nil, err
 		}
 	}
-	valuesCore := p.peekIsKeyword("VALUES")
+	lastValues := p.peekIsKeyword("VALUES")
 	stmt, err := p.parseSelectCore()
 	if err != nil {
 		return nil, err
 	}
 	stmt.CTEs = ctes
 
-	compoundWritten := false
 	last := stmt
 	for {
 		op, matched := p.tryParseCompoundOp()
 		if !matched {
 			break
 		}
-		compoundWritten = true
 		p.selIDs++
 		last.selID = p.selIDs
+		lastValues = p.peekIsKeyword("VALUES")
 		arm, err := p.parseSelectCore()
 		if err != nil {
 			return nil, err
+		}
+		// A multi-row VALUES on the right is read through "SELECT *", which
+		// names its columns (parse.y's selectnowith, sqlite3MultiValues).
+		if arm.ValuesArms > 0 {
+			arm.valuesUnnamed = false
 		}
 		stmt.compoundArm, arm.compoundArm = true, true
 		stmt.Compound = append(stmt.Compound, CompoundArm{Op: op, Stmt: arm})
 		last = arm
 	}
 
-	// A bare VALUES (no compound operator written) takes no ORDER BY or LIMIT: it is
-	// a select core, not a statement ("VALUES(1),(2) LIMIT 1" is a syntax error).
-	// Test compoundWritten, not len(stmt.Compound): a multi-row VALUES desugars into
-	// UNION ALL arms itself.
-	if valuesCore && !compoundWritten {
+	// Only a SELECT core takes ORDER BY and LIMIT (parse.y's oneselect), so
+	// after a VALUES arm they are syntax errors, compound or not.
+	if lastValues {
 		if p.peekIsKeyword("ORDER") {
 			return nil, fmt.Errorf(`engine: near "ORDER": syntax error`)
 		}
@@ -1217,7 +1219,7 @@ func (p *parser) parseValuesSelectCore() (*SelectStmt, error) {
 	// parsing (insert.c:774). A UNION ALL mismatch surfaces at resolve time
 	// (resolve.c:2090), which a CREATE TRIGGER body never reaches (altertab2.test).
 	// Replay that choice here; the compound's width check covers the rest.
-	coroutine, coWidth := false, 0
+	coroutine, coWidth, named := false, 0, false
 	left := first // pLeft's own row: condition (d)'s subject
 	for p.peekIsPunct(",") {
 		p.next()
@@ -1230,7 +1232,7 @@ func (p *parser) parseValuesSelectCore() (*SelectStmt, error) {
 			coroutine, left = false, tup // conditions (a)-(d): UNION ALL
 		} else {
 			if !coroutine {
-				coroutine, coWidth = true, len(left.Columns)
+				coroutine, coWidth, named = true, len(left.Columns), true
 			}
 			if len(tup.Columns) != coWidth {
 				return nil, fmt.Errorf("engine: all VALUES must have the same number of terms")
@@ -1242,6 +1244,12 @@ func (p *parser) parseValuesSelectCore() (*SelectStmt, error) {
 	if len(first.Compound) > 0 {
 		first.ValuesArms = len(first.Compound)
 		first.ValuesFold = p.multiValuesFold(first, constant)
+	}
+	if !named {
+		first.valuesUnnamed = true
+		for _, a := range first.Compound {
+			a.Stmt.valuesUnnamed = true
+		}
 	}
 	return first, nil
 }
