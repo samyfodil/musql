@@ -1080,7 +1080,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	if !c.plainDML(sqlText) {
 		// ATTACH/DETACH DATABASE manage the connection's attached-database set
 		// (attach.go); they never reach the engine's own Exec.
-		if res, handled, err := c.handleAttachDetach(sqlText); handled {
+		if res, handled, err := c.handleAttachDetach(sqlText, args); handled {
 			return res, err
 		}
 		if kind, ok := engine.TxnStmtKind(sqlText); ok {
@@ -3435,7 +3435,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	return st.QueryContext(ctx, args)
@@ -3448,7 +3448,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	// A statement made for one call has no arena to reuse: size it to the

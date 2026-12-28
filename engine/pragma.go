@@ -345,6 +345,9 @@ func ParsePragma(sqlText string) (*PragmaStmt, error) {
 		name = second
 		i++
 	}
+	if err := paramSyntaxError(toks); err != nil {
+		return nil, err
+	}
 	stmt := &PragmaStmt{Schema: schema, Name: r33sFoldIdent(name)}
 
 	readValue := func() error {
