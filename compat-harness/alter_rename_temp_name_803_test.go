@@ -1,6 +1,9 @@
 package compat
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 // ALTER TABLE RENAME TO searches only the renamed table's own database for
 // the new name (issue #803).
@@ -85,12 +88,6 @@ func TestAlterRenameTempName803(t *testing.T) {
 			"CREATE VIEW v AS SELECT x FROM m",
 			"ALTER TABLE m RENAME TO x",
 			"SELECT * FROM v", "SELECT * FROM x",
-		)},
-		{"main trigger bodies elsewhere", with(
-			"CREATE TABLE m(x)", "CREATE TABLE n(y)",
-			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m VALUES(new.y); END",
-			"CREATE TEMP TABLE x(a)",
-			"ALTER TABLE m RENAME TO x",
 		)},
 		{"index and trigger fit the shadow", with(
 			"CREATE TABLE m(x)", "CREATE TABLE log(v)",
@@ -206,5 +203,58 @@ func TestAlterRenameTempName803(t *testing.T) {
 	}...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { differ(t, c.name, c.stmts) })
+	}
+}
+
+// C binds a main trigger's body to main. This engine resolves it TEMP-first, so
+// it declines a rename that would leave such a body naming a TEMP object, and
+// changes nothing. The fix for the trigger-body resolution removes the decline:
+// these cases then belong in TestAlterRenameTempName803.
+func TestAlterRenameTempName803TriggerBodyDecline(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup []string
+	}{
+		{"insert from a trigger elsewhere", []string{
+			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m VALUES(new.y); END",
+		}},
+		{"read from a trigger on the table", []string{
+			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT count(*) FROM m WHERE new.x=1; END",
+		}},
+		{"subquery in an UPDATE", []string{
+			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN UPDATE n SET y=y+(SELECT count(*) FROM m); END",
+		}},
+		{"subquery in WHEN", []string{
+			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+			"CREATE TRIGGER tr AFTER INSERT ON n WHEN EXISTS(SELECT 1 FROM m) BEGIN SELECT 1; END",
+		}},
+		{"virtual table", []string{
+			"CREATE VIRTUAL TABLE m USING fts4(a)", "CREATE TEMP TABLE x(a)",
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m(a) VALUES(new.y); END",
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stmts := append([]string{"CREATE TABLE n(y)"}, c.setup...)
+			alter := len(stmts)
+			stmts = append(stmts,
+				"ALTER TABLE m RENAME TO x",
+				"SELECT name, sql FROM sqlite_schema ORDER BY name",
+				"INSERT INTO n VALUES(1)", "INSERT INTO main.m(x) VALUES(1)",
+				"SELECT * FROM main.m", "SELECT * FROM n",
+			)
+			before := run(t, "musql", append(stmts[:alter:alter], stmts[alter+1]))
+			want := run(t, "cgo", stmts)
+			got := run(t, "musql", stmts)
+			if want[alter]["kind"] != "rows" || got[alter]["kind"] != "error" {
+				t.Fatalf("ALTER: cgo %v, musql %v; want C to rename and musql to decline", want[alter], got[alter])
+			}
+			if !reflect.DeepEqual(got[alter+1], before[alter]) {
+				t.Errorf("declined ALTER changed the schema:\n  before: %v\n  after:  %v", before[alter], got[alter+1])
+			}
+		})
 	}
 }
