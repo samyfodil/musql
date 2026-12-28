@@ -795,20 +795,9 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	// into a register; -1 means none. Coded before the WHERE, as
 	// computeLimitRegisters is (select.c:2517): a non-integer LIMIT is "datatype
 	// mismatch" even when the WHERE excludes the row.
-	limitReg, offsetReg := -1, -1
-	if stmt.LimitParam != nil {
-		r, lerr := c.emitLimitOffsetReg(stmt.LimitParam, false)
-		if lerr != nil {
-			return nil, lerr
-		}
-		limitReg = r
-	}
-	if stmt.OffsetParam != nil {
-		r, oerr := c.emitLimitOffsetReg(stmt.OffsetParam, true)
-		if oerr != nil {
-			return nil, oerr
-		}
-		offsetReg = r
+	limitReg, offsetReg, err := c.emitLimitOffsetRegs(stmt)
+	if err != nil {
+		return nil, err
 	}
 
 	// WHERE: evaluate once; if it is false OR NULL, jump past the result-row
@@ -1285,6 +1274,31 @@ func foldLimitOffsetExpr(pager *ReadOnlyPager, e Expr, args []Value) (int64, err
 		return 0, fmt.Errorf("%w: LIMIT/OFFSET expression did not yield one value", errVDBEUnsupported)
 	}
 	return limitOffsetValueToCount(rows[0][0])
+}
+
+// emitLimitOffsetRegs codes stmt's unresolved LIMIT and then its OFFSET, -1
+// for one that is not there. A LIMIT of 0 jumps past the OFFSET, which is then
+// never evaluated (computeLimitRegisters' OP_IfNot, select.c:2551).
+func (c *compiler) emitLimitOffsetRegs(stmt *SelectStmt) (limitReg, offsetReg int, err error) {
+	limitReg, offsetReg = -1, -1
+	skip := -1
+	if stmt.LimitParam != nil {
+		if limitReg, err = c.emitLimitOffsetReg(stmt.LimitParam, false); err != nil {
+			return -1, -1, err
+		}
+		if stmt.OffsetParam != nil {
+			skip = c.emit(Instruction{Op: OpIfNot, P1: limitReg})
+		}
+	}
+	if stmt.OffsetParam != nil {
+		if offsetReg, err = c.emitLimitOffsetReg(stmt.OffsetParam, true); err != nil {
+			return -1, -1, err
+		}
+	}
+	if skip >= 0 {
+		c.patch(skip, c.here())
+	}
+	return limitReg, offsetReg, nil
 }
 
 // emitLimitOffsetReg codes one LIMIT/OFFSET expression into a register instead
