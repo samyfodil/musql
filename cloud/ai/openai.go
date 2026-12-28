@@ -14,8 +14,8 @@ type openAI struct {
 	max    int64
 }
 
-func newOpenAI(cfg Config, baseURL string) *openAI {
-	opts := []option.RequestOption{option.WithAPIKey(cfg.APIKey)}
+func newOpenAI(cfg Config, baseURL string, extra ...option.RequestOption) *openAI {
+	opts := append([]option.RequestOption{option.WithAPIKey(cfg.APIKey)}, extra...)
 	if baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
 	}
