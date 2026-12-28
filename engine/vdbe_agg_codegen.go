@@ -169,7 +169,7 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 
 	plan := &aggPlan{scopes: scopes, nCols: totalCols(srcs), cursors: cursorsOf(srcs), gathers: gathersOf(srcs), outPlans: items, magnet: magnet}
 	plan.distinctSat = len(srcs) == 1 && (srcs[0].distinctSat || distinctArgIsRowid(stmt, srcs, scopes))
-	if len(srcs) == 1 && srcs[0].distinctSat && srcs[0].pinConverts {
+	if len(srcs) == 1 && srcs[0].pinDistinct {
 		for _, it := range allAggs {
 			it.distinctRuns = it.distinct && !it.obUnique
 		}

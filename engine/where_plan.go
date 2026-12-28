@@ -445,6 +445,7 @@ func wherePlanOrder(in wherePlanInput) (order []int, keys []*autoIndexKey, nRow 
 				keys[level] = &autoIndexKey{}
 			}
 			keys[level].pinConverts, keys[level].pinConvOB = true, path.pinConvOB
+			keys[level].pinDistinct = path.distinctSat && !rightJoin
 		}
 	}
 	if n := int(path.isOrdered); !rightJoin && in.sort.plainOrderBy() && n > 0 && n < in.sort.nOrderBy() {
@@ -677,9 +678,10 @@ type autoIndexKey struct {
 	// groupSorter is wherePlanResult.groupSorter; a RIGHT JOIN sets it.
 	groupSorter bool
 	// pinConverts and pinConvOB are wherePlanResult's; every level carries
-	// the path's answer.
+	// the path's answer. pinDistinct is its distinctSat, set beside them.
 	pinConverts bool
 	pinConvOB   uint64
+	pinDistinct bool
 
 	// autoEq is how many leading key columns an automatic index's equalities
 	// constrain (constructAutomaticIndex's nKeyCol).

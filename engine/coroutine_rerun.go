@@ -1277,7 +1277,7 @@ func markCoroutineReruns(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt 
 			srcs[iTab].groupsKnown, srcs[iTab].groupsSorted = true, k.groupsSorted
 			srcs[iTab].groupOrderSat, srcs[iTab].groupSorter = k.groupOrderSat, k.groupSorter
 			srcs[iTab].pathOrderSat = k.pathOrderSat
-			srcs[iTab].pinConverts, srcs[iTab].pinConvOB = k.pinConverts, k.pinConvOB
+			srcs[iTab].pinConverts, srcs[iTab].pinConvOB, srcs[iTab].pinDistinct = k.pinConverts, k.pinConvOB, k.pinDistinct
 		}
 		for i, item := range der {
 			if len(item.subOB) == 0 || slices.ContainsFunc(item.subOB, func(ob whereSubOB) bool { return ob.bigNull }) {
@@ -1670,7 +1670,7 @@ func windowFlatPlan(p *ReadOnlyPager, c *compiler, srcs []joinSource, items []Fr
 			}
 			keys[level] = &autoIndexKey{cols: cols, colls: slices.Clone(k.colls), autoEq: k.probeEq, level: k.level,
 				groupOrderSat: k.groupOrderSat, pathOrderSat: k.pathOrderSat, nOBSat: k.nOBSat, groupSorter: k.groupSorter,
-				pinConverts: k.pinConverts, pinConvOB: k.pinConvOB}
+				pinConverts: k.pinConverts, pinConvOB: k.pinConvOB, pinDistinct: k.pinDistinct}
 			auto[level] = true
 			srcs[iTab].cFlatPlain = plain
 			continue

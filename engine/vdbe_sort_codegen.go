@@ -388,9 +388,10 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	resultBase := c.allocN(len(outCols))
 	recReg := c.allocRec()
 
-	// A DISTINCT the loop delivers through a pinned term that converts the
-	// column: C tests each row against the one before (WHERE_DISTINCT_ORDERED).
-	distinctRuns := distinct && len(srcs) == 1 && srcs[0].distinctSat && srcs[0].pinConverts
+	// A DISTINCT the loops deliver through a pinned term that converts the
+	// column, or the GROUP BY C rewrote it into: C tests each row against the
+	// one before (WHERE_DISTINCT_ORDERED, or the GROUP BY's comparison).
+	distinctRuns := distinct && (srcs[0].pinDistinct || srcs[0].pinConverts && srcs[0].groupOrderSat)
 	var best *distinctBestPlan
 	if distinct && !distinctRuns {
 		best = srcs[0].distinctBest

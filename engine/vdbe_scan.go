@@ -732,7 +732,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	// A loop that delivers the rows distinct through a pinned term that
 	// converts the column delivers duplicates together that still differ as
 	// stored: C's WHERE_DISTINCT_ORDERED tests each row against the one before.
-	distinctOrdered := distinct && len(srcs) == 1 && (srcs[0].distinctOrdered || srcs[0].distinctSat && srcs[0].pinConverts)
+	distinctOrdered := distinct && (len(srcs) == 1 && srcs[0].distinctOrdered || srcs[0].pinDistinct)
 	if distinctOrdered {
 		distinctPrev, distinctHaveReg = c.allocN(len(outCols)), c.alloc()
 		c.emit(literalIntInstr(0, distinctHaveReg))

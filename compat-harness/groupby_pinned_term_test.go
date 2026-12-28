@@ -101,6 +101,12 @@ func TestGroupByPinnedTerm(t *testing.T) {
 		{q: `SELECT i.id, big.k, count(*) FROM i LEFT JOIN big ON big.k = i.k GROUP BY i.id, big.k`, ordered: true},
 		{q: `SELECT big.k, count(*) FROM i, big WHERE big.k = i.k AND i.id = 2 GROUP BY big.k`, ordered: true},
 		{q: `SELECT DISTINCT i.id, big.k FROM i JOIN big ON big.k = i.k`, ordered: true},
+		{q: `SELECT DISTINCT big.k FROM i JOIN big ON big.k = i.k WHERE i.id = 1 ORDER BY big.k`, ordered: true},
+		{q: `SELECT DISTINCT big.k, big.n FROM i JOIN big ON big.k = i.k WHERE i.id = 1`, ordered: true},
+		{q: `SELECT DISTINCT big.k FROM i JOIN big ON big.k = i.k WHERE i.id = 1 ORDER BY big.n`},
+		{q: `SELECT DISTINCT big.k FROM i JOIN big ON big.k = i.k WHERE i.id = 1 ORDER BY big.k DESC`, ordered: true},
+		{q: `SELECT DISTINCT i.id, big.k FROM i JOIN big ON big.k = i.k ORDER BY i.id, big.k`, ordered: true},
+		{q: `SELECT DISTINCT big.k FROM i, big WHERE big.k = i.k AND i.id = 2 ORDER BY big.k`, ordered: true},
 		// A column without affinity, and others.
 		{q: `SELECT b, typeof(b), count(*) FROM big WHERE b = ` + sub + ` GROUP BY b`, ordered: true},
 		{q: `SELECT b, typeof(b), count(*) FROM big WHERE b = (SELECT t FROM i) GROUP BY b`, ordered: true},

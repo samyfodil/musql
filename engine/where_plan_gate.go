@@ -132,6 +132,9 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 	}
 
 	order, keys, planNRow, ok := wherePlanMultiTableOrder(p, c, srcs, stmt)
+	if !ok {
+		order, keys, planNRow, ok = wherePlanDistinctGroupPinned(p, c, srcs, stmt)
+	}
 	var g *SelectStmt
 	if !ok {
 		g = distinctGroupStmt(p, srcs, stmt)
@@ -187,7 +190,7 @@ func markWherePlanJoin(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *S
 		srcs[iTab].groupOrderSat, srcs[iTab].pathOrderSat = k.groupOrderSat, k.pathOrderSat
 		srcs[iTab].nOBSat = k.nOBSat
 		srcs[iTab].groupSorter = k.groupSorter
-		srcs[iTab].pinConverts, srcs[iTab].pinConvOB = k.pinConverts, k.pinConvOB
+		srcs[iTab].pinConverts, srcs[iTab].pinConvOB, srcs[iTab].pinDistinct = k.pinConverts, k.pinConvOB, k.pinDistinct
 	}
 	for level, iTab := range order {
 		if keys[level] != nil && keys[level].rjSweep != nil {
@@ -1017,6 +1020,7 @@ func markWherePlanIndexEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSou
 		!srcs[0].groupOrderSat && !srcs[0].distinctGroupSorter
 	srcs[0].nOBSat = c.planWinner.nOBSat
 	srcs[0].pinConverts, srcs[0].pinConvOB = c.planWinner.pinConverts, c.planWinner.pinConvOB
+	srcs[0].pinDistinct = c.planWinner.pinConverts && c.planWinner.distinctSat
 	srcs[0].planAccess = c.planWinner.access
 	srcs[0].planExplain = won.explain
 	if len(stmt.From) > 0 {
@@ -1146,7 +1150,7 @@ func markWherePlanExistsEligibility(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		srcs[i].groupOrderSat, srcs[i].pathOrderSat = k.groupOrderSat, k.pathOrderSat
 		srcs[i].nOBSat = k.nOBSat
 		srcs[i].groupSorter = k.groupSorter
-		srcs[i].pinConverts, srcs[i].pinConvOB = k.pinConverts, k.pinConvOB
+		srcs[i].pinConverts, srcs[i].pinConvOB, srcs[i].pinDistinct = k.pinConverts, k.pinConvOB, k.pinDistinct
 		srcs[i].wherePlanOK = true
 		srcs[i].noAutoIndex = noAutoIdx
 		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
@@ -3818,6 +3822,24 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 		return false, true
 	}
 	return true, true
+}
+
+// wherePlanDistinctGroupPinned is the plan of the GROUP BY select.c rewrites
+// a DISTINCT into (tag-select-0500), where its loops deliver the groups
+// through a pinned term that converts the column: C's groups are then runs of
+// that walk, so the join must walk it.
+func wherePlanDistinctGroupPinned(p *ReadOnlyPager, c *compiler, srcs []joinSource, stmt *SelectStmt) ([]int, []*autoIndexKey, logEst, bool) {
+	if !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup ||
+		selectIsAggregateQuery(stmt) || selectHasWindow(stmt) {
+		return nil, nil, 0, false
+	}
+	cp := *stmt
+	cp.distinctAsGroup = true
+	order, keys, nRow, ok := wherePlanMultiTableOrder(p, c, srcs, &cp)
+	if !ok || len(keys) == 0 || keys[0] == nil || !keys[0].groupOrderSat || !keys[0].pinConverts {
+		return nil, nil, 0, false
+	}
+	return order, keys, nRow, true
 }
 
 // distinctGroupStmt is stmt as the GROUP BY select.c rewrites a DISTINCT into

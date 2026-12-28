@@ -196,9 +196,11 @@ type joinSource struct {
 	// pinConverts is wherePlanWinner.pinConverts: rows the loop delivers
 	// grouped, distinct or in order can differ as stored, so C, comparing
 	// adjacent rows, splits them wherever the stored value changes.
-	// pinConvOB is its mask of the ORDER BY's terms.
+	// pinConvOB is its mask of the ORDER BY's terms, and pinDistinct that
+	// the loops deliver the DISTINCT (wherePlanResult.distinctSat) too.
 	pinConverts bool
 	pinConvOB   uint64
+	pinDistinct bool
 	// distinctBest, on the first source, picks a DISTINCT's survivor among
 	// the duplicates the loops read; distinctUndecided is a survivor only
 	// following C's loop would find, which is declined.
