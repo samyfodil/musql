@@ -284,6 +284,11 @@ func (db *DB) createTable(createSQL string, params []Value) error {
 	if err != nil {
 		return err
 	}
+	// Ahead of the parse, which reads a key constraint's names only; C resolves
+	// each as index expressions while it parses the statement.
+	if keyConstraintHasParam(createSQL) {
+		return fmt.Errorf("engine: parameters prohibited in index expressions")
+	}
 	cols, checks, specs, err := parseCreateTableColumnsAndAutoIndexes(createSQL, withoutRowid)
 	if err != nil {
 		return err
@@ -1850,6 +1855,37 @@ func checkProgramScope(tblName string, cols []columnInfo, withoutRowid bool) tab
 	return tableScope{name: tblName, cols: cols, colIndex: buildColIndex(cols), noRowid: withoutRowid}
 }
 
+var (
+	errCheckParams = errors.New("engine: parameters prohibited in CHECK constraints")
+	errGenParams   = errors.New("engine: parameters prohibited in generated columns")
+)
+
+// foldsParamsAway reports an AND that sqlite3ExprAnd (expr.c) reduces to 0,
+// dropping the parameters it holds before anything can refuse them.
+func foldsParamsAway(x BinaryExpr) bool {
+	return x.Op == "AND" && isFalseOperand(x) && exprHasParam(x)
+}
+
+// keyConstraintHasParam reports a parameter inside a "PRIMARY KEY(...)" or
+// "UNIQUE(...)" list.
+func keyConstraintHasParam(createSQL string) bool {
+	toks, err := lex(createSQL)
+	if err != nil {
+		return false
+	}
+	for i := 1; i+1 < len(toks); i++ {
+		t := toks[i]
+		if t.kind != tkIdent || toks[i+1].text != "(" ||
+			!(t.isKw("UNIQUE") || t.isKw("KEY") && toks[i-1].kind == tkIdent && toks[i-1].isKw("PRIMARY")) {
+			continue
+		}
+		if end := matchParen(toks, i+1); end > 0 && paramSyntaxError(toks[i+1:end]) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // validateCheckExpr confirms e is a CHECK this write path can enforce exactly:
 //
 //   - no subquery ("subqueries prohibited in CHECK constraints" in C);
@@ -1901,7 +1937,7 @@ func checkNoQualifiedColumnRef(tblName string, e Expr) error {
 	case nil, LiteralExpr:
 		return nil
 	case ParamExpr:
-		return fmt.Errorf("engine: bound parameters are not supported in a CHECK constraint by this write path")
+		return errCheckParams
 	case ColumnExpr:
 		if x.Qualifier != "" && !equalFoldName(x.Qualifier, tblName) {
 			return fmt.Errorf("engine: no such column: %s.%s", x.Qualifier, x.Name)
@@ -1912,6 +1948,9 @@ func checkNoQualifiedColumnRef(tblName string, e Expr) error {
 	case UnaryExpr:
 		return checkNoQualifiedColumnRef(tblName, x.X)
 	case BinaryExpr:
+		if foldsParamsAway(x) {
+			return nil
+		}
 		return checkNoQualifiedColumnRefAll(tblName, x.L, x.R)
 	case IsNullExpr:
 		return checkNoQualifiedColumnRef(tblName, x.X)

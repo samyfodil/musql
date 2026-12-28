@@ -921,9 +921,14 @@ func (a *authPass) detachStmt() {
 	}
 	r := &ddlReader{toks: toks, i: 1}
 	r.kw("DATABASE")
-	if name, ok := r.ident(); ok {
-		a.head(AuthDetach, name, "", "")
+	// The name only when it is one token (codeAttach's zAuthArg), else "": the
+	// statement is authorized either way.
+	start := r.i
+	name, ok := r.ident()
+	if !ok || !(r.i == start+1 && (toks[r.i].kind == tkEOF || toks[r.i].text == ";")) {
+		name = ""
 	}
+	a.head(AuthDetach, name, "", "")
 }
 
 // analyze checks each table ANALYZE would analyze. The statistics table it
