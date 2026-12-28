@@ -333,7 +333,7 @@ func (c *Conn) discardSession(db *engine.DB) error {
 		}
 		db.TakeRowChanges()
 		db.EndHeldTransaction()
-		nw.EndWriteTxn() // a BEGIN IMMEDIATE's lock ends with its transaction
+		nw.EndTxn() // a transaction's locks end with it
 		c.notifyRollback()
 		return nil
 	}

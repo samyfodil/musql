@@ -37,6 +37,10 @@ func (c *Conn) session() (*engine.Session, error) {
 		c.schemaCorruptObj, c.schemaCorruptDetail = obj, detail
 	}
 	nw.SetInterrupt(&c.interrupt)
+	nw.SetMainAccess(func() bool {
+		read, write := c.mainTxnOf(nw.DB, c.stmtText)
+		return read || write
+	})
 	c.ndb = nw
 	return nw, nil
 }

@@ -37,6 +37,11 @@ import (
 //     between the two leaves every reader checking in full until the next
 //     change completes.
 //
+// An odd value with bit 1 set (changeExclusive) is not a change: a connection
+// holding the state byte exclusive stores it (Session.markExclusive), so a
+// reader whose view is current, and so takes no lock, leaves its fast path and
+// waits on that byte as C's SHARED lock waits on an EXCLUSIVE one.
+//
 // It covers what this engine writes; it cannot see the file being replaced
 // by something else entirely (cp over an open database), which C SQLite's WAL
 // readers cannot either -- they read the wal-index, not the file. A file of a
@@ -52,6 +57,11 @@ const changeWordVersion = 6
 // Windows' LockFileEx makes unwritable to anyone else while they are held.
 const changeWordOff = 4096
 
+// changeExclusive is the low bits of the word an EXCLUSIVE holder stores. A
+// change in progress stores bit 1 clear, so a reader waits on the state byte
+// only while one is held, or while an older build's change is in progress.
+const changeExclusive = 3
+
 // segChangeBegin marks a change to segPath's pair as begun and returns the
 // func that marks it done. The change must not go ahead when the mark could not
 // be stored: readers would go on trusting the word. The end's own failure needs
@@ -61,7 +71,7 @@ func segChangeBegin(segPath string) (func(), error) { return segChangeBeginOn(se
 // segChangeBeginOn is segChangeBegin storing through lockF, segPath's lock file
 // already open, when it is not nil.
 func segChangeBeginOn(segPath string, lockF *os.File) (func(), error) {
-	if err := storeChangeWord(segPath, lockF, rand.Uint64()|1); err != nil {
+	if err := storeChangeWord(segPath, lockF, rand.Uint64()&^changeExclusive|1); err != nil {
 		return nil, err
 	}
 	return func() { storeChangeWord(segPath, lockF, rand.Uint64()&^1) }, nil
@@ -159,4 +169,48 @@ func (w *changeWord) close() {
 		return
 	}
 	w.m.Close()
+}
+
+// markExclusive stores the change word's EXCLUSIVE mark while this session
+// holds the state byte exclusive, and an even word once it gives it back: a
+// reader whose view is current takes no lock, and the mark is what sends it
+// to wait on the byte (RefreshIfStale). Without the mark the hold would keep
+// out only readers that re-read the files.
+func (n *Session) markExclusive(on bool) error {
+	v := rand.Uint64() &^ 1
+	if on {
+		v = rand.Uint64() | changeExclusive
+	}
+	err := storeChangeWord(n.segPath, n.lockFile, v)
+	n.exclMarked = on && err == nil
+	return err
+}
+
+// waitExclusive waits, up to the busy timeout, for a connection holding the
+// state byte exclusive to give it back, as a reader's SHARED lock waits on
+// an EXCLUSIVE one (pager_wait_on_lock), and fails busy past it.
+func (n *Session) waitExclusive() error {
+	lf := n.live
+	if lf == nil {
+		f, err := openSegmentLockFile(n.segPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		lf = f
+	}
+	if err := acquireLock(lf, segStateByte, 1, false, n.busyTimeout()); err != nil {
+		return segmentLockBusy(err, "read")
+	}
+	return releaseLock(lf, segStateByte, 1)
+}
+
+// unmappedWord is the change word read through the session's live
+// descriptor where nothing maps it (mapChangeWord), for its EXCLUSIVE mark
+// alone; 0 elsewhere.
+func (n *Session) unmappedWord() uint64 {
+	if mmapfile.CanMapAt || n.live == nil {
+		return 0
+	}
+	return (&changeWord{f: n.live}).load()
 }
