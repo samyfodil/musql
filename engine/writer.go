@@ -236,6 +236,10 @@ type DB struct {
 	// successful temp_store change (r35aTempStoreSetter, pragma.go).
 	tempDatabaseHeldObject bool
 
+	// tempSchemaReset and tempResetCookie carry a temp_store change that closed
+	// the temp database to the connection (TakeTempSchemaReset).
+	tempSchemaReset, tempResetCookie bool
+
 	// tempStore is C SQLite's db->temp_store, the value "PRAGMA temp_store"
 	// last set (0 = compile-time default, 1 = file, 2 = memory), parsed by
 	// r35aTempStoreValue exactly as pragma.c's getTempStore() does. It matters
