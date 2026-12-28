@@ -130,10 +130,26 @@ func (db *DB) noteRowChange(tbl *tableMeta, kind RowChangeKind, rowid uint64, ol
 	})
 }
 
+// journalCTAS sets what the journal records for a CREATE TABLE AS SELECT with
+// bound parameters: sql, the schema it made ("" when it made nothing). Its own
+// text cannot be run again without the values, and its rows are journalled
+// already.
+func (db *DB) journalCTAS(params []Value, sql string) {
+	if len(params) > 0 && db.captureChanges && db.captureFull {
+		db.ctasJournal = &sql
+	}
+}
+
 // journalDDL records a DDL statement that succeeded. It is ordered against row
 // changes and truncated on rollback. Inserted at mark so consumers know the
 // table before its rows.
 func (db *DB) journalDDL(sqlText string, mark int) {
+	if db.ctasJournal != nil {
+		sqlText, db.ctasJournal = *db.ctasJournal, nil
+		if sqlText == "" {
+			return
+		}
+	}
 	if !db.captureChanges || !db.captureFull {
 		return
 	}

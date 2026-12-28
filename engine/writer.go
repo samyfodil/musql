@@ -592,6 +592,9 @@ type DB struct {
 	// captureFull says a consumer reads the OLD images and column names, not just
 	// the segment delta. See noteRowChange for what it costs when nobody does.
 	captureFull bool
+	// ctasJournal replaces the running statement's text in the journal (see
+	// journalCTAS): nil keeps it, "" journals nothing.
+	ctasJournal *string
 	// commitsEachStatement: the caller commits after every autocommit
 	// statement (SetCommitsEachStatement).
 	commitsEachStatement bool
