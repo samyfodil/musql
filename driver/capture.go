@@ -223,9 +223,9 @@ func (c *Conn) runPreCommit(db *engine.DB, changes []engine.RowChange) error {
 	ch, tot, last, totOpaque, lastOpaque := db.ConnState()
 	cCh, cTot, cLast, cTotOpaque, cLastOpaque, cIns := c.changes, c.totalChanges, c.lastInsertRowid, c.totalChangesOpaque, c.lastRowidOpaque, c.rowsInserted
 	prev := c.tx
-	c.tx = db
+	c.tx, c.inPreCommit = db, true
 	err := c.hooks.PreCommit(context.Background(), c, changes)
-	c.tx = prev
+	c.tx, c.inPreCommit = prev, false
 	db.SetConnState(ch, tot, last, totOpaque, lastOpaque)
 	c.changes, c.totalChanges, c.lastInsertRowid, c.totalChangesOpaque, c.lastRowidOpaque, c.rowsInserted = cCh, cTot, cLast, cTotOpaque, cLastOpaque, cIns
 	return err

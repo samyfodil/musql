@@ -222,6 +222,10 @@ type Conn struct {
 	// first statement on main takes that file's lock and re-reads (see
 	// lockTxStmt), as C SQLite's deferred transaction does at its first access.
 	txFresh bool
+	// inPreCommit: the PreCommit hook is running (runPreCommit). Its statements
+	// are the commit's own, which locks what the transaction wrote, so they
+	// take no lock of their own (lockTxStmt).
+	inPreCommit bool
 
 	// readPager is the pager queryArgs' last read ran on, which the next one
 	// rebuilds in place.
@@ -686,6 +690,9 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 // A busy lock leaves the transaction as it was, so a retried statement waits
 // for it again, as C's does.
 func (c *Conn) lockTxStmt(sqlText string) error {
+	if c.inPreCommit {
+		return nil
+	}
 	nw := c.ndb
 	held := nw.ReadTxnHeld()
 	if held {
@@ -743,10 +750,12 @@ func (c *Conn) lockTxStmt(sqlText string) error {
 }
 
 // touchWriteLock takes and gives back the write lock for an autocommit
-// INSERT, UPDATE or DELETE that changed no row, whose commit takes none: C
-// takes RESERVED at the statement's OP_Transaction whatever it then changes
-// (engine's Session.TouchWriteLock).
-func (c *Conn) touchWriteLock(db *engine.DB, sqlText string) error {
+// INSERT, UPDATE or DELETE that changed no row of main, whose commit takes
+// none: C takes RESERVED at the statement's OP_Transaction whatever it then
+// changes (engine's Session.TouchWriteLock). With TEMP open, a write that
+// changed only TEMP rows may still be one C locks main for: a TEMP trigger
+// it may fire writes main; changed says it did change rows.
+func (c *Conn) touchWriteLock(db *engine.DB, sqlText string, changed bool) error {
 	switch verb, _ := engine.LeadingStatementVerb(sqlText); verb {
 	case "INSERT", "REPLACE", "UPDATE", "DELETE":
 	default:
@@ -759,7 +768,23 @@ func (c *Conn) touchWriteLock(db *engine.DB, sqlText string) error {
 	if _, write := db.MainTxnOf(sqlText); !write {
 		return nil
 	}
-	return nw.TouchWriteLock()
+	err := nw.TouchWriteLock()
+	if err != nil && changed {
+		// Its TEMP rows are applied already: they go with the session, as a
+		// failed commit's do (commitHeldSession).
+		nw.Poison()
+	}
+	return err
+}
+
+// writesMain reports whether an autocommit statement routed to main writes
+// main's file, not TEMP alone, which locks nothing another connection sees.
+func (c *Conn) writesMain(sqlText string) bool {
+	if c.ndb == nil || c.ndb.DB == nil {
+		return true
+	}
+	_, write := c.ndb.DB.MainTxnOf(sqlText)
+	return write
 }
 
 // mainTxnOf is db's MainTxnOf for a statement routed to main: one routed to
@@ -1343,7 +1368,8 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// leaves its rows in the session, which must then rebuild (Poison).
 	attempt := 0
 	locked := targetPath == c.path && c.plainDML(sqlText) &&
-		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended())
+		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended()) &&
+		c.writesMain(sqlText)
 	err = busyRetry(c.pragmaState.BusyTimeout(), func() error {
 		if attempt++; (attempt > 1 || locked) && targetPath == c.path {
 			nw, err := c.session()
@@ -1397,8 +1423,8 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			defer release()
 		}
 		n, _, err = db.ExecArgsOwned(sqlText, args) // args are this call's copies (driverValueToEngine)
-		if err == nil && n == 0 {
-			err = c.touchWriteLock(db, sqlText)
+		if err == nil && (n == 0 || c.tempOpened) {
+			err = c.touchWriteLock(db, sqlText, n != 0)
 		}
 		// A "PRAGMA auto_vacuum = MODE" the session accepted leaves its
 		// DEFERRED request there, and the session is about to be thrown away --
@@ -2880,8 +2906,8 @@ func (c *Conn) queryReturningArgs(sqlText string, args []engine.Value, targetPat
 		defer release()
 	}
 	cols, rows, err := db.ExecReturningArgs(sqlText, args)
-	if err == nil && len(rows) == 0 {
-		err = c.touchWriteLock(db, sqlText)
+	if err == nil && (len(rows) == 0 || c.tempOpened) {
+		err = c.touchWriteLock(db, sqlText, len(rows) != 0)
 	}
 	// UNCONDITIONALLY, exactly as execArgs reads it back for a statement with
 	// no RETURNING clause: a FAILED write still publishes changes(). An

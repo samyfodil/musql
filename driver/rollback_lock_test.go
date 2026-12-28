@@ -68,4 +68,19 @@ func TestRollbackLocks(t *testing.T) {
 	busy(b, `SELECT count(*) FROM m`)
 	execAll(t, b, `ROLLBACK`)
 	want(b, "1,3,4,6,8")
+
+	// A write to TEMP alone locks nothing of main: only a write to main, or
+	// one a TEMP trigger makes, waits for another connection's RESERVED.
+	execAll(t, a, `CREATE TEMP TABLE at(y)`, `CREATE TEMP TABLE ag(y)`,
+		`CREATE TEMP TRIGGER agt AFTER INSERT ON ag WHEN new.y > 100 BEGIN INSERT INTO m VALUES(new.y); END`)
+	execAll(t, b, `BEGIN`, `INSERT INTO m VALUES(9)`)
+	execAll(t, a, `INSERT INTO at VALUES(1)`, `UPDATE at SET y=2`, `CREATE TEMP TABLE at2(z)`,
+		`BEGIN`, `INSERT INTO at VALUES(3)`, `COMMIT`)
+	busy(a, `INSERT INTO m VALUES(10)`)
+	busy(a, `INSERT INTO ag VALUES(11)`)
+	execAll(t, b, `COMMIT`)
+	want(a, "1,3,4,6,8,9")
+	if got := concat(t, a, `SELECT group_concat(y) FROM at`) + "|" + concat(t, a, `SELECT count(*) FROM ag`); got != "2,3|0" {
+		t.Fatalf("TEMP = %q, want 2,3|0", got)
+	}
 }

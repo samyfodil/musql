@@ -720,7 +720,16 @@ func (n *Session) commitUnderLock(commit func() error) error {
 	} else if n.DB != nil && n.segLockFile != nil {
 		err = commit()
 	} else if !n.nothingToCommit() {
-		err = n.withCommitLock(commit)
+		if n.DB != nil && !n.fileWorkPending() {
+			// TEMP alone, the connection's own: C locks only the databases a
+			// statement writes (sqlite3BeginWriteOperation), so this waits for
+			// no other connection's lock on main. What main's log still holds
+			// is DDL records, which commitMainLocked would drop.
+			err = n.commitTemp(n.takeTempChanges())
+			n.DB.recycleChangeLog(n.takeChangeLog())
+		} else {
+			err = n.withCommitLock(commit)
+		}
 	}
 	n.commitF, n.commitPinned = nil, false
 	return err
@@ -910,15 +919,20 @@ func (n *Session) commitLocked() (bool, error) {
 	if wrote && CommitOrderHookForTest != nil {
 		CommitOrderHookForTest(n.lastExecSQL, n.lastExecArgs)
 	}
+	return wrote, n.commitTemp(tempChanges)
+}
+
+// commitTemp is commitLocked's TEMP half.
+func (n *Session) commitTemp(changes *changeLog) error {
 	if n.tempBorrowed {
-		return wrote, nil // the TEMP database is committed by the session it is borrowed from
+		return nil // the TEMP database is committed by the session it is borrowed from
 	}
-	if terr := n.commitTempFile(tempChanges); terr != nil {
-		return wrote, terr
+	if err := n.commitTempFile(changes); err != nil {
+		return err
 	}
 	// ...and this is the state a later failed commit returns temp to.
 	n.noteTempCommitted()
-	return wrote, nil
+	return nil
 }
 
 // commitMainLocked is commitLocked's main-database half.
@@ -1465,12 +1479,12 @@ func (n *Session) EndTxn() {
 }
 
 // TouchWriteLock is the RESERVED lock of an autocommit write that changed
-// nothing, which its commit skips: C takes it at the statement's
-// OP_Transaction whether or not a row then changes, so the statement waits
-// for, and fails busy past, another connection's write transaction as one
-// that wrote does.
+// nothing in main's file, which its commit skips: C takes it at the
+// statement's OP_Transaction whether or not a row then changes, so the
+// statement waits for, and fails busy past, another connection's write
+// transaction as one that wrote does.
 func (n *Session) TouchWriteLock() error {
-	if n.closed || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || !n.nothingToCommit() {
+	if n.closed || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || n.fileWorkPending() {
 		return nil
 	}
 	err := n.withCommitLock(func() error { return nil })
@@ -1594,7 +1608,20 @@ func (n *Session) PrepareCommit() (took bool, err error) {
 // file, not only its TEMP database.
 func (n *Session) fileWorkPending() bool {
 	db := n.DB
-	if n.segmentVacuumPending || len(db.txBulks) != 0 || n.catalogMoved() {
+	if n.segmentVacuumPending || len(db.txBulks) != 0 {
+		return true
+	}
+	// The change log first: a write to main ends the search at its first
+	// record, before the catalog's fingerprint is built. A DDL's own record
+	// (RowSchema, TEMP's too) writes nothing: its catalog change is what does.
+	found := false
+	for ch := range db.changeLog.all() {
+		if !ch.Temp && ch.Kind != RowSchema {
+			found = true
+			break
+		}
+	}
+	if found {
 		return true
 	}
 	for _, t := range db.tables {
@@ -1602,14 +1629,7 @@ func (n *Session) fileWorkPending() bool {
 			return true
 		}
 	}
-	found := false
-	for ch := range db.changeLog.all() {
-		if !ch.Temp {
-			found = true
-			break
-		}
-	}
-	return found
+	return n.catalogMoved()
 }
 
 // EndWriteTxn releases BeginWriteTxn's lock, keeping a read transaction's
