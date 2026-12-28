@@ -356,6 +356,9 @@ type compiler struct {
 	// joinScopes is the running emitJoinLoops' sources and order, and the
 	// scopes of each prefix of that order once asked for (scopesBound).
 	joinScopes *joinPrefixScopes
+	// joinAlt is a second loop the next emitJoinLoops emits over its one
+	// table, nil for none (joinAltLoop).
+	joinAlt *joinAltLoop
 	// joinLevelNow is the level whose terms emitJoinLevel is compiling.
 	joinLevelNow int
 	// firstMatch is the running emitJoinLoops' DISTINCT leave of its inner

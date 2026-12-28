@@ -1026,3 +1026,104 @@ func (m *segKeyMerge) fillTree(segs []*segment, rows []int, want int) ([]*segmen
 	}
 	return segs, rows
 }
+
+// segGroupCuts counts the loops segGroupsCut sent a batch of groups at a
+// time, for tests.
+var segGroupCuts atomic.Int64
+
+// segGroupsCut reports whether a loop walking root's table in col's order
+// (descending where desc), and stopping at the first row of its cap+1-th
+// group, is worth taking (OpGroupBound): its rows before that one are at
+// most three quarters of the table's. A row costs it a key compare more
+// than the plain loop, and its groups a visit of the VDBE each, about what
+// the plain loop pays to make, sort and finish the groups past the cap. The
+// cap+1-th value of col bounds where it stops: no segment's value is past
+// the union's cap+1-th, so the least segment's own cap+1-th bounds it, and
+// the rowid's cap+1-th value is its cap+1-th row. false where the loop reads
+// every row (no cap+1-th value) or where it cannot tell: a row in the delta
+// log, a column of another class than INTEGER or with a NULL, no index of
+// col in a segment's file, or no segment holding cap+1 values of its own.
+func (p *ReadOnlyPager) segGroupsCut(root uint32, col int, desc bool, limit int64) bool {
+	segs, ok := p.segCleanSegments(root)
+	if !ok {
+		return false
+	}
+	var total, values, before int64
+	if col == xnRowid {
+		for _, s := range segs {
+			if s != nil {
+				total += int64(s.nRows)
+			}
+		}
+		values, before = total, limit
+	} else if total, values, before, ok = segGroupsBefore(segs, col, desc, limit); !ok {
+		return false
+	}
+	if limit >= values || before*4 > total*3 {
+		return false
+	}
+	segGroupCuts.Add(1)
+	return true
+}
+
+// segGroupsBefore is segGroupsCut's count, over segs' indexes of col, of
+// their rows, of their values (a value in two segments counted twice), and
+// of the rows before the least segment's cap+1-th value.
+func segGroupsBefore(segs []*segment, col int, desc bool, limit int64) (total, values, before int64, ok bool) {
+	var k int64
+	found := false
+	for _, s := range segs {
+		if s == nil || s.nRows == 0 {
+			continue
+		}
+		x, ok := s.openDiskIndex(col)
+		if !ok || x.codec != segIdxCodecPostings {
+			return 0, 0, 0, false
+		}
+		total += int64(x.nRows)
+		values += int64(x.nVals)
+		if int64(x.nVals) <= limit {
+			continue
+		}
+		at := int(limit)
+		if desc {
+			at = x.nVals - 1 - at
+		}
+		if v := x.valueAt(at); !found || !desc && v < k || desc && v > k {
+			k, found = v, true
+		}
+	}
+	if !found {
+		return 0, 0, 0, false
+	}
+	for _, s := range segs {
+		if s == nil || s.nRows == 0 {
+			continue
+		}
+		x, _ := s.openDiskIndex(col)
+		i, hit := x.find(k)
+		if !desc {
+			before += int64(x.start(i))
+			continue
+		}
+		if hit {
+			i++
+		}
+		before += int64(x.nRows) - int64(x.start(i))
+	}
+	return total, values, before, true
+}
+
+// openDiskIndex is col's index where the segment's file holds one, or one
+// is open already: never one built here, at the cost of the walk it weighs.
+func (s *segment) openDiskIndex(col int) (*segDiskIndex, bool) {
+	s.eqMu.Lock()
+	defer s.eqMu.Unlock()
+	if x, seen := s.diskIdx[col]; seen {
+		return x, x != nil
+	}
+	if col < 0 || col >= len(s.cols) || s.cols[col].idxOff == 0 {
+		return nil, false
+	}
+	return s.diskIndexFor(col)
+}
