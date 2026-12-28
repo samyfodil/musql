@@ -297,7 +297,7 @@ func isSelectStmt(sqlText string) bool {
 		// "WITH r AS (SELECT 1), r AS (SELECT 2) SELECT * FROM r", whose real
 		// error is "duplicate WITH table name: r".
 		if verb, ok := engine.LeadingStatementVerb(sqlText); ok && !strings.EqualFold(verb, "WITH") {
-			return strings.EqualFold(verb, "SELECT")
+			return strings.EqualFold(verb, "SELECT") || strings.EqualFold(verb, "VALUES")
 		}
 	}
 	// "VALUES (...), (...)" is SQLite's row-constructor-as-SELECT shorthand: a

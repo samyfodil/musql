@@ -1078,7 +1078,7 @@ func ReferencedTables(sqlText string) (refs []TableRef, understood bool, err err
 	}
 	var out []TableRef
 	switch kw {
-	case "SELECT":
+	case "SELECT", "VALUES":
 		stmt, e := ParseSelect(trimmed)
 		if e != nil {
 			return nil, true, e

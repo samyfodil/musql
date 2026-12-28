@@ -90,6 +90,10 @@ type parser struct {
 	// statement's subquery is rejected here too, at parse time.
 	inTriggerBody bool
 
+	// triggerVars counts the parameters of a trigger's WHEN clause and body that
+	// survive the parse; a fold that drops an operand uncounts them.
+	triggerVars int
+
 	// raiseIgnoreDeclined is set while parsing a trigger body INSERT/UPDATE/DELETE:
 	// RAISE(IGNORE) inside one abandons the whole trigger program, an unwind this
 	// engine does not reproduce. parseRaiseExpr then sets sawUnsafeRaiseIgnore and
@@ -254,6 +258,17 @@ const sqliteMaxVariableNumber = 32766
 // text (e.g. "?", "?7", ":name", "@name", "$name"), resolving its final
 // index via p.params per the numbering rules documented on paramTracker.
 func (p *parser) makeParamExpr(raw string) (Expr, error) {
+	e, err := p.numberParam(raw)
+	if err != nil || !p.inTriggerBody {
+		return e, err
+	}
+	// A parameter in a trigger reads as NULL (fixExprCb, attach.c); CREATE
+	// TRIGGER refuses it from triggerVars.
+	p.triggerVars++
+	return LiteralExpr{Val: Value{Typ: Null}}, nil
+}
+
+func (p *parser) numberParam(raw string) (Expr, error) {
 	switch raw[0] {
 	case '?':
 		if len(raw) == 1 {
@@ -676,15 +691,28 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 	return stmt, nil
 }
 
+// oneRowSubquery applies sqlite3CodeSubselect's rewrite to a scalar or EXISTS
+// subquery: its LIMIT X becomes X<>0 under NUMERIC affinity (expr.c:3933-3950),
+// so 'x' or 1.5 is a limit of one row and only a NULL is "datatype mismatch".
+// An integer literal needs no rewrite, every nonzero one giving the one row.
+func oneRowSubquery(sub *SelectStmt) *SelectStmt {
+	if sub.LimitParam != nil {
+		sub.LimitParam = BinaryExpr{Op: "<>", L: sub.LimitParam,
+			R: CastExpr{X: LiteralExpr{Val: Value{Typ: Int}}, Type: "NUMERIC"}}
+	}
+	return sub
+}
+
 // parseLimitTerm parses one LIMIT/OFFSET operand, which may be any expression
 // ("LIMIT 1+1", "LIMIT (SELECT ...)"). A plain integer literal (optionally
 // negated) is the fast path and stays a constant; anything else becomes a
-// LimitParam expression resolved once before dispatch, as a bound "LIMIT ?"
-// always was. Exactly one of lit/param is non-nil on success.
+// LimitParam expression evaluated when the statement runs, as is a bound
+// "LIMIT ?". Exactly one of lit/param is non-nil on success.
 func (p *parser) parseLimitTerm() (lit *int64, param Expr, err error) {
-	if p.peek().kind == tkParam {
-		t := p.next()
-		e, err := p.makeParamExpr(t.text)
+	// A bare "?" that ends the term, without the expression parser: a prepared
+	// statement is parsed on the query's hot path.
+	if p.peek().kind == tkParam && p.peekEndsLimitTerm(1) {
+		e, err := p.makeParamExpr(p.next().text)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -706,6 +734,20 @@ func (p *parser) parseLimitTerm() (lit *int64, param Expr, err error) {
 	return nil, e, nil
 }
 
+// peekEndsLimitTerm reports whether the token n ahead closes a LIMIT or OFFSET
+// term.
+func (p *parser) peekEndsLimitTerm(n int) bool {
+	switch t := p.peekAt(n); t.kind {
+	case tkEOF:
+		return true
+	case tkPunct:
+		return t.text == ")" || t.text == "," || t.text == ";"
+	case tkIdent:
+		return t.upper() == "OFFSET"
+	}
+	return false
+}
+
 // peekStartsExprContinuation reports whether the parser sits on a token that
 // would continue an expression -- a binary operator or a "(" -- which is how
 // parseLimitTerm tells "LIMIT 1" from "LIMIT 1+1" after the literal fast path
@@ -718,7 +760,7 @@ func (p *parser) peekStartsExprContinuation() bool {
 	switch t.kind {
 	case tkPunct:
 		switch t.text {
-		case "+", "-", "*", "/", "%", "|", "&", "<", ">", "=", "!", "~", "(", "<<", ">>", "<=", ">=", "==", "!=", "<>", "||":
+		case "+", "-", "*", "/", "%", "|", "&", "<", ">", "=", "!", "~", "(", "<<", ">>", "<=", ">=", "==", "!=", "<>", "||", "->", "->>":
 			return true
 		}
 	case tkIdent:
@@ -2365,6 +2407,18 @@ func (p *parser) parseOr() (Expr, error) {
 	return l, nil
 }
 
+// isFalseOperand reports EP_IsFalse: the literal 0, or an AND that
+// sqlite3ExprAnd has already reduced to it.
+func isFalseOperand(e Expr) bool {
+	switch x := e.(type) {
+	case LiteralExpr:
+		return x.Val.Typ == Int && x.Val.I == 0
+	case BinaryExpr:
+		return x.Op == "AND" && !exprHasFuncCall(x) && (isFalseOperand(x.L) || isFalseOperand(x.R))
+	}
+	return false
+}
+
 // maxExprDepth is SQLITE_MAX_EXPR_DEPTH's default. A chain of n operands of
 // one left-associative operator is a tree of height n, so the n-th operand past
 // the limit is C's "Expression tree is too large" (expr.c: sqlite3ExprCheckHeight).
@@ -2378,6 +2432,7 @@ var errExprTreeTooLarge = errors.New("engine: Expression tree is too large (maxi
 // first -- is scoped to that operand alone, e.g. "a AND NOT b" parses as
 // "a AND (NOT b)", not as a parse error or a NOT that reaches past the AND.
 func (p *parser) parseAnd() (Expr, error) {
+	vars := p.triggerVars
 	l, err := p.parseNotLevel()
 	if err != nil {
 		return nil, err
@@ -2390,6 +2445,15 @@ func (p *parser) parseAnd() (Expr, error) {
 		r, err := p.parseNotLevel()
 		if err != nil {
 			return nil, err
+		}
+		// sqlite3ExprAnd (expr.c) drops both operands of "0 AND x" unless one
+		// holds a function, and with them any parameter CREATE TRIGGER would
+		// have refused.
+		if p.triggerVars > vars && (isFalseOperand(l) || isFalseOperand(r)) &&
+			!exprHasFuncCall(l) && !exprHasFuncCall(r) {
+			p.triggerVars = vars
+			l = LiteralExpr{Val: boolValue(false)}
+			continue
 		}
 		l = BinaryExpr{Op: "AND", L: l, R: r}
 	}
@@ -3306,6 +3370,14 @@ func makeIn(x Expr, list []Expr, sub *SelectStmt, not bool) Expr {
 	return InExpr{X: x, List: list, Sub: sub, Not: not}
 }
 
+// uncountEmptyIn drops x's parameters from triggerVars when foldEmptyIn is
+// about to drop x; vars is the count from before x was parsed.
+func (p *parser) uncountEmptyIn(x Expr, list []Expr, sub *SelectStmt, vars int) {
+	if sub == nil && len(list) == 0 && !exprHasFuncCall(x) {
+		p.triggerVars = vars
+	}
+}
+
 // foldEmptyIn implements SQLite's empty value-list fold (parse.y:1491):
 //
 //	expr(A) ::= expr(A) in_op(N) LP exprlist(Y) RP. [IN] {
@@ -3537,6 +3609,7 @@ func (p *parser) parseRelational() (Expr, error) {
 
 func (p *parser) parseComparison() (Expr, error) {
 	ls := p.pos
+	vars := p.triggerVars
 	left, err := p.parseRelational()
 	if err != nil {
 		return nil, err
@@ -3627,6 +3700,7 @@ func (p *parser) parseComparison() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			p.uncountEmptyIn(left, list, sub, vars)
 			left = makeIn(left, p.shapeInList(left, list), sub, false)
 		case t.kind == tkIdent && t.isKw("BETWEEN"):
 			p.next()
@@ -3689,6 +3763,7 @@ func (p *parser) parseComparison() (Expr, error) {
 				if err != nil {
 					return nil, err
 				}
+				p.uncountEmptyIn(left, list, sub, vars)
 				left = makeIn(left, p.shapeInList(left, list), sub, true)
 			case p.consumeKeyword("BETWEEN"):
 				lo, hi, err := p.parseBetweenBounds()
@@ -4246,7 +4321,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 				return nil, err
 			}
 			sub.cLimitOne = true
-			return SubqueryExpr{Stmt: sub}, nil
+			return SubqueryExpr{Stmt: oneRowSubquery(sub)}, nil
 		}
 		e, err := p.parseExpr()
 		if err != nil {
@@ -4339,7 +4414,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			return nil, err
 		}
 		sub.cLimitOne = true
-		return ExistsExpr{Stmt: sub}, nil
+		return ExistsExpr{Stmt: oneRowSubquery(sub)}, nil
 
 	case t.kind == tkIdent && t.isKw("CAST"):
 		p.next()

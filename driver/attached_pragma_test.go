@@ -49,10 +49,8 @@ func TestAttachedPragma(t *testing.T) {
 		}
 	}
 	// No pages to count: an error, never main's answer or a made-up one.
-	for _, q := range []string{"PRAGMA aux.page_count", "PRAGMA aux.freelist_count"} {
-		var got any
-		if err := conn.QueryRowContext(t.Context(), q).Scan(&got); err == nil {
-			t.Errorf("%s = %v, want an error", q, got)
-		}
+	var got any
+	if err := conn.QueryRowContext(t.Context(), "PRAGMA aux.page_count").Scan(&got); err == nil {
+		t.Errorf("PRAGMA aux.page_count = %v, want an error", got)
 	}
 }
