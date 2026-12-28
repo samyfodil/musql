@@ -2066,7 +2066,9 @@ func scopesAffCtx(scopes []compileScope) *evalCtx {
 
 // trigPseudoRowScopes is the NEW/OLD half of affCtx, shared with outerSchemaCtx
 // so a compound arm's dedup collation and its comparisons agree. Only the sides
-// the event supplies (INSERT has no OLD, DELETE no NEW).
+// the event supplies (INSERT has no OLD, DELETE no NEW). Both answer a qualified
+// name only (resolve.c:537, "zTab &&"): counted for a bare one, NEW.k beside a
+// FROM item's k is "ambiguous" and the column's affinity and collation are lost.
 func trigPseudoRowScopes(trig *trigCompileCtx) []tableScope {
 	if trig == nil {
 		return nil
@@ -2075,10 +2077,10 @@ func trigPseudoRowScopes(trig *trigCompileCtx) []tableScope {
 	ci := buildColIndex(cols)
 	var out []tableScope
 	if trig.hasNew {
-		out = append(out, tableScope{name: "new", cols: cols, colIndex: ci, noRowid: trig.noRowid})
+		out = append(out, tableScope{name: "new", cols: cols, colIndex: ci, noRowid: trig.noRowid, unqualifiedHidden: true})
 	}
 	if trig.hasOld {
-		out = append(out, tableScope{name: "old", cols: cols, colIndex: ci, noRowid: trig.noRowid})
+		out = append(out, tableScope{name: "old", cols: cols, colIndex: ci, noRowid: trig.noRowid, unqualifiedHidden: true})
 	}
 	return out
 }
