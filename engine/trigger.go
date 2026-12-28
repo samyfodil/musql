@@ -204,6 +204,10 @@ type triggerMeta struct {
 
 	when Expr // WHEN clause, or nil if none was given
 	body []triggerBodyStmt
+
+	// hasVars marks a stored trigger that uses a parameter: it runs with NULL
+	// there, and C's ALTER, which re-parses it, refuses it.
+	hasVars bool
 }
 
 // matchingTriggers returns every trigger registered against table for the
@@ -565,6 +569,10 @@ type parsedCreateTrigger struct {
 	// embedded a RAISE(IGNORE) whose unwind scope this engine cannot match
 	// (see parser.raiseIgnoreDeclined); CreateTrigger declines such a trigger.
 	unsafeRaiseIgnore bool
+
+	// hasVars is set when the WHEN clause or body uses a parameter, parsed as
+	// NULL.
+	hasVars bool
 }
 
 // isCreateTriggerStmt reports whether toks (a lexed statement already known
@@ -758,6 +766,7 @@ func parseCreateTriggerStmt(sqlText string) (*parsedCreateTrigger, error) {
 	}
 	stmt.body = body
 	stmt.unsafeRaiseIgnore = p.sawUnsafeRaiseIgnore
+	stmt.hasVars = p.triggerVars > 0
 
 	if p.peekIsPunct(";") {
 		p.next()
@@ -948,6 +957,13 @@ func (db *DB) CreateTrigger(sqlText string) error {
 	if err := db.checkReservedObjectName(stmt.name); err != nil {
 		return err
 	}
+	if existing := db.findTriggerMetaIn(createScope(isTemp), stmt.name); existing != nil {
+		if stmt.ifNotExi {
+			return nil
+		}
+		return fmt.Errorf("engine: trigger %s already exists", stmt.name)
+	}
+
 	// A trigger body may not reference another database -- C SQLite:
 	// "trigger r5 cannot reference objects in database orig" (attach.test).
 	// Same rule (and the same walker) as CreateView's own check; a body DML
@@ -998,11 +1014,8 @@ func (db *DB) CreateTrigger(sqlText string) error {
 			}
 		}
 	}
-	if existing := db.findTriggerMetaIn(createScope(isTemp), stmt.name); existing != nil {
-		if stmt.ifNotExi {
-			return nil
-		}
-		return fmt.Errorf("engine: trigger %s already exists", stmt.name)
+	if stmt.hasVars {
+		return fmt.Errorf("engine: trigger cannot use variables")
 	}
 
 	if stmt.unsafeRaiseIgnore {

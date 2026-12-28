@@ -1645,10 +1645,11 @@ func wherePlanSingleTableSolve(in wherePlanInput, stmt *SelectStmt, idxs []where
 			}
 			return k, res.nRow, true
 		}
-		if res.rev[0] && in.sort != nil && !in.sort.groupBy && res.groupOrderSat(in.sort) {
+		if res.rev[0] && in.sort != nil && res.groupOrderSat(in.sort) &&
+			(!in.sort.groupBy || streamLimit(stmt) != nil) {
 			// A DISTINCT run as its GROUP BY under an ORDER BY its loop
 			// delivers walked backward: no sorter follows, so the walk is the
-			// order.
+			// order. So is a GROUP BY's whose LIMIT stops the walk.
 			return whereReversedScanKey(nil), res.nRow, true
 		}
 		return nil, res.nRow, true
