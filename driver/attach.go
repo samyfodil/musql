@@ -461,10 +461,6 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 				execSQL += "='" + strings.ReplaceAll(stmt.ValueText, "'", "''") + "'"
 			}
 			addTarget(c.path, "")
-		} else if stmt.Name == "page_count" {
-			// C's count is of b-tree pages, which this format has none of. Its
-			// freelist_count of 0 is what an export of this database answers.
-			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
 		} else {
 			addTarget(p, s)
 		}
@@ -567,13 +563,28 @@ func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Joining takes the database's write lock, waiting up to busy_timeout, as
+	// the first write to a Btree takes RESERVED on its file
+	// (sqlite3BtreeBeginTrans), and holds it until the transaction ends. The
+	// session re-reads under it, which loses nothing: reads of an attachment
+	// before it joins are not pinned to a snapshot.
+	nw := c.sessionOwning(db)
+	if err := nw.BeginWriteTxn(false); err != nil {
+		return nil, err
+	}
+	if db, err = c.openWriteOrCreatePath(path); err != nil {
+		nw.EndWriteTxn()
+		return nil, err
+	}
 	db.SetLocalSchema(schema)
 	if err := db.Exec(`BEGIN`); err != nil {
+		nw.EndWriteTxn()
 		return nil, err
 	}
 	for _, sp := range c.tx.SavepointNames() {
 		if err := db.Exec(`SAVEPOINT "` + strings.ReplaceAll(sp, `"`, `""`) + `"`); err != nil {
 			db.Exec(`ROLLBACK`) // the session joined nothing yet; its BEGIN goes
+			nw.EndWriteTxn()
 			return nil, err
 		}
 	}
@@ -896,6 +907,9 @@ func (c *Conn) crossDBExec(sqlText string, args []engine.Value) (driver.Result, 
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 
 	// Open a read snapshot for every OTHER referenced database.
 	var opened []*engine.ReadOnlyPager
@@ -1051,7 +1065,9 @@ func holdsObject(p *engine.ReadOnlyPager, tbl string, types []string) bool {
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
 // the main file; an attached name maps to its file. ok is false for an unknown
-// name.
+// name. Main's own file attached under another name maps to main's path,
+// whose session is main's: a statement routed there takes the name for its
+// run only, or "main" would stop resolving after it (#755).
 func (c *Conn) dbForSchema(name string) (path, schema string, ok bool) {
 	if r33sIdentEq(name, "main") || r33sIdentEq(name, "temp") {
 		return c.path, "", true

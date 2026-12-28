@@ -451,7 +451,7 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	// side needs to know which file it is on and whether temp is open
 	// (engine/pragma_database_list.go).
 	pager.SetMainPath(path)
-	pager.SetTempOpen(c.tempOpened || c.temp != nil)
+	pager.SetTempOpen(c.tempOpened)
 	c.stampConnState(pager)
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
@@ -681,7 +681,7 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 // it again, as C's does: its transaction has not started either.
 func (c *Conn) lockFreshTx(sqlText string) error {
 	// A TEMP database is in play: the write may be to it, which locks nothing.
-	if c.tx == nil || c.txSavepoint != "" || len(c.attached) != 0 || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
+	if c.tx == nil || c.txSavepoint != "" || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
 		c.txFresh = false
 		return nil
 	}
@@ -695,6 +695,13 @@ func (c *Conn) lockFreshTx(sqlText string) error {
 	default:
 		c.txFresh = false
 		return nil
+	}
+	if len(c.attached) != 0 {
+		// A write to an attachment locks that file when it joins (auxTxnDB).
+		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+			c.txFresh = false
+			return nil
+		}
 	}
 	nw, err := c.session()
 	if err != nil {
@@ -859,6 +866,13 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	if db.TempDatabaseOpened() {
 		c.tempOpened = true
 	}
+	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
+		c.tempOpened = false
+		if c.pragmaState == nil {
+			c.pragmaState = &engine.PragmaConnState{}
+		}
+		c.pragmaState.ResetTempSchema(hadCookie)
+	}
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
 	// may have set it, and a statement that reached a reader/writer Vdbe with
 	// autocommit on may have CLEARED it (deferFKAutocommitApply). Reading it
@@ -1012,9 +1026,7 @@ func (c *Conn) execPlainInTx(sqlText string, args []engine.Value) (driver.Result
 	if serr := c.schemaCorruptRefuses(sqlText); serr != nil {
 		return nil, serr
 	}
-	if !c.tempOpened && c.opensTempDatabase(sqlText) { // see execArgsBody
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText) // see execArgsBody
 	// execHeldTxn with nothing to wire on, and without its read-backs: the
 	// auto_vacuum request, the journal modes, temp_store and writable_schema
 	// are set by PRAGMAs, which plain DML is not.
@@ -1042,9 +1054,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// and database/sql routes a row-less caller here whatever the SQL is -- so
 	// this path notices it too. See queryArgs' identical note and
 	// Conn.tempOpened.
-	if !c.tempOpened && c.opensTempDatabase(sqlText) {
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText)
 	// "EXPLAIN <stmt>" describes a statement's program and runs nothing, so it
 	// belongs on the query path whichever database/sql method the caller used
 	// -- C SQLite's own sqlite3_exec("EXPLAIN ...") steps the description
@@ -1269,6 +1279,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			return err
 		}
 		db.SetLocalSchema(targetSchema)
+		if targetPath == c.path && targetSchema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		// Same unconditional wiring the read path does, for the same reason --
 		// see withAttachedReaders. Only when MAIN is the primary: a statement
 		// route sent to an attachment already runs against its owning file.
@@ -2359,9 +2372,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// where the connection notices that the statement OPENED its temp database
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
-	if !c.tempOpened && engine.StatementOpensTempDatabase(sqlText) {
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText)
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
 	// one of the is*Pragma helpers above), which fails outright unless
@@ -2760,6 +2771,9 @@ func (c *Conn) queryReturningArgs(sqlText string, args []engine.Value, targetPat
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
@@ -2804,6 +2818,9 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 	if targetPath == c.path {
 		// Wired BEFORE the snapshot, so SnapshotPager carries the attachments
 		// onto the pager the query actually runs on -- see execArgs' identical
@@ -2886,6 +2903,9 @@ func (c *Conn) walCheckpointQueryArgs(stmt *engine.PragmaStmt) (driver.Rows, err
 			return oerr
 		}
 		db.SetLocalSchema(schema)
+		if path == c.path && schema != "" {
+			defer db.SetLocalSchema("") // see dbForSchema
+		}
 		release, aerr := c.withAttachedReaders(db)
 		if aerr != nil {
 			c.discardSession(db)
@@ -2973,9 +2993,15 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		if write {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
 			// database attached at that moment (sqlite3BeginTransaction), so
-			// none of them can be detached until it ends.
+			// none of them can be detached until it ends, and one that is busy
+			// fails the BEGIN. EXCLUSIVE takes only the write lock on an
+			// attachment, so it does not lock out the attachment's readers.
 			for _, a := range c.attached {
 				a.touchedInTxn = true
+				if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+					c.abandonTxn()
+					return nil, err
+				}
 			}
 		}
 		return &execResult{lastInsertID: c.lastInsertRowid}, nil
@@ -3198,6 +3224,15 @@ func (c *Conn) plainDML(sqlText string) bool {
 	}
 	c.lastPlainText, c.lastPlain = sqlText, plain
 	return plain
+}
+
+// noteTempUse records what preparing sqlText does to the temp database, before
+// the statement runs.
+func (c *Conn) noteTempUse(sqlText string) {
+	c.pragmaState.PrepareTempSchema(sqlText, c.tempOpened)
+	if !c.tempOpened && c.opensTempDatabase(sqlText) {
+		c.tempOpened = true
+	}
 }
 
 // opensTempDatabase is engine.StatementOpensTempDatabase, remembered for the
