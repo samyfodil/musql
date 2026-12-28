@@ -2723,8 +2723,8 @@ var mainReadTxnPragmaNo = map[string]bool{
 }
 
 // StartsNoMainTransaction reports that sqlText, which ended with failed, has C
-// start no transaction on main, as far as the text alone tells.
-func StartsNoMainTransaction(sqlText string, failed error) bool {
+// start no transaction on main, as far as the text and this catalog tell.
+func (db *DB) StartsNoMainTransaction(sqlText string, failed error) bool {
 	if failed != nil {
 		msg := failed.Error()
 		if strings.Contains(msg, "syntax error") || strings.Contains(msg, "incomplete input") {
@@ -2735,6 +2735,9 @@ func StartsNoMainTransaction(sqlText string, failed error) bool {
 		return true
 	}
 	if stmt, err := ParsePragma(sqlText); err == nil {
+		if isTempSchemaQualifier(stmt.Schema) {
+			return true
+		}
 		if stmt.HasValue && (stmt.Name == "auto_vacuum" || stmt.Name == "journal_mode") {
 			return false
 		}
@@ -2748,14 +2751,56 @@ func StartsNoMainTransaction(sqlText string, failed error) bool {
 	case toks[0].isKw("BEGIN"):
 		return len(toks) < 2 || !toks[1].isKw("IMMEDIATE") && !toks[1].isKw("EXCLUSIVE")
 	case toks[0].isKw("SELECT"), toks[0].isKw("VALUES"), toks[0].isKw("WITH"):
-		return !slices.ContainsFunc(toks, func(t token) bool { return t.isKw("FROM") || t.isKw("IN") })
+		if !slices.ContainsFunc(toks, func(t token) bool { return t.isKw("FROM") || t.isKw("IN") }) {
+			return true
+		}
 	}
 	for _, kw := range []string{"COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH"} {
 		if toks[0].isKw(kw) {
 			return true
 		}
 	}
-	return false
+	return failed == nil && db.touchesOnlyTemp(sqlText, toks)
+}
+
+// touchesOnlyTemp reports a statement on temp tables alone.
+func (db *DB) touchesOnlyTemp(sqlText string, toks []token) bool {
+	isTemp := func(schema, name string) bool {
+		if schema != "" {
+			return isTempSchemaQualifier(schema)
+		}
+		return db.findTableMetaIn(scopeTemp, name) != nil || equalFoldName(name, "sqlite_temp_master") || equalFoldName(name, "sqlite_temp_schema")
+	}
+	if toks[0].isKw("CREATE") || toks[0].isKw("DROP") {
+		i := 1
+		temp := i < len(toks) && (toks[i].isKw("TEMP") || toks[i].isKw("TEMPORARY"))
+		if temp {
+			i++
+		}
+		if i >= len(toks) || !toks[i].isKw("TABLE") {
+			return false
+		}
+		if i++; i < len(toks) && toks[i].isKw("IF") {
+			for i < len(toks) && !toks[i].isKw("EXISTS") {
+				i++
+			}
+			i++
+		}
+		if i >= len(toks) || slices.ContainsFunc(toks, func(t token) bool { return t.isKw("SELECT") || t.isKw("REFERENCES") }) {
+			return false
+		}
+		schema := ""
+		if i+2 < len(toks) && toks[i+1].text == "." {
+			schema = toks[i].text
+		}
+		if toks[0].isKw("DROP") {
+			return db.droppedTemp // gone from the catalog by now
+		}
+		return temp || isTempSchemaQualifier(schema)
+	}
+	refs, understood, err := ReferencedTables(sqlText)
+	return understood && err == nil && len(refs) > 0 &&
+		!slices.ContainsFunc(refs, func(r TableRef) bool { return !isTemp(r.Schema, r.Table) })
 }
 
 // holdsAnyTempObject reports whether this session's TEMP catalog holds anything
@@ -4414,6 +4459,9 @@ func (db *DB) execAutoVacuum(stmt *PragmaStmt) error {
 	}
 	return nil
 }
+
+// AutoVacuum is the database's auto_vacuum mode.
+func (db *DB) AutoVacuum() int { return db.autoVacuum }
 
 // AutoVacuumPending reports this session's deferred auto_vacuum request, and
 // SetAutoVacuumPending carries one in. They exist for the driver, whose

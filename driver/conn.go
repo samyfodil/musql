@@ -426,6 +426,10 @@ type Conn struct {
 	shownAutoVacuum       int
 	shownAutoVacuumSchema string
 
+	// While watchMain, set for a transaction on an auto-vacuum database,
+	// mainHeld says one of its statements has started main's transaction.
+	watchMain, mainHeld bool
+
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
 	// that makes a temp object and dropped by Close; C's temp database belongs
@@ -677,6 +681,7 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 	db.MarkHeldTransaction()
 	db.MarkDeferredFKCommitter() // commitHeldSession runs the COMMIT check
 	c.tx = db
+	c.watchTxn(db)
 	c.txFresh = true
 	c.clearTouched()
 	return &Tx{conn: c}, nil
@@ -962,11 +967,39 @@ func (c *Conn) followMainCookie(sqlText string, err error) {
 			c.ensurePragmaState().StaleMainCookie()
 		}
 	}
-	if c.shownAutoVacuum != 0 && (!engine.StartsNoMainTransaction(sqlText, err) ||
-		c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd'))) {
-		c.shownAutoVacuum = 0 // ATTACH and DETACH may change what the name means
+	c.followMainTxn(sqlText, err)
+	c.cookieWatch = c.pragmaState.MainCookieStale() || c.shownAutoVacuum != 0 ||
+		c.tx != nil && c.watchMain && !c.mainHeld
+}
+
+// followMainTxn drops shownAutoVacuum when a statement starts main's
+// transaction, which reads the file's mode again (lockBtree); one already held
+// reads nothing.
+func (c *Conn) followMainTxn(sqlText string, failed error) {
+	held := c.tx != nil && c.mainHeld
+	if held || c.shownAutoVacuum == 0 && !(c.tx != nil && c.watchMain) {
+		return
 	}
-	c.cookieWatch = c.pragmaState.MainCookieStale() || c.shownAutoVacuum != 0
+	db := c.tx
+	if db == nil && c.ndb != nil {
+		db = c.ndb.DB
+	}
+	starts := db == nil || !db.StartsNoMainTransaction(sqlText, failed)
+	// ATTACH and DETACH may change what another name means.
+	if starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')) {
+		c.shownAutoVacuum = 0
+	}
+	// A statement that failed to prepare holds nothing.
+	c.mainHeld = starts && failed == nil
+}
+
+// watchTxn starts following whether the transaction just opened on db holds
+// main, which only an auto-vacuum database needs.
+func (c *Conn) watchTxn(db *engine.DB) {
+	c.mainHeld = false
+	if c.watchMain = db.AutoVacuum() != 0; c.watchMain {
+		c.cookieWatch = true
+	}
 }
 
 func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
@@ -3177,6 +3210,7 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		db.MarkHeldTransaction()     // see BeginTx's identical call
 		db.MarkDeferredFKCommitter() // ...and its identical promise
 		c.tx = db
+		c.watchTxn(db)
 		c.txFresh = !write
 		c.clearTouched()
 		if write {
@@ -3283,6 +3317,7 @@ func (c *Conn) execSavepointStmt(kind engine.SavepointKind, name, sqlText string
 		}
 		db.MarkHeldTransaction() // see execTxnStmt's identical call
 		c.tx = db
+		c.watchTxn(db)
 		c.clearTouched()
 		c.txSavepoint = name
 	}

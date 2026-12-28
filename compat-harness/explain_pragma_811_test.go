@@ -78,7 +78,35 @@ func TestExplainPragmaAppliesAtPrepare(t *testing.T) {
 	} {
 		cases = append(cases, av+keep+"PRAGMA auto_vacuum; PRAGMA main.auto_vacuum; B: PRAGMA auto_vacuum")
 	}
+	// Temp-only statements start nothing on main, and a transaction that holds
+	// main keeps the mode until a later one starts.
+	const get = "PRAGMA auto_vacuum; "
+	const temps = "PRAGMA auto_vacuum=1; CREATE TABLE q(a); CREATE TEMP TABLE tt(a); EXPLAIN PRAGMA auto_vacuum=2; "
+	for _, s := range []string{
+		"CREATE TEMP TABLE u(a); ", "CREATE TABLE temp.u(a); ", "INSERT INTO tt VALUES(1); ", "SELECT * FROM tt; ",
+		"UPDATE tt SET a=2; ", "DELETE FROM temp.tt; ", "SELECT * FROM sqlite_temp_master; ", "DROP TABLE tt; ",
+		"DROP TABLE temp.tt; ", "PRAGMA temp.user_version; ", "SELECT * FROM tt, q; ", "INSERT INTO tt SELECT a FROM q; ",
+		"CREATE TEMP TABLE u AS SELECT * FROM q; ", "DROP TABLE q; ",
+	} {
+		cases = append(cases, temps+s+get+"SELECT * FROM q; "+get)
+	}
+	const made = "PRAGMA auto_vacuum=1; CREATE TABLE q(a); "
+	const set = "EXPLAIN PRAGMA auto_vacuum=2; "
+	for _, begin := range []string{"BEGIN; ", "SAVEPOINT s; "} {
+		for _, held := range []string{"SELECT * FROM q; ", "INSERT INTO q VALUES(1); ", "PRAGMA user_version; "} {
+			cases = append(cases, made+begin+held+set+get+"SELECT * FROM q; "+get+"PRAGMA schema_version; "+get+
+				"COMMIT; "+get+"SELECT 1; "+get+"SELECT * FROM q; "+get)
+		}
+		cases = append(cases,
+			made+begin+set+get+"SELECT * FROM q; "+get+"COMMIT",
+			made+begin+"SELECT 1; SELECT * FROM nosuch; "+set+"SELECT * FROM q; "+get+"COMMIT",
+			made+begin+"SELECT * FROM q; "+set+"ROLLBACK; "+get+"SELECT * FROM q; "+get,
+		)
+	}
 	cases = append(cases,
+		made+"BEGIN IMMEDIATE; "+set+get+"SELECT * FROM q; "+get+"COMMIT; "+get+"SELECT * FROM q; "+get,
+		made+set+"BEGIN IMMEDIATE; "+get+"COMMIT",
+		made+"BEGIN; SELECT * FROM q; COMMIT; BEGIN; "+set+"SELECT * FROM q; "+get+"COMMIT",
 		av+"SELECT * FROM q; PRAGMA auto_vacuum; VACUUM; PRAGMA auto_vacuum",
 		av+"EXPLAIN PRAGMA auto_vacuum=1; PRAGMA auto_vacuum; EXPLAIN PRAGMA auto_vacuum=0; PRAGMA auto_vacuum",
 		"PRAGMA auto_vacuum=2; CREATE TABLE q(a); EXPLAIN PRAGMA auto_vacuum=1; PRAGMA auto_vacuum; SELECT * FROM q; PRAGMA auto_vacuum",

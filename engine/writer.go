@@ -625,6 +625,8 @@ type DB struct {
 	// spareMachine is a scrubbed VDBE machine runWrite keeps for the session's
 	// next statement (getMachineFrom); nil while one is running.
 	spareMachine *vdbe
+	// droppedTemp says the last DROP TABLE dropped a temp table (touchesOnlyTemp).
+	droppedTemp bool
 	// lastVerbRaw is mainReadTxnOf's raw statement text, and lastVerbRawVerb /
 	// lastVerbRawOK its leading verb: a memo keyed on the text itself.
 	lastVerbRaw     string
