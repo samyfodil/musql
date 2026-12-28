@@ -563,4 +563,7 @@ var pragmaRoutableToAttached = map[string]bool{
 	// Under the ignore_check_constraints guard at the routing site.
 	"integrity_check": true,
 	"quick_check":     true,
+	// The file's own counters, answered as main's are.
+	"page_count":     true,
+	"freelist_count": true,
 }

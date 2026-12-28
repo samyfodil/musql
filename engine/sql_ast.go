@@ -1193,6 +1193,12 @@ type SelectStmt struct {
 	// real compound arms appended to the same slice are ordinary.
 	ValuesArms int
 
+	// valuesUnnamed marks a VALUES row whose result columns have no name in C,
+	// so a compound's ORDER BY cannot match "columnN" against it
+	// (resolveCompoundOrderBy): a single row, or a leftmost multi-row VALUES
+	// that sqlite3MultiValues never put into a co-routine.
+	valuesUnnamed bool
+
 	// ValuesFold is how SQLite's sqlite3MultiValues folds those rows together,
 	// which decides the compound's output-column AFFINITY (and hence a CTAS's
 	// declared types, a derived table's coercions and PRAGMA table_info over a
