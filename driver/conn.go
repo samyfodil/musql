@@ -3201,8 +3201,6 @@ func (c *Conn) plainDML(sqlText string) bool {
 	return plain
 }
 
-// opensTempDatabase is engine.StatementOpensTempDatabase, remembered for the
-// statement asked about last: a pure function of the text.
 // noteTempUse records what preparing sqlText does to the temp database, before
 // the statement runs.
 func (c *Conn) noteTempUse(sqlText string) {
@@ -3212,6 +3210,8 @@ func (c *Conn) noteTempUse(sqlText string) {
 	}
 }
 
+// opensTempDatabase is engine.StatementOpensTempDatabase, remembered for the
+// statement asked about last: a pure function of the text.
 func (c *Conn) opensTempDatabase(sqlText string) bool {
 	if sqlText == c.lastTempText && sqlText != "" {
 		return c.lastTemp
