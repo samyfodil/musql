@@ -248,39 +248,28 @@ func TestExcludedCarriesNoColumnIdentity(t *testing.T) {
 	})
 }
 
-// TestTriggerBodyLimitWithheldWhenTheFromShadowsIt checks that LIMIT promotion
-// is withheld when a FROM clause has a table shadowing the pseudo-row name.
-func TestTriggerBodyLimitWithheldWhenTheFromShadowsIt(t *testing.T) {
-	for _, tc := range []struct{ name, body string }{
-		{"FROM a table named new", `INSERT INTO dst SELECT new.b FROM new LIMIT new.a`},
-		{"FROM aliased new", `INSERT INTO dst SELECT x.b FROM u AS new, u AS x LIMIT new.a`},
-		{"FROM a table named old", `INSERT INTO dst SELECT b FROM old LIMIT new.a`},
+// TestTriggerBodyLimitBesideATableNamedNew: LIMIT names no FROM item
+// (select.c, "pass an empty NameContext"), so new.a there is the firing row's
+// even beside a table named new, whose column the select list reads.
+func TestTriggerBodyLimitBesideATableNamedNew(t *testing.T) {
+	for _, body := range []string{
+		`SELECT new.b FROM new LIMIT new.a`,
+		`SELECT b FROM old LIMIT new.a`,
+		`SELECT x.b FROM u AS new, u AS x ORDER BY x.b LIMIT new.a`,
 	} {
-		res := run(t, "musql", []string{
+		differ(t, body, []string{
 			`CREATE TABLE t(a INTEGER, b INTEGER)`,
 			`CREATE TABLE new(a INTEGER, b INTEGER)`,
 			`CREATE TABLE old(a INTEGER, b INTEGER)`,
 			`CREATE TABLE u(a INTEGER, b INTEGER)`,
 			`CREATE TABLE dst(v INTEGER)`,
-			`INSERT INTO new VALUES(7,70),(8,80)`,
-			`INSERT INTO old VALUES(7,70),(8,80)`,
-			`INSERT INTO u VALUES(7,70),(8,80)`,
-			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN ` + tc.body + `; END`,
+			`INSERT INTO new VALUES(7,70),(8,80),(9,90)`,
+			`INSERT INTO old VALUES(7,70),(8,80),(9,90)`,
+			`INSERT INTO u VALUES(7,70),(8,80),(9,90)`,
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst ` + body + `; END`,
 			`INSERT INTO t VALUES(2,20)`,
-			`SELECT count(*) FROM dst`,
+			`SELECT v FROM dst ORDER BY v`,
 		})
-		if res[9]["kind"] != "error" {
-			t.Errorf("[%s] %s: the firing statement was answered, not declined: %v\n"+
-				"  a FROM item named new/old WINS the name in 3.53.3 (resolve.c:521's cnt==0), which this\n"+
-				"  compiler's arm order does not reproduce -- so serving the clause here answers the FIRING\n"+
-				"  row where the oracle answers the table. If compileColumn's order is fixed, delete this\n"+
-				"  withholding and turn these into differ() cases.", tc.name, tc.body, res[9])
-		}
-		if rows, _ := res[10]["rows"].([]any); len(rows) == 1 {
-			if cells, _ := rows[0].([]any); len(cells) == 1 && cells[0] != "I:0" {
-				t.Errorf("[%s] the declined trigger body still wrote %v rows into dst", tc.name, cells[0])
-			}
-		}
 	}
 	// Control: no shadowing, so promotion applies.
 	differ(t, "LIMIT new.a with nothing shadowing it", []string{

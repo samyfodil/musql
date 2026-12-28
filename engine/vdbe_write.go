@@ -1562,7 +1562,8 @@ func (c *compiler) emitUpsertArm(db *DB, tbl *tableMeta, stmt *insertStmt, up *u
 	// last so its name shadows the pseudo-table when the target itself is named
 	// "excluded", as C does (upsert3.test); an alias ("INSERT INTO excluded AS
 	// base") renames the target scope and frees "excluded" again.
-	targetScope := tableScope{name: writeScopeName(stmt.alias, tbl), cols: tbl.cols, colIndex: buildColIndex(tbl.cols), noRowid: tbl.withoutRowid}
+	targetName := writeScopeName(stmt.alias, tbl)
+	targetScope := tableScope{name: targetName, cols: tbl.cols, colIndex: buildColIndex(tbl.cols), noRowid: tbl.withoutRowid, triggerRowid: c.trig.hasRow(targetName)}
 	// excludedPseudoRowCols, not tbl.cols: the pseudo-row resolves NAMES to
 	// this row's registers but contributes NO declared affinity and NO
 	// declared collation to a comparison, because resolve.c's excluded. arm
@@ -2643,7 +2644,7 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Progra
 	// ROWID tables qualify (delete.c:487).
 	if stmt.where == nil && beforePlan == nil && firePlan == nil && stmt.returning == nil &&
 		trig == nil && !db.fkEnforce && !db.captureChanges {
-		c := newWriteScanCompilerAs(tbl, stmt.alias)
+		c := newWriteScanCompilerAs(tbl, stmt.alias, nil)
 		c.ownSchema = db.targetSchemaName(tbl)
 		initAddr := c.emit(Instruction{Op: OpInit})
 		c.patch(initAddr, 1)
@@ -2651,9 +2652,8 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Progra
 		c.emit(Instruction{Op: OpHalt})
 		return &Program{Insns: c.insns, NReg: c.nReg, NCursors: c.nCursor, NSubCache: c.nSub}, nil
 	}
-	c := newWriteScanCompilerAs(tbl, stmt.alias)
+	c := newWriteScanCompilerAs(tbl, stmt.alias, trig)
 	c.ownSchema = db.targetSchemaName(tbl)
-	c.trig = trig
 	// nQueryLoop 0 outside the loop; the WHERE span, and for an UPDATE the
 	// one-pass kind, say what it is inside (whereSpan, update.c:804).
 	c.nQueryLoopKnown = true
@@ -2973,9 +2973,8 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 			return nil, uerr
 		}
 	}
-	c := newWriteScanCompilerAs(tbl, stmt.alias)
+	c := newWriteScanCompilerAs(tbl, stmt.alias, trig)
 	c.ownSchema = db.targetSchemaName(tbl)
-	c.trig = trig
 	// nQueryLoop 0 outside the loop; the WHERE span, and for an UPDATE the
 	// one-pass kind, say what it is inside (whereSpan, update.c:804).
 	c.nQueryLoopKnown = true
@@ -3485,12 +3484,13 @@ func (db *DB) compileDdlWrite(kind ddlKind, sqlText string) (*Program, error) {
 // noRowid: a WITHOUT ROWID table has no rowid pseudo-column, so "rowid" fails
 // "no such column" at name resolution (resolve.c:628, build.c:2731) instead of
 // binding the row store's internal key.
-func newWriteScanCompilerAs(tbl *tableMeta, alias string) *compiler {
+func newWriteScanCompilerAs(tbl *tableMeta, alias string, trig *trigCompileCtx) *compiler {
+	name := writeScopeName(alias, tbl)
 	scope := compileScope{
-		tableScope: tableScope{name: writeScopeName(alias, tbl), cols: tbl.cols, colIndex: buildColIndex(tbl.cols), offset: 0, noRowid: tbl.withoutRowid},
+		tableScope: tableScope{name: name, cols: tbl.cols, colIndex: buildColIndex(tbl.cols), offset: 0, noRowid: tbl.withoutRowid, triggerRowid: trig.hasRow(name)},
 		cursor:     0,
 	}
-	return &compiler{scopes: []compileScope{scope}, nCursor: 1, writeTbl: tbl, writeAlias: alias}
+	return &compiler{scopes: []compileScope{scope}, nCursor: 1, writeTbl: tbl, writeAlias: alias, trig: trig}
 }
 
 // emitSetValue compiles one SET right-hand side. When selfRead says it holds a

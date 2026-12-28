@@ -1207,7 +1207,7 @@ func (p *ReadOnlyPager) execSelect(stmt *SelectStmt, outer *evalCtx, params []Va
 	}
 	// Names reached through a parenthesized join group resolve as C's
 	// SF_NestedFrom subquery makes them (nested_from_bind.go).
-	bound, berr := p.nfBindSelect(stmt, outer == nil)
+	bound, berr := p.nfBindSelect(stmt, outer == nil, nil)
 	if berr != nil {
 		return nil, nil, berr
 	}

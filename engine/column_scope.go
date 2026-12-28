@@ -90,6 +90,11 @@ type tableScope struct {
 	// pseudo-rowid on this scope. false for every ordinary table scope.
 	noRowid bool
 
+	// triggerRowid marks a FROM item named "new" or "old" in the body of a
+	// trigger that has that row: "new.rowid" is then the row's, never this
+	// item's (lookupName tries the row first, resolve.c:522 and :618).
+	triggerRowid bool
+
 	// lift, for a subquery, view or CTE of a FROM clause, answers how C reads
 	// its columns from a window query nested in that SELECT (cFlatLift).
 	lift *cFlatLift
@@ -482,7 +487,7 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 				if isRowidAliasName(lname) && laterScopeHasColumn(len(c.tables)-i-1, func(k int) *tableScope { return &c.tables[i+1+k] }, qualifier, lname) {
 					continue // a later item's real column wins (resolveInScopes)
 				}
-				if isRowidAliasName(lname) && !ts.noRowid {
+				if isRowidAliasName(lname) && !ts.noRowid && !ts.triggerRowid {
 					// Two FROM items share this qualifier (an unaliased self-join, or
 					// one alias written twice), both offering a rowid that coalescing
 					// never hides: "SELECT t1.rowid FROM t1 NATURAL JOIN t1" is

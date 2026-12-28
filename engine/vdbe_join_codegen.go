@@ -917,6 +917,13 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 	}
 	annotateNestedRowidNames(items, srcs, absToSrcs)
 	annotateNestedColNames(items, srcs, absToSrcs)
+	trig := enclosingTriggerCtx(c)
+	for i := range srcs {
+		srcs[i].scope.triggerRowid = trig.hasRow(srcs[i].scope.name)
+		for j := range srcs[i].memberScopes {
+			srcs[i].memberScopes[j].triggerRowid = trig.hasRow(srcs[i].memberScopes[j].name)
+		}
+	}
 	return srcs, nil
 }
 

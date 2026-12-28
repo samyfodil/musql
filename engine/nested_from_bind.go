@@ -171,6 +171,7 @@ type nfNC struct {
 // nfBinder carries one statement's resolution.
 type nfBinder struct {
 	p        *ReadOnlyPager
+	trig     *trigCompileCtx // of the trigger body stmt is in, or nil
 	synthSeq int
 	err      error // the first C error, in C's order
 	abstain  bool
@@ -187,14 +188,14 @@ func isNFSynthAlias(s string) bool { return strings.HasPrefix(s, nfMarker) }
 // nfBindSelect rewrites stmt, a statement's top-level SELECT, as described
 // above. It returns stmt itself when no SELECT in it holds a group, or when
 // the port does not cover it.
-func (p *ReadOnlyPager) nfBindSelect(stmt *SelectStmt, topLevel bool) (*SelectStmt, error) {
+func (p *ReadOnlyPager) nfBindSelect(stmt *SelectStmt, topLevel bool, trig *trigCompileCtx) (*SelectStmt, error) {
 	if stmt == nil || stmt.nfBound || !selectTreeHasNested(stmt) {
 		return stmt, nil
 	}
 	if p == nil || p.colNameMode().full {
 		return stmt, nil
 	}
-	b := &nfBinder{p: p}
+	b := &nfBinder{p: p, trig: trig}
 	cp := nfCopySelect(stmt)
 	var outer *nfNC
 	if !topLevel {
@@ -1454,6 +1455,9 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 					pMatch = it
 				}
 			}
+		}
+		if cnt == 0 && zDb == "" && b.trig.hasColumn(zTab, zCol) {
+			return nfLookup{unknown: true}, nil // the firing row's; compileColumn reads it
 		}
 		if cnt == 0 && cntTab >= 1 && pMatch != nil && isRowidAliasName(zCol) && (pMatch.visRow || pMatch.nested != nil) {
 			cnt = cntTab

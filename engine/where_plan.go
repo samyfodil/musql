@@ -21,6 +21,7 @@ package engine
 
 import (
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -2104,8 +2105,11 @@ func wherePlanColumnRef(jts []joinedTable, scopes []tableScope, e Expr) (int, in
 	// A name matching no declared column is the rowid pseudo-column, which
 	// SQLite resolves to TK_COLUMN with iColumn == -1. A name matching two
 	// tables is ambiguous, and anything else is an outer reference or a
-	// select-list alias -- neither is this FROM clause's plain column.
-	if found == 0 && isRowidName(lname) {
+	// select-list alias -- neither is this FROM clause's plain column. Nor is a
+	// trigger's "new.rowid" (tableScope.triggerRowid).
+	if found == 0 && isRowidName(lname) && !slices.ContainsFunc(scopes, func(s tableScope) bool {
+		return s.triggerRowid && equalFoldName(s.name, ce.Qualifier)
+	}) {
 		if ce.Qualifier != "" {
 			for i := range scopes {
 				if equalFoldName(scopes[i].name, ce.Qualifier) {
