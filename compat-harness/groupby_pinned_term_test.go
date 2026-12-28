@@ -135,11 +135,13 @@ func TestGroupByPinnedTerm(t *testing.T) {
 		{q: `SELECT count(DISTINCT k) FROM big WHERE k = 5`, ordered: true},
 	}
 	// C sorts these where no index walks n, so the pinned term decides
-	// nothing there.
-	indexed := append(slices.Clone(cases),
+	// nothing there; with one it does.
+	cases = append(cases,
 		pinnedCase{q: `SELECT k, n, count(*) FROM big WHERE k = ` + sub + ` GROUP BY k, n`, ordered: true},
 		pinnedCase{q: `SELECT k, n, count(*) FROM big WHERE k = ` + sub + ` GROUP BY n, k`, ordered: true},
+		pinnedCase{q: `SELECT n, count(DISTINCT k) FROM big WHERE k = ` + sub + ` GROUP BY n`, ordered: true},
 	)
+	indexed := cases
 	run := func(t *testing.T, setup []string, cases []pinnedCase) {
 		mq, c := openPinnedPair(t, setup)
 		for _, tc := range cases {
