@@ -1288,11 +1288,17 @@ func resolveSubProgramLimitOffset(pager *ReadOnlyPager, stmt *SelectStmt) (resto
 		return fail(fmt.Errorf("%w: subquery with an unresolved LIMIT/OFFSET expression", errVDBEUnsupported))
 	}
 	// A bound parameter is left for the codegen to code into the counter register,
-	// as C does (select.c:2547); its value is unknown at compile time. The caller
-	// checks the program for the matching OpLimitCounter, so a body that ignored
-	// it declines.
+	// as C does (select.c:2547). The caller checks the program for the matching
+	// OpLimitCounter, so a body that ignored it declines. A compound has no
+	// instructions to code into, and an aggregate codes its counters from
+	// integers, so a read, whose bound values the compile has, folds their
+	// clauses with them.
+	var args []Value
 	if exprHasParam(stmt.LimitParam) || exprHasParam(stmt.OffsetParam) {
-		return restore, nil, nil
+		if len(stmt.Compound) == 0 && !selectIsAggregateQuery(stmt) || !pager.planArgsKnown {
+			return restore, nil, nil
+		}
+		args = pager.planArgs
 	}
 	// fold reports false when the clause must be left for the codegen. That is
 	// exactly errLimitNotInteger: C raises it from OP_MustBeInt when the SELECT runs
@@ -1300,7 +1306,7 @@ func resolveSubProgramLimitOffset(pager *ReadOnlyPager, stmt *SelectStmt) (resto
 	// 5.5). Other failures still fail the compile. A compound body is excluded: it
 	// has no instructions to code into.
 	fold := func(e Expr) (int64, bool, error) {
-		n, ferr := foldLimitOffsetExpr(pager, e, nil)
+		n, ferr := foldLimitOffsetExpr(pager, e, args)
 		switch {
 		case ferr == nil:
 			return n, true, nil
@@ -1355,8 +1361,7 @@ func (p *ReadOnlyPager) noteRunFold() {
 // foldLimitOffsetExpr evaluates one LIMIT/OFFSET expression to the integer the
 // *int64 Limit/Offset needs by compiling it as a one-column FROM-less SELECT and
 // running it once (subqueries compile as sub-Programs). args are the bound
-// parameters: nil from resolveSubProgramLimitOffset (which declines
-// parameters), real ones from resolveNoFromLimitOffset.
+// parameters, nil where the compile does not have them.
 //
 // The synthetic SELECT allows aggregates and window functions (resolve.c:1966)
 // where the clause does not (resolve.c:1903), so requireZeroedNameContext
