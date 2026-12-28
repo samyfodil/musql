@@ -1112,7 +1112,7 @@ func (db *DB) fkRowMutated(tbl *tableMeta, oldRowid, newRowid uint64, old, new [
 		w := fkParentWork{fk: fk}
 		// An UPDATE that assigns no parent key column cannot orphan or adopt a
 		// child (fkParentSide ignores the scan errors then too; C skips the scan,
-		// fkParentIsModified), so the O(child rows) scan is skipped.
+		// fkParentIsModified), so the search is skipped.
 		scan := !(ev.old != nil && ev.new != nil && ev.mask != nil && !fkAssignsParentCols(fk, ev.mask))
 		if k, ok := fkParentKeyOf(fk, ev.old); ok {
 			w.oldKey = k
@@ -1838,7 +1838,7 @@ func (db *DB) fkChildRowsMatching(fk *fkConstraint, parentKey []Value) ([]uint64
 	var out []uint64
 	var scanErr error
 	var errRid uint64
-	for rid, crow := range fk.child.rows.all() {
+	test := func(rid uint64, crow []Value) {
 		row := normalizeRow(fk.child.name, fk.child.cols, fk.child.ipkIndex, rid, crow)
 		match := true
 		for i, ci := range fk.childIdx {
@@ -1854,7 +1854,11 @@ func (db *DB) fkChildRowsMatching(fk *fkConstraint, parentKey []Value) ([]uint64
 				match = false
 				break
 			}
-			if compareValuesCollatedEnc(applyAffinityToValue(row[ci], fk.affs[i]), parentKey[i], fk.colls[i], db.encoding()) != 0 {
+			aff := fk.affs[i]
+			if aff == affReal {
+				aff = affNumeric // a comparison rounds no INTEGER to a REAL
+			}
+			if compareValuesCollatedEnc(applyAffinityToValue(row[ci], aff), parentKey[i], fk.colls[i], db.encoding()) != 0 {
 				match = false
 				break
 			}
@@ -1863,11 +1867,64 @@ func (db *DB) fkChildRowsMatching(fk *fkConstraint, parentKey []Value) ([]uint64
 			out = append(out, rid)
 		}
 	}
+	if cands, ok := db.fkChildCandidates(fk, parentKey); ok {
+		for _, rid := range cands {
+			if crow, have := fk.child.rows.get(uint64(rid)); have {
+				test(uint64(rid), crow)
+			}
+		}
+	} else {
+		for rid, crow := range fk.child.rows.all() {
+			test(rid, crow)
+		}
+	}
 	if scanErr != nil {
 		return nil, scanErr
 	}
 	sort.Slice(out, func(i, j int) bool { return rowidLess(out[i], out[j]) })
 	return out, nil
+}
+
+// fkChildCandidates narrows fkChildRowsMatching's search to the child rows that
+// may hold parentKey, or reports false when the child must be scanned: no key
+// column can be asked, or half the rows hold the key. It only prunes; the
+// caller re-checks every candidate.
+//
+// The store answers from an equality index it has of any column, so the child
+// key needs no declared one. Of several key columns the one naming the fewest
+// rows is asked.
+func (db *DB) fkChildCandidates(fk *fkConstraint, parentKey []Value) ([]int64, bool) {
+	child := fk.child
+	if child.rows == nil {
+		return nil, false
+	}
+	keys := make([]idxSeekKey, 0, len(fk.childIdx))
+	for i, ci := range fk.childIdx {
+		if c := child.cols[ci]; c.IsGenerated() && !c.GeneratedStored {
+			// Its expression may raise, and its cell in an older file be no
+			// value. A later column is no key either: the scan raises at a row
+			// this one raises on, which a seek would pass over.
+			break
+		}
+		if ci == child.ipkIndex {
+			// Stored NULL: the value is the rowid, which only an integer equals.
+			v := applyAffinityToValue(parentKey[i], affInteger)
+			if v.Typ != Int {
+				return nil, true
+			}
+			return []int64{v.I}, true
+		}
+		if v := parentKey[i]; v.Typ == Text && isUTF16(db.encoding()) && !isASCII(string(v.S)) {
+			continue // malformed bytes, which no seek for v names, may read as v
+		}
+		keys = append(keys, idxSeekKey{col: ci, probe: parentKey[i], coll: fk.colls[i], strict: fk.affs[i] == affNone})
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	p := newReadOnlyPager()
+	p.segs = &segSource{live: map[uint32]*rowStore{child.rootPage: child.rows}}
+	return p.SeekIndexRowidsByKeys(child.rootPage, keys)
 }
 
 // fkParentRowMatches compares one stored parent row against an
