@@ -29,21 +29,16 @@ func i1PagerWith(t *testing.T, stmts ...string) *ReadOnlyPager {
 }
 
 // TestVtabUnusableInputDeclinesNotEmpty is the wrong-answer gate. Each query
-// names a hidden INPUT column of an eponymous module against another FROM
-// item's column that this engine's own loop order binds LATER, so the
-// constraint really is unusable where the table is materialized. Every one of
-// them must ERROR. Returning zero rows -- what dropping the constraint
-// produced -- is the failure this test exists to catch, so the assertion
-// deliberately rejects "no error, no rows" rather than accepting it.
+// names a hidden INPUT column of an eponymous module against a column no loop
+// order binds before it: its own, a table a CROSS or LEFT JOIN keeps after it,
+// or a function that reads it in turn. Every one of them must ERROR. Returning
+// zero rows -- what dropping the constraint produced -- is the failure this
+// test exists to catch, so the assertion deliberately rejects "no error, no
+// rows" rather than accepting it.
 //
-// The equivalent shapes whose correlated table this engine's loop order binds
-// FIRST are no longer here: they are answered now, per outer row, and pinned
-// against the oracle in TestVtabCorrelatedInputAnswers below. What separates
-// the two lists is purely WHICH ORDER computeExecOrder (join.go) chose, which
-// is why each query here has a partner there that differs only in FROM order
-// or in carrying one extra single-table filter -- the "min remaining need"
-// placement puts an own-filtered table first, and a virtual table placed first
-// has nothing to correlate to. See vtab_correlated.go's doc comment.
+// The equivalent shapes whose correlated table can be bound FIRST are answered,
+// per outer row, and pinned against the oracle in
+// TestVtabCorrelatedInputAnswers below.
 func TestVtabUnusableInputDeclinesNotEmpty(t *testing.T) {
 	p := i1PagerWith(t,
 		`CREATE TABLE t(id INTEGER PRIMARY KEY, j TEXT, n TEXT)`,
@@ -51,29 +46,24 @@ func TestVtabUnusableInputDeclinesNotEmpty(t *testing.T) {
 	)
 	for _, q := range []string{
 		// json_each / json_tree: json.c:5493 rejects an unusable JSON or ROOT.
-		`SELECT t.id, e.value FROM json_each e, t WHERE e.json = t.j`,
-		`SELECT t.id, e.value FROM json_tree e, t WHERE e.json = t.j`,
-		// "e.json = '[9]'" is a single-table filter, so this engine's own
-		// placement binds json_each FIRST and the ROOT constraint is left
-		// unusable -- json.c:5493 rejects an unusable ROOT exactly as it does
-		// an unusable JSON.
-		`SELECT t.id, e.value FROM t, json_each e WHERE e.json = '[9]' AND e.root = t.j`,
-		// ...and the same thing one conjunct at a time: with no filter of its
-		// own json_each is bound second and this is answered (see the partner
-		// test); with one, it is bound first and declines.
-		`SELECT t.id, e.value FROM t, json_each e WHERE e.json = t.j AND e.value > 1`,
+		`SELECT e.value FROM json_each e WHERE e.json = e.value`,
+		`SELECT e.value FROM json_tree e WHERE e.json IN (e.value)`,
+		`SELECT e.value FROM json_each e WHERE e.json = '[1]' AND e.root = e.value`,
+		`SELECT a.value FROM json_each a, json_each b WHERE a.json = b.value AND b.json = a.value`,
+		`SELECT t.id, e.value FROM json_each e CROSS JOIN t WHERE e.json = t.j`,
+		`SELECT t.id, e.value FROM json_each e LEFT JOIN t ON 1 WHERE e.json IN (t.j)`,
 		// generate_series: series.c:867 rejects an unusable start/stop/step.
-		`SELECT s.value FROM generate_series s, t WHERE s.start = t.id AND s.stop = 3`,
+		`SELECT s.value FROM generate_series s CROSS JOIN t WHERE s.start = t.id AND s.stop = 3`,
 		// step, not start/stop: with a bounded start and stop supplied, this is
 		// the case that ONLY series.c:867's rejection catches. ("... AND s.stop
 		// = t.id" is not in this list on purpose -- musql's seriesCursor
 		// declines an unbounded series independently, so it errors either way
 		// and would be a blind case.)
-		`SELECT s.value FROM t, generate_series s WHERE s.start = 1 AND s.stop = 5 AND s.step = t.id`,
+		`SELECT s.value FROM generate_series s CROSS JOIN t WHERE s.start = 1 AND s.stop = 5 AND s.step = t.id`,
 		// pragma_*: pragma.c:2904 rejects an unusable equality on a hidden
 		// input, and does so without first asking whether a usable one already
 		// supplied that input.
-		`SELECT t.id, pt.name FROM pragma_table_info pt, t WHERE pt.arg = t.n`,
+		`SELECT t.id, pt.name FROM pragma_table_info pt CROSS JOIN t WHERE pt.arg = t.n`,
 	} {
 		_, rows, err := p.Query(q)
 		if err == nil {
@@ -114,6 +104,22 @@ func TestVtabCorrelatedInputAnswers(t *testing.T) {
 		// each time -- the property fts3tok1.test 1.13.2 turns on.
 		{`SELECT t.id, e.rowid, e.value FROM t, json_each e WHERE e.json = t.j`,
 			[]string{"1|0|1", "1|1|2", "2|0|3"}},
+		// Written first, or filtered on a column of its own, the module still
+		// runs inside the table it reads: C has no other plan.
+		{`SELECT t.id, e.value FROM json_each e, t WHERE e.json = t.j`,
+			[]string{"1|1", "1|2", "2|3"}},
+		{`SELECT t.id, e.value FROM json_tree e, t WHERE e.json = t.j`,
+			[]string{"1|[1,2]", "1|1", "1|2", "2|[3]", "2|3"}},
+		{`SELECT t.id, e.value FROM t, json_each e WHERE e.json = t.j AND e.value > 1`,
+			[]string{"1|2", "2|3"}},
+		{`SELECT t.id, pt.name FROM pragma_table_info pt, t WHERE pt.arg = t.n`,
+			[]string{"1|id", "1|j", "1|n", "2|id", "2|j", "2|n"}},
+		// The oracle has no generate_series; these two are the 3.53.3
+		// extension's (ext/misc/series.c).
+		{`SELECT t.id, s.value FROM generate_series s, t WHERE s.start = t.id AND s.stop = 3`,
+			[]string{"1|1", "1|2", "1|3", "2|2", "2|3"}},
+		{`SELECT t.id, s.value FROM t, generate_series s WHERE s.start = 1 AND s.stop = 5 AND s.step = t.id`,
+			[]string{"1|1", "1|2", "1|3", "1|4", "1|5", "2|1", "2|3", "2|5"}},
 	} {
 		_, rows, err := p.Query(c.q)
 		if err != nil {

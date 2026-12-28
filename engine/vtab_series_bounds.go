@@ -4,7 +4,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strings"
 )
 
 // C's generate_series omits every constraint its xBestIndex consumes
@@ -111,12 +110,11 @@ type seriesScope struct {
 	name  string
 	rowid bool // an unqualified rowid is this item's
 	known func(Expr) bool
-	// sub is the affinity of an IN subquery's column, whether it is a
-	// column's, and its collation, when the subquery reads nothing of this
-	// statement and the collation is a built-in one.
-	sub func(*SelectStmt) (affinity, bool, string, bool)
-	// rows are the IN subqueries that read an enclosing query's row: their
-	// values are computed for each run of this statement (vtabInRowsFn).
+	// sub is what an IN subquery gives its loop, false for one that no loop
+	// can take its values from.
+	sub func(*SelectStmt) (inSubquery, bool)
+	// rows are the IN subqueries that read another row: their values are
+	// computed where that row is current (vtabInRowsFn).
 	rows map[*SelectStmt]bool
 }
 
@@ -176,8 +174,8 @@ func (s seriesScope) real(e Expr) (seriesTerm, bool) {
 	}
 	switch {
 	case in.Sub != nil:
-		_, _, _, t.known = s.sub(in.Sub)
-		t.sub, t.loop = in.Sub, true
+		sub, ok := s.sub(in.Sub)
+		t.sub, t.loop, t.known = in.Sub, ok, ok && len(sub.reads) == 0
 	case len(in.List) == 1:
 		t.rhs = in.List[0]
 	default:
@@ -401,19 +399,18 @@ func (t seriesTerm) loopCall(s seriesScope) Expr {
 		col = seriesColValue
 	}
 	if t.sub != nil {
-		var subAff affinity
-		var subCol bool
-		subAff, subCol, coll, _ = s.sub(t.sub)
-		aff = cCompareAffinity(aff, true, subAff, subCol)
+		sub, _ := s.sub(t.sub)
+		coll = sub.coll
+		aff = cCompareAffinity(aff, true, sub.aff, sub.isCol)
 		if seriesOuterValue(t.sub, s.known) {
 			// Its one row's one value, read like a list's.
-			return vtabInLoopCall(col, aff, coll, []Expr{t.sub.Columns[0].Expr}, nil)
+			return vtabInLoopCall(col, aff, coll, []Expr{t.sub.Columns[0].Expr}, nil, false)
 		}
 		if s.rows[t.sub] {
-			return vtabInLoopCall(col, aff, coll, []Expr{FuncExpr{Name: vtabInRowsFn, Args: []Expr{SubqueryExpr{Stmt: t.sub}}}}, nil)
+			return vtabInLoopCall(col, aff, coll, []Expr{FuncExpr{Name: vtabInRowsFn, Args: []Expr{SubqueryExpr{Stmt: t.sub}}}}, nil, false)
 		}
 	}
-	return vtabInLoopCall(col, aff, coll, t.list, t.sub)
+	return vtabInLoopCall(col, aff, coll, t.list, t.sub, false)
 }
 
 // seriesBoundExpr is bound e read through conversion fn: a literal read here,
@@ -467,7 +464,7 @@ type seriesPlan struct {
 }
 
 // seriesItemPlan is the plan for it, or false when it changes nothing.
-func seriesItemPlan(it *FromItem, conj []Expr, rowid bool, known func(Expr) bool, sub func(*SelectStmt) (affinity, bool, string, bool), rows map[*SelectStmt]bool) (seriesPlan, bool, error) {
+func seriesItemPlan(it *FromItem, conj []Expr, rowid bool, known func(Expr) bool, sub func(*SelectStmt) (inSubquery, bool), rows map[*SelectStmt]bool) (seriesPlan, bool, error) {
 	vcols, _, err := seriesModule{}.Connect(nil)
 	if err != nil {
 		return seriesPlan{}, false, nil
@@ -486,16 +483,21 @@ func seriesItemPlan(it *FromItem, conj []Expr, rowid bool, known func(Expr) bool
 		return seriesPlan{}, false, nil
 	}
 	// The rowid is value's: a column with a constraint whose usability, or
-	// whose rows, cannot be told here is left whole.
+	// whose rows, cannot be told here is left whole. An IN alone on an input
+	// is used or the plan refused (series.c:867).
 	slot := func(col int) int {
 		if col == seriesColRowid {
 			return seriesColValue
 		}
 		return col
 	}
+	on := map[int]int{}
+	for _, t := range terms {
+		on[slot(t.col)]++
+	}
 	unknown := map[int]bool{}
 	for _, t := range terms {
-		if !t.known {
+		if !t.known && !(t.loop && slot(t.col) != seriesColValue && on[t.col] == 1) {
 			unknown[slot(t.col)] = true
 		}
 	}
@@ -558,12 +560,15 @@ func seriesItemPlan(it *FromItem, conj []Expr, rowid bool, known func(Expr) bool
 // seriesBoundConjuncts is stmt with every constraint a generate_series in srcs
 // consumes tested as C's series makes its rows, and those sources' tvfWhere
 // offering the module the consumed constraints alone. It is stmt itself when
-// there is none.
+// there is none. A series on the right of a LEFT JOIN consumes its own ON's
+// (vtabInputClause).
 func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []joinSource) (*SelectStmt, error) {
-	if stmt == nil || stmt.Where == nil {
+	if stmt == nil || !slices.ContainsFunc(srcs, func(s joinSource) bool { return s.vtabSeries }) {
 		return stmt, nil
 	}
-	conj := splitTopLevelAnd(stmt.Where)
+	saved := c.scopes
+	c.scopes = joinScopes(srcs)
+	defer func() { c.scopes = saved }()
 	own := map[string]bool{}
 	for _, it := range stmt.From {
 		if it.Alias != "" {
@@ -577,51 +582,59 @@ func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs 
 		return exprRefsOnly(e, func(c ColumnExpr) bool { return c.Qualifier != "" && !own[r33sFoldIdent(c.Qualifier)] })
 	}
 	rows := map[*SelectStmt]bool{}
-	sub := func(s *SelectStmt) (affinity, bool, string, bool) {
-		// One that compiles with no enclosing scope reads nothing outside it.
-		// One that reads an enclosing query's row, and nothing of this
-		// statement's, gives values fixed for each run of this statement, as
-		// C's IN loop takes them: the one value, when it is no more than that
-		// (seriesOuterValue), or else its rows, run for each.
-		var outer *evalCtx
-		if _, err := compileSubProgram(p, s, nil); err != nil {
-			if c == nil {
-				return affNone, false, "", false
-			}
-			if !seriesOuterValue(s, known) {
-				var cerr error = err
-				if c.outer != nil {
-					p.keepingCTEUses(func() { _, cerr = compileSubProgram(p, s, c.outer) })
-				}
-				if cerr != nil {
-					return affNone, false, "", false
-				}
-				rows[s] = true
-			}
-			outer = c.enclosingAffCtx()
+	sub := func(s *SelectStmt) (inSubquery, bool) {
+		in, ok := c.inSubquery(s)
+		if ok && !rows[s] {
+			// One that compiles with no enclosing scope reads nothing outside
+			// it. Another gives the one value, when it is no more than that
+			// (seriesOuterValue), or else its rows, run for each row it reads.
+			_, err := compileSubProgram(p, s, nil)
+			rows[s] = err != nil && !seriesOuterValue(s, known)
 		}
-		affs, mats, ok := p.subqueryOutputAffinities(s, outer)
-		if !ok || len(affs) != 1 {
-			return affNone, false, "", false
-		}
-		colls, ok := p.subqueryOutputCollations(s, outer)
-		if !ok || len(colls) != 1 {
-			return affNone, false, "", false
-		}
-		// The key's (sqlite3BinaryCompareCollSeq): the subquery column's when
-		// written with COLLATE, else the series column's, BINARY, before any
-		// collation the subquery's column was declared with.
-		coll, explicit := exprCollation(colls[0])
-		if !explicit {
-			coll = ""
-		}
-		switch strings.ToUpper(coll) {
-		case "", "BINARY", "NOCASE", "RTRIM":
-		default:
-			return affNone, false, "", false
-		}
-		return affs[0], mats[0], coll, true
+		return in, ok
 	}
+	plan := func(clause Expr, items []int) (Expr, error) {
+		return seriesBoundClause(clause, srcs, items, func(it *FromItem, conj []Expr) (seriesPlan, bool, error) {
+			return seriesItemPlan(it, conj, len(stmt.From) == 1, known, sub, rows)
+		})
+	}
+	var inWhere []int
+	for i := range srcs {
+		if !srcs[i].vtabSeries {
+			continue
+		}
+		clause, own := vtabInputClause(srcs, i, stmt)
+		if !own {
+			inWhere = append(inWhere, i)
+		} else if srcs[i].left && clause != nil && !hasRightOuter(joinedTablesFor(srcs)) {
+			on, err := plan(clause, []int{i})
+			if err != nil {
+				return nil, err
+			}
+			srcs[i].on = on
+		}
+	}
+	if stmt.Where != nil && len(inWhere) > 0 {
+		where, err := plan(stmt.Where, inWhere)
+		if err != nil {
+			return nil, err
+		}
+		s2 := *stmt
+		s2.Where = where
+		stmt = &s2
+	}
+	for i := range srcs {
+		if it := srcs[i].vtabItem; srcs[i].vtabSeries && len(srcs[i].vtabRowIn) > 0 {
+			it.tvfWhere = append(it.tvfWhere[:len(it.tvfWhere):len(it.tvfWhere)], srcs[i].vtabRowIn...)
+		}
+	}
+	return stmt, nil
+}
+
+// seriesBoundClause is clause with every constraint the series among srcs at
+// items consume tested as C's series makes its rows, their tvfWhere rewritten.
+func seriesBoundClause(clause Expr, srcs []joinSource, items []int, plan func(*FromItem, []Expr) (seriesPlan, bool, error)) (Expr, error) {
+	conj := splitTopLevelAnd(clause)
 	var betweens []int
 	for j, e := range conj {
 		if b, ok := e.(BetweenExpr); ok && !b.Not {
@@ -631,19 +644,12 @@ func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs 
 	var plans []seriesPlan
 	at := map[int]Expr{}
 	var extra []Expr
-	for i := range srcs {
+	for _, i := range items {
 		it := srcs[i].vtabItem
-		if it == nil || it.Subquery != nil || len(it.tvfWhere) != len(conj)+2*len(betweens) {
+		if len(it.tvfWhere) != len(conj)+2*len(betweens) {
 			continue
 		}
-		mod, _, err := p.resolveVtabModuleForItem(*it)
-		if err != nil {
-			continue
-		}
-		if _, isSeries := mod.(seriesModule); !isSeries {
-			continue
-		}
-		pl, ok, err := seriesItemPlan(it, conj, len(stmt.From) == 1, known, sub, rows)
+		pl, ok, err := plan(it, conj)
 		if err != nil {
 			return nil, err
 		}
@@ -652,7 +658,7 @@ func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs 
 		}
 		for j, e := range pl.at {
 			if _, dup := at[j]; dup {
-				return stmt, nil // two series consume it: neither's bound is it
+				return clause, nil // two series consume it: neither's bound is it
 			}
 			at[j] = e
 		}
@@ -660,23 +666,26 @@ func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs 
 		plans = append(plans, pl)
 	}
 	if len(plans) == 0 {
-		return stmt, nil
+		return clause, nil
 	}
 	out := slices.Clone(conj)
 	for j, e := range at {
 		out[j] = e
 	}
 	out = append(out, extra...)
-	where := out[0]
-	for _, e := range out[1:] {
-		where = BinaryExpr{Op: "AND", L: where, R: e}
-	}
-	s2 := *stmt
-	s2.Where = where
 	for _, pl := range plans {
 		tvf := slices.Clone(out[:len(conj)])
+		for j, e := range pl.it.tvfWhere[:len(conj)] {
+			// An IN the clause tests again (vtabInputTerms).
+			if _, isLoop := vtabInLoopList(e); isLoop {
+				tvf[j] = e
+			}
+		}
 		for j := range pl.blank {
 			tvf[j] = seriesTrue
+		}
+		for j, e := range pl.at {
+			tvf[j] = e
 		}
 		for j, e := range pl.loops {
 			tvf[j] = e
@@ -696,7 +705,7 @@ func seriesBoundConjuncts(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs 
 		}
 		pl.it.tvfWhere = append(tvf, extra...)
 	}
-	return &s2, nil
+	return andConjuncts(out), nil
 }
 
 // seriesOuterValue reports a subquery that is one value computed from what

@@ -9,19 +9,20 @@ import (
 // distinct value of the IN, as C's IN loop around OP_VFilter does (codeINTerm,
 // wherecode.c:668): the values of an ephemeral index over the right-hand side,
 // keyed with the IN's affinity and compared as a record under its collation,
-// in ascending order, NULLs skipped. The module sees each as the constraint's one value and its
-// rows are concatenated with no test of the IN between, since the module
-// consumed it.
+// in ascending order, NULLs skipped. The module sees each as the constraint's
+// one value and its rows are concatenated with no test of the IN between.
 //
 // The constraint reaches buildVtabConstraints as a call of vtabInLoopFn in the
-// item's tvfWhere: its column, the key's affinity and collation, then the IN's
-// list, or one SubqueryExpr for an uncorrelated IN (SELECT ...).
+// item's tvfWhere: its column, the key's affinity and collation, whether the
+// WHERE tests the IN again (vtabInputTerms) or dropped it, then the IN's list
+// (vtabInLoopList), or one SubqueryExpr for an uncorrelated IN (SELECT ...).
 const vtabInLoopFn = "\x00vtab_in_loop"
 
-// vtabInRowsFn wraps an IN's subquery that reads an enclosing query's row: the
-// list's one value is then every row the subquery gives for that row, computed
-// where it is current (enclosingRowTerms) and packed into one record
-// (compileSubqueryRows).
+const vtabInLoopHead = 4 // the arguments before the list
+
+// vtabInRowsFn wraps an IN's subquery that reads another row: the list's one
+// value is then every row the subquery gives for that row, computed where it
+// is current (inLoopTerms) and packed into one record (compileSubqueryRows).
 const vtabInRowsFn = "\x00vtab_in_rows"
 
 // vtabInLoop is a consumed IN: argv[arg] takes each of vals in turn.
@@ -31,8 +32,9 @@ type vtabInLoop struct {
 }
 
 // vtabInLoopCall is "col IN (rhs)" as buildVtabConstraints reads it.
-func vtabInLoopCall(col int, aff affinity, coll string, list []Expr, sub *SelectStmt) FuncExpr {
-	args := []Expr{LiteralExpr{Val: Value{Typ: Int, I: int64(col)}}, LiteralExpr{Val: Value{Typ: Int, I: int64(aff)}}, LiteralExpr{Val: Value{Typ: Text, S: []byte(coll)}}}
+func vtabInLoopCall(col int, aff affinity, coll string, list []Expr, sub *SelectStmt, tested bool) FuncExpr {
+	n := func(i int64) Expr { return LiteralExpr{Val: Value{Typ: Int, I: i}} }
+	args := []Expr{n(int64(col)), n(int64(aff)), LiteralExpr{Val: Value{Typ: Text, S: []byte(coll)}}, n(boolToInt64(tested))}
 	if sub != nil {
 		args = append(args, SubqueryExpr{Stmt: sub})
 	} else {
@@ -41,37 +43,48 @@ func vtabInLoopCall(col int, aff affinity, coll string, list []Expr, sub *Select
 	return FuncExpr{Name: vtabInLoopFn, Args: args}
 }
 
-// vtabInLoopValues is the column and the values call f loops over.
+// vtabInLoopList is the IN's list when e is a consumed IN.
+func vtabInLoopList(e Expr) ([]Expr, bool) {
+	if f, ok := e.(FuncExpr); ok && f.Name == vtabInLoopFn {
+		return f.Args[vtabInLoopHead:], true
+	}
+	return nil, false
+}
+
+// vtabInLoopValues is the constraint call f makes and the values it loops over,
+// unusable when one reads a row not current here.
 //
-// A value that reads an enclosing query's row is the one corr holds for this
-// conjunct (conj), computed where that row is current (enclosingRowTerms).
-func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *evalCtx, trig *trigCompileCtx, from *vdbe, corr []vtabCorrValue, conj int) (int, []Value, error) {
-	col, aff, coll := int(f.Args[0].(LiteralExpr).Val.I), affinity(f.Args[1].(LiteralExpr).Val.I), string(f.Args[2].(LiteralExpr).Val.S)
+// A value that reads another row is the one corr holds for this conjunct
+// (conj), computed where that row is current (inLoopTerms).
+func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *evalCtx, trig *trigCompileCtx, from *vdbe, corr []vtabCorrValue, conj int) (VtabConstraint, []Value, error) {
+	aff, coll := affinity(f.Args[1].(LiteralExpr).Val.I), string(f.Args[2].(LiteralExpr).Val.S)
+	cons := VtabConstraint{Column: int(f.Args[0].(LiteralExpr).Val.I), Op: VtabEQ, Omitted: f.Args[3].(LiteralExpr).Val.I == 0}
+	list, _ := vtabInLoopList(f)
 	var vals []Value
-	if s, isSub := f.Args[3].(SubqueryExpr); isSub && len(f.Args) == 4 {
+	if s, isSub := list[0].(SubqueryExpr); isSub && len(list) == 1 && cons.Omitted {
 		_, rows, err := p.execSelect(s.Stmt, nil, params, "")
 		if err != nil {
-			return 0, nil, err
+			return cons, nil, err
 		}
 		vals = make([]Value, 0, len(rows))
 		for _, r := range rows {
 			if len(r) != 1 {
-				return 0, nil, fmt.Errorf("%w: an IN subquery of %d columns", errVDBEUnsupported, len(r))
+				return cons, nil, fmt.Errorf("%w: an IN subquery of %d columns", errVDBEUnsupported, len(r))
 			}
 			vals = append(vals, r[0])
 		}
 	} else {
 	values:
-		for k, e := range f.Args[3:] {
+		for k, e := range list {
 			for _, cv := range corr {
 				if cv.arg == 0 && cv.conj == conj && cv.elem == k+1 {
 					if f, rows := e.(FuncExpr); rows && f.Name == vtabInRowsFn {
 						if cv.v.Typ != Blob {
-							return 0, nil, fmt.Errorf("vdbe: an IN subquery's rows are not a record")
+							return cons, nil, fmt.Errorf("vdbe: an IN subquery's rows are not a record")
 						}
 						got, err := decodeRecord(cv.v.S)
 						if err != nil {
-							return 0, nil, err
+							return cons, nil, err
 						}
 						vals = append(vals, got...)
 					} else {
@@ -81,15 +94,16 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 				}
 			}
 			if f, rows := e.(FuncExpr); rows && f.Name == vtabInRowsFn {
-				return 0, nil, fmt.Errorf("%w: an IN subquery that reads an enclosing query, away from the outermost loop", errVDBEUnsupported)
+				return cons, nil, nil
 			}
 			v, err := p.foldVtabInputValue(e, params, outer, trig, from)
 			if err != nil {
-				return 0, nil, err
+				return cons, nil, nil
 			}
 			vals = append(vals, v)
 		}
 	}
+	cons.Usable = true
 	out := vals[:0]
 	for _, v := range vals {
 		if v.Typ != Null {
@@ -109,7 +123,7 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 		}
 	}
 	if ascending {
-		return col, out, nil
+		return cons, out, nil
 	}
 	// A key equal to one already in the index replaces it.
 	slices.SortStableFunc(out, cmp)
@@ -121,7 +135,25 @@ func (p *ReadOnlyPager) vtabInLoopValues(f FuncExpr, params []Value, outer *eval
 		}
 		keep = append(keep, v)
 	}
-	return col, keep, nil
+	return cons, keep, nil
+}
+
+// vtabInLoopRows is run's rows for every combination of the loops' values, for a
+// module served from the pager rather than through a cursor.
+func vtabInLoopRows(loops []vtabInLoop, argv []Value, run func([]Value) ([][]Value, []int64, error)) (rows [][]Value, rowids []int64, err error) {
+	if len(loops) == 0 {
+		return run(argv)
+	}
+	argv = slices.Clone(argv)
+	for _, v := range loops[0].vals {
+		argv[loops[0].arg] = v
+		r, ids, err := vtabInLoopRows(loops[1:], argv, run)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows, rowids = append(rows, r...), append(rowids, ids...)
+	}
+	return rows, rowids, nil
 }
 
 // vtabInLoopCursor is a module's cursor filtered once for every combination of

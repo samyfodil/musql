@@ -316,6 +316,21 @@ type joinSource struct {
 	// ignore.
 	vtabDrivesBestIndex bool
 
+	// vtabInputs is the columns the module takes its inputs from
+	// (vtabInputCols), nil for a source that does not drive BestIndex.
+	// vtabInputRequired: it refuses a plan where one is constrained by a table
+	// not yet bound, so the source goes after vtabNeeds, the tables its inputs
+	// read. vtabGiven is the inputs the statement's clauses give, as indexes in
+	// vtabInputs, one for each term (vtabInputTerms).
+	vtabInputs        []int
+	vtabInputRequired bool
+	vtabNeeds         map[int]bool
+	vtabGiven         []int
+	// vtabSeries is a generate_series, and vtabRowIn its share of row-value
+	// INs, offered it once seriesBoundConjuncts has rewritten the rest.
+	vtabSeries bool
+	vtabRowIn  []Expr
+
 	// vtabCorr, when non-empty, marks this virtual-table source as CORRELATED:
 	// the listed WHERE conjuncts' right-hand sides name tables bound strictly
 	// earlier in the loop nesting, so the module is driven once per outer row
@@ -1889,7 +1904,7 @@ func (p *ReadOnlyPager) resolveVtabSource(c *compiler, state *joinDesugarState, 
 	if derr != nil {
 		return joinSource{}, declineOrSemantic(derr)
 	}
-	tbl := &resolvedTable{cols: cols, ipkIndex: -1}
+	tbl := &resolvedTable{cols: cols, ipkIndex: -1, virtual: true}
 	cursor := c.allocCursor()
 	slot := c.allocSub()
 	ts := tableScope{name: name, tableName: tableName, cols: cols, colIndex: buildColIndex(cols), offset: offset, coalesced: hidden}
@@ -1902,11 +1917,18 @@ func (p *ReadOnlyPager) resolveVtabSource(c *compiler, state *joinDesugarState, 
 		on:          onExpr,
 		derivedSlot: slot,
 		vtabItem:    &itemCopy,
+		cross:       it.CrossKeyword,
 		// Whether this source's rows come through the module's BestIndex/
 		// Filter pair at all -- see joinSource.vtabDrivesBestIndex and
 		// vtabDrivesBestIndex (vtab.go), which reads the same three type
 		// assertions materializeVtab's own dispatch does.
 		vtabDrivesBestIndex: vtabDrivesBestIndex(mod, it),
+	}
+	if js.vtabDrivesBestIndex {
+		js.vtabInputs = vtabInputCols(mod, cols)
+		_, isAux := mod.(fts3AuxModule) // fts4aux reads its whole term index
+		js.vtabInputRequired = !isAux
+		_, js.vtabSeries = mod.(seriesModule)
 	}
 	// The module's own claim on one of this statement's WHERE conjuncts, if it
 	// makes one -- see joinSource.vtabOmitCandidate. Never beside a call
@@ -2922,6 +2944,11 @@ func (p *ReadOnlyPager) finishGroupSource(c *compiler, state *joinDesugarState, 
 	if err := checkFromSupported(onsOfSources(spanSrcs)); err != nil {
 		return joinSource{}, declineOrSemantic(err)
 	}
+	for k := range spanSrcs {
+		if err := vtabInputMissed(spanSrcs, k, nil, true); err != nil {
+			return joinSource{}, err
+		}
+	}
 	subC.scopes = joinScopes(spanSrcs)
 	subC.rowLive = true
 
@@ -3454,7 +3481,7 @@ func joinedTablesFor(srcs []joinSource) []joinedTable {
 			tbl: s.tbl, cross: s.cross, wherePlanOK: s.wherePlanOK,
 			colUsed: s.colUsed, colUsedOK: s.colUsedOK, onToWhere: s.onToWhere,
 			noAutoIndex: s.noAutoIndex, idxOrderKey: s.idxOrderKey,
-			isFtsVtab: s.isFtsVtab,
+			isFtsVtab: s.isFtsVtab, tvfNeeds: s.vtabNeeds,
 		}
 		if s.vtabItem != nil && s.vtabItem.TableFunc {
 			jts[i].tvfArgs = s.vtabItem.TableFuncArgs

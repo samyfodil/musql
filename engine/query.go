@@ -36,6 +36,9 @@ type resolvedTable struct {
 	// writes it (explainItemName): what EXPLAIN QUERY PLAN calls its scan.
 	catalogName, explainName string
 
+	// virtual is whether this is a virtual table (IsVirtual).
+	virtual bool
+
 	// withoutRowid/pkColIdx describe a WITHOUT ROWID table (see
 	// schema_write.go's tableMeta.withoutRowid/pkIndex doc comments for the
 	// write side's identical concept): withoutRowid is true, ipkIndex is

@@ -39,6 +39,13 @@ func TestVtabCorrelatedSource(t *testing.T) {
 		`SELECT x, count(token) FROM c1, tok WHERE input = x GROUP BY x ORDER BY x`,
 		`SELECT x, min(token), max(token) FROM c1, tok WHERE input = x GROUP BY x ORDER BY x`,
 		`SELECT * FROM c1, tok WHERE input = x LIMIT 4`,
+		// A filter of its own does not put the function outside the table it
+		// reads, and neither does being written first.
+		`SELECT * FROM c1, tok WHERE input = x AND token = 'b'`,
+		`SELECT * FROM c1, tok WHERE input = x AND tok.position = 1`,
+		`SELECT t.id, v.value FROM json_each v, t WHERE v.json = t.j`,
+		`SELECT t.id, v.value FROM t, json_each v WHERE v.json = t.j AND v.value > 1`,
+		`SELECT t.id, pt.name FROM pragma_table_info pt, t WHERE pt.arg = t.n`,
 		`SELECT * FROM (SELECT x, token FROM c1, tok WHERE input = x) ORDER BY x, token`,
 		`WITH w AS (SELECT x, token FROM c1, tok WHERE input = x) SELECT * FROM w ORDER BY x, token`,
 		`SELECT DISTINCT token FROM c1, tok WHERE input = x ORDER BY token`,
@@ -104,23 +111,12 @@ func TestVtabCorrelatedSource(t *testing.T) {
 }
 
 // TestVtabCorrelatedSourceStillDeclines is the boundary, recorded rather than
-// left to be rediscovered: a correlated virtual-table source is answered only
-// when THIS ENGINE'S loop order happens to bind the table it names first.
-//
-// That is a limitation of computeExecOrder (join.go), not of the mechanism.
-// Its "min remaining need" placement puts a table that carries a filter of its
-// own ahead of one that does not, so adding any single-table conjunct on the
-// virtual table -- or simply writing it first in the FROM clause -- moves it to
-// the outermost loop, where there is no outer row to read and the constraint is
-// unusable again. C SQLite has no such gap: whereLoopAddVirtual asks the
-// module about every loop order, and a module that rejects the unusable-input
-// plan (json.c:5493, pragma.c:2904) leaves only the orders that work.
-//
-// Closing it means teaching computeExecOrder that such a source cannot be
-// placed before the table it names -- a real change to the join order, which
-// would also move the rows of every fts4aux/fts5vocab shape that tolerates an
-// unusable constraint and is answered TODAY at the outermost position. That is
-// why it is a separate piece of work and not a side effect of this one.
+// left to be rediscovered: a correlated right-hand side is never a LITERAL, so
+// vtabOmitConjuncts cannot claim it (vtab_omit.go) and "input = y" stays in the
+// residual WHERE. fts3tokenize reports its "input" column as the TEXT RENDERING
+// of the constrained value (fts3_tokenize_vtab.c:388), which for a non-TEXT one
+// can no longer compare equal -- so it declines rather than drop a row, exactly
+// as it does for a non-TEXT literal on a path that missed the rewrite.
 //
 // Asserted directly rather than through differ(), which counts "one side
 // errors" as a divergence and so cannot express a decline. It fails in BOTH
@@ -129,11 +125,6 @@ func TestVtabCorrelatedSource(t *testing.T) {
 func TestVtabCorrelatedSourceStillDeclines(t *testing.T) {
 	setup := []string{
 		`CREATE VIRTUAL TABLE tok USING fts3tokenize(simple)`,
-		`CREATE TABLE c1(x)`,
-		`INSERT INTO c1(x) VALUES('a b c')`,
-		`INSERT INTO c1(x) VALUES('d e f')`,
-		`CREATE TABLE t(id INTEGER PRIMARY KEY, j TEXT, n TEXT)`,
-		`INSERT INTO t VALUES(1,'[1,2]','t'),(2,'[3]','t')`,
 		`CREATE TABLE nt(y)`,
 		`INSERT INTO nt(y) VALUES(12)`,
 	}
@@ -141,23 +132,6 @@ func TestVtabCorrelatedSourceStillDeclines(t *testing.T) {
 		why string
 		q   string
 	}{
-		{"the virtual table is written FIRST, so this engine binds it outermost",
-			`SELECT t.id, v.value FROM json_each v, t WHERE v.json = t.j`},
-		{"a filter of its own moves the virtual table to the outermost loop",
-			`SELECT t.id, v.value FROM t, json_each v WHERE v.json = t.j AND v.value > 1`},
-		{"a filter on any OTHER column of the virtual table does it too",
-			`SELECT * FROM c1, tok WHERE input = x AND token = 'b'`},
-		{"...including one on a column the module never consults",
-			`SELECT * FROM c1, tok WHERE input = x AND tok.position = 1`},
-		{"pragma_table_info written first",
-			`SELECT t.id, pt.name FROM pragma_table_info pt, t WHERE pt.arg = t.n`},
-		// Not a loop-order limit at all: a correlated right-hand side is never
-		// a LITERAL, so vtabOmitConjuncts cannot claim it (vtab_omit.go) and
-		// "input = x" stays in the residual WHERE. fts3tokenize reports its
-		// "input" column as the TEXT RENDERING of the constrained value
-		// (fts3_tokenize_vtab.c:388), which for a non-TEXT one can no longer
-		// compare equal -- so it declines rather than drop a row, exactly as it
-		// does for a non-TEXT literal on a path that missed the rewrite.
 		{"a non-TEXT outer value, where the un-omitted conjunct would drop the row",
 			`SELECT * FROM nt, tok WHERE input = y`},
 	} {

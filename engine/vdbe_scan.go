@@ -291,6 +291,12 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	if serr != nil {
 		return nil, serr
 	}
+	// Every equality that gives a table-valued function its input, wherever it
+	// is written, offered to the module (vtab_input_terms.go).
+	stmt, err = vtabInputTerms(p, c, stmt, srcs)
+	if err != nil {
+		return nil, err
+	}
 	// A module that CONSUMES a WHERE conjunct and guarantees it -- C's
 	// aConstraintUsage[].omit -- gets it removed from the residual WHERE here,
 	// before anything else reads stmt.Where: the planner, the seek detectors and

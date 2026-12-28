@@ -265,9 +265,7 @@ func wherePlanMultiTableSourcesWith(p *ReadOnlyPager, c *compiler, srcs []joinSo
 		}
 		if s.vtabItem != nil {
 			// A module whose xBestIndex is ported (wherePlanVtabItem):
-			// generate_series in any plan, json_each and json_tree in a
-			// subquery-admitting one (markCoroutineReruns).
-			if vt, ok := wherePlanVtabItem(p, *s); ok && (der != nil || vt.series) {
+			if _, ok := wherePlanVtabItem(p, *s); ok {
 				continue
 			}
 			return false
@@ -421,19 +419,31 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 	for i := range srcs {
 		if srcs[i].vtabItem != nil {
 			vt, ok := wherePlanVtabItem(p, srcs[i])
-			if !ok || srcs[i].left || srcs[i].rightOuter {
+			if !ok || srcs[i].rightOuter {
 				return nil, nil, 0, false
 			}
 			mask := whereMask(1) << uint(i)
+			given := len(srcs[i].vtabItem.TableFuncArgs) == 0
+			// With a plan without the IN refused, whereLoopAddVirtual tries
+			// none without the other items the module's constraints read
+			// (seenZero): seriesBestIndex takes those on its value.
+			loops := vt.series && slices.ContainsFunc(srcs[i].vtabItem.tvfWhere, func(e Expr) bool { _, in := vtabInLoopList(e); return in })
+			var valueRight whereMask
 			for ti := range terms {
 				t := &terms[ti]
 				if t.orInfo != nil && t.orInfo.indexable&mask != 0 {
 					// whereLoopAddOr over a virtual table is not followed.
 					return nil, nil, 0, false
 				}
-				if t.cursor == i && (slices.Contains(vt.hidden, t.column) || vt.series && t.op&woIn != 0) {
-					// A WHERE constraint on the module's hidden input is one
-					// more xBestIndex constraint; not followed. seriesBestIndex
+				k := slices.Index(vt.hidden, t.column)
+				if loops && t.cursor == i && t.column == seriesColValue && t.op&(woEq|woGT|woGE|woLT|woLE) != 0 {
+					valueRight |= t.prereqRight
+				}
+				if t.cursor == i && (k >= 0 && !(given && slices.Contains(srcs[i].vtabGiven, k)) ||
+					k < 0 && vt.series && t.op&woIn != 0) {
+					// A constraint on the hidden input of a call with
+					// arguments is one more for xBestIndex, not followed, and
+					// so is one vtabInputTerms did not count. seriesBestIndex
 					// also takes one on its value, at no change of cost, so
 					// the loop without it (no more prerequisites, the same
 					// cost) is the one whereLoopFindLesser keeps; but an IN
@@ -449,35 +459,46 @@ func wherePlanMultiTableOrderIn(p *ReadOnlyPager, c *compiler, srcs []joinSource
 			// unary plus keeps exprAnalyze from making a commuted copy), and
 			// jsonEachBestIndex rejects a plan where it is not usable, so
 			// whereLoopAddVirtual's only loop requires it.
-			for k, a := range srcs[i].vtabItem.TableFuncArgs {
-				refs := map[int]bool{}
-				collectTableRefs(a, scopes, refs)
+			input := func(col int, refs map[int]bool) bool {
 				var right whereMask
 				for r := range refs {
 					if r == i {
-						return nil, nil, 0, false
+						return false
 					}
 					right |= whereMask(1) << uint(r)
 				}
-				terms = append(terms, whereIdxTerm{op: woEq, cursor: i, column: vt.hidden[k], rCursor: -1, rColumn: -1,
+				terms = append(terms, whereIdxTerm{op: woEq, cursor: i, column: col, rCursor: -1, rColumn: -1,
 					prereqAll: mask | right, prereqRight: right, parent: -1, virt: true, vtabArg: true, truthProb: 1})
+				return true
 			}
-			// jsonEachBestIndex with the JSON argument: estimatedCost 1.0
-			// (sqlite3LogEstFromDouble: 0), estimatedRows left at 25
-			// (whereLoopAddVirtualOne's default, sqlite3LogEst(25) = 46).
-			items[i] = whereItem{
-				cross: srcs[i].cross, fromExists: scopes[i].fromExists,
-				cols: srcs[i].tbl.cols, tabName: "\x00vtab" + itoaSmall(i),
-				colUsedOK: colUsedOK, ipkIndex: -1, szTabRow: 1,
-				vtab: true, vtabRun: 0, vtabOut: 46,
-			}
-			if vt.series {
-				ordered, ok := seriesOrderConsumed(sortCtl, i, len(srcs[i].vtabItem.TableFuncArgs))
-				if !ok {
+			for k, a := range srcs[i].vtabItem.TableFuncArgs {
+				refs := map[int]bool{}
+				collectTableRefs(a, scopes, refs)
+				if !input(vt.hidden[k], refs) {
 					return nil, nil, 0, false
 				}
+			}
+			if given {
+				if !input(vt.hidden[0], srcs[i].vtabNeeds) {
+					return nil, nil, 0, false
+				}
+				terms[len(terms)-1].prereqRight |= valueRight
+				terms[len(terms)-1].prereqAll |= valueRight
+			}
+			items[i] = whereItem{
+				outer: jts[i].left, cross: srcs[i].cross, fromExists: scopes[i].fromExists,
+				cols: srcs[i].tbl.cols, tabName: "\x00vtab" + itoaSmall(i),
+				colUsedOK: colUsedOK, ipkIndex: -1, szTabRow: 1,
+				vtab: true, vtabRun: vt.run, vtabOut: vt.out,
+			}
+			if vt.series {
+				nArgs := len(srcs[i].vtabItem.TableFuncArgs) + len(srcs[i].vtabGiven)
+				ordered, ok := seriesOrderConsumed(sortCtl, i, nArgs)
+				if !ok || ordered && given {
+					return nil, nil, 0, false // the module is not offered the ORDER BY (vtabOrderOffer)
+				}
 				it := &items[i]
-				it.vtabRun, it.vtabOut = seriesBestIndexCost(len(srcs[i].vtabItem.TableFuncArgs))
+				it.vtabRun, it.vtabOut = seriesBestIndexCost(nArgs)
 				it.vtabSeries, it.vtabOrdered = true, ordered
 			}
 			continue
@@ -2676,6 +2697,11 @@ type wherePlanNonNullWalk struct {
 	coalesceIsFunc bool
 }
 
+func (w wherePlanNonNullWalk) virtualColumn(e Expr) bool {
+	tab, _, ok := wherePlanColumnRef(w.jts, w.scopes, e)
+	return ok && w.jts[tab].tbl.virtual
+}
+
 // walk reports whether the walk sets eCode -- i.e. whether e forces some column
 // of w.iTab to be non-NULL. "Prune" in the C becomes a plain false here (a
 // pruned subtree can never set eCode); "Continue" becomes a walk of every child.
@@ -2719,9 +2745,12 @@ func (w wherePlanNonNullWalk) walk(e Expr) bool {
 			return both(x.L, x.R)
 		}
 		// Every remaining operator -- the comparisons TK_EQ..TK_GE and the
-		// arithmetic/concat/bitwise ones -- takes the C's default WRC_Continue.
-		// (The virtual-table exception inside the comparison arm is unreachable:
-		// the gate declines a virtual table.)
+		// arithmetic/concat/bitwise ones -- takes the C's default WRC_Continue,
+		// but a comparison with a virtual table's bare column is pruned.
+		if slices.Contains([]string{"=", "==", "<>", "!=", "<", "<=", ">", ">="}, x.Op) &&
+			(w.virtualColumn(x.L) || w.virtualColumn(x.R)) {
+			return false
+		}
 		return w.walk(x.L) || w.walk(x.R)
 
 	case InExpr:
@@ -3264,6 +3293,11 @@ func wherePlanColUsed(p *ReadOnlyPager, c *compiler, jts []joinedTable, scopes [
 	}
 	for i := range srcs {
 		walk(srcs[i].on)
+		if srcs[i].vtabItem != nil {
+			for _, a := range srcs[i].vtabItem.TableFuncArgs {
+				walk(a)
+			}
+		}
 		out[i] |= scopes[i].existsColUsed
 	}
 	if !ok {
@@ -3708,23 +3742,37 @@ func rightJoinSweepKey(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt, r 
 }
 
 // wherePlanVtab is a virtual-table item the ported solver takes: the hidden
-// column each table-function argument binds (sqlite3WhereTabFuncArgs), and
-// whether its module is generate_series.
+// column each table-function argument binds (sqlite3WhereTabFuncArgs), the cost
+// and rows of its module's plan, and whether that is generate_series, whose
+// plan seriesBestIndexCost prices.
 type wherePlanVtab struct {
-	hidden []int
-	series bool
+	hidden   []int
+	run, out logEst
+	series   bool
 }
 
 // wherePlanVtabItem admits a virtual-table source to the ported solver when its
-// module's xBestIndex is ported: json_each and json_tree with one or two
-// arguments, and generate_series with one to three. Each argument binds the
-// module's next input column, its JSON and ROOT, or its START, STOP and STEP.
+// module's xBestIndex is ported: json_each, json_tree and their jsonb_ forms,
+// fts3tokenize and the pragma_ functions with their first input, and
+// generate_series with one to three arguments. Each argument binds the
+// module's next input column, its JSON and ROOT, or its START, STOP and STEP;
+// without arguments the inputs are the constraints vtabInputTerms found
+// (joinSource.vtabGiven), the first among them, and one a column where they
+// read another item.
 // An argument naming a column of another item makes that item a prerequisite of
 // the module's only plan (vtabArgPrereq); a subquery or a node the walk does
 // not know is not followed.
 func wherePlanVtabItem(p *ReadOnlyPager, s joinSource) (vt wherePlanVtab, ok bool) {
 	it := s.vtabItem
-	if p == nil || it == nil || s.tbl == nil || !it.TableFunc || len(it.TableFuncArgs) == 0 || len(s.tbl.cols) >= 63 {
+	if p == nil || it == nil || s.tbl == nil || len(s.tbl.cols) >= 63 ||
+		len(it.TableFuncArgs) == 0 && !slices.Contains(s.vtabGiven, 0) {
+		return vt, false
+	}
+	twice := false
+	for i, k := range s.vtabGiven {
+		twice = twice || slices.Contains(s.vtabGiven[:i], k)
+	}
+	if len(s.vtabGiven) > 0 && len(it.TableFuncArgs) > 0 || twice && len(s.vtabNeeds) > 0 {
 		return vt, false
 	}
 	mod, _, err := p.resolveVtabModuleForItem(*it)
@@ -3732,13 +3780,28 @@ func wherePlanVtabItem(p *ReadOnlyPager, s joinSource) (vt wherePlanVtab, ok boo
 		return vt, false
 	}
 	var inputs []string
+	// estimatedCost 1.0 (sqlite3LogEstFromDouble: 0), estimatedRows left at 25
+	// (whereLoopAddVirtualOne's default, sqlite3LogEst(25) = 46): jsonEachBestIndex
+	// and fts3tokBestIndexMethod.
+	vt.run, vt.out = 0, 46
 	switch m := mod.(type) {
 	case jsonEachModule:
-		if m.name != "json_each" && m.name != "json_tree" {
+		inputs = []string{"json", "root"}
+	case fts3TokModule:
+		inputs = []string{"input"}
+	case pragmaVtabModule:
+		if pragmaVtabSchemaOnlyHidden[m.pragma] {
 			return vt, false
 		}
-		inputs = []string{"json", "root"}
+		inputs = []string{"arg"}
+		if !pragmaVtabSingleArgOnly[m.pragma] {
+			inputs = append(inputs, "schema")
+		}
+		vt.run, vt.out = 43, 43 // 20.0 and 20 (pragmaVtabBestIndex)
 	case seriesModule:
+		if twice || len(s.vtabRowIn) > 0 || len(s.vtabGiven) == 2 && !slices.Contains(s.vtabGiven, 1) {
+			return vt, false
+		}
 		inputs, vt.series = []string{"start", "stop", "step"}, true
 	default:
 		return vt, false
@@ -3747,7 +3810,7 @@ func wherePlanVtabItem(p *ReadOnlyPager, s joinSource) (vt wherePlanVtab, ok boo
 		return vt, false
 	}
 	for _, name := range inputs {
-		ci := slices.IndexFunc(s.tbl.cols, func(c columnInfo) bool { return c.Hidden && equalFoldName(c.Name, name) })
+		ci := slices.IndexFunc(s.tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, name) })
 		if ci < 0 {
 			return vt, false
 		}
@@ -3816,10 +3879,11 @@ func seriesOrderConsumed(sort *whereSortCtl, i, nArgs int) (ordered, ok bool) {
 // says which duplicate that is; the statement still runs unplanned. The
 // planner declines a statement C does not rewrite, an aggregate
 // is never one, and where the duplicates cannot be told apart any loop
-// answers alike.
+// answers alike. A function's rows but generate_series' have no rank to
+// compare (distinctJoinRank).
 func distinctGroupStmt(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) *SelectStmt {
 	if !stmt.Distinct || len(stmt.OrderBy) == 0 || len(stmt.GroupBy) != 0 || stmt.distinctAsGroup ||
-		selectIsAggregateQuery(stmt) {
+		selectIsAggregateQuery(stmt) || slices.ContainsFunc(srcs, func(s joinSource) bool { return s.vtabItem != nil && !s.vtabSeries }) {
 		return nil
 	}
 	alike, near := distinctDuplicatesAlike(p, srcs, stmt)
