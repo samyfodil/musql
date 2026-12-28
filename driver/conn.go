@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"database/sql/driver"
 	"errors"
@@ -418,6 +419,12 @@ type Conn struct {
 	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
 	// does a statement pay for followMainCookie.
 	cookieWatch bool
+
+	// shownAutoVacuum is the mode an EXPLAIN's auto_vacuum left C reporting for
+	// database shownAutoVacuumSchema, or 0: it holds until that database's next
+	// transaction reads the file again (requestAutoVacuum).
+	shownAutoVacuum       int
+	shownAutoVacuumSchema string
 
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
@@ -955,7 +962,11 @@ func (c *Conn) followMainCookie(sqlText string, err error) {
 			c.ensurePragmaState().StaleMainCookie()
 		}
 	}
-	c.cookieWatch = c.pragmaState.MainCookieStale()
+	if c.shownAutoVacuum != 0 && (!engine.StartsNoMainTransaction(sqlText, err) ||
+		c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd'))) {
+		c.shownAutoVacuum = 0 // ATTACH and DETACH may change what the name means
+	}
+	c.cookieWatch = c.pragmaState.MainCookieStale() || c.shownAutoVacuum != 0
 }
 
 func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
@@ -2039,9 +2050,9 @@ func (c *Conn) preparePragma(sqlText string, args []engine.Value) error {
 
 // requestAutoVacuum is an EXPLAIN's auto_vacuum on a database that has
 // auto-vacuum already, asked to keep it: the mode reaches the file only when
-// the program is stepped, so preparing it just records the request for the
-// next VACUUM. C also reports the new mode until its next transaction reads
-// the file again, which is not reproduced.
+// the program is stepped, so preparing it records the request for the next
+// VACUUM and sets what C reports until it reads the file again
+// (sqlite3BtreeSetAutoVacuum, then lockBtree).
 func (c *Conn) requestAutoVacuum(stmt *engine.PragmaStmt) (bool, error) {
 	mode := engine.AutoVacuumModeOf(stmt.ValueText)
 	if mode == 0 {
@@ -2059,6 +2070,8 @@ func (c *Conn) requestAutoVacuum(stmt *engine.PragmaStmt) (bool, error) {
 		return false, nil
 	}
 	c.autoVacuumPendingPlus1 = mode + 1
+	c.shownAutoVacuum, c.shownAutoVacuumSchema = mode, strings.ToLower(cmp.Or(stmt.Schema, "main"))
+	c.cookieWatch = true
 	if c.tx != nil {
 		c.tx.SetAutoVacuumPending(mode + 1)
 	}
@@ -2558,6 +2571,13 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		// answer, not a courtesy. See pragmaDeclines.
 		if derr := c.pragmaDeclines(sqlText); derr != nil {
 			return nil, derr
+		}
+		if c.shownAutoVacuum != 0 {
+			if stmt, err := engine.ParsePragma(sqlText); err == nil && stmt.Name == "auto_vacuum" && !stmt.HasValue &&
+				r33sIdentEq(cmp.Or(stmt.Schema, "main"), c.shownAutoVacuumSchema) {
+				v := engine.Value{Typ: engine.Int, I: int64(c.shownAutoVacuum)}
+				return &Rows{cols: []string{"auto_vacuum"}, rows: [][]engine.Value{{v}}}, nil
+			}
 		}
 		// The same reserved-word check the Exec path runs (see its own
 		// comment): a QUERY of "PRAGMA automatic_index=NULL" reaches the

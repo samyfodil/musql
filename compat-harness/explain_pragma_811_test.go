@@ -66,6 +66,23 @@ func TestExplainPragmaAppliesAtPrepare(t *testing.T) {
 		"CREATE TABLE q(a); EXPLAIN PRAGMA query_only=1; INSERT INTO q VALUES(1); SELECT * FROM q",
 		"EXPLAIN PRAGMA count_changes=1; CREATE TABLE q(a); INSERT INTO q VALUES(1)",
 	)
+	// What C reports until main's next transaction, then the file's mode again.
+	const av = "PRAGMA auto_vacuum=1; CREATE TABLE q(a); EXPLAIN PRAGMA auto_vacuum=2; "
+	for _, keep := range []string{
+		"", "PRAGMA auto_vacuum; ", "SELECT 1; ", "VALUES(1); ", "PRAGMA cache_size; ", "PRAGMA page_size; ",
+		"PRAGMA journal_mode; ", "BEGIN; COMMIT; ", "SAVEPOINT s; RELEASE s; ", "EXPLAIN PRAGMA cache_size; ",
+		"ATTACH 'DIR/b.db' AS b; ", "SELECT * FROM q WHERE; ", "B: SELECT * FROM q; ",
+		"SELECT * FROM q; ", "SELECT name FROM sqlite_master; ", "SELECT * FROM nosuch; ", "INSERT INTO q VALUES(1); ",
+		"CREATE TABLE r(a); ", "BEGIN IMMEDIATE; COMMIT; ", "PRAGMA user_version; ", "PRAGMA schema_version; ",
+		"PRAGMA freelist_count; ", "PRAGMA table_info(q); ", "PRAGMA auto_vacuum=1; ", "ANALYZE; ", "VACUUM; ",
+	} {
+		cases = append(cases, av+keep+"PRAGMA auto_vacuum; PRAGMA main.auto_vacuum; B: PRAGMA auto_vacuum")
+	}
+	cases = append(cases,
+		av+"SELECT * FROM q; PRAGMA auto_vacuum; VACUUM; PRAGMA auto_vacuum",
+		av+"EXPLAIN PRAGMA auto_vacuum=1; PRAGMA auto_vacuum; EXPLAIN PRAGMA auto_vacuum=0; PRAGMA auto_vacuum",
+		"PRAGMA auto_vacuum=2; CREATE TABLE q(a); EXPLAIN PRAGMA auto_vacuum=1; PRAGMA auto_vacuum; SELECT * FROM q; PRAGMA auto_vacuum",
+	)
 	diffStatements(t, cases)
 }
 
@@ -89,6 +106,33 @@ func TestExecExplainPragma(t *testing.T) {
 		for _, s := range []string{"PRAGMA cache_size", "PRAGMA database_list"} {
 			_, rows, err := queryAll(db, s)
 			got[i] += fmt.Sprint(len(rows), rows[0][0], err != nil, " ")
+		}
+	}
+	if got[0] != got[1] {
+		t.Errorf("C %s, musql %s", got[0], got[1])
+	}
+}
+
+func TestExplainAutoVacuumReopen(t *testing.T) {
+	var got [2]string
+	for i, drv := range []string{"sqlite3", "sqlite"} {
+		path := filepath.Join(t.TempDir(), "t.db")
+		for _, stmts := range [][]string{
+			{"PRAGMA auto_vacuum=1", "CREATE TABLE q(a)", "EXPLAIN PRAGMA auto_vacuum=2"},
+			{"PRAGMA auto_vacuum"},
+		} {
+			db, err := sql.Open(drv, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			for _, s := range stmts {
+				_, rows, err := queryAll(db, s)
+				if s == "PRAGMA auto_vacuum" {
+					got[i] = fmt.Sprint(rows, err)
+				}
+			}
+			db.Close()
 		}
 	}
 	if got[0] != got[1] {

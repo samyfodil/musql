@@ -12,6 +12,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -2719,6 +2720,42 @@ var mainReadTxnPragmaNo = map[string]bool{
 	"recursive_triggers": true, "trusted_schema": true, "query_only": true,
 	"legacy_alter_table": true, "ignore_check_constraints": true,
 	"analysis_limit": true, "secure_delete": true, "writable_schema": true,
+}
+
+// StartsNoMainTransaction reports that sqlText, which ended with failed, has C
+// start no transaction on main, as far as the text alone tells.
+func StartsNoMainTransaction(sqlText string, failed error) bool {
+	if failed != nil {
+		msg := failed.Error()
+		if strings.Contains(msg, "syntax error") || strings.Contains(msg, "incomplete input") {
+			return true
+		}
+	}
+	if IsExplainStatement(sqlText) {
+		return true
+	}
+	if stmt, err := ParsePragma(sqlText); err == nil {
+		if stmt.HasValue && (stmt.Name == "auto_vacuum" || stmt.Name == "journal_mode") {
+			return false
+		}
+		return mainReadTxnPragmaNo[stmt.Name] || unknownPragmaIsNoop(stmt.Name)
+	}
+	toks, err := lex(strings.TrimSpace(sqlText))
+	if err != nil || len(toks) == 0 {
+		return false
+	}
+	switch {
+	case toks[0].isKw("BEGIN"):
+		return len(toks) < 2 || !toks[1].isKw("IMMEDIATE") && !toks[1].isKw("EXCLUSIVE")
+	case toks[0].isKw("SELECT"), toks[0].isKw("VALUES"), toks[0].isKw("WITH"):
+		return !slices.ContainsFunc(toks, func(t token) bool { return t.isKw("FROM") || t.isKw("IN") })
+	}
+	for _, kw := range []string{"COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH"} {
+		if toks[0].isKw(kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // holdsAnyTempObject reports whether this session's TEMP catalog holds anything
