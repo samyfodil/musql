@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"math"
-	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -171,7 +170,7 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 	for _, sk := range skips {
 		noSkips = noSkips && len(sk) == 0
 	}
-	if noSkips && len(deltaLive) == 0 && p.segCleanFor(rootPage) {
+	if noSkips && deltaLive.len() == 0 && p.segCleanFor(rootPage) {
 		if rows, ok := segOrderLimitBytes(plan, nil, segs, ipkCol); ok {
 			return rows, true
 		}
@@ -300,14 +299,10 @@ func (p *ReadOnlyPager) segOrderLimitTable(rootPage uint32, plan *segOrderPlan, 
 	// value the plan cannot represent as an int64 declines the WHOLE statement
 	// rather than leaving a row out -- a top-N that silently skipped a candidate
 	// would return the wrong twenty.
-	if len(deltaLive) > 0 {
-		rids := make([]int64, 0, len(deltaLive))
-		for rid := range deltaLive {
-			rids = append(rids, rid)
-		}
-		slices.Sort(rids)
+	if deltaLive.len() > 0 {
+		rids := deltaLive.rowids()
 		for _, rid := range rids {
-			vals := deltaLive[rid]
+			vals := deltaLive.row(rid)
 			cand := segOrderEntry{seq: rid, at: segOrderAt{vals: vals}}
 			var bad bool
 			cand.key, bad = segOrderRowKey(plan, vals, ipkCol, rid)

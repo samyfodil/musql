@@ -47,7 +47,7 @@ func deltaTailSize(segSize int64) int64 {
 // before it writes. A directory that will not sync leaves no delta, so no
 // commit is written into a name a power loss can take back.
 func writeDeltaTail(segPath string, baseCtr, basePages uint32, size int64) error {
-	tmp, err := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+".delta-*")
+	tmp, err := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+rewriteDelta)
 	if err != nil {
 		return err
 	}

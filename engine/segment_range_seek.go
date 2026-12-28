@@ -364,12 +364,12 @@ func segRangeRowids(segs []*segment, col int, r idxSeekRange) ([]int64, bool) {
 func (src *segSource) withDeltaRange(rootPage uint32, rowids []int64, col int, r idxSeekRange) []int64 {
 	if src.delta != nil {
 		if ti, known := src.tableOf[rootPage]; known {
-			for rid, vals := range src.delta.live[ti] {
-				if col < len(vals) && r.excludes(vals[col]) {
-					continue
+			src.delta.live[ti].each(columnMask(0).with(col), func(rid int64, vals []Value) bool {
+				if col >= len(vals) || !r.excludes(vals[col]) {
+					rowids = append(rowids, rid)
 				}
-				rowids = append(rowids, rid)
-			}
+				return true
+			})
 		}
 	}
 	slices.Sort(rowids)

@@ -458,14 +458,9 @@ func (p *ReadOnlyPager) segVectorTopK(rootPage uint32, plan *segVectorPlan, ipkC
 	}
 
 	// The log's live rows go through the function itself.
-	if len(live) > 0 {
-		rids := make([]int64, 0, len(live))
-		for rid := range live {
-			rids = append(rids, rid)
-		}
-		slices.Sort(rids)
-		for i, rid := range rids {
-			vals := live[rid]
+	if live.len() > 0 {
+		for i, rid := range live.rowids() {
+			vals := live.row(rid)
 			if plan.skipNulls && plan.col < len(vals) && vals[plan.col].Typ == Null {
 				continue
 			}
@@ -492,7 +487,7 @@ func (p *ReadOnlyPager) segVectorTopK(rootPage uint32, plan *segVectorPlan, ipkC
 	for i, c := range all.h {
 		row := make([]Value, len(plan.outCols))
 		if c.seg == len(segs) {
-			vals := live[c.rid]
+			vals := live.row(c.rid)
 			for j, col := range plan.outCols {
 				switch {
 				case col == segVecOutDist:

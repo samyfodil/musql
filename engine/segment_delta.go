@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,7 +9,7 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -230,7 +231,7 @@ func (r *SegDeltaRecord) appendRecordTo(dst []byte) []byte {
 // it removed, plus the database state the last complete batch brought it to.
 type segDeltaState struct {
 	// live is the current value of every rowid the log put, per table index.
-	live map[int]map[int64][]Value
+	live map[int]*deltaRows
 	// dead is every rowid the log removed, per table index. A rowid that was
 	// killed and later put is in live and not here; the reverse is also true.
 	dead map[int]map[int64]bool
@@ -274,6 +275,10 @@ type segDeltaState struct {
 	// (countersOnly) has none and skips patches.
 	base         func(ti int, rowid int64) ([]Value, bool)
 	countersOnly bool
+	// log is the bytes a replay runs over: records inside it are kept as
+	// offsets, any other batch's are copied (deltaRows).
+	log   []byte
+	check []Value // checkRecord's buffer
 
 	// segs is each table's segments that segment records carried, in log
 	// order, every rowid above any earlier record's: buildSegmentPager reads
@@ -327,22 +332,26 @@ func segDeltaLenWidth(v uint32) int64 {
 // scan can walk it alongside the segments.
 func (st *segDeltaState) rowsFor(table int) []segOverlayRow {
 	m := st.live[table]
-	if len(m) == 0 {
+	if m.len() == 0 {
 		return nil
 	}
-	out := make([]segOverlayRow, 0, len(m))
-	for rowid, vals := range m {
-		out = append(out, segOverlayRow{rowid: rowid, vals: vals})
+	st.posMu.Lock()
+	defer st.posMu.Unlock()
+	if m.sorted == nil {
+		m.sorted = make([]segOverlayRow, 0, m.len())
+		for rowid, ref := range m.at {
+			m.sorted = append(m.sorted, segOverlayRow{rowid: rowid, ref: ref})
+		}
+		slices.SortFunc(m.sorted, func(a, b segOverlayRow) int { return cmp.Compare(a.rowid, b.rowid) })
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].rowid < out[j].rowid })
-	return out
+	return m.sorted
 }
 
 // maxLive is the largest rowid table has live in the delta, kept between calls
 // (top) so an insert after each catch-up does not sort the overlay.
 func (st *segDeltaState) maxLive(table int) (int64, bool) {
 	m := st.live[table]
-	if len(m) == 0 {
+	if m.len() == 0 {
 		return 0, false
 	}
 	st.topMu.Lock()
@@ -351,7 +360,7 @@ func (st *segDeltaState) maxLive(table int) (int64, bool) {
 		return t, true
 	}
 	first, t := true, int64(0)
-	for rowid := range m {
+	for rowid := range m.at {
 		if first || rowid > t {
 			first, t = false, rowid
 		}
@@ -366,7 +375,7 @@ func (st *segDeltaState) maxLive(table int) (int64, bool) {
 // segOverlayRow is one delta row, ready to merge.
 type segOverlayRow struct {
 	rowid int64
-	vals  []Value
+	ref   uint64 // deltaRows.decode's
 }
 
 // segDeltaPath is the delta beside a segment file.
@@ -452,10 +461,6 @@ type SegDeltaAppendState struct {
 	// for f's reason.
 	lockF *os.File
 
-	// lastBatch is the records of the batch the last append wrote, when it fit
-	// in one chunk; nil otherwise. Session.commitMainLocked applies it to the
-	// committed read view instead of re-reading the whole pair.
-	lastBatch []byte
 	// buf is the buffer the session's commits encode their batches into
 	// (writeSegDeltaBatch's encBuf), kept from one to the next.
 	buf []byte
@@ -706,15 +711,11 @@ func appendSegmentDeltaAt(segPath string, baseCtr, basePages uint32, recs []SegD
 	if st.version < 7 && hasCatalogRecord(recs) {
 		return errDeltaPredatesCatalog
 	}
-	var keep *[]byte
-	if carry != nil {
-		keep = &carry.lastBatch
-	}
 	var encBuf *[]byte
 	if carry != nil {
 		encBuf = &carry.buf
 	}
-	end, cksum, werr := writeSegDeltaBatch(f, st.bytes, st.cksum, st.version, recs, endCtr, endPages, keep, encBuf)
+	end, cksum, werr := writeSegDeltaBatch(f, st.bytes, st.cksum, st.version, recs, endCtr, endPages, encBuf)
 	if werr != nil {
 		return werr
 	}
@@ -786,7 +787,7 @@ func unpublishSegDeltaBatch(f *os.File, off int64, carry *SegDeltaAppendState) b
 		err = datasyncUnpublish(f)
 	}
 	if carry != nil {
-		carry.known, carry.lastBatch = false, nil
+		carry.known = false
 	}
 	return err == nil
 }
@@ -817,7 +818,7 @@ const segDeltaChunk = 1 << 20
 //
 // encBuf, when not nil, is a buffer to encode into, which the batch hands
 // back for the next.
-func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs []SegDeltaRecord, endCtr, endPages uint32, keep, encBuf *[]byte) (end int64, cksum uint64, err error) {
+func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs []SegDeltaRecord, endCtr, endPages uint32, encBuf *[]byte) (end int64, cksum uint64, err error) {
 	lenWidth := segDeltaLenWidth(version)
 	var n int64
 	var scratch []Value // a patch record's values, gathered (patchValues)
@@ -964,16 +965,6 @@ func writeSegDeltaBatch(f *os.File, off int64, seed uint64, version uint32, recs
 	if written != n {
 		return 0, 0, fmt.Errorf("engine: segment delta: batch wrote %d bytes where %d were predicted", written, n)
 	}
-	// The batch's records, for a caller that applies them to a delta state it
-	// already holds (applyBatch, as a replay of this batch would). Only when no
-	// chunk went out early, so buf still holds every record: a single-row
-	// commit always, a bulk one never.
-	if keep != nil {
-		*keep = nil
-		if at == off {
-			*keep = append((*keep)[:0], buf[lenWidth:lenWidth+n]...)
-		}
-	}
 	var tr [segDeltaTrailerSz]byte
 	binary.LittleEndian.PutUint32(tr[0:], endCtr)
 	binary.LittleEndian.PutUint32(tr[4:], endPages)
@@ -1118,13 +1109,14 @@ const (
 // and what its checksum is, which then leaves the rows patches touch out.
 func replaySegDelta(data []byte, baseCtr, basePages uint32, base func(ti int, rowid int64) ([]Value, bool)) (*segDeltaState, error) {
 	st := &segDeltaState{
-		live:         map[int]map[int64][]Value{},
+		live:         map[int]*deltaRows{},
 		dead:         map[int]map[int64]bool{},
 		endCtr:       baseCtr,
 		endPages:     basePages,
 		bytes:        segDeltaHdrSize,
 		base:         base,
 		countersOnly: base == nil,
+		log:          data,
 	}
 	if len(data) < segDeltaHdrSize {
 		return st, nil // absent or empty: the segment file stands alone
@@ -1170,7 +1162,7 @@ func replaySegDelta(data []byte, baseCtr, basePages uint32, base func(ti int, ro
 		if segDeltaChecksum(st.version, batch[:len(batch)-8], st.cksum) != want {
 			break // torn or corrupt: this batch and everything after it is not history
 		}
-		if err := st.applyBatch(batch[w : w+n]); err != nil {
+		if err := st.applyBatchAt(batch[w:w+n], off+w); err != nil {
 			return nil, err
 		}
 		st.endCtr = binary.LittleEndian.Uint32(batch[w+n:])
@@ -1185,7 +1177,11 @@ func replaySegDelta(data []byte, baseCtr, basePages uint32, base func(ti int, ro
 
 // applyBatch folds one batch's records into the overlay, last write per rowid
 // winning.
-func (st *segDeltaState) applyBatch(body []byte) error {
+func (st *segDeltaState) applyBatch(body []byte) error { return st.applyBatchAt(body, -1) }
+
+// applyBatchAt is applyBatch for a body at offset at of st.log, or -1 for one
+// that is not in it.
+func (st *segDeltaState) applyBatchAt(body []byte, at int64) error {
 	for off := 0; off < len(body); {
 		if off+13 > len(body) {
 			return fmt.Errorf("engine: segment delta: record header runs past the batch")
@@ -1220,12 +1216,20 @@ func (st *segDeltaState) applyBatch(body []byte) error {
 			if n < 0 || off+n > len(body) {
 				return fmt.Errorf("engine: segment delta: values run past the batch")
 			}
-			vals, err := decodeRecord(body[off : off+n])
-			if err != nil {
+			rec := body[off : off+n]
+			if err := checkRecord(rec, &st.check); err != nil {
 				return fmt.Errorf("engine: segment delta: decoding row %d: %w", rowid, err)
 			}
+			switch {
+			case st.countersOnly:
+			case at >= 0:
+				st.rows(table).set(rowid, uint64(at+int64(off)-4))
+				st.notePut(table, rowid)
+			default:
+				st.rows(table).putRecord(rowid, rec)
+				st.notePut(table, rowid)
+			}
 			off += n
-			st.put(table, rowid, vals)
 		case segDeltaCatalog:
 			if st.version < 7 {
 				return fmt.Errorf("engine: segment delta: a catalog record in a version-%d delta", st.version)
@@ -1287,7 +1291,7 @@ func (st *segDeltaState) applyPatch(table int, rowid int64, body []byte) error {
 	if st.countersOnly {
 		return nil // only where the log ends is wanted; the row is not
 	}
-	row, ok := st.live[table][rowid]
+	row, ok := st.live[table].get(rowid)
 	if !ok && !st.dead[table][rowid] {
 		row, ok = st.committedRow(table, rowid)
 	}
@@ -1321,115 +1325,47 @@ func (st *segDeltaState) committedRow(table int, rowid int64) ([]Value, bool) {
 }
 
 // applyRecs applies a batch's records as applyBatch would apply the batch
-// written from them: each put's row exactly as decodeRecord reads it back --
-// the type and that type's one field, every other field zero -- and each
-// kill. false, having applied nothing, when a put reads its row from a store
-// while it is written (SegDeltaRecord.src): the caller decodes the batch.
-func (st *segDeltaState) applyRecs(recs []SegDeltaRecord) bool {
-	total := 0
-	for i := range recs {
-		if recs[i].Seg != nil || recs[i].Catalog != nil || (!recs[i].Kill && recs[i].src != nil) {
-			return false
-		}
-		if !recs[i].Kill && !canonicalDeltaRow(recs[i].Vals) {
-			total += len(recs[i].Vals)
-		}
-	}
-	// The values of every row that needs rebuilding from one allocation, not
-	// one per row; each capped so no row can grow into the next.
-	slab := make([]Value, total)
-	var live map[int64][]Value
-	liveTable := -1
+// written from them, without what could fail: segs is its segment records'
+// segments, opened, and a catalog record is the caller's to decode.
+func (st *segDeltaState) applyRecs(recs []SegDeltaRecord, segs []*segment) {
 	for i := range recs {
 		r := &recs[i]
-		if r.Kill {
+		switch {
+		case r.Catalog != nil:
+		case r.Seg != nil:
+			st.noteSegment(r.Table, segs[0])
+			segs = segs[1:]
+		case r.Kill:
 			st.kill(r.Table, r.Rowid)
-			continue
-		}
-		var vals []Value
-		if canonicalDeltaRow(r.Vals) {
-			// Already what the rebuild below would produce, and a store's row is
-			// never edited in place: the view shares it.
-			vals = r.Vals[:len(r.Vals):len(r.Vals)]
-		} else {
-			vals = slab[:len(r.Vals):len(r.Vals)]
-			slab = slab[len(r.Vals):]
-			for c, v := range r.Vals {
-				switch v.Typ {
-				case Int:
-					vals[c] = Value{Typ: Int, I: v.I}
-				case Float:
-					vals[c] = Value{Typ: Float, F: v.F}
-				case Text, Blob:
-					b := v.S[:len(v.S):len(v.S)]
-					if b == nil {
-						b = []byte{} // decodeRecord's empty value is a non-nil slice
-					}
-					vals[c] = Value{Typ: v.Typ, S: b}
-				default:
-					vals[c] = Value{Typ: Null}
-				}
-			}
-		}
-		// put, with the table's map looked up once per run of its rows.
-		if r.Table != liveTable || live == nil {
-			if st.live[r.Table] == nil {
-				st.live[r.Table] = make(map[int64][]Value, len(recs)-i)
-			}
-			live, liveTable = st.live[r.Table], r.Table
-		}
-		live[r.Rowid] = vals
-		if t, ok := st.top[r.Table]; ok && r.Rowid > t {
-			st.top[r.Table] = r.Rowid
-		}
-		// A patched put was a committed row neither put nor killed by the log
-		// when its UPDATE read it, outside any transaction, so it is in no
-		// dead set: only another put can be.
-		if d := st.dead[r.Table]; len(d) > 0 && r.patch == nil {
-			delete(d, r.Rowid)
-		}
-	}
-	return true
-}
-
-// canonicalDeltaRow reports whether vals is already in the form a replayed
-// record decodes to: every value only the fields its type uses, and a TEXT or
-// BLOB a non-nil slice with no spare capacity.
-func canonicalDeltaRow(vals []Value) bool {
-	for i := range vals {
-		v := &vals[i]
-		if v.Subtype != 0 {
-			return false
-		}
-		switch v.Typ {
-		case Int:
-			if v.F != 0 || v.S != nil {
-				return false
-			}
-		case Float:
-			if v.I != 0 || v.S != nil {
-				return false
-			}
-		case Text, Blob:
-			if v.I != 0 || v.F != 0 || v.S == nil || cap(v.S) != len(v.S) {
-				return false
-			}
-		case Null:
-			if v.I != 0 || v.F != 0 || v.S != nil {
-				return false
-			}
 		default:
-			return false
+			d := st.rows(r.Table)
+			b, ref := d.ownRecord(r.recordLen())
+			r.appendRecordTo(b)
+			d.set(r.Rowid, ref)
+			st.notePut(r.Table, r.Rowid)
 		}
 	}
-	return true
 }
 
 func (st *segDeltaState) put(table int, rowid int64, vals []Value) {
-	if st.live[table] == nil {
-		st.live[table] = map[int64][]Value{}
+	st.rows(table).putVals(rowid, vals)
+	st.notePut(table, rowid)
+}
+
+// rows is table's live rows to put one in, made when it has none.
+func (st *segDeltaState) rows(table int) *deltaRows {
+	d := st.live[table]
+	if d == nil {
+		d = newDeltaRows(st.log)
+		st.live[table] = d
+	} else if p := d.packed(); p != d {
+		d, st.live[table] = p, p
 	}
-	st.live[table][rowid] = vals
+	return d
+}
+
+// notePut is what a put of rowid does beside the row itself.
+func (st *segDeltaState) notePut(table int, rowid int64) {
 	delete(st.dead[table], rowid)
 	if t, ok := st.top[table]; ok && rowid > t {
 		st.top[table] = rowid
@@ -1437,7 +1373,9 @@ func (st *segDeltaState) put(table int, rowid int64, vals []Value) {
 }
 
 func (st *segDeltaState) kill(table int, rowid int64) {
-	delete(st.live[table], rowid)
+	if d := st.live[table]; d != nil {
+		d.kill(rowid)
+	}
 	if t, ok := st.top[table]; ok && t == rowid {
 		delete(st.top, table)
 	}
@@ -1455,7 +1393,7 @@ func (st *segDeltaState) empty() bool {
 		return true
 	}
 	for _, m := range st.live {
-		if len(m) > 0 {
+		if m.len() > 0 {
 			return false
 		}
 	}
@@ -1470,7 +1408,7 @@ func (st *segDeltaState) empty() bool {
 // emptyFor is empty() for one table, which is what a per-table fast path needs:
 // a write to one table must not cost every other table its columnar reads.
 func (st *segDeltaState) emptyFor(table int) bool {
-	return st == nil || (len(st.live[table]) == 0 && len(st.dead[table]) == 0)
+	return st == nil || (st.live[table].len() == 0 && len(st.dead[table]) == 0)
 }
 
 // segCleanFor reports whether the table at rootPage can be read STRAIGHT from
@@ -1524,7 +1462,7 @@ func (src *segSource) deltaTouches(rootPage uint32, rid int64) bool {
 	if !ok || src.delta.emptyFor(ti) {
 		return false
 	}
-	if _, live := src.delta.live[ti][rid]; live {
+	if src.delta.live[ti].has(rid) {
 		return true
 	}
 	return src.delta.dead[ti][rid]
@@ -1790,11 +1728,15 @@ func (st *segDeltaState) addSegment(table int, raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("engine: segment delta: segment record: %w", err)
 	}
+	st.noteSegment(table, sg)
+	return nil
+}
+
+func (st *segDeltaState) noteSegment(table int, sg *segment) {
 	if st.segs == nil {
 		st.segs = map[int][]*segment{}
 	}
 	st.segs[table] = append(st.segs[table], sg)
-	return nil
 }
 
 // alignedCopy is b in 8-aligned memory of its own.
