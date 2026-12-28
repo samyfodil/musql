@@ -216,7 +216,7 @@ func explainJumpsP2(in Instruction) bool {
 	switch in.Op {
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		return in.P5&p5StoreP2 == 0
-	case OpDistinct, OpGosub, OpGoto, OpGroupSame, OpHashAggNext, OpHashAggSort, OpIf, OpIfEmpty, OpIfNot,
+	case OpDistinct, OpGosub, OpGoto, OpGroupBound, OpGroupCap, OpGroupSame, OpHashAggNext, OpHashAggSort, OpIf, OpIfEmpty, OpIfNot,
 		OpInit, OpIsNull, OpMustBeInt, OpNext, OpNotExists, OpNotNull, OpRecQueueLimit, OpRecQueueOffset,
 		OpRecQueuePop, OpRewind, OpRightJoinSweepNext, OpRightJoinSweepRewind, OpRowidBound, OpSegEmitRow,
 		OpSegHashAgg, OpSegJoinAgg, OpSegJoinGroups, OpSegJoinHash, OpSegJoinNext, OpSegJoinTop,

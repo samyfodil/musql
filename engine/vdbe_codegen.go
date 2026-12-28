@@ -356,6 +356,9 @@ type compiler struct {
 	// joinScopes is the running emitJoinLoops' sources and order, and the
 	// scopes of each prefix of that order once asked for (scopesBound).
 	joinScopes *joinPrefixScopes
+	// joinAlt is a second loop the next emitJoinLoops emits over its one
+	// table, nil for none (joinAltLoop).
+	joinAlt *joinAltLoop
 	// joinLevelNow is the level whose terms emitJoinLevel is compiling.
 	joinLevelNow int
 	// firstMatch is the running emitJoinLoops' DISTINCT leave of its inner
@@ -792,20 +795,9 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	// into a register; -1 means none. Coded before the WHERE, as
 	// computeLimitRegisters is (select.c:2517): a non-integer LIMIT is "datatype
 	// mismatch" even when the WHERE excludes the row.
-	limitReg, offsetReg := -1, -1
-	if stmt.LimitParam != nil {
-		r, lerr := c.emitLimitOffsetReg(stmt.LimitParam, false)
-		if lerr != nil {
-			return nil, lerr
-		}
-		limitReg = r
-	}
-	if stmt.OffsetParam != nil {
-		r, oerr := c.emitLimitOffsetReg(stmt.OffsetParam, true)
-		if oerr != nil {
-			return nil, oerr
-		}
-		offsetReg = r
+	limitReg, offsetReg, err := c.emitLimitOffsetRegs(stmt)
+	if err != nil {
+		return nil, err
 	}
 
 	// WHERE: evaluate once; if it is false OR NULL, jump past the result-row
@@ -1070,21 +1062,20 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 		}
 	}
 	if len(stmt.Compound) != 0 {
-		if codedLimits > 0 {
-			// A compound has no instructions of its own -- its arms ARE the
-			// frames (Program.Compound) -- so there is nowhere for this
-			// statement's own LIMIT/OFFSET counter to be coded, and the arms
-			// would run unbounded. Refused BEFORE the compile rather than after
-			// it, because this arm returns early and never reaches the
-			// post-condition below. Measured, with the check missing: a trigger
-			// body's "INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT
-			// new.a" wrote THREE rows where 3.53.3 writes two.
-			return nil, fmt.Errorf("%w: LIMIT/OFFSET naming the firing row on a compound SELECT", errVDBEUnsupported)
-		}
 		if armOrdered {
 			pager.armOrderArmed = true
 		}
-		return compileSubProgramCompound(pager, stmt, outer)
+		prog, err := compileSubProgramCompound(pager, stmt, outer)
+		if err != nil || codedLimits == 0 {
+			return prog, err
+		}
+		// A compound has no instructions of its own -- its arms ARE the
+		// frames -- so a clause naming the firing row or a bound parameter is
+		// coded into a program of its own (compoundProgram.bounds).
+		if err := compoundBounds(pager, prog.Compound, stmt, outer); err != nil {
+			return nil, err
+		}
+		return prog, nil
 	}
 	var (
 		prog *Program
@@ -1282,6 +1273,31 @@ func foldLimitOffsetExpr(pager *ReadOnlyPager, e Expr, args []Value) (int64, err
 		return 0, fmt.Errorf("%w: LIMIT/OFFSET expression did not yield one value", errVDBEUnsupported)
 	}
 	return limitOffsetValueToCount(rows[0][0])
+}
+
+// emitLimitOffsetRegs codes stmt's unresolved LIMIT and then its OFFSET, -1
+// for one that is not there. A LIMIT of 0 jumps past the OFFSET, which is then
+// never evaluated (computeLimitRegisters' OP_IfNot, select.c:2551).
+func (c *compiler) emitLimitOffsetRegs(stmt *SelectStmt) (limitReg, offsetReg int, err error) {
+	limitReg, offsetReg = -1, -1
+	skip := -1
+	if stmt.LimitParam != nil {
+		if limitReg, err = c.emitLimitOffsetReg(stmt.LimitParam, false); err != nil {
+			return -1, -1, err
+		}
+		if stmt.OffsetParam != nil {
+			skip = c.emit(Instruction{Op: OpIfNot, P1: limitReg})
+		}
+	}
+	if stmt.OffsetParam != nil {
+		if offsetReg, err = c.emitLimitOffsetReg(stmt.OffsetParam, true); err != nil {
+			return -1, -1, err
+		}
+	}
+	if skip >= 0 {
+		c.patch(skip, c.here())
+	}
+	return limitReg, offsetReg, nil
 }
 
 // emitLimitOffsetReg codes one LIMIT/OFFSET expression into a register instead
@@ -2184,6 +2200,9 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		return 0, false, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
 	}
 	c.poisonSubSinks()
+	if c.pager != nil {
+		c.pager.trigRowReads++
+	}
 	c.emit(Instruction{Op: OpParam, P1: which, P2: col, P3: dst})
 	return dst, true, nil
 }

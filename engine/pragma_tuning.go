@@ -167,6 +167,23 @@ func pragmaTuningKey(schema, name string) string {
 	return s + "." + name
 }
 
+// ForgetDatabase drops the settings kept for a database being detached.
+func (st *PragmaConnState) ForgetDatabase(schema string) {
+	if st == nil {
+		return
+	}
+	prefix := pragmaTuningKey(schema, "")
+	for k := range st.Values {
+		if strings.HasPrefix(k, prefix) {
+			delete(st.Values, k)
+		}
+	}
+	name := r33sFoldIdent(schema)
+	delete(st.SecureDelete, name)
+	delete(st.CacheSpillSize, name)
+	delete(st.CacheSpillMax, name)
+}
+
 // PragmaConnState is the CONNECTION state these pragmas read and write. It is
 // one struct rather than a bare map because the family is not all integers:
 // temp_store_directory holds a path.
@@ -959,7 +976,9 @@ func (p *ReadOnlyPager) queryTuningPragma(stmt *PragmaStmt) ([]string, [][]Value
 		return nil, nil, false, nil
 	}
 	schema := r33sFoldIdent(strings.TrimSpace(stmt.Schema))
-	if schema != "" && schema != "main" && schema != "temp" {
+	// cache_size is keyed by the qualifier alone, so an attached database's is
+	// answerable here; queryPragmaStmt has checked that it exists.
+	if schema != "" && schema != "main" && schema != "temp" && stmt.Name != "cache_size" {
 		return nil, nil, false, nil
 	}
 	if stmt.HasValue {

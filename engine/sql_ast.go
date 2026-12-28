@@ -1197,6 +1197,12 @@ type SelectStmt struct {
 	// real compound arms appended to the same slice are ordinary.
 	ValuesArms int
 
+	// valuesUnnamed marks a VALUES row whose result columns have no name in C,
+	// so a compound's ORDER BY cannot match "columnN" against it
+	// (resolveCompoundOrderBy): a single row, or a leftmost multi-row VALUES
+	// that sqlite3MultiValues never put into a co-routine.
+	valuesUnnamed bool
+
 	// ValuesFold is how SQLite's sqlite3MultiValues folds those rows together,
 	// which decides the compound's output-column AFFINITY (and hence a CTAS's
 	// declared types, a derived table's coercions and PRAGMA table_info over a
@@ -1204,16 +1210,9 @@ type SelectStmt struct {
 	ValuesFold valuesFold
 
 	// LimitParam/OffsetParam are set instead of Limit/Offset when LIMIT/
-	// OFFSET was written as a bound-parameter placeholder rather than an
-	// integer literal (e.g. "LIMIT ?", "LIMIT ?1 OFFSET :n") -- always a bare
-	// ParamExpr, never a general expression (this engine's LIMIT/OFFSET
-	// grammar is otherwise still literal-only, per parseSignedIntLiteral).
-	// execSelect (query.go) resolves either one, once per execution, into a
-	// concrete Limit/Offset *int64 via limitOffsetValueToCount BEFORE
-	// dispatching to any of the row-mode/aggregate/GROUP-BY/compound
-	// execution paths, all of which only ever consult the already-resolved
-	// Limit/Offset fields -- so nothing downstream of that resolution step
-	// needs to know LIMIT/OFFSET could ever have been a parameter at all.
+	// OFFSET is anything but an integer literal ("LIMIT ?", "LIMIT ?1 + 1",
+	// "LIMIT (SELECT ...)"). The expression is compiled and run, either into the
+	// counter register or once ahead of dispatch (foldLimitOffsetExpr).
 	LimitParam  Expr
 	OffsetParam Expr
 

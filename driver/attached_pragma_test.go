@@ -48,11 +48,33 @@ func TestAttachedPragma(t *testing.T) {
 			t.Errorf("%s = %v, want %s", q, got, want)
 		}
 	}
-	// No pages to count: an error, never main's answer or a made-up one.
-	for _, q := range []string{"PRAGMA aux.page_count", "PRAGMA aux.freelist_count"} {
-		var got any
-		if err := conn.QueryRowContext(t.Context(), q).Scan(&got); err == nil {
-			t.Errorf("%s = %v, want an error", q, got)
+	// The attachment's counters are its own file's, as that file answers them
+	// opened as main, never main's.
+	if _, err := conn.ExecContext(t.Context(), "INSERT INTO aux.t SELECT randomblob(900) FROM generate_series(1, 300)"); err != nil {
+		t.Fatal(err)
+	}
+	alone, err := sql.Open("sqlite", filepath.Join(dir, "aux.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alone.Close()
+	for _, name := range []string{"page_count", "freelist_count"} {
+		var got, want, mainCount int64
+		if err := conn.QueryRowContext(t.Context(), "PRAGMA aux."+name).Scan(&got); err != nil {
+			t.Errorf("PRAGMA aux.%s: %v", name, err)
+			continue
+		}
+		if err := alone.QueryRow("PRAGMA " + name).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(t.Context(), "PRAGMA "+name).Scan(&mainCount); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("PRAGMA aux.%s = %d, its file answers %d", name, got, want)
+		}
+		if name == "page_count" && got == mainCount {
+			t.Errorf("PRAGMA aux.page_count = %d, main's count", got)
 		}
 	}
 }

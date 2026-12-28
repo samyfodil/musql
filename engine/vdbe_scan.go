@@ -692,19 +692,15 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	// LIMIT before OFFSET. A run-time LIMIT 0 gives no rows (select.c:2531);
 	// a negative one is unlimited (select.c:2528); a negative OFFSET is
 	// clamped to 0 by OpLimitCounter (OP_IfPos never fires on one).
-	if stmt.LimitParam != nil {
-		r, lerr := c.emitLimitOffsetReg(stmt.LimitParam, false)
-		if lerr != nil {
-			return nil, lerr
-		}
-		haveLimit, limitReg = true, r
+	lr, or, err := c.emitLimitOffsetRegs(stmt)
+	if err != nil {
+		return nil, err
 	}
-	if stmt.OffsetParam != nil {
-		r, oerr := c.emitLimitOffsetReg(stmt.OffsetParam, true)
-		if oerr != nil {
-			return nil, oerr
-		}
-		haveOffset, offsetReg = true, r
+	if lr >= 0 {
+		haveLimit, limitReg = true, lr
+	}
+	if or >= 0 {
+		haveOffset, offsetReg = true, or
 	}
 	if !haveOffset && stmt.Offset != nil {
 		off := *stmt.Offset

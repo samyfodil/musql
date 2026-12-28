@@ -50,10 +50,13 @@ type attachedDB struct {
 	// cleared when the transaction ends (clearTouched).
 	touchedInTxn bool
 
-	// journalMode and autoVacuumPending are Conn's fields of the same names
-	// for this database: C keeps both per database.
-	journalMode       string
-	autoVacuumPending int
+	// journalMode is Conn's field of the same name for this database: C keeps
+	// it per database.
+	journalMode string
+
+	// lockingExclusive is this database's "PRAGMA locking_mode", which a new
+	// attachment takes from the connection default (attach.c, db->dfltLockMode).
+	lockingExclusive bool
 }
 
 // attachmentAt is the ATTACHed database whose file is path, nil for main's.
@@ -70,11 +73,13 @@ func (c *Conn) attachmentAt(path string) *attachedDB {
 
 // keepFileModes reads back from path's session what it holds per database.
 func (c *Conn) keepFileModes(path string, db *engine.DB) {
+	// The deferred VACUUM requests are the connection's, whichever database.
+	c.pageSizeRequest, c.autoVacuumPendingPlus1 = db.PageSizeRequest(), db.AutoVacuumPending()
 	if a := c.attachmentAt(path); a != nil {
-		a.autoVacuumPending, a.journalMode = db.AutoVacuumPending(), db.JournalMode()
+		a.journalMode = db.JournalMode()
 		return
 	}
-	c.autoVacuumPendingPlus1, c.journalMode = db.AutoVacuumPending(), db.JournalMode()
+	c.journalMode = db.JournalMode()
 }
 
 // journalModeOfAttached applies an unqualified "PRAGMA journal_mode = <mode>"
@@ -92,6 +97,38 @@ func (c *Conn) journalModeOfAttached(sqlText string) error {
 		if _, err := c.execArgs("PRAGMA "+quote(a.name, `"`)+".journal_mode="+quote(stmt.ValueText, "'"), nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// walLockedByAlias is C's "database is locked" for an unqualified
+// "PRAGMA journal_mode=wal" when one file is open under two names: OP_JournalMode
+// runs on each database in turn, and the lock the first takes on the file refuses
+// the second. C leaves the databases it had already switched in WAL; this refuses
+// before switching any.
+func (c *Conn) walLockedByAlias(sqlText string) error {
+	if len(c.attached) == 0 || c.tx != nil {
+		return nil
+	}
+	stmt, err := engine.ParsePragma(sqlText)
+	if err != nil || stmt.Name != "journal_mode" || stmt.Schema != "" ||
+		!strings.EqualFold(strings.TrimSpace(stmt.ValueText), "wal") {
+		return nil
+	}
+	paths := []string{c.path}
+	for _, a := range c.attached {
+		paths = append(paths, a.path)
+	}
+	var seen []os.FileInfo
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if !engine.SegmentFileJournalWAL(p) && slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+			return errors.New("driver: database is locked")
+		}
+		seen = append(seen, fi)
 	}
 	return nil
 }
@@ -212,6 +249,7 @@ func (c *Conn) attach(name, path string) error {
 	if err := c.checkAttachEncoding(ad); err != nil {
 		return err
 	}
+	ad.lockingExclusive = c.lockingDefault
 	c.attached = append(c.attached, ad)
 	return nil
 }
@@ -291,6 +329,11 @@ func (c *Conn) detach(name string) error {
 				return fmt.Errorf("driver: database %s is locked", name)
 			}
 			c.attached = append(c.attached[:i], c.attached[i+1:]...)
+			// Per-database settings end with the database.
+			c.pragmaState.ForgetDatabase(name)
+			if c.ndb != nil {
+				c.ndb.SetPragmaTuningValues(c.pragmaState)
+			}
 			if a.isMem {
 				// An in-memory database ends here: its session first (which
 				// holds its mapping and its lock), then every file of it.
@@ -360,6 +403,15 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 		targets = append(targets, target{p, s})
 	}
 
+	// VACUUM <attached> runs on that database's session, which answers to the
+	// name. Inside a transaction it stays on main, whose engine refuses it, so
+	// that nothing joins the transaction.
+	if name, ok := engine.VacuumInPlaceSchema(sqlText); ok && c.tx == nil {
+		if p, s, ok := c.dbForSchema(name); ok {
+			return p, s, sqlText, "", nil
+		}
+	}
+
 	execSQL = sqlText
 	if !understood {
 		// Not a SELECT/INSERT/UPDATE/DELETE. A CREATE/DROP/ALTER names a single
@@ -402,15 +454,13 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 			}
 		} else if stmt, p, s, ok := c.attachedPragma(sqlText); !ok {
 			addTarget(c.path, "")
-		} else if stmt.Name == "database_list" || (stmt.Name == "encoding" || stmt.Name == "temp_store") && !stmt.HasValue {
+		} else if stmt.Name == "database_list" || stmt.Name == "temp_store" || stmt.Name == "encoding" && !stmt.HasValue {
 			// About the connection: C ignores the qualifier.
 			execSQL = "PRAGMA " + stmt.Name
+			if stmt.HasValue {
+				execSQL += "='" + strings.ReplaceAll(stmt.ValueText, "'", "''") + "'"
+			}
 			addTarget(c.path, "")
-		} else if stmt.Name == "page_count" || stmt.Name == "freelist_count" || stmt.Name == "temp_store" {
-			// C's page counts are of b-tree pages, which this format has none
-			// of. A temp_store assignment reaches the temp database, which an
-			// attachment's session does not own.
-			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
 		} else {
 			addTarget(p, s)
 		}
@@ -513,13 +563,28 @@ func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Joining takes the database's write lock, waiting up to busy_timeout, as
+	// the first write to a Btree takes RESERVED on its file
+	// (sqlite3BtreeBeginTrans), and holds it until the transaction ends. The
+	// session re-reads under it, which loses nothing: reads of an attachment
+	// before it joins are not pinned to a snapshot.
+	nw := c.sessionOwning(db)
+	if err := nw.BeginWriteTxn(false); err != nil {
+		return nil, err
+	}
+	if db, err = c.openWriteOrCreatePath(path); err != nil {
+		nw.EndWriteTxn()
+		return nil, err
+	}
 	db.SetLocalSchema(schema)
 	if err := db.Exec(`BEGIN`); err != nil {
+		nw.EndWriteTxn()
 		return nil, err
 	}
 	for _, sp := range c.tx.SavepointNames() {
 		if err := db.Exec(`SAVEPOINT "` + strings.ReplaceAll(sp, `"`, `""`) + `"`); err != nil {
 			db.Exec(`ROLLBACK`) // the session joined nothing yet; its BEGIN goes
+			nw.EndWriteTxn()
 			return nil, err
 		}
 	}
@@ -842,6 +907,9 @@ func (c *Conn) crossDBExec(sqlText string, args []engine.Value) (driver.Result, 
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 
 	// Open a read snapshot for every OTHER referenced database.
 	var opened []*engine.ReadOnlyPager
@@ -997,7 +1065,9 @@ func holdsObject(p *engine.ReadOnlyPager, tbl string, types []string) bool {
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
 // the main file; an attached name maps to its file. ok is false for an unknown
-// name.
+// name. Main's own file attached under another name maps to main's path,
+// whose session is main's: a statement routed there takes the name for its
+// run only, or "main" would stop resolving after it (#755).
 func (c *Conn) dbForSchema(name string) (path, schema string, ok bool) {
 	if r33sIdentEq(name, "main") || r33sIdentEq(name, "temp") {
 		return c.path, "", true

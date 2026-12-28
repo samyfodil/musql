@@ -2259,8 +2259,19 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	was := p.refCountsNow()
 	barrier := derivedOuterBarrier(c)
 	armsFree := p.r41ArmsHeld == 0
+	trigReads := p.trigRowReads
 	prog, perr := compileSubProgram(p, b.core, barrier)
 	leave()
+	if perr == nil && !prog.Correlated && p.trigRowReads != trigReads {
+		// A body that reads a trigger's NEW/OLD differs per firing row, which
+		// runCTEOnce cannot see: it runs as a derived table of this firing's
+		// machine. Each reference runs its own, so a body whose rows could
+		// differ between two runs is refused unless it is read once.
+		if p.cVolatile(b.core) && (b.declUse != 1 || b.uses() != 1) {
+			return joinSource{}, false, fmt.Errorf("%w: CTE %s reads the firing row and is not deterministic", errVDBEUnsupported, cteName)
+		}
+		return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+	}
 	if perr != nil || !prog.Correlated {
 		// A body whose every name bound inside it binds inside it under any
 		// enclosing query: no later reference need compile it to ask. Only
@@ -3486,7 +3497,20 @@ func joinSourceOneRow(s joinSource) bool {
 	return ci != nil && ci.queue == nil && ci.recSelf == nil && ci.binding != nil && selectAtMostOneRow(ci.binding.core)
 }
 
+// joinAltLoop is a second loop over a lone table: decide, run where the
+// table's loop starts, jumps to it, which runs body in place of the first's.
+// The two share the cursor, opened and ordered once.
+type joinAltLoop struct {
+	decide Instruction
+	body   func() error
+}
+
 func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() error) error {
+	alt := c.joinAlt
+	c.joinAlt = nil
+	if alt != nil && (len(srcs) != 1 || srcs[0].rightOuter) {
+		return fmt.Errorf("%w: a second loop over more than one table", errVDBEUnsupported)
+	}
 	// A virtual-table source whose constraint names a table bound earlier in
 	// this nesting is driven from INSIDE the join instead of above it -- the
 	// open below is skipped for it and emitJoinLevel emits its own. Decided
@@ -3805,7 +3829,17 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	savedHalt, savedScopes := c.joinHalt, c.joinScopes
 	c.joinHalt, c.joinScopes = halt, &joinPrefixScopes{srcs: srcs, order: plan.execOrder}
+	altAt := -1
+	if alt != nil {
+		altAt = c.emit(alt.decide)
+	}
 	err := c.emitJoinLevel(srcs, plan, 0, body)
+	if err == nil && altAt >= 0 {
+		past := c.emit(Instruction{Op: OpGoto})
+		c.patch(altAt, c.here())
+		err = c.emitJoinLevel(srcs, plan, 0, alt.body)
+		c.patch(past, c.here())
+	}
 	c.joinHalt, c.joinScopes = savedHalt, savedScopes
 	if err != nil {
 		return err
