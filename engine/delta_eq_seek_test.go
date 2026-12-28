@@ -115,8 +115,12 @@ func TestDeltaEqCandidatesMatchWalk(t *testing.T) {
 		live[int64(i)] = []Value{{Typ: Int, I: int64(i)}, vals[i%len(vals)]}
 	}
 	live[1000] = []Value{{Typ: Int, I: 1000}, {Typ: Float, F: math.NaN()}}
-	st := &segDeltaState{live: map[int]map[int64][]Value{0: live}}
-	x := buildDeltaEqIndex(live, 1)
+	rows := newDeltaRows(nil)
+	for rid, v := range live {
+		rows.putVals(rid, v)
+	}
+	st := &segDeltaState{live: map[int]*deltaRows{0: rows}}
+	x := buildDeltaEqIndex(rows, 1)
 	probes := append(vals, Value{Typ: Float, F: math.Inf(1)}, Value{Typ: Int, I: 7}, Value{Typ: Float, F: math.NaN()})
 	for _, p := range probes {
 		var want []int64
@@ -141,7 +145,7 @@ func TestDeltaEqCandidatesMatchWalk(t *testing.T) {
 		if p.Typ == Float && math.IsNaN(p.F) {
 			continue // eqCandidates walks a NaN probe
 		}
-		if got := exact(x.candidates(live, 1, p, nil)); !slices.Equal(got, want) {
+		if got := exact(x.candidates(rows, 1, p, nil)); !slices.Equal(got, want) {
 			t.Fatalf("index, probe %v: got %d rows %v, want %d rows %v", p, len(got), got, len(want), want)
 		}
 	}

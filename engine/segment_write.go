@@ -160,6 +160,10 @@ type Session struct {
 	// that is never recomputed again.
 	legacyConcat bool
 
+	// swept says this session has removed what a crash left of an earlier
+	// rewrite (removeLeftovers).
+	swept bool
+
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
 	// is still atomic, it is just not yet on the platter. Off by default -- a
@@ -1151,7 +1155,7 @@ func (n *Session) extendCommittedColumns(batch []byte, recs []SegDeltaRecord) bo
 	}
 	st := cols.segs.delta
 	if st == nil {
-		st = &segDeltaState{live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}, version: segDeltaVersion}
+		st = &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}, version: segDeltaVersion}
 	}
 	// QUEUED, not applied, when every record carries its row: nothing may read
 	// the view before the next commit, or ever (a run of writes with no
@@ -1270,8 +1274,28 @@ func (db *DB) mutatedOutsideChangeLog(changes *changeLog) bool {
 		// A direct-path load's rows are never in the log: a transaction that
 		// emptied the table and inserted again lost them when only its kills
 		// were appended.
-		if t.bulk != nil || !described[strings.ToLower(t.name)] {
+		if t.bulk != nil || !described[strings.ToLower(t.name)] || db.engineWrote(t) {
 			return true
+		}
+	}
+	return false
+}
+
+// engineWrote reports whether the engine may have written rows of t itself
+// since the last commit, unlogged, beside those a statement wrote: ANALYZE's
+// table, sqlite_sequence under full capture, a virtual table's shadow table.
+func (db *DB) engineWrote(t *tableMeta) bool {
+	if t.rowsOutsideLog {
+		return true
+	}
+	for _, v := range db.vtabs {
+		if v.isTemp != t.isTemp || len(t.name) <= len(v.name) || !equalFoldName(t.name[:len(v.name)], v.name) {
+			continue
+		}
+		for _, suffix := range vtabShadowSuffixes[r33sFoldIdent(v.module)] {
+			if equalFoldName(t.name[len(v.name):], "_"+suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1283,7 +1307,7 @@ func (db *DB) clearWrittenSinceCommit() {
 	db.appendSeen = nil
 	for _, t := range db.tables {
 		if !t.isTemp { // the TEMP file's commit clears its own (temp_file.go)
-			t.rowsWrittenSinceCommit = false
+			t.rowsWrittenSinceCommit, t.rowsOutsideLog = false, false
 		}
 	}
 }

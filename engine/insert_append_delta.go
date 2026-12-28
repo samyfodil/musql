@@ -72,7 +72,7 @@ func (db *DB) rowidFloorForAppend(tbl *tableMeta) (uint64, bool) {
 		}
 		if src.delta != nil {
 			if ti, known := src.tableOf[s.seg.root]; known {
-				for r := range src.delta.live[ti] {
+				for _, r := range src.delta.live[ti].rowids() {
 					note(uint64(r))
 				}
 				for r := range src.delta.dead[ti] {

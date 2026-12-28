@@ -391,7 +391,7 @@ func buildSegJoinTable(cur *vdbeCursor, stamp segJoinStamp) (*segJoinTable, bool
 	}
 	// The committed layer: segments and the log's rows over them.
 	var skips [][]int
-	var dlive map[int64][]Value
+	var dlive *deltaRows
 	if src != nil && (store == nil || !store.baseGone) {
 		t.segs = src.byRoot[root]
 		var ok bool
@@ -409,15 +409,15 @@ func buildSegJoinTable(cur *vdbeCursor, stamp segJoinStamp) (*segJoinTable, bool
 	// The patch: the log's rows, then the session's over them, less the rows
 	// the session removed, in rowid order.
 	var keys []uint64
-	if len(dlive) > 0 {
-		keys = make([]uint64, 0, len(dlive))
-		for rid := range dlive {
+	if dlive.len() > 0 {
+		keys = make([]uint64, 0, dlive.len())
+		for rid := range dlive.keys() {
 			keys = append(keys, uint64(rid))
 		}
 		radixSortRowids(keys)
 	}
 	var gone []int64
-	patchRow := func(rid int64) []Value { return dlive[rid] }
+	patchRow := func(rid int64) []Value { return dlive.row(rid) }
 	if store != nil {
 		if len(store.m) > 0 {
 			keys = mergeRowids(keys, store.overlaySorted())
@@ -438,7 +438,7 @@ func buildSegJoinTable(cur *vdbeCursor, stamp segJoinStamp) (*segJoinTable, bool
 			if row, ok := store.m[uint64(rid)]; ok {
 				return store.resolve(row)
 			}
-			return dlive[rid]
+			return dlive.row(rid)
 		}
 	}
 

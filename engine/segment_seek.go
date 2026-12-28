@@ -39,7 +39,7 @@ func (src *segSource) seekRowidCols(rootPage uint32, rid int64, cols columnMask)
 			// PUT beats the segment's copy; a KILL removes it. Checked in that
 			// order because the replay already resolved a rowid that was both
 			// (segment_delta.go): it lands in exactly one of the two maps.
-			if v, live := src.delta.live[ti][rid]; live {
+			if v, live := src.delta.live[ti].getCols(rid, cols); live {
 				return v, true, true
 			}
 			if src.delta.dead[ti][rid] {
@@ -103,7 +103,7 @@ func (p *ReadOnlyPager) eachStoredRow(rootPage uint32, rids []int64, fn func(i i
 	if !ok {
 		return false
 	}
-	var dlive map[int64][]Value
+	var dlive *deltaRows
 	var dead map[int64]bool
 	if src.delta != nil {
 		if ti, known := src.tableOf[root]; known && !src.delta.emptyFor(ti) {
@@ -124,7 +124,7 @@ next:
 				continue
 			}
 		}
-		if row, ok := dlive[rid]; ok {
+		if row, ok := dlive.get(rid); ok {
 			r = storedRow{row: row}
 			if !fn(i, &r) {
 				return false
@@ -464,7 +464,7 @@ func (src *segSource) deltaIsSmallFor(rootPage uint32, segs []*segment) bool {
 	if !known {
 		return true
 	}
-	n := len(src.delta.live[ti])
+	n := src.delta.live[ti].len()
 	if n == 0 {
 		return true
 	}
@@ -776,21 +776,21 @@ func equalFoldKey(s string) string {
 // certainlyUnequal does not rule out against probe.
 func (st *segDeltaState) eqCandidates(ti, col int, probe Value, out []int64) []int64 {
 	live := st.live[ti]
-	if len(live) >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
+	if live.len() >= 64 && probe.Typ <= Blob && !(probe.Typ == Float && math.IsNaN(probe.F)) {
 		if x := st.eqIndexOf(ti, col, live); x != nil {
 			return x.candidates(live, col, probe, out)
 		}
 	}
-	for rid, vals := range live {
-		if col < len(vals) && certainlyUnequal(vals[col], probe) {
-			continue
+	live.each(columnMask(0).with(col), func(rid int64, vals []Value) bool {
+		if col >= len(vals) || !certainlyUnequal(vals[col], probe) {
+			out = append(out, rid)
 		}
-		out = append(out, rid)
-	}
+		return true
+	})
 	return out
 }
 
-func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, out []int64) []int64 {
+func (x *deltaEqIndex) candidates(live *deltaRows, col int, probe Value, out []int64) []int64 {
 	out = append(out, x.short...)
 	switch probe.Typ {
 	case Blob:
@@ -808,9 +808,9 @@ func (x *deltaEqIndex) candidates(live map[int64][]Value, col int, probe Value, 
 // keptOf appends the rowids of rids that certainlyUnequal keeps against probe:
 // another type's rows are tested, not all taken, so the buckets answer exactly
 // as the plain walk does (a number probe rules out a text that is no number).
-func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []int64 {
+func keptOf(live *deltaRows, col int, probe Value, out, rids []int64) []int64 {
 	for _, rid := range rids {
-		if vals := live[rid]; col >= len(vals) || !certainlyUnequal(vals[col], probe) {
+		if vals, _ := live.getCols(rid, columnMask(0).with(col)); col >= len(vals) || !certainlyUnequal(vals[col], probe) {
 			out = append(out, rid)
 		}
 	}
@@ -820,21 +820,21 @@ func keptOf(live map[int64][]Value, col int, probe Value, out, rids []int64) []i
 // eqIndexOf is the kept deltaEqIndex for (ti, col), or nil while walking is
 // still the cheaper answer. A catch-up moves batches, so an index of an older
 // log is never read.
-func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEqIndex {
+func (st *segDeltaState) eqIndexOf(ti, col int, live *deltaRows) *deltaEqIndex {
 	st.posMu.Lock()
 	defer st.posMu.Unlock()
 	key := [2]int{ti, col}
 	e := st.eqCache[key]
-	if e == nil || e.batches != st.batches || e.nLive != len(live) {
+	if e == nil || e.batches != st.batches || e.nLive != live.len() {
 		if st.eqCache == nil {
 			st.eqCache = map[[2]int]*deltaEqEntry{}
 		}
-		e = &deltaEqEntry{batches: st.batches, nLive: len(live)}
+		e = &deltaEqEntry{batches: st.batches, nLive: live.len()}
 		st.eqCache[key] = e
 	}
 	if e.idx == nil {
-		if e.walked < 2*len(live) {
-			e.walked += len(live)
+		if e.walked < 2*live.len() {
+			e.walked += live.len()
 			return nil
 		}
 		e.idx = buildDeltaEqIndex(live, col)
@@ -842,13 +842,13 @@ func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEq
 	return e.idx
 }
 
-func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
+func buildDeltaEqIndex(live *deltaRows, col int) *deltaEqIndex {
 	x := &deltaEqIndex{ints: map[int64][]int64{}, floats: map[float64][]int64{},
 		texts: map[string][]int64{}, blobs: map[string][]int64{}}
-	for rid, vals := range live {
+	live.each(columnMask(0).with(col), func(rid int64, vals []Value) bool {
 		if col >= len(vals) {
 			x.short = append(x.short, rid)
-			continue
+			return true
 		}
 		v := vals[col]
 		switch v.Typ {
@@ -859,7 +859,7 @@ func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
 		case Float:
 			if math.IsNaN(v.F) {
 				x.short = append(x.short, rid)
-				continue
+				return true
 			}
 			x.floats[v.F] = append(x.floats[v.F], rid)
 			x.anyFloat = append(x.anyFloat, rid)
@@ -872,6 +872,7 @@ func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
 		default:
 			x.short = append(x.short, rid)
 		}
-	}
+		return true
+	})
 	return x
 }

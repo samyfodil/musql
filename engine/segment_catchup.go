@@ -160,9 +160,9 @@ func (n *Session) caughtUp(segPath string, before func([]deltaBatch), lim deltaL
 	}
 	// Replay into an overlay first, so a batch that fails leaves st as it was.
 	nd := &segDeltaState{
-		live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}, version: st.version,
+		live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}, version: st.version,
 		base: func(ti int, rowid int64) ([]Value, bool) {
-			if vals, have := st.live[ti][rowid]; have {
+			if vals, have := st.live[ti].get(rowid); have {
 				return vals, true
 			}
 			if st.dead[ti][rowid] {
@@ -193,8 +193,9 @@ func (n *Session) caughtUp(segPath string, before func([]deltaBatch), lim deltaL
 	// A rowid is live or dead in an overlay, never both, so the fold order does
 	// not matter.
 	for ti, rows := range nd.live {
-		for rowid, vals := range rows {
-			st.put(ti, rowid, vals)
+		for rowid, ref := range rows.at {
+			st.rows(ti).putRecord(rowid, rows.record(ref))
+			st.notePut(ti, rowid)
 		}
 	}
 	for ti, rows := range nd.dead {
@@ -380,7 +381,7 @@ func (n *Session) carryColumns(fresh *Session, tail []deltaBatch) {
 	}
 	st := cols.segs.delta
 	if st == nil {
-		st = &segDeltaState{live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}, version: fresh.appendAt.version}
+		st = &segDeltaState{live: map[int]*deltaRows{}, dead: map[int]map[int64]bool{}, version: fresh.appendAt.version}
 	}
 	if st.base == nil {
 		// Commits of this session's own apply whole rows; a patch in tail needs

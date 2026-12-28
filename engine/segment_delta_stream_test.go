@@ -45,17 +45,17 @@ func TestSegDeltaBatchStreamsAndReplays(t *testing.T) {
 		if int64(len(data)) != end {
 			t.Fatalf("v%d: file is %d bytes, batch claims to end at %d", version, len(data), end)
 		}
-		st, err := replaySegDelta(data, 5, 6, nil)
+		st, err := replaySegDelta(data, 5, 6, func(int, int64) ([]Value, bool) { return nil, false })
 		if err != nil {
 			t.Fatalf("v%d replay: %v", version, err)
 		}
 		if st.batches != 1 || st.bytes != end || st.endCtr != 9 || st.version != version {
 			t.Fatalf("v%d: replay saw batches=%d bytes=%d endCtr=%d version=%d", version, st.batches, st.bytes, st.endCtr, st.version)
 		}
-		if len(st.live[0]) != 1999 || !st.dead[0][7] {
-			t.Fatalf("v%d: replay holds %d live rows (want 1999) dead[7]=%v", version, len(st.live[0]), st.dead[0][7])
+		if st.live[0].len() != 1999 || !st.dead[0][7] {
+			t.Fatalf("v%d: replay holds %d live rows (want 1999) dead[7]=%v", version, st.live[0].len(), st.dead[0][7])
 		}
-		if got := st.live[0][1500]; len(got) != 2 || got[0].I != 1500 || !bytes.Equal(got[1].S, blob) {
+		if got := st.live[0].row(1500); len(got) != 2 || got[0].I != 1500 || !bytes.Equal(got[1].S, blob) {
 			t.Fatalf("v%d: row 1500 read back as %v", version, got)
 		}
 	}

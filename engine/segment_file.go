@@ -273,6 +273,7 @@ func WriteSegmentFileWithCatalog(path string, tables []ConvertedTable, cat Conve
 // suite 8% -- and the scratch file only takes over past that.
 type segFileWriter struct {
 	dir     string
+	base    string       // the scratch's name starts with it (newSegFileWriterFor)
 	scratch *os.File     // nil while the segments fit in mem
 	mem     []segMemPart // the segments so far, each where the scratch would hold it
 	at      int64
@@ -339,6 +340,13 @@ func newSegFileWriter(dir string) (*segFileWriter, error) {
 	return &segFileWriter{dir: dir}, nil
 }
 
+// newSegFileWriterFor is newSegFileWriter for a rewrite of segPath under its
+// writer byte: the scratch is named after the file, so the next rewrite can
+// tell a crash's leftover (removeLeftovers).
+func newSegFileWriterFor(segPath string) (*segFileWriter, error) {
+	return &segFileWriter{dir: filepath.Dir(segPath), base: filepath.Base(segPath)}, nil
+}
+
 // addSegment appends one of table ti's segments, in order.
 func (w *segFileWriter) addSegment(ti int, raw []byte) error {
 	return w.addSegmentBytes(ti, raw, false)
@@ -370,7 +378,11 @@ func (w *segFileWriter) place(raw []byte, owned bool) ([2]int64, error) {
 		// The scratch is the file itself, segments at their final offsets
 		// (segFileHdrSizeV5 on); finish adds the directory and the header and
 		// renames it into place.
-		f, err := os.CreateTemp(w.dir, ".segments-*")
+		name := ".segments-*"
+		if w.base != "" {
+			name = w.base + rewriteScratch
+		}
+		f, err := os.CreateTemp(w.dir, name)
 		if err != nil {
 			return [2]int64{}, err
 		}

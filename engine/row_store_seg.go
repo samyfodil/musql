@@ -187,7 +187,7 @@ func (r *segRun) get(rid uint64) ([]Value, bool, bool) {
 	at := int64(rid)
 	if r.delta {
 		// As seekRowid: the log's PUT beats the segment's copy, a KILL removes it.
-		if v, live := r.src.delta.live[r.ti][at]; live {
+		if v, live := r.src.delta.live[r.ti].get(at); live {
 			return fullStoredRow(r.b.tbl, rid, v), true, false
 		}
 		if r.src.delta.dead[r.ti][at] {
@@ -234,7 +234,7 @@ func (b *segRows) has(rid uint64) bool {
 	}
 	if src.delta != nil {
 		if ti, known := src.tableOf[b.root]; known && !src.delta.emptyFor(ti) {
-			if _, live := src.delta.live[ti][int64(rid)]; live {
+			if src.delta.live[ti].has(int64(rid)) {
 				return true
 			}
 			if src.delta.dead[ti][int64(rid)] {
@@ -336,6 +336,7 @@ func (b *segRows) walkFiltered(f *segRowFilter, params []Value, yield func(uint6
 		return
 	}
 	dRows, dead, _ := src.overlayFor(b.root)
+	dVals := src.overlayRows(b.root)
 	di := 0
 	emit := func(rid uint64, vals []Value) bool {
 		return yield(rid, fullStoredRow(b.tbl, rid, vals))
@@ -360,13 +361,13 @@ func (b *segRows) walkFiltered(f *segRowFilter, params []Value, yield func(uint6
 			}
 			rowid := int64(sg.Rowid(i))
 			for di < len(dRows) && dRows[di].rowid < rowid {
-				if !emit(uint64(dRows[di].rowid), dRows[di].vals) {
+				if !emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns)) {
 					return
 				}
 				di++
 			}
 			if di < len(dRows) && dRows[di].rowid == rowid {
-				if !emit(uint64(rowid), dRows[di].vals) {
+				if !emit(uint64(rowid), dVals.decode(dRows[di].ref, nil, allColumns)) {
 					return
 				}
 				di++
@@ -386,7 +387,7 @@ func (b *segRows) walkFiltered(f *segRowFilter, params []Value, yield func(uint6
 		}
 	}
 	for ; di < len(dRows); di++ {
-		if !emit(uint64(dRows[di].rowid), dRows[di].vals) {
+		if !emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns)) {
 			return
 		}
 	}
@@ -624,7 +625,7 @@ func (s *rowStore) segMaxRowid() (uint64, bool) {
 			if top, ok := src.delta.maxLive(ti); ok && !s.isGone(uint64(top)) {
 				note(uint64(top))
 			} else if ok {
-				for rid := range src.delta.live[ti] {
+				for _, rid := range src.delta.live[ti].rowids() {
 					if !s.isGone(uint64(rid)) {
 						note(uint64(rid))
 					}
@@ -670,7 +671,7 @@ func (s *rowStore) segMaxRowidIn(lo, hi uint64) (uint64, bool) {
 	var dead map[int64]bool
 	if src.delta != nil {
 		if ti, ok := src.tableOf[s.seg.root]; ok {
-			for rid := range src.delta.live[ti] {
+			for _, rid := range src.delta.live[ti].rowids() {
 				if !s.isGone(uint64(rid)) {
 					note(uint64(rid))
 				}
