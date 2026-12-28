@@ -896,6 +896,9 @@ func (c *Conn) crossDBExec(sqlText string, args []engine.Value) (driver.Result, 
 		return nil, err
 	}
 	db.SetLocalSchema(targetSchema)
+	if targetPath == c.path && targetSchema != "" {
+		defer db.SetLocalSchema("") // see dbForSchema
+	}
 
 	// Open a read snapshot for every OTHER referenced database.
 	var opened []*engine.ReadOnlyPager
@@ -1051,7 +1054,9 @@ func holdsObject(p *engine.ReadOnlyPager, tbl string, types []string) bool {
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
 // the main file; an attached name maps to its file. ok is false for an unknown
-// name.
+// name. Main's own file attached under another name maps to main's path,
+// whose session is main's: a statement routed there takes the name for its
+// run only, or "main" would stop resolving after it (#755).
 func (c *Conn) dbForSchema(name string) (path, schema string, ok bool) {
 	if r33sIdentEq(name, "main") || r33sIdentEq(name, "temp") {
 		return c.path, "", true
