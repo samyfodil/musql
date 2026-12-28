@@ -21,6 +21,7 @@ package engine
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"unsafe"
 )
@@ -755,6 +756,90 @@ func (a *aggAccumulators) aggStepLean(regs []Value, enc TextEncoding) bool {
 		it.leanStep(regs[it.rowRegs[aggExprArg]-1], enc)
 	}
 	return true
+}
+
+// groupCap is OpGroupCap's P4: the registers of the LIMIT and of the OFFSET
+// still to meet (offset -1 for none), whose sum caps a batch's groups.
+type groupCap struct{ limit, offset int }
+
+// of is the cap, false where the LIMIT is none or the sum overflows: no
+// batch reaches it.
+func (g groupCap) of(regs []Value) (int64, bool) {
+	n := regs[g.limit].I
+	if n < 0 {
+		return 0, false
+	}
+	if g.offset >= 0 {
+		o := regs[g.offset].I
+		if o > math.MaxInt64-n {
+			return 0, false
+		}
+		n += o
+	}
+	return n, true
+}
+
+// groupCut is OpGroupBound's P4: the cap, and the one column whose order the
+// groups arrive in, descending where desc (segGroupsCut).
+type groupCut struct {
+	cap  groupCap
+	col  int
+	desc bool
+}
+
+// groupsBatch is OpGroupBound's answer. A batch costs its loop a compare a
+// row, and the VDBE a visit a group, so it is taken only where the rows it
+// leaves unread clearly outweigh them; elsewhere the loop reads every row,
+// as it does without a LIMIT.
+func (m *vdbe) groupsBatch(op *Instruction) bool {
+	b := op.P4.(*groupCut)
+	cur := m.cursors[op.P1]
+	n, ok := b.cap.of(m.regs)
+	if !ok || cur == nil || cur.tbl == nil {
+		return false
+	}
+	return cur.pager.segGroupsCut(cur.tbl.root, b.col, b.desc, n)
+}
+
+// hashAggClear is OpHashAggClear: it bills the rows the loop read for the
+// groups let out (P3 0) or for a batch it stopped (P3 1), and drops them.
+// The opcodes of the batched loop keep their bodies out of runLoop, whose
+// code for every other opcode they would otherwise slow.
+func (m *vdbe) hashAggClear(op *Instruction) {
+	if h := m.hashAgg; h != nil && h.stream {
+		if op.P3 == 0 {
+			m.nRead += h.rows - h.billed
+		} else {
+			m.nRead += h.streamReads()
+			if h.past {
+				m.nRead++
+			}
+		}
+	}
+	m.hashAgg = nil
+}
+
+// groupCapPast is OpGroupCap: whether the row in r[P1..] starts a group past
+// the cap, which it then marks read and starts counting again from; else the
+// row's group, where new, is counted in r[P3+P5] and kept in r[P3..].
+func (m *vdbe) groupCapPast(op *Instruction) bool {
+	n := int(op.P5)
+	key, last, made := m.regs[op.P1:op.P1+n], m.regs[op.P3:op.P3+n], &m.regs[op.P3+n]
+	if made.I > 0 && keysEqual(key, last) {
+		return false
+	}
+	if limit, ok := op.P4.(groupCap).of(m.regs); ok && made.I >= limit {
+		if m.hashAgg != nil {
+			m.hashAgg.past = true
+		}
+		*made = Value{Typ: Int}
+		return true
+	}
+	for i := range key {
+		last[i] = copyValue(key[i])
+	}
+	*made = Value{Typ: Int, I: made.I + 1}
+	return false
 }
 
 // leanReady reports whether aggStepLean steps a's accumulators over a file

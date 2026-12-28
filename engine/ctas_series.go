@@ -29,7 +29,7 @@ func CTASSeriesHitsForTest() int64 { return ctasSeriesHits.Swap(0) }
 // and its row count, or false when sel is not such a projection, or a value
 // is not an INTEGER or a non-NULL REAL, or the table's columns would change
 // one (an affinity).
-func (p *ReadOnlyPager) ctasSeriesSegments(sel *SelectStmt, cols []columnInfo) ([][]byte, uint64, bool) {
+func (p *ReadOnlyPager) ctasSeriesSegments(sel *SelectStmt, cols []columnInfo, params []Value) ([][]byte, uint64, bool) {
 	if !jitEnabled || !jit.Available || len(sel.CTEs) != 0 || len(sel.Compound) != 0 || sel.Distinct || len(sel.From) != 1 ||
 		sel.GroupBy != nil || sel.Having != nil || len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil ||
 		sel.LimitParam != nil || sel.OffsetParam != nil {
@@ -84,12 +84,12 @@ func (p *ReadOnlyPager) ctasSeriesSegments(sel *SelectStmt, cols []columnInfo) (
 		lows[j], real[j] = low, low.real[reg]
 	}
 	ds := in[1].P4.(*derivedSource)
-	m := prog.newMachine(p, nil, nil, nil)
+	m := prog.newMachine(p, nil, params, nil)
 	dsPager, err := m.dbPager(ds.dbIdx)
 	if err != nil {
 		return nil, 0, false
 	}
-	sc, err := dsPager.startVtabStream(*ds.vtab, nil, nil, ds.vtabTrig, m, nil, 0)
+	sc, err := dsPager.startVtabStream(*ds.vtab, params, nil, ds.vtabTrig, m, nil, 0)
 	if err != nil || sc == nil {
 		return nil, 0, false
 	}

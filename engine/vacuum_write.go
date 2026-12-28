@@ -22,9 +22,10 @@
 // "VACUUM INTO 'file'" is a separate statement that does not renumber rowids
 // (execVacuumInto).
 //
-// Declined: VACUUM inside a transaction (C: "cannot VACUUM from within a
-// transaction"); "VACUUM <name>" for anything but main/temp is "unknown
-// database <name>", as in C. "VACUUM temp" is accepted as a no-op.
+// VACUUM inside a transaction is "cannot VACUUM from within a transaction";
+// a name that is no database is "unknown database <name>", which C reports when
+// it prepares the statement, so it wins over the transaction. "VACUUM temp" is
+// accepted as a no-op.
 package engine
 
 import (
@@ -146,65 +147,99 @@ func (db *DB) execReindex(sqlText string) error {
 	return nil
 }
 
-// execVacuum parses and executes a single VACUUM statement: it validates the
-// form (declining VACUUM INTO, an in-transaction VACUUM, and an unknown schema
-// qualifier -- see this file's package doc comment), then renumbers the rowids
-// of every eligible main-schema table exactly as C SQLite's VACUUM does.
+// parseVacuumHead consumes "VACUUM [schema] [INTO]": the schema name, its
+// spelling as written (what C's error quotes) and whether INTO follows. The
+// name is C's "nm", so 'aux' names a database as "aux" does.
+func parseVacuumHead(p *parser) (schema, written string, into bool, ok bool) {
+	if !p.consumeKeyword("VACUUM") {
+		return "", "", false, false
+	}
+	isInto := func(t token) bool { return t.kind == tkIdent && !t.quoted && equalFoldName(t.text, "INTO") }
+	if t := p.peek(); (t.kind == tkIdent && !isInto(t)) || t.kind == tkString {
+		p.next()
+		schema = t.text
+		if t.kind == tkString {
+			schema = t.str
+		}
+		written = p.src[t.Start:t.End]
+	}
+	if isInto(p.peek()) {
+		p.next()
+		into = true
+	}
+	return schema, written, into, true
+}
+
+// VacuumInPlaceSchema returns the database a "VACUUM <schema>" (no INTO)
+// names. The driver uses it to run the statement on that database's session.
+func VacuumInPlaceSchema(sqlText string) (schema string, ok bool) {
+	toks, err := lex(sqlText)
+	if err != nil {
+		return "", false
+	}
+	schema, _, into, ok := parseVacuumHead(newParser(sqlText, toks))
+	return schema, ok && !into && schema != ""
+}
+
+// vacuumSchema resolves VACUUM's schema name. self is this session's own
+// database (main, temp, or the name an attachment's session answers to);
+// otherwise path is the attached database's file.
+func (db *DB) vacuumSchema(name string) (self bool, path string, ok bool) {
+	if name == "" || isVacuumReindexSchemaName(name) || equalFoldName(name, localSchemaOr(db.localSchema)) {
+		return true, "", true
+	}
+	if ad := db.attachedNamed(name); ad != nil {
+		return false, ad.path, true
+	}
+	fold := r33sFoldIdent(name)
+	for _, a := range db.attachedReaders {
+		if a.name == fold {
+			return false, a.path, true
+		}
+	}
+	return false, "", false
+}
+
+// execVacuum parses and executes a single VACUUM statement. In place, it
+// renumbers the rowids of every eligible table exactly as C SQLite's VACUUM
+// does and rewrites the file.
 func (db *DB) execVacuum(sqlText string) error {
-	// VACUUM renumbers every page in the file; the incremental commit path's
-	// page numbers (from the ORIGINAL file) would be meaningless afterward.
 	toks, err := lex(sqlText)
 	if err != nil {
 		return err
 	}
 	p := newParser(sqlText, toks)
-	if !p.consumeKeyword("VACUUM") {
+	schema, written, into, ok := parseVacuumHead(p)
+	if !ok {
 		return fmt.Errorf("engine: VACUUM: expected VACUUM, got %q", p.tokenDesc(p.peek()))
-	}
-
-	// Optional schema-name qualifier. "INTO" is itself a bare identifier to the
-	// lexer, so it must not be mistaken for the schema name.
-	var schema string
-	if p.peek().kind == tkIdent && !equalFoldName(p.peek().text, "INTO") {
-		schema = p.next().text
 	}
 	// "VACUUM [schema] INTO <expr>" writes a separate database copy -- see
 	// execVacuumInto, which owns every rule that form has of its own.
-	if p.peek().kind == tkIdent && equalFoldName(p.peek().text, "INTO") {
-		p.next() // INTO
-		return db.execVacuumInto(p, schema)
+	if into {
+		return db.execVacuumInto(p, schema, written)
 	}
 	if err := expectDropTrailer(p, "engine: VACUUM"); err != nil {
 		return err
 	}
-
-	// C SQLite rejects VACUUM inside an open transaction. The predicate is
-	// inTransaction() rather than txActive alone because a transaction a DRIVER
-	// is holding open (driver's BeginTx, and its SQL-"BEGIN" path, which
-	// keeps one engine session from BEGIN to COMMIT without the engine ever
-	// seeing a BEGIN statement) is just as much an open transaction to real
-	// SQLite: probed through the driver, "BEGIN; VACUUM" is
-	// SQLITE_ERROR on 3.53.3 and used to be ACCEPTED here -- an accept where
-	// the oracle refuses, which is the one direction that is scored wrong.
+	// Prepare-time in C (sqlite3TwoPartName), so ahead of the transaction check.
+	self, _, known := db.vacuumSchema(schema)
+	if !known {
+		return fmt.Errorf("engine: unknown database %s", written)
+	}
+	// inTransaction() rather than txActive alone: a transaction a DRIVER holds
+	// open across statements is as much an open transaction.
 	if db.inTransaction() {
 		return fmt.Errorf("engine: cannot VACUUM from within a transaction")
 	}
-	if schema != "" && !isVacuumReindexSchemaName(schema) {
-		// A schema-name that is neither main nor temp is still legal if it
-		// names a live ATTACH binding: "R-36598-60500 Attached databases can
-		// be vacuumed by appending the appropriate schema-name to the VACUUM
-		// statement" -- verified directly (e_vacuum.test#2.1.7, vacuum5.test):
-		// "VACUUM aux" shrinks aux's OWN file and bumps aux's OWN
-		// schema_version by one, while main's file size and schema_version
-		// are untouched. See execVacuumAttached.
+	if !self {
 		if ad := db.attachedNamed(schema); ad != nil {
 			return db.execVacuumAttached(ad)
 		}
-		return fmt.Errorf("engine: unknown database %s", schema)
+		// An attachment the driver wired on as a reader: the driver runs this
+		// statement on that database's own session instead.
+		return fmt.Errorf("%w: VACUUM %s on another database's session", errVDBEUnsupported, written)
 	}
-	// "VACUUM temp": the temp catalog shares the main file (temp_schema.go),
-	// which a bare "VACUUM"/"VACUUM main" already renumbers wholesale, so there
-	// is nothing separate to do here.
+	// "VACUUM temp": there is nothing of the temp database's to compact.
 	if equalFoldName(schema, "temp") {
 		return nil
 	}
@@ -219,28 +254,34 @@ func (db *DB) execVacuum(sqlText string) error {
 	// See DB.autoVacuumPendingPlus1.
 	if db.autoVacuumPendingPlus1 != 0 {
 		db.autoVacuum = db.autoVacuumPendingPlus1 - 1
-		db.autoVacuumPendingPlus1 = 0
 	}
-	// On this format VACUUM is the file rewrite: C re-lays the database from
-	// its logical content (vacuum.c:209-212), and Session.rewriteFile does
-	// the same -- one segment per table, no delta. The statement records the
-	// request and the next commit performs it (in autocommit, its own), which
-	// keeps a rename from happening under a live read.
-	//
-	// Rowids are renumbered first (vacuumRenumberTable), since a rewrite
-	// keeps rows under their existing keys: "DELETE FROM t4 WHERE x='y';
-	// VACUUM; SELECT rowid, x FROM t4" must answer rowid 2 (e_vacuum.test#1).
-	if rerr := db.vacuumRenumberMainSchema(); rerr != nil {
-		return rerr
+	return db.vacuumInPlace()
+}
+
+// vacuumInPlace is VACUUM of this session's own database. It is the file
+// rewrite: C re-lays the database from its logical content (vacuum.c:209-212),
+// and Session.rewriteFile does the same -- one segment per table, no delta. The
+// statement records the request and the next commit performs it (in autocommit,
+// its own), which keeps a rename from happening under a live read.
+func (db *DB) vacuumInPlace() error {
+	// Rowids are renumbered first (vacuumRenumberTable), since a rewrite keeps
+	// rows under their existing keys: "DELETE FROM t4 WHERE x='y'; VACUUM;
+	// SELECT rowid, x FROM t4" must answer rowid 2 (e_vacuum.test#1).
+	if err := db.vacuumRenumberMainSchema(); err != nil {
+		return err
 	}
 	db.vacuumRenumberSchemaRowids()
-	// ...and a VACUUM is where a "PRAGMA page_size=N" on an existing
-	// database takes effect (vacuum.c:209-212, db->nextPagesize); the page
-	// size is a catalog field the rewrite writes.
-	db.pageSize = db.vacuumIntoPageSize()
+	// A VACUUM is where a "PRAGMA page_size=N" on an existing database takes
+	// effect (vacuum.c:209-212, db->nextPagesize); the page size is a catalog
+	// field the rewrite writes. A database in WAL mode keeps its size, and the
+	// request is dropped (vacuum.c:273-278).
+	if db.inWALMode() {
+		db.pageSizeRequest = 0
+	} else {
+		db.pageSize = db.vacuumIntoPageSize()
+	}
 	db.segmentVacuumPending = true
-	// The schema cookie moves by one (vacuum.c:359, aCopy's
-	// "BTREE_SCHEMA_VERSION, 1"); the page path's build writes it itself.
+	// The schema cookie moves by one (vacuum.c:359).
 	db.bumpSchema(false)
 	return nil
 }
@@ -255,19 +296,21 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 	// "VACUUM <attached>" always genuinely compacts and renumbers that
 	// database's own file -- see attachedDB.wroteData's own doc comment.
 	ad.wroteData = true
-	if w.autoVacuumPendingPlus1 != 0 {
-		w.autoVacuum = w.autoVacuumPendingPlus1 - 1
-		w.autoVacuumPendingPlus1 = 0
+	// The connection's own deferred requests apply to whichever database is
+	// vacuumed.
+	if db.autoVacuumPendingPlus1 != 0 {
+		w.autoVacuum = db.autoVacuumPendingPlus1 - 1
 	}
-	// What execVacuum does for main: renumber, then let the Close below perform
-	// the rewrite.
-	if err := w.vacuumRenumberMainSchema(); err != nil {
+	if db.pageSizeRequest != 0 {
+		w.pageSizeRequest = db.pageSizeRequest
+	}
+	if err := w.vacuumInPlace(); err != nil {
+		ad.discardWrite()
 		return err
 	}
-	w.vacuumRenumberSchemaRowids()
-	w.segmentVacuumPending = true
-	w.schemaCookie++ // vacuum.c:359, once -- C moves it by one, not two
-	w.schemaGen++
+	if w.inWALMode() {
+		db.pageSizeRequest = 0 // the connection's request; see vacuumInPlace
+	}
 
 	// Committed through the Session that owns w, like every attached write
 	// (closeWrite): w.Close alone is the SQLite-format commit, which on a
@@ -333,7 +376,7 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 //   - a deferred "PRAGMA auto_vacuum = MODE": C applies it to the copy only;
 //     this engine applies a pending mode at VACUUM only. (A pending page_size
 //     is honoured; see notePageSizeRequest.)
-func (db *DB) execVacuumInto(p *parser, schema string) error {
+func (db *DB) execVacuumInto(p *parser, schema, written string) error {
 	if db.confined {
 		return ErrConfined
 	}
@@ -345,8 +388,9 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 		return err
 	}
 	// Prepare-time in C SQLite, so it wins over everything below.
-	if schema != "" && !isVacuumReindexSchemaName(schema) {
-		return fmt.Errorf("engine: unknown database %s", schema)
+	self, srcPath, known := db.vacuumSchema(schema)
+	if !known {
+		return fmt.Errorf("engine: unknown database %s", written)
 	}
 	if db.inTransaction() { // see execVacuum for why it is not txActive alone
 		return fmt.Errorf("engine: cannot VACUUM from within a transaction")
@@ -395,6 +439,15 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 	if err := vacuumIntoTargetUsable(path); err != nil {
 		return err
 	}
+	src := db
+	if !self {
+		attached, done, serr := db.vacuumSource(schema, srcPath)
+		if serr != nil {
+			return fmt.Errorf("engine: VACUUM %s: %w", written, serr)
+		}
+		defer done()
+		src = attached
+	}
 
 	// ON THE SEGMENT FORMAT the copy is a segment file, written from the same
 	// contents a rewrite writes (segmentFileContents) -- which is what VACUUM
@@ -404,7 +457,7 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 		return werr
 	}
 	defer w.discard()
-	tables, cat, berr := db.vacuumIntoContents(w)
+	tables, cat, berr := src.vacuumIntoContents(w)
 	if berr != nil {
 		return berr
 	}
@@ -413,8 +466,8 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 	// :290 -- the WAL guard at :275 applies only when pOut==0), and it is a
 	// fresh file in the default rollback mode: vacuum.c never carries the
 	// journal mode across, so C's copy of a wal database answers "delete".
-	cat.PageSize = db.vacuumIntoPageSize()
-	cat.AutoVacuumPlus1 = uint32(db.vacuumIntoAutoVacuum()) + 1
+	cat.PageSize = src.vacuumIntoPageSize()
+	cat.AutoVacuumPlus1 = uint32(src.vacuumIntoAutoVacuum()) + 1
 	cat.JournalWAL = 0
 	// "Add one to the old schema cookie" (vacuum.c:359), so a connection that
 	// knew the source re-reads the copy's schema.
@@ -432,6 +485,34 @@ func (db *DB) execVacuumInto(p *parser, schema string) error {
 		return werr
 	}
 	return syncSegFile(path)
+}
+
+// vacuumSource is the attached database a "VACUUM <name> INTO" copies, carrying
+// the connection's deferred page_size and auto_vacuum requests until done. An
+// attachment this session has written holds those rows in its write session
+// until COMMIT/Close; otherwise the file holds all of it (VACUUM is in
+// autocommit here).
+func (db *DB) vacuumSource(name, path string) (src *DB, done func(), err error) {
+	if ad := db.attachedNamed(name); ad != nil && ad.wdb != nil {
+		src, done = ad.wdb, func() {}
+	} else {
+		sess, err := OpenOrCreate(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		src, done = sess.DB, func() { sess.Discard() }
+	}
+	pending, size, release := src.autoVacuumPendingPlus1, src.pageSizeRequest, done
+	if db.autoVacuumPendingPlus1 != 0 {
+		src.autoVacuumPendingPlus1 = db.autoVacuumPendingPlus1
+	}
+	if db.pageSizeRequest != 0 {
+		src.pageSizeRequest = db.pageSizeRequest
+	}
+	return src, func() {
+		src.autoVacuumPendingPlus1, src.pageSizeRequest = pending, size
+		release()
+	}, nil
 }
 
 // vacuumIntoContents is the copy's contents: this database's, with the catalog
@@ -507,7 +588,6 @@ func vacuumIntoTargetUsable(path string) error {
 	return fmt.Errorf("engine: file is not a database")
 }
 
-
 // tableHasAnyIndex reports whether any index (of any kind: a UNIQUE/PRIMARY KEY
 // auto-index, an explicit CREATE INDEX, or an expression/partial index) is registered against the named table. Its presence is exactly what
 // makes C SQLite's VACUUM preserve, rather than renumber, that table's
@@ -525,6 +605,9 @@ func (db *DB) tableHasAnyIndex(tableName string) bool {
 // main-schema table.
 func (db *DB) vacuumRenumberMainSchema() error {
 	for _, t := range db.tables {
+		if t.isTemp {
+			continue
+		}
 		if err := db.vacuumRenumberTable(t); err != nil {
 			return err
 		}

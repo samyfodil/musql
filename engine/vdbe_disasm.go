@@ -131,6 +131,9 @@ var opNames = [numOpCodes]string{
 	OpHashAggData:          "HashAggData",
 	OpHashAggDrain:         "HashAggDrain",
 	OpHashAggNext:          "HashAggNext",
+	OpHashAggClear:         "HashAggClear",
+	OpGroupCap:             "GroupCap",
+	OpGroupBound:           "GroupBound",
 	OpOuterAggReg:          "OuterAggReg",
 	OpSubquery:             "Subquery",
 	OpExists:               "Exists",
@@ -485,6 +488,12 @@ func disasmComment(prog *Program, addr int, in Instruction) string {
 		return fmt.Sprintf("hashagg: next bucket; if row goto %d", in.P2)
 	case OpHashAggDrain:
 		return fmt.Sprintf("rr[%d]=hashagg bucket key (accs live), or the groups' rows; if none left goto %d", in.P2, in.P3)
+	case OpHashAggClear:
+		return "hashagg: drop the buckets"
+	case OpGroupCap:
+		return fmt.Sprintf("a new group of r[%d..%d] past the cap goto %d", in.P1, in.P1+int(in.P5)-1, in.P2)
+	case OpGroupBound:
+		return fmt.Sprintf("cursor(%d): groups a batch at a time goto %d", in.P1, in.P2)
 	case OpSubquery:
 		if in.P5&p5Correlated != 0 {
 			return fmt.Sprintf("r[%d]=scalar subquery (correlated, per-row)", in.P1)
