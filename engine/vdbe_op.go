@@ -1211,6 +1211,10 @@ type derivedSource struct {
 	// materializes it the first time only. See emitJoinLoops for where it is
 	// set.
 	stmtOnce bool
+	// firingCTE, when non-nil, is the CTE prog is the body of, for a body that
+	// reads a trigger's firing row: the references C materializes share one
+	// run of it per firing (runFiringCTE).
+	firingCTE *cteRef
 	// cteOnce is stmtOnce for an uncorrelated recursive CTE, taken only under
 	// a read statement: C materializes one under OP_Once too, but a trigger
 	// body runs in a frame of its own whose once flags start clear

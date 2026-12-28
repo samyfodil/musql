@@ -719,6 +719,8 @@ func walkExprOperands(e Expr, fn func(Expr)) {
 		fn(x.X)
 	case CastExpr:
 		fn(x.X)
+	case RaiseExpr:
+		fn(x.Msg)
 	case BinaryExpr:
 		fn(x.L)
 		fn(x.R)

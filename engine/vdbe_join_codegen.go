@@ -242,6 +242,9 @@ type joinSource struct {
 	// cursor (vdbe_cursor.go). tbl is synthetic, with the output columns only.
 	derived     *Program
 	derivedSlot int
+	// firingCTE, on a derived source, is the CTE it reads when that CTE's
+	// body reads a trigger's firing row (derivedSource.firingCTE).
+	firingCTE *cteRef
 	// derivedBody is the statement derived was compiled from. Its rows may
 	// carry columns past tbl's, hiddenCols of its one table in that order
 	// (windowMoveBodyOrder, windowHandOutHidden), which no name spelled in a
@@ -688,6 +691,12 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 				}
 				if cs.cteItem != nil {
 					cs.cteItem.placement = p.cteRefPlacementOf(c, items, i, cteBind)
+				}
+				if cs.firingCTE != nil {
+					cs.firingCTE.placement = p.cteRefPlacementOf(c, items, i, cteBind)
+					if err := p.firingCTEPlaced(c, items, i, cteBind); err != nil {
+						return nil, err
+					}
 				}
 				// A MATERIALIZED CTE is an optimization fence (select.c:7797).
 				if cteBind.recursive == nil && cteBind.m10d != cteM10dYes {
@@ -2265,12 +2274,13 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	if perr == nil && !prog.Correlated && p.trigRowReads != trigReads {
 		// A body that reads a trigger's NEW/OLD differs per firing row, which
 		// runCTEOnce cannot see: it runs as a derived table of this firing's
-		// machine. Each reference runs its own, so a body whose rows could
-		// differ between two runs is refused unless it is read once.
-		if p.cVolatile(b.core) && (b.declUse != 1 || b.uses() != 1) {
-			return joinSource{}, false, fmt.Errorf("%w: CTE %s reads the firing row and is not deterministic", errVDBEUnsupported, cteName)
+		// machine, and the references C materializes read one run of it per
+		// firing (runFiringCTE).
+		src, ok, err := p.cteDerivedSource(c, state, i, it, b, prog, offset)
+		if ok {
+			src.firingCTE = &cteRef{name: cteName, binding: b}
 		}
-		return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+		return src, ok, err
 	}
 	if perr != nil || !prog.Correlated {
 		// A body whose every name bound inside it binds inside it under any
@@ -2305,6 +2315,102 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	c.correlated = true
 	c.poisonSubSinks()
 	return p.cteDerivedSource(c, state, i, it, b, prog, offset)
+}
+
+// firingCTEPlaced refuses a reference to a CTE whose body reads the firing row
+// (resolveCorrelatedCTESource) and is not deterministic where C flattens it:
+// substExpr copies the body's expressions into the reference (select.c:3797),
+// which no run of the body reproduces once a random() call moves, or once a
+// second reference gets a copy of its own. Unflattened, C codes it from one
+// run, materialized and shared or a co-routine (runFiringCTE). A body read
+// once whose flattening moves no call answers alike either way.
+func (p *ReadOnlyPager) firingCTEPlaced(c *compiler, items []FromItem, i int, b *cteBinding) error {
+	if !p.cVolatile(b.core) {
+		return nil
+	}
+	if !c.groupSpanRecursion && c.flatOuter != nil && len(c.flatOuter.From) == len(items) {
+		if b.declUse == 1 && b.uses() == 1 && (p.cFlattenKeepsAnswer(b.core) || p.cFlattenReadsOnce(c.flatOuter, b)) {
+			return nil
+		}
+		if flat, certain := p.cFlattens(c.flatOuter, items, i); certain && !flat {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: CTE %s reads the firing row and is not deterministic", errVDBEUnsupported, b.name)
+}
+
+// cFlattenReadsOnce reports that flattening b's body into parent, its only
+// FROM item, copies each random() call once: only result columns call one,
+// and parent reads each such column at most once, outside any subquery or
+// window. Each row then evaluates every call once, as one run of the body
+// does.
+func (p *ReadOnlyPager) cFlattenReadsOnce(parent *SelectStmt, b *cteBinding) bool {
+	body := b.core
+	if parent == nil || body == nil || len(parent.From) != 1 || len(parent.Compound) != 0 || len(body.Compound) != 0 || cHasWindow(parent) {
+		return false
+	}
+	rest := *body
+	rest.Columns = nil
+	if p.cVolatile(&rest) {
+		return false
+	}
+	volatile, aliases := map[string]bool{}, map[string]bool{}
+	for k, col := range body.Columns {
+		if col.Star || !exprCallsNondeterministicFunc(col.Expr) {
+			continue
+		}
+		name := col.Alias
+		if name != "" {
+			aliases[r33sFoldIdent(name)] = true
+		}
+		if k < len(b.colNames) {
+			name = b.colNames[k]
+		} else if ce, ok := col.Expr.(ColumnExpr); ok && name == "" {
+			name = ce.Name
+		}
+		volatile[r33sFoldIdent(name)] = true
+	}
+	// The body's own clauses may name such a column by its alias: another
+	// copy once flattened.
+	aliased := false
+	for _, e := range append([]Expr{body.Where, body.Having}, body.GroupBy...) {
+		forEachColumnRef(e, func(x ColumnExpr) { aliased = aliased || aliases[r33sFoldIdent(x.Name)] })
+	}
+	for _, o := range body.OrderBy {
+		forEachColumnRef(o.Expr, func(x ColumnExpr) { aliased = aliased || aliases[r33sFoldIdent(x.Name)] })
+	}
+	if aliased {
+		return false
+	}
+	reads, stars, nested := map[string]int{}, 0, false
+	read := func(e Expr) {
+		nested = nested || containsSubquery(e)
+		forEachColumnRef(e, func(x ColumnExpr) { reads[r33sFoldIdent(x.Name)]++ })
+	}
+	for _, col := range parent.Columns {
+		if col.Star {
+			stars++
+		} else {
+			read(col.Expr)
+		}
+	}
+	read(parent.Where)
+	read(parent.Having)
+	for _, g := range parent.GroupBy {
+		read(g)
+	}
+	for _, o := range parent.OrderBy {
+		read(o.Expr)
+	}
+	if nested {
+		return false
+	}
+	for name := range volatile {
+		if reads[name]+stars > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveOrderOmittedCTESource resolves a reference to a CTE whose ORDER BY C
@@ -3582,7 +3688,13 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	for i, s := range srcs {
 		if s.derived != nil {
-			ds := &derivedSource{prog: s.derived, tbl: s.rowsTable(), dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun}
+			ds := &derivedSource{prog: s.derived, tbl: s.rowsTable(), dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun, firingCTE: s.firingCTE}
+			for j := 0; j < i && s.firingCTE != nil; j++ {
+				if o := srcs[j].firingCTE; o != nil && o.binding == s.firingCTE.binding {
+					// As for a second use of an ordinary CTE below.
+					ds.lazy = false
+				}
+			}
 			if groupBodyMaterializesOnce(c, srcs, s) {
 				// A RIGHT/FULL group member is never a co-routine
 				// (fromClauseTermCanBeCoroutine), so C materializes it once.
