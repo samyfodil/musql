@@ -8,7 +8,7 @@ import (
 
 // limitExprParamDeclines is how many runs of TestLimitExpressionWithParameter
 // the engine declines where C answers.
-const limitExprParamDeclines = 772
+const limitExprParamDeclines = 0
 
 // TestLimitExpressionWithParameter is #714: LIMIT and OFFSET take any
 // expression, parameters included, through every body, and a prepared
@@ -138,14 +138,13 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 			case cv == mv:
 			case strings.HasPrefix(mv, "ERR:") && strings.Contains(mv, "unsupported"):
 				declined++
+				t.Logf("declined: %s with %v: %s", q, a, mv)
 			default:
 				n++
 				t.Errorf("%s with %v\n  cgo:    %s\n  musql: %s", q, a, cv, mv)
 			}
 		}
 	}
-	// The declines are of bodies that decline a bare "?" too: a row order not
-	// provably C's, and a compound, DISTINCT or grouped subquery.
 	if declined != limitExprParamDeclines {
 		t.Errorf("%d declines, want %d", declined, limitExprParamDeclines)
 	}
