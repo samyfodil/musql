@@ -407,12 +407,13 @@ func (db *DB) restoreSnapshot(snap *txSnapshot) {
 		// OP_Savepoint's ROLLBACK TO), and the next statement loads them afresh.
 		db.stat1Loaded = false
 	}
+	schemaUndone := db.schemaGen != snap.schemaGen
 	db.tables = snap.tables
 	db.indexes = snap.indexes
 	db.views = snap.views
 	db.vtabs = snap.vtabs
 	db.triggers = snap.triggers
-	if db.schemaGen != snap.schemaGen {
+	if schemaUndone {
 		// Undoing a schema change resets the temp schema too
 		// (sqlite3ResetAllSchemasOfConnection), which is reloaded in
 		// sqlite_temp_master's rowid order.
@@ -432,6 +433,11 @@ func (db *DB) restoreSnapshot(snap *txSnapshot) {
 	// its offset (row_store_undo.go).
 	for st, mark := range snap.marks {
 		st.undoTo(mark)
+	}
+	if schemaUndone {
+		for _, t := range db.tables {
+			db.dropUnaskedUniqIndexes(t)
+		}
 	}
 }
 
