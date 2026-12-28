@@ -442,6 +442,15 @@ func pubRecover(segPath string, lf *os.File, extend bool, wait time.Duration, sh
 	if version < segPubVersion {
 		return nil
 	}
+	// First, whatever the record says: after a power loss it may be any older one.
+	if swapUnfinished(segPath, baseCtr, basePages) {
+		if err := finishSwap(segPath); err != nil {
+			return err
+		}
+		if _, baseCtr, basePages, err = segHead(segPath); err != nil {
+			return err
+		}
+	}
 	cur, curOK := readPub(lf)
 	valid := curOK && cur.end >= 0 && cur.baseCtr == baseCtr && cur.basePages == basePages
 	dpath := segDeltaPath(segPath)
@@ -794,6 +803,20 @@ func pubReplaceAlone(segPath string, lf *os.File, install func() error) error {
 	return pubStore(lf, pubRecord{gen: gen, endCtr: ctr, endPages: pages, baseCtr: ctr, basePages: pages}, BusyTimeout)
 }
 
+// pubReplaceWith is pubReplace for an install that knows the state it leaves:
+// r, but for its generation.
+func pubReplaceWith(segPath string, lf *os.File, r pubRecord, install func() error) error {
+	gen, err := pubReplaceBegin(segPath, lf)
+	if err != nil {
+		return err
+	}
+	if err := install(); err != nil {
+		return err
+	}
+	r.gen = gen
+	return pubStore(lf, r, BusyTimeout)
+}
+
 // heldPub runs fn with the publication, for a caller holding lf's writer
 // byte, recovering the record once when it does not describe the files.
 func heldPub(segPath string, lf *os.File, fn func(lim deltaLimit) error) error {
@@ -1052,7 +1075,7 @@ func appendPublished(segPath string, baseCtr, basePages uint32, recs []SegDeltaR
 		}
 		return err
 	}
-	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.lastBatch, &carry.buf)
+	end, cksum, werr := writeSegDeltaBatch(f, off, seed, version, recs, endCtr, endPages, &carry.buf)
 	if werr != nil {
 		return unpublish(werr)
 	}

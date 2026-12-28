@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 
 	"github.com/samyfodil/musql/internal/fsio"
 	"github.com/samyfodil/musql/internal/mmapfile"
@@ -273,6 +274,7 @@ func WriteSegmentFileWithCatalog(path string, tables []ConvertedTable, cat Conve
 // suite 8% -- and the scratch file only takes over past that.
 type segFileWriter struct {
 	dir     string
+	base    string       // the scratch's name starts with it (newSegFileWriterFor)
 	scratch *os.File     // nil while the segments fit in mem
 	mem     []segMemPart // the segments so far, each where the scratch would hold it
 	at      int64
@@ -286,6 +288,11 @@ type segFileWriter struct {
 	// this writer completes is that one, so it is neither closed nor removed
 	// here, and its segments that the new file keeps are not written again.
 	spill *spillFile
+
+	// stop, when not nil, ends the writing once set, and says the file is
+	// written beside commits: synced is how much of it has been synced.
+	stop   *atomic.Bool
+	synced int64
 }
 
 // segWriterOrder is a segFileOrder being written: its segments' (offset,
@@ -339,6 +346,13 @@ func newSegFileWriter(dir string) (*segFileWriter, error) {
 	return &segFileWriter{dir: dir}, nil
 }
 
+// newSegFileWriterFor is newSegFileWriter for a rewrite of segPath under its
+// writer byte or its merge byte: the scratch is named after the file, so the
+// next rewrite can tell a crash's leftover (removeLeftovers).
+func newSegFileWriterFor(segPath string) (*segFileWriter, error) {
+	return &segFileWriter{dir: filepath.Dir(segPath), base: filepath.Base(segPath)}, nil
+}
+
 // addSegment appends one of table ti's segments, in order.
 func (w *segFileWriter) addSegment(ti int, raw []byte) error {
 	return w.addSegmentBytes(ti, raw, false)
@@ -365,12 +379,19 @@ func (w *segFileWriter) addSegmentBytes(ti int, raw []byte, owned bool) error {
 
 // place puts raw after what the writer holds and returns its (offset, length).
 func (w *segFileWriter) place(raw []byte, owned bool) ([2]int64, error) {
+	if w.stop != nil && w.stop.Load() {
+		return [2]int64{}, errMergeStopped
+	}
 	at := segAlign8Int64(w.at)
 	if w.scratch == nil && at+int64(len(raw)) > segWriterMemBytes {
 		// The scratch is the file itself, segments at their final offsets
 		// (segFileHdrSizeV5 on); finish adds the directory and the header and
 		// renames it into place.
-		f, err := os.CreateTemp(w.dir, ".segments-*")
+		name := ".segments-*"
+		if w.base != "" {
+			name = w.base + rewriteScratch
+		}
+		f, err := os.CreateTemp(w.dir, name)
 		if err != nil {
 			return [2]int64{}, err
 		}
@@ -394,6 +415,14 @@ func (w *segFileWriter) place(raw []byte, owned bool) ([2]int64, error) {
 		w.mem = append(w.mem, segMemPart{at: at, raw: raw})
 	}
 	w.at = at + int64(len(raw))
+	// A file built beside commits is synced as it grows: left to one sync at
+	// the end, hundreds of megabytes queue ahead of a commit's own.
+	if w.stop != nil && w.scratch != nil && w.at-w.synced >= segWriterMemBytes {
+		if err := w.scratch.Sync(); err != nil {
+			return [2]int64{}, err
+		}
+		w.synced = w.at
+	}
 	return [2]int64{at, int64(len(raw))}, nil
 }
 
@@ -436,6 +465,9 @@ func (w *segFileWriter) addOrders(tables []ConvertedTable, cat ConvertedCatalog)
 		var vals []map[int]*segOrderCol
 		read := false
 		for _, key := range keys {
+			if w.stop != nil && w.stop.Load() {
+				return errMergeStopped
+			}
 			var o segWriterOrder
 			var raws [][]byte
 			owned := true

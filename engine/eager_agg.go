@@ -608,7 +608,7 @@ func (ea *eaState) keyBound(t *eaTable, rows int64) int64 {
 	var other int64
 	if ti, ok := ea.p.segs.tableOf[t.rt.root]; ok && ea.p.segs.delta != nil {
 		var keys []int64
-		for _, row := range ea.p.segs.delta.live[ti] {
+		ea.p.segs.delta.live[ti].each(columnMask(0).with(t.key), func(_ int64, row []Value) bool {
 			if t.key < len(row) && row[t.key].Typ == Int {
 				v := row[t.key].I
 				lo, hi = min(lo, v), max(hi, v)
@@ -616,7 +616,8 @@ func (ea *eaState) keyBound(t *eaTable, rows int64) int64 {
 			} else {
 				other++
 			}
-		}
+			return true
+		})
 		if len(keys) != 0 {
 			cols = append(cols, keys)
 		}
@@ -731,7 +732,7 @@ func (ea *eaState) tieFree(t *eaTable, col int) bool {
 		}
 	}
 	if ti, ok := src.tableOf[t.rt.root]; ok && src.delta != nil {
-		for _, row := range src.delta.live[ti] {
+		if !src.delta.live[ti].each(columnMask(0).with(col), func(_ int64, row []Value) bool {
 			if col >= len(row) {
 				return false
 			}
@@ -744,6 +745,9 @@ func (ea *eaState) tieFree(t *eaTable, col int) bool {
 				}
 				reals = true
 			}
+			return true
+		}) {
+			return false
 		}
 	}
 	return !ints || !reals

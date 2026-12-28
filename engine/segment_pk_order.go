@@ -132,6 +132,16 @@ type segPKOrder struct {
 	rank     [][]int32
 }
 
+// keyAt is the k-th column of key, whose order o is, in the i-th row.
+func (o *segPKOrder) keyAt(i, k int, key *autoIndexKey, plans []segColPlan) Value {
+	e := o.ord[i]
+	s, r := o.segs[e>>32], int(uint32(e))
+	if o.ints != nil {
+		return Value{Typ: Int, I: o.ints[k][e>>32][r]}
+	}
+	return segColumnValue(plans, s, r, min(s.Width(r), len(plans)), s.Rowid(r), key.cols[k])
+}
+
 func (o *segPKOrder) ranks() [][]int32 {
 	o.rankOnce.Do(func() {
 		o.rank = make([][]int32, len(o.segs))
@@ -338,9 +348,15 @@ func (src *segSource) pkSegments(tbl *resolvedTable) ([]*segment, bool) {
 	} else if !src.cleanFor(root) {
 		return nil, false
 	}
+	return segsWithRows(segs, len(tbl.cols))
+}
+
+// segsWithRows is segs less those with no rows, false where one is not of
+// nCols columns or none has any.
+func segsWithRows(segs []*segment, nCols int) ([]*segment, bool) {
 	var out []*segment
 	for i, s := range segs {
-		if s == nil || len(s.cols) != len(tbl.cols) {
+		if s == nil || len(s.cols) != nCols {
 			return nil, false
 		}
 		switch {
@@ -552,6 +568,12 @@ func (p *ReadOnlyPager) segPKSeek(cur *vdbeCursor, whole bool) bool {
 // segPKSeekSpan is the run of o's order segPKSeek lists, lo up to hi. weigh
 // is segPKOrderOnceWorth's.
 func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n int) (int, bool)) (o *segPKOrder, lo, hi int, ok bool) {
+	return p.segPKSeekSpanOf(cur, nil, whole, weigh)
+}
+
+// segPKSeekSpanOf is segPKSeekSpan over segs, or where nil over the segments
+// that are the whole table (segPKSegments).
+func (p *ReadOnlyPager) segPKSeekSpanOf(cur *vdbeCursor, segs []*segment, whole bool, weigh func(n int) (int, bool)) (o *segPKOrder, lo, hi int, ok bool) {
 	key := cur.tbl.pkOrderKey()
 	if key == nil {
 		return nil, 0, 0, false
@@ -590,22 +612,16 @@ func (p *ReadOnlyPager) segPKSeekSpan(cur *vdbeCursor, whole bool, weigh func(n 
 	if len(probes) == 0 && (rng == nil || !whole) || whole && used != len(keys) {
 		return nil, 0, 0, false
 	}
-	segs, ok := p.segPKSegments(cur)
-	if !ok {
-		return nil, 0, 0, false
+	if segs == nil {
+		if segs, ok = p.segPKSegments(cur); !ok {
+			return nil, 0, 0, false
+		}
 	}
 	plans, enc := segColPlansFor(cur.tbl), p.encoding()
 	if o = segPKOrderOnceWorth(segs, key, plans, enc, weigh); o == nil {
 		return nil, 0, 0, false
 	}
-	val := func(i, k int) Value {
-		e := o.ord[i]
-		s, r := o.segs[e>>32], int(uint32(e))
-		if o.ints != nil {
-			return Value{Typ: Int, I: o.ints[k][e>>32][r]}
-		}
-		return segColumnValue(plans, s, r, min(s.Width(r), len(plans)), s.Rowid(r), key.cols[k])
-	}
+	val := func(i, k int) Value { return o.keyAt(i, k, key, plans) }
 	// at compares the i-th row's leading columns with the probes, in the
 	// order's direction.
 	at := func(i int) int {

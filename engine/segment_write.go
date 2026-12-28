@@ -160,6 +160,10 @@ type Session struct {
 	// that is never recomputed again.
 	legacyConcat bool
 
+	// swept says this session has removed what a crash left of an earlier
+	// rewrite (removeLeftovers).
+	swept bool
+
 	// NoSyncOnCommit drops the fsync from every commit, which is the durability
 	// contract C SQLite's WAL runs at by DEFAULT (synchronous=NORMAL): the batch
 	// is still atomic, it is just not yet on the platter. Off by default -- a
@@ -179,6 +183,11 @@ type Session struct {
 	// database is the CONNECTION's and a discard would take it along
 	// (adoptTempFrom).
 	poisoned bool
+
+	// srcBehind says src lags the file: a rewrite this session could not follow
+	// (rebase), or a commit absorbCommit did not apply. Its rows are then the
+	// stores', and the columnar view is read apart (DB.segColumns).
+	srcBehind bool
 
 	closed bool
 }
@@ -254,6 +263,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 			return nil, false, err
 		}
 		live = lf
+		joinMerges(segPath)
 	}
 	fail := func(err error) (*Session, bool, error) {
 		if caught {
@@ -261,6 +271,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 		}
 		if ownLive {
 			live.Close()
+			leaveMerges(segPath, false)
 		}
 		return nil, false, err
 	}
@@ -383,6 +394,7 @@ func openWrite(segPath string, wait time.Duration, prev *Session, before func([]
 			return fail(rerr)
 		}
 	}
+	db.session = n
 	n.catalogAtLastWrite = n.catalogFingerprint()
 	return n, caught, nil
 }
@@ -957,6 +969,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	if merr != nil {
 		return false, merr
 	}
+	wasBase := [2]uint32{n.baseCtr, n.basePages}
 	if moved || !n.sameStamp(lockedStamp) {
 		if rerr := n.refreshPairIdentity(); rerr != nil {
 			return false, rerr
@@ -995,7 +1008,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	// measure them was 10% of a 10M-row load. Same order as below: a stale image
 	// is refused before anything is written.
 	if !compactionOffForTest && lockedStamp[0].there && n.maxSize == 0 &&
-		int64(changes.len())*segDeltaMinRecord+segDeltaBatchBytes(segRecs) > compactionThreshold(lockedStamp[0].size)-n.deltaLogicalSize(lockedStamp[1]) {
+		int64(changes.len())*segDeltaMinRecord+segDeltaBatchBytes(segRecs) > compactionThreshold(lockedStamp[0].size)-n.logBeforeLoad(lockedStamp) {
 		if n.loadedCtr != n.endCtr || n.loadedPages != n.endPages {
 			return false, fmt.Errorf("%w: another connection committed while this transaction was open", ErrBusy)
 		}
@@ -1057,7 +1070,7 @@ func (n *Session) commitMainLocked() (bool, error) {
 	// own compaction check (compactIfWorthIt) rewrites at, appending it first
 	// only writes the rows twice -- once into the delta, once more into the
 	// file the compaction then builds. Rewrite now, once.
-	if !compactionOffForTest && compactionDueAfter(lockedStamp[0], n.deltaLogicalSize(lockedStamp[1]), recs) {
+	if !compactionOffForTest && compactionDueAfter(lockedStamp[0], n.logBeforeLoad(lockedStamp), recs) {
 		if err := n.rewriteFileKeeping(true); err != nil {
 			return false, err
 		}
@@ -1096,6 +1109,13 @@ func (n *Session) commitMainLocked() (bool, error) {
 		n.loadedCtr, n.loadedPages = n.endCtr, n.endPages
 		if n.pubFile {
 			n.viewPub = n.appendAt.pub
+			if wasBase != [2]uint32{n.baseCtr, n.basePages} {
+				// A compaction replaced the files since this session read them. Its
+				// rows stand, but the next statement reads the new ones: a session
+				// always in a transaction when it happens would keep the file it
+				// opened, and every row committed since, for good.
+				n.viewPub = pubRecord{}
+			}
 		}
 	}
 	n.deltaEnd = n.appendAt.offset
@@ -1103,82 +1123,74 @@ func (n *Session) commitMainLocked() (bool, error) {
 	n.clearWrittenSinceCommit()
 	// The catalog is written, which is what stops the next commit writing it
 	// again; and the committed view, which read the old one, is read afresh.
-	nCat := 0
 	if catRec != nil {
 		n.catalogAtLastWrite = n.catalogFingerprint()
 		n.committed = nowCommitted
-		nCat = 1
 	}
-	// The log's records extend the columnar view as before; the segments are
-	// published to it whole, below. The batch is only the log's records when
-	// no segment went out with them.
-	batch, logRecs := n.appendAt.lastBatch, recs[:len(recs)-len(segRecs)-nCat]
-	if len(segRecs) > 0 {
-		batch = nil
+	// The load's rows are the file's now, as segments, which every view takes
+	// as such.
+	segs, err := openSegments(segRecs)
+	if err != nil {
+		return true, err
 	}
-	if catRec != nil || !wasCurrent || !n.extendCommittedColumns(batch, logRecs) {
+	if !wasCurrent || !n.absorbCommit(recs, segTables, segs) {
+		n.srcBehind = true
+		n.publishAppendLoads(segTables, segs)
 		n.noteCommittedColumnsStale()
 	}
-	if len(segRecs) > 0 {
-		// The load's rows are the file's now, as segments: both read views
-		// take them as such.
-		if err := n.publishAppendLoads(segTables, segRecs); err != nil {
-			return true, err
-		}
-	}
-	n.appendAt.lastBatch = nil
 	return true, nil
 }
 
-// extendCommittedColumns brings the committed read view (DB.segColumns) past
-// the batch this commit just appended, by replaying that one batch into it
-// (applyBatch, the replay's own step), instead of marking it stale -- which
-// re-read the whole segment file and replayed the whole delta on the next
-// statement: 90% of a single-row write loop in wasm, where reading the file is
-// a copy of all of it, and 1.9 ms a statement for a DELETE with a subquery.
-//
-// Only a view that was current just before this commit is extended: any
-// other connection's commit reopens the session (RefreshIfStale) with a view
-// of its own, and every commit of this session either extends the view or
-// marks it stale, so a view not marked stale is the file as of this session's
-// previous commit. The caller passes wasCurrent too. false leaves the caller
-// to mark it stale: no view, a stale one, or a batch too big to have been kept.
-func (n *Session) extendCommittedColumns(batch []byte, recs []SegDeltaRecord) bool {
-	db := n.DB
-	cols := db.segColumns
-	if cols == nil || db.segColumnsStale || cols.segs == nil {
+// absorbCommit moves the session's committed view past the batch this commit
+// just appended, and lets go of the rows the stores held for it: they are the
+// base's now. One view serves the row stores and the columnar fast paths alike,
+// but for a session whose stores lag the file (srcBehind): it moves the columnar
+// view, and the stores keep their rows. false, having moved nothing, leaves the
+// caller to mark the view stale.
+func (n *Session) absorbCommit(recs []SegDeltaRecord, segTables []*tableMeta, segs []*segment) bool {
+	db, src := n.DB, n.src
+	if n.srcBehind {
+		if src = db.segColumns; db.segColumnsStale {
+			return false
+		}
+	} else if db.txActive {
+		return false // the open transaction's undo is over src as it is
+	}
+	st := deltaStateOf(src)
+	if st == nil || src.segs == nil || st.countersOnly {
 		return false
 	}
-	st := cols.segs.delta
-	if st == nil {
-		st = &segDeltaState{live: map[int]map[int64][]Value{}, dead: map[int]map[int64]bool{}, version: segDeltaVersion}
-	}
-	// QUEUED, not applied, when every record carries its row: nothing may read
-	// the view before the next commit, or ever (a run of writes with no
-	// columnar read between them), and committedColumns applies the queue
-	// when something does. A run of writes that outgrows the queue leaves the
-	// view stale instead (false): the queue's rows are let go, every later
-	// commit skips this until the view is read, and that read rebuilds it
-	// from the file, as a commit too big to keep always made it.
-	if deferrable(recs) {
-		if len(db.colsPending)+len(recs) > colsPendingMax {
-			return false
+	// What can fail is done first: the caller's fallback starts from a view
+	// that has not moved.
+	catalog := st.catalog
+	for i := range recs {
+		if recs[i].src != nil {
+			return false // spilled rows, which the view would hold in memory
 		}
-		for i := range recs {
-			r := &recs[i]
-			db.colsPending = append(db.colsPending, pendingRec{table: int32(r.Table), kill: r.Kill, patch: r.patch != nil, rowid: r.Rowid, vals: r.Vals})
-		}
-	} else if db.flushColsPending(st); !st.applyRecs(recs) {
-		if batch == nil {
-			return false
-		}
-		if err := st.applyBatch(batch); err != nil {
-			return false
+		if recs[i].Catalog != nil {
+			var err error
+			if catalog, err = decodeDeltaCatalog(recs[i].Catalog); err != nil {
+				return false
+			}
 		}
 	}
+	st.catalog = catalog
+	st.applyRecs(recs, segs)
+	st.version = n.appendAt.version
 	st.endCtr, st.endPages = n.endCtr, n.endPages
+	st.bytes, st.cksum = n.appendAt.offset, n.appendAt.cksum
 	st.batches++
-	cols.segs.delta = st
+	if !st.empty() {
+		src.segs.delta = st
+	}
+	n.publishAppendLoads(segTables, segs)
+	if !n.srcBehind {
+		for _, t := range db.tables {
+			if !t.isTemp && t.rows != nil {
+				t.rows.settle(src)
+			}
+		}
+	}
 	// A read source built over the view before this commit may hold a nil
 	// delta where there is one now, and its cache key need not have moved
 	// (the written flags are back to what they were): build the next afresh.
@@ -1198,7 +1210,7 @@ func (n *Session) drainSmallLoads(stamp [2]fileStamp) {
 	if compactionOffForTest || !stamp[0].there {
 		return
 	}
-	room := compactionThreshold(stamp[0].size) - n.deltaLogicalSize(stamp[1]) - int64(db.changeLog.len())*segDeltaMinRecord
+	room := compactionThreshold(stamp[0].size) - n.logBeforeLoad(stamp) - int64(db.changeLog.len())*segDeltaMinRecord
 	// Logging a row costs far more per byte than the rewrite's copy (a million
 	// rows on a 1 GiB file: 4.4 s drained, 3.1 s rewritten), so only a load
 	// small beside the file drains.
@@ -1270,8 +1282,28 @@ func (db *DB) mutatedOutsideChangeLog(changes *changeLog) bool {
 		// A direct-path load's rows are never in the log: a transaction that
 		// emptied the table and inserted again lost them when only its kills
 		// were appended.
-		if t.bulk != nil || !described[strings.ToLower(t.name)] {
+		if t.bulk != nil || !described[strings.ToLower(t.name)] || db.engineWrote(t) {
 			return true
+		}
+	}
+	return false
+}
+
+// engineWrote reports whether the engine may have written rows of t itself
+// since the last commit, unlogged, beside those a statement wrote: ANALYZE's
+// table, sqlite_sequence under full capture, a virtual table's shadow table.
+func (db *DB) engineWrote(t *tableMeta) bool {
+	if t.rowsOutsideLog {
+		return true
+	}
+	for _, v := range db.vtabs {
+		if v.isTemp != t.isTemp || len(t.name) <= len(v.name) || !equalFoldName(t.name[:len(v.name)], v.name) {
+			continue
+		}
+		for _, suffix := range vtabShadowSuffixes[r33sFoldIdent(v.module)] {
+			if equalFoldName(t.name[len(v.name):], "_"+suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1283,7 +1315,7 @@ func (db *DB) clearWrittenSinceCommit() {
 	db.appendSeen = nil
 	for _, t := range db.tables {
 		if !t.isTemp { // the TEMP file's commit clears its own (temp_file.go)
-			t.rowsWrittenSinceCommit = false
+			t.rowsWrittenSinceCommit, t.rowsOutsideLog = false, false
 		}
 	}
 }
@@ -1327,6 +1359,7 @@ func (n *Session) Close() error {
 	n.appendAt.release()
 	n.releaseCommitLock()
 	n.releaseLive()
+	leaveMerges(n.segPath, true)
 	n.segStat.release()
 	n.deltaStat.release()
 	n.change.close()
@@ -1585,6 +1618,7 @@ func (n *Session) Discard() error {
 	n.appendAt.release()
 	n.releaseCommitLock()
 	n.releaseLive()
+	leaveMerges(n.segPath, false)
 	n.segStat.release()
 	n.deltaStat.release()
 	n.closed = true
@@ -1644,6 +1678,7 @@ func (n *Session) compactIfLargerThanAt(pair [2]fileStamp, nBytes int64) (bool, 
 	if did {
 		// The blocks moved, so the columnar read handle has to be rebuilt before
 		// the next fast path reads one (DB.segColumns).
+		n.srcBehind = true // until rebase
 		n.noteCommittedColumnsStale()
 	}
 	return did, cerr
@@ -2175,6 +2210,18 @@ func (n *Session) deltaLogicalSize(d fileStamp) int64 {
 	return d.size
 }
 
+// logBeforeLoad is how much of the log a commit counts with its own batch when
+// it decides whether to rewrite the file at once: all of it, or none where the
+// compaction runs beside the commits, so that only a batch past the threshold by
+// itself is a load.
+func (n *Session) logBeforeLoad(pair [2]fileStamp) int64 {
+	log := n.deltaLogicalSize(pair[1])
+	if n.mergesBeside(pair[0].size + log) {
+		return 0
+	}
+	return log
+}
+
 func (n *Session) compactIfWorthIt() {
 	if compactionOffForTest {
 		return
@@ -2190,6 +2237,8 @@ func (n *Session) compactIfWorthIt() {
 	threshold := compactionThreshold(st.size)
 	if n.legacyConcat {
 		threshold = 0 // see Session.legacyConcat
+	} else if n.compactBeside(st.size, n.deltaLogicalSize(pair[1]), threshold) {
+		return
 	}
 	did, cerr := n.compactIfLargerThanAt(pair, threshold)
 	if !did || cerr != nil {
@@ -2555,20 +2604,13 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	// the file gained. Not after a failed commit: the indexes hold its rows,
 	// and a row it put and dropped again leaves no trace to undo.
 	var carried []carriedTable
-	var tail []deltaBatch
-	viewed := false
 	fresh, caught, err := openWrite(n.segPath, n.busyTimeout(), n, func(batches []deltaBatch) {
-		var rows map[int][]int64
-		var segs map[int]bool
-		if tail, rows, segs, viewed = n.caughtUpTouched(batches); viewed && !afterFailedCommit {
+		if rows, segs, ok := n.caughtUpTouched(batches); ok && !afterFailedCommit {
 			carried = n.carryOut(rows, segs)
 		}
 	})
 	if err != nil {
 		return err
-	}
-	if caught && viewed {
-		n.carryColumns(fresh, tail)
 	}
 	if !caught && !afterFailedCommit {
 		if rows, segs, ok := n.reopenedTouched(fresh); ok {
@@ -2604,8 +2646,10 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	// the old session's *tableMeta and stay behind.
 	fresh.plans = n.plans
 
+	n.DB.releaseCommittedColumns()
 	old := n.src
 	n.DB, n.src = fresh.DB, fresh.src
+	n.DB.session, n.srcBehind = n, false
 	n.baseCtr, n.basePages = fresh.baseCtr, fresh.basePages
 	n.endCtr, n.endPages = fresh.endCtr, fresh.endPages
 	n.loadedCtr, n.loadedPages = fresh.loadedCtr, fresh.loadedPages
@@ -2629,54 +2673,6 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	return nil
 }
 
-// pendingRec is one record of a commit queued for the committed view
-// (extendCommittedColumns): a put of vals, or a kill.
-type pendingRec struct {
-	table int32
-	kill  bool
-	patch bool // the put was a patch (SegDeltaRecord.patch): see applyRecs
-	rowid int64
-	vals  []Value
-}
-
-// colsPendingMax is how many queued records the committed view may lag by,
-// about one bulk statement's: past it the view goes stale instead.
-const colsPendingMax = 1 << 14
-
-// deferrable reports whether recs can be queued for the committed view: every
-// put carries its row (no segment, no row read from a spilled store).
-func deferrable(recs []SegDeltaRecord) bool {
-	for i := range recs {
-		if recs[i].Seg != nil || !recs[i].Kill && recs[i].src != nil {
-			return false
-		}
-	}
-	return true
-}
-
-// flushColsPending applies the queued records to st, the committed view's
-// delta, in the order they were committed.
-func (db *DB) flushColsPending(st *segDeltaState) {
-	if len(db.colsPending) == 0 {
-		return
-	}
-	recs := make([]SegDeltaRecord, len(db.colsPending))
-	for i, p := range db.colsPending {
-		recs[i] = SegDeltaRecord{Table: int(p.table), Rowid: p.rowid, Kill: p.kill, Vals: p.vals}
-		if p.patch {
-			recs[i].patch = []bool{} // marks it a patch for applyRecs; its columns do not matter there
-		}
-	}
-	st.applyRecs(recs)
-	db.dropColsPending()
-}
-
-// dropColsPending empties the queue, so it holds no row.
-func (db *DB) dropColsPending() {
-	clear(db.colsPending)
-	db.colsPending = db.colsPending[:0]
-}
-
 // committedColumns is the COMMITTED-state read handle the columnar fast paths get
 // their blocks from, rebuilt on the first call after a commit marked it stale.
 //
@@ -2684,19 +2680,22 @@ func (db *DB) dropColsPending() {
 // decline, and the scan answers from the live row store. So a file that cannot be
 // re-opened costs speed and never correctness.
 func (db *DB) committedColumns() *ReadOnlyPager {
+	if db.session == nil || !db.session.srcBehind {
+		return db.segments // every commit moves it on (absorbCommit)
+	}
 	if db.segColumns != nil && !db.segColumnsStale {
-		if len(db.colsPending) > 0 && db.segColumns.segs != nil && db.segColumns.segs.delta != nil {
-			db.flushColsPending(db.segColumns.segs.delta)
-		}
 		return db.segColumns
 	}
-	db.dropColsPending() // the view is read again from the file, which has them
 	p, err := openSegmentColumnsUnlocked(db.path)
 	if err != nil {
 		// Leave whatever is cached alone rather than dropping it: a stale handle
 		// is never READ (the rowsWrittenSinceCommit gate is what admits a table),
 		// and re-trying the open on the next query is cheaper than declining
 		// forever.
+		return nil
+	}
+	if st, n := deltaStateOf(p), db.session; st == nil || st.endCtr != n.loadedCtr || st.endPages != n.loadedPages {
+		p.Close() // another connection committed since this session's rows were read
 		return nil
 	}
 	if db.segColumns != nil {
@@ -2711,7 +2710,6 @@ func (db *DB) committedColumns() *ReadOnlyPager {
 // closed connection left that mapping -- and the file's disk space, the whole
 // database for a ":memory:" one -- behind until the process exited.
 func (db *DB) releaseCommittedColumns() {
-	db.dropColsPending()
 	if db.segColumns != nil {
 		db.segColumns.Close()
 		db.segColumns = nil
@@ -2722,7 +2720,6 @@ func (db *DB) releaseCommittedColumns() {
 // every commit, of either kind, because either kind moves what is committed.
 func (db *DB) noteCommittedColumnsStale() {
 	db.segColumnsStale = true
-	db.dropColsPending() // a rebuild reads the file, which has them
 	// ...and the catalog-corruption verdict, whose key this is the second half of.
 	db.schemaCorruptGen++
 }

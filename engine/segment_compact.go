@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 
+	"github.com/samyfodil/musql/internal/filelock"
 	"github.com/samyfodil/musql/internal/fsio"
 	"github.com/samyfodil/musql/internal/mmapfile"
 )
@@ -23,7 +25,7 @@ import (
 //
 //   - before the rename: the old segments plus the whole delta, which is the
 //     state that was already being read. The temp file is garbage and is
-//     overwritten by the next attempt.
+//     removed by the next attempt (removeLeftovers).
 //   - after the rename, before the delta is gone: the NEW segments plus a delta
 //     whose header names the OLD file's identity, so replaySegDelta rejects the
 //     pairing (errDeltaNotForThisFile) rather than applying the log twice, and
@@ -105,46 +107,12 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		}
 	}
 
-	w, werr := newSegFileWriter(filepath.Dir(segPath))
+	removeLeftovers(segPath, lf)
+	tmpPath, werr := writeCompacted(segPath, f, st, nil)
 	if werr != nil {
-		f.Close()
 		return false, werr
 	}
-	defer w.discard()
-	tables, berr := mergeSegmentsWithDelta(f, st, w)
-	// The CATALOG rides through unchanged. Compaction rewrites the ROWS; it has no
-	// business touching the schema, and calling the catalog-less WriteSegmentFile
-	// here silently dropped every index, view, trigger and AUTOINCREMENT counter
-	// from the file it produced -- caught by TestExportImportIsLossless, which
-	// compacts on the way out. The log's last catalog record is the catalog by
-	// now (applyDeltaCatalog), and is folded in with the rows.
-	cat := f.Catalog()
-	if berr != nil {
-		f.Close()
-		return false, berr
-	}
-
-	tmp, terr := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+".compact-*")
-	if terr != nil {
-		f.Close()
-		return false, terr
-	}
-	tmpPath := tmp.Name()
-	tmp.Close()
 	defer os.Remove(tmpPath) // a no-op once the rename below has taken it
-
-	// The compacted file records the state the PAIR was at, which is what makes
-	// it a drop-in replacement: a reader that accepted segments+delta accepts
-	// this file alone. The old file stays mapped until here: carried segments
-	// were written to the scratch straight out of it.
-	werr = w.finish(tmpPath, tables, cat, st.endCtr, st.endPages)
-	f.Close()
-	if werr != nil {
-		return false, werr
-	}
-	if serr := syncSegFile(tmpPath); serr != nil {
-		return false, serr
-	}
 	// Only the rename is the swap. The new file holds exactly the published
 	// state, so it is published at once, before the directory's sync: a reader
 	// can see nothing the old pair did not hold, and a crash before the sync
@@ -170,6 +138,109 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		}
 	}
 	return true, nil
+}
+
+// writeCompacted writes the file that f and its log st fold into beside
+// segPath, synced, and returns its name. It closes f. stop, when not nil, ends
+// it early once set.
+func writeCompacted(segPath string, f *SegmentFile, st *segDeltaState, stop *atomic.Bool) (tmpPath string, err error) {
+	defer f.Close()
+	w, err := newSegFileWriterFor(segPath)
+	if err != nil {
+		return "", err
+	}
+	w.stop = stop
+	defer w.discard()
+	tables, err := mergeSegmentsWithDelta(f, st, w)
+	if err != nil {
+		return "", err
+	}
+	// The CATALOG rides through unchanged. Compaction rewrites the ROWS; it has no
+	// business touching the schema, and calling the catalog-less WriteSegmentFile
+	// here silently dropped every index, view, trigger and AUTOINCREMENT counter
+	// from the file it produced -- caught by TestExportImportIsLossless, which
+	// compacts on the way out. The log's last catalog record is the catalog by
+	// now (applyDeltaCatalog), and is folded in with the rows.
+	cat := f.Catalog()
+
+	tmp, err := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+rewriteCompact)
+	if err != nil {
+		return "", err
+	}
+	tmpPath = tmp.Name()
+	tmp.Close()
+	defer func() {
+		if err != nil {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	// The compacted file records the state the PAIR was at, which is what makes
+	// it a drop-in replacement: a reader that accepted segments+delta accepts
+	// this file alone. The old file stays mapped until here: carried segments
+	// were written to the scratch straight out of it.
+	if err := w.finish(tmpPath, tables, cat, st.endCtr, st.endPages); err != nil {
+		return "", err
+	}
+	return tmpPath, syncSegFile(tmpPath)
+}
+
+// The names of the files a rewrite of a database makes beside it, after the
+// database's own (os.CreateTemp puts digits for the star). The .tmp at their end
+// is what lets removeLeftovers remove them: a copy someone made by hand and
+// dated, "shop.musq.delta-20261227", has none.
+const (
+	rewriteScratch = ".segments-*.tmp"
+	rewriteCompact = ".compact-*.tmp"
+	rewriteDDL     = ".ddl-*.tmp"
+	rewriteDelta   = ".delta-*.tmp"
+)
+
+// removeLeftovers removes what a crash left of an earlier rewrite of segPath,
+// up to a whole database a file. Every such file is made under the writer byte,
+// which the caller holds, or under the merge byte, which is taken here on lf
+// unless it is held: then a file is being built, and nothing is removed. So
+// none is in use. What a build before this one left has other names and stays:
+// ".segments-N" does not say whose it is.
+func removeLeftovers(segPath string, lf *os.File) {
+	if ok, err := filelock.LockRange(lf, segMergeByte, 1, true); err != nil || !ok {
+		return
+	}
+	defer releaseLock(lf, segMergeByte, 1)
+	removeLeftoversHeld(segPath)
+}
+
+// removeLeftoversHeld is removeLeftovers for a caller holding both bytes.
+func removeLeftoversHeld(segPath string) {
+	if _, ctr, pages, err := segHead(segPath); err != nil || swapUnfinished(segPath, ctr, pages) {
+		return // what is there is part of the database: a recovery's to put in place
+	}
+	dir, base := filepath.Split(segPath)
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), base)
+		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		if rest == segNextSuffix {
+			os.Remove(filepath.Join(dir, e.Name()))
+			continue
+		}
+		for _, name := range []string{rewriteScratch, rewriteCompact, rewriteDDL, rewriteDelta} {
+			kind, end, _ := strings.Cut(name, "*")
+			digits, ok := strings.CutPrefix(rest, kind)
+			digits, ended := strings.CutSuffix(digits, end)
+			if ok && ended && digits != "" && strings.Trim(digits, "0123456789") == "" {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
 }
 
 // segsCarried counts segments compaction carried over as their bytes. A test
@@ -222,14 +293,14 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 				emitErr = cut.add(rowid, vals)
 			}
 		}
-		dRows := st.rowsFor(ti)
+		dRows, dVals := st.rowsFor(ti), st.live[ti]
 		di := 0
 		for k, sg := range segs {
 			nCols := len(sg.cols)
 			if sg.nRows > 0 {
 				lo, hi := int64(sg.Rowid(0)), int64(sg.Rowid(sg.nRows-1))
 				for di < len(dRows) && dRows[di].rowid < lo {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				// A SEGMENT NO LOG RECORD TOUCHES IS CARRIED OVER AS ITS BYTES.
@@ -269,11 +340,11 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			for i := 0; i < sg.nRows; i++ {
 				rowid := int64(sg.Rowid(i))
 				for di < len(dRows) && dRows[di].rowid < rowid {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				if di < len(dRows) && dRows[di].rowid == rowid {
-					emit(uint64(rowid), dRows[di].vals)
+					emit(uint64(rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 					continue
 				}
@@ -292,7 +363,7 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			}
 		}
 		for ; di < len(dRows); di++ {
-			emit(uint64(dRows[di].rowid), dRows[di].vals)
+			emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 		}
 		if emitErr != nil {
 			return nil, emitErr

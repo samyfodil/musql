@@ -886,6 +886,9 @@ func (src *segRowSource) pull() (s *segment, row int, rowid uint64, ok bool) {
 				return nil, 0, 0, false
 			}
 			src.listMore.fill(src)
+			if src.listPos >= len(src.listRows) {
+				return nil, 0, 0, false // it failed: the cursor holds why
+			}
 		}
 		k := src.listPos
 		src.listPos++

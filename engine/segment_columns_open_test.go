@@ -59,8 +59,8 @@ func TestColumnViewRendersNoCatalog(t *testing.T) {
 	if got := read(q); got != "2 50 z " {
 		t.Fatalf("got %s", got)
 	}
-	if s.DB.segColumns == nil {
-		t.Fatal("no column view was opened")
+	if s.DB.segColumns != nil {
+		t.Fatal("the session opened a second view of the file")
 	}
 	if n := schemaSegBuilds.Load() - before; n != 1 {
 		t.Fatalf("%d catalogs rendered for one session, want 1", n)

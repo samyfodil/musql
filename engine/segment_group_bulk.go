@@ -456,18 +456,18 @@ func segGroupMergeParts(a, b *segGroupPart, na int, ext, extMax bool) (*segGroup
 
 // w, when not empty, is the WHERE: only rows satisfying it are summed, and a
 // group none of whose rows does never gets a bucket, as in the row walk.
-func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive map[int64][]Value, cols []segColPlan, pk *segGroupPK, generic bool, carry *segGroupCarry) int {
+func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, rowids, keyVals []Value, w segWhere, skips [][]int, deltaLive *deltaRows, cols []segColPlan, pk *segGroupPK, generic bool, carry *segGroupCarry) int {
 	if len(plan.keyCols) != 1 || plan.agg.anchorCheck != nil {
 		return bulkNotEligible
 	}
 	// A carried group keeps no row: nothing may read one but its last.
-	if carry != nil && (plan.bare || len(deltaLive) > 0 || segAnySkips(skips)) {
+	if carry != nil && (plan.bare || deltaLive.len() > 0 || segAnySkips(skips)) {
 		return bulkNotEligible
 	}
 	// A computed key, or a whole last row, is read from the segments alone:
 	// rows in the log beside them leave the statement to the loop.
 	if plan.keyProg != nil || plan.bare {
-		if len(deltaLive) > 0 {
+		if deltaLive.len() > 0 {
 			return bulkNotEligible
 		}
 		for _, sk := range skips {
@@ -525,7 +525,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// A group_concat reads its rows from the segments alone, and its argument
 	// as any value: no other aggregate shares the column's blocks.
 	for _, c := range cats {
-		if needInt[c.arg] || len(deltaLive) > 0 || segAnySkips(skips) {
+		if needInt[c.arg] || deltaLive.len() > 0 || segAnySkips(skips) {
 			return bulkNotEligible
 		}
 	}
@@ -590,7 +590,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 		lo, hi = min(lo, slo), max(hi, shi)
 	}
 	if lo > hi {
-		if len(deltaLive) > 0 || carry != nil {
+		if deltaLive.len() > 0 || carry != nil {
 			return bulkNotEligible // only log rows: the walk takes them
 		}
 		return bulkAnswered // no rows: no groups, which is what the walk would leave
@@ -631,7 +631,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// order, as C groups them walking an index on the key, where nothing
 	// asks for a group by key later: no log rows or group_concat. A carry
 	// keeps its windows' groups in key order too.
-	runs := !dense && w.empty() && ext < 0 && rank == nil && len(deltaLive) == 0 && len(cats) == 0 && !segAnySkips(skips)
+	runs := !dense && w.empty() && ext < 0 && rank == nil && deltaLive.len() == 0 && len(cats) == 0 && !segAnySkips(skips)
 	keyCol := -1
 	if plan.keyProg == nil && plan.keyCols[0] != ipk {
 		keyCol = plan.keyCols[0]
@@ -677,7 +677,7 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	flat := false
 	if dense && w.empty() && ext < 0 && !segAnySkips(skips) && segWorkers <= 1 {
 		t := &segGroupTable{sorted: true}
-		if len(deltaLive) > 0 || carry != nil || len(cats) > 0 {
+		if deltaLive.len() > 0 || carry != nil || len(cats) > 0 {
 			t = newSegGroupTable(true, lo, hi)
 		}
 		keys, args := make([][]int64, len(segs)), make([][][]int64, len(segs))
@@ -873,15 +873,13 @@ func (m *vdbe) segGroupBulk(segs []*segment, plan *segGroupPlan, ipk int, row, r
 	// walk steps them. A value the blocks could not have held -- not an
 	// integer, or a key outside the dense range -- leaves it to the walk;
 	// nothing has been written yet.
-	if len(deltaLive) > 0 {
-		rids := make([]int64, 0, len(deltaLive))
-		for rid := range deltaLive {
-			rids = append(rids, rid)
-		}
-		slices.Sort(rids)
+	if deltaLive.len() > 0 {
+		rids := deltaLive.rowids()
+		var buf []Value
 		keyCol := plan.keyCols[0]
 		for _, rid := range rids {
-			vals := deltaLive[rid]
+			buf = deltaLive.decode(deltaLive.at[rid], buf, allColumns)
+			vals := buf
 			if !w.empty() {
 				matched, served := w.matchRow(vals)
 				if !served {
