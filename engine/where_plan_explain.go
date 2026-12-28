@@ -19,12 +19,13 @@ func (e wherePlanExplain) line(name string) string {
 }
 
 // explainItemName is a FROM item as printf.c's %S writes it: its alias, else
-// its name as written, behind the schema it was qualified with. The name the
-// flattener gives a subquery that had none, "sqlite_flat_N", is no alias.
+// its name as written, behind the schema it was qualified with. What the
+// flattener adds to an alias from a NUL on (r41FreshName) is no part of it.
 func explainItemName(f FromItem) string {
+	alias, _, _ := strings.Cut(f.Alias, "\x00")
 	switch {
-	case f.Alias != "" && !strings.HasPrefix(f.Alias, "sqlite_flat_"):
-		return f.Alias
+	case alias != "":
+		return alias
 	case f.Schema != "":
 		return f.Schema + "." + f.Table
 	}

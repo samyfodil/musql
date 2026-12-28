@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -15,10 +16,15 @@ import (
 // select.c:3797); and a WITH it carries moves up with it, so the CTE
 // references keep naming the definitions they named.
 //
-// Refused: anything whose names could bind differently once moved -- a body
-// item without a name of its own, a name the parent or a CTE in scope already
-// uses, an unqualified column more than one body item supplies or none does,
-// a subquery inside a moved expression, a rowid -- and every shape cFlattens
+// C moves cursors, whose names were resolved before; here a name is resolved
+// after the move, so a body item whose name the parent's statement spells
+// anywhere else -- for a table of an enclosing query, or inside a subquery a
+// copy lands in -- moves under a name of its own (r41FreshName).
+//
+// Refused: anything whose names could bind differently once moved -- a name
+// another FROM item of the parent or a CTE in scope already uses, an
+// unqualified column more than one body item supplies or none does, a
+// subquery inside a moved expression, a rowid -- and every shape cFlattens
 // does not answer certainly "flattened".
 func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool) (*SelectStmt, bool) {
 	it := stmt.From[i]
@@ -103,10 +109,15 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 		}
 	}
 
-	// Each body item's name and column names.
+	// Each body item's name, the name it takes in the parent, and its column
+	// names.
 	type bodyItem struct {
-		name string
-		cols map[string]int
+		name, moved string
+		cols        map[string]int
+	}
+	taken, ok := r41TableNames(stmt, i)
+	if !ok {
+		return nil, false
 	}
 	parentNames := map[string]bool{}
 	for j, o := range stmt.From {
@@ -126,7 +137,6 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 		cteDefs[k] = v
 	}
 	var items []bodyItem
-	var itemAlias []string
 	for k, b := range body.From {
 		// A LEFT JOIN inside the body moves with its ON clause as it stands:
 		// its NULL rows are the body's, which the parent reads the same
@@ -141,16 +151,8 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 		var cols map[string]int
 		switch {
 		case b.Subquery != nil:
-			if name == "" {
-				// An unaliased subquery's own name ("subquery-N") is one no
-				// reference can spell; a name nothing else uses stands in.
-				for n := 1; ; n++ {
-					name = fmt.Sprintf("sqlite_flat_sub_%d", n)
-					if !parentNames[r33sFoldIdent(name)] && !selectNamesFromItem(stmt, name) {
-						break
-					}
-				}
-			}
+			// An unaliased subquery's own name ("subquery-N") is one no
+			// reference can spell; r41FreshName's stands in.
 			names, ok := r36dDerivedNames(p, b.Subquery, nil, cteDefs, 1)
 			if !ok {
 				return nil, false
@@ -228,8 +230,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 				return nil, false
 			}
 		}
-		items = append(items, bodyItem{name: l, cols: cols})
-		itemAlias = append(itemAlias, name)
+		items = append(items, bodyItem{name: l, moved: r41FreshName(name, taken), cols: cols})
 	}
 
 	// Body expressions, every column qualified by the body item it binds to.
@@ -242,6 +243,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 			q := r33sFoldIdent(ce.Qualifier)
 			for _, o := range items {
 				if _, has := o.cols[l]; has && o.name == q {
+					ce.Qualifier = o.moved
 					return ce, true
 				}
 			}
@@ -253,7 +255,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 				if found != "" {
 					return nil, false
 				}
-				found = o.name
+				found = o.moved
 			}
 		}
 		if found == "" {
@@ -287,12 +289,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 			f.others[r33sFoldIdent(c)] = true
 		}
 	}
-	for n := 1; ; n++ {
-		f.alias = fmt.Sprintf("sqlite_flat_%d", n)
-		if !parentNames[r33sFoldIdent(f.alias)] {
-			break
-		}
-	}
+	f.alias = r41FreshName("", taken)
 	for _, c := range stmt.Columns {
 		if !c.Star && c.HasAlias {
 			f.aliases[r33sFoldIdent(c.Alias)] = true
@@ -357,7 +354,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 			}
 			b.On = on
 		}
-		b.Alias = itemAlias[k]
+		b.Alias = items[k].moved
 		cb := b
 		cb.On = nil
 		_, isBase := p.r37cOrdinaryBase(cb)
@@ -371,6 +368,45 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 	}
 	out.CTEs = append(append([]CTEDef(nil), stmt.CTEs...), body.CTEs...)
 	return out, true
+}
+
+// r41TableNames is every name s spells for a table outside the body of its
+// FROM item i, folded: the qualifiers of its columns and stars and the names
+// of its FROM items, those of its subqueries included. false when s holds a
+// node the walk does not know.
+func r41TableNames(s *SelectStmt, i int) (map[string]bool, bool) {
+	rest := *s
+	rest.From = slices.Clone(s.From)
+	rest.From[i].Subquery = nil
+	names := map[string]bool{}
+	add := func(q string) bool {
+		names[r33sFoldIdent(q)] = true
+		return true
+	}
+	ok := r41WalkStmtE(&rest, func(ce ColumnExpr) bool { return add(ce.Qualifier) }, add, func(q *SelectStmt, _ bool) func() {
+		for _, it := range q.From {
+			if it.Alias != "" {
+				add(it.Alias)
+			} else {
+				add(it.Table)
+			}
+		}
+		return func() {}
+	}, false)
+	return names, ok
+}
+
+// r41FreshName is the name a table called name takes in a statement that
+// spells taken (r41TableNames), which it joins: its own, or where that would
+// be taken for another table, one behind a NUL, which no SQL can write and
+// explainItemName leaves out.
+func r41FreshName(name string, taken map[string]bool) string {
+	fresh := name
+	for n := 1; fresh == "" || taken[r33sFoldIdent(fresh)]; n++ {
+		fresh = fmt.Sprintf("%s\x00%d", name, n)
+	}
+	taken[r33sFoldIdent(fresh)] = true
+	return fresh
 }
 
 // cteSelfReferences reports a CTE definition whose body names the CTE itself:

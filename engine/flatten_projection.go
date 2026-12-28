@@ -2047,12 +2047,11 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			func(q string) bool { return !equalFoldName(q, f.dName) }) {
 			return nil, false
 		}
-		for n := 1; ; n++ {
-			f.alias = fmt.Sprintf("sqlite_flat_%d", n)
-			if !f.scopes[r33sFoldIdent(f.alias)] {
-				break
-			}
+		taken, ok := r41TableNames(stmt, i)
+		if !ok {
+			return nil, false
 		}
+		f.alias = r41FreshName("", taken)
 	}
 	for _, c := range stmt.Columns {
 		if !c.Star && c.HasAlias {
@@ -2830,9 +2829,6 @@ func (f *r41Flat) parentRef(ce ColumnExpr) (Expr, bool) {
 	}
 	l := r33sFoldIdent(ce.Name)
 	if ce.Qualifier != "" {
-		if f.dName == "" && equalFoldName(ce.Qualifier, f.alias) {
-			return nil, false // the invented name would newly resolve
-		}
 		if f.dName == "" || !equalFoldName(ce.Qualifier, f.dName) {
 			return ce, true // another FROM item, or an enclosing query
 		}
@@ -2895,10 +2891,11 @@ func (f *r41Flat) subqueryUntouched(s *SelectStmt) bool {
 
 // r41Scope is the names one SELECT's FROM clause binds, for substSub.
 type r41Scope struct {
-	quals, cols map[string]bool
-	rowid       map[string]bool // r41RowidScope
-	known       bool            // every name the scope binds is in quals/cols
-	opaque      bool            // a FROM-clause subquery: the scopes outside it are not its own
+	quals  map[string]map[string]bool // each item's columns, by its name
+	cols   map[string]bool
+	rowid  map[string]bool // r41RowidScope
+	known  bool            // every name the scope binds is in quals/cols
+	opaque bool            // a FROM-clause subquery: the scopes outside it are not its own
 }
 
 // substSub is substSelect's reach into a subquery of the parent
@@ -2911,9 +2908,12 @@ type r41Scope struct {
 // parent's own clauses.
 //
 // A name the subquery's own FROM clause binds is its own whatever it spells:
-// SQLite resolves the innermost scope first (lookupName, resolve.c). The
-// scopes are read only where every item's names are known (r41ItemNames) and
-// the subquery defines no CTE of its own; a FROM-clause subquery sees no
+// SQLite resolves the innermost scope first (lookupName, resolve.c). An item
+// named t binds "t.x" only by having a column x; without one the name is left
+// to the t of a scope further out.
+//
+// The scopes are read only where every item's names are known (r41ItemNames)
+// and the subquery defines no CTE of its own; a FROM-clause subquery sees no
 // sibling of its own select, so a name it does not bind itself is not
 // followed further out.
 func (f *r41Flat) substSub(s *SelectStmt) (*SelectStmt, bool) { return f.substSubIn(s, "") }
@@ -2948,7 +2948,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 					return 1
 				}
 			} else if ce.Qualifier != "" {
-				if sc.quals[r33sFoldIdent(ce.Qualifier)] {
+				if sc.quals[r33sFoldIdent(ce.Qualifier)][r33sFoldIdent(ce.Name)] {
 					return 1
 				}
 			} else if sc.cols[r33sFoldIdent(ce.Name)] {
@@ -2962,7 +2962,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 	}
 	aliasShadowed := func() bool {
 		for _, sc := range stack {
-			if sc.quals[r33sFoldIdent(f.alias)] {
+			if sc.quals[r33sFoldIdent(f.alias)] != nil {
 				return true
 			}
 		}
@@ -2992,8 +2992,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		_, isBase := f.base[l]
 		k, isDerived := f.byName[l]
 		qualDerived := ce.Qualifier != "" && f.dName != "" && equalFoldName(ce.Qualifier, f.dName)
-		qualAlias := ce.Qualifier != "" && equalFoldName(ce.Qualifier, f.alias)
-		mentions := qualDerived || qualAlias || (ce.Qualifier == "" && (isBase || isDerived || f.aliases[l]))
+		mentions := qualDerived || (ce.Qualifier == "" && (isBase || isDerived || f.aliases[l]))
 		switch bound(ce) {
 		case 1:
 			return ce, true
@@ -3002,9 +3001,6 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		}
 		if !mentions {
 			return ce, true
-		}
-		if qualAlias && !qualDerived {
-			return nil, false // the invented name would newly resolve
 		}
 		if !isDerived || (ce.Qualifier == "" && f.others[l]) {
 			return nil, false
@@ -3056,7 +3052,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		if len(s.CTEs) != 0 || len(s.Windows) != 0 {
 			return s, false
 		}
-		sc := r41Scope{quals: map[string]bool{}, cols: map[string]bool{}, known: f.p != nil, opaque: fromItem}
+		sc := r41Scope{quals: map[string]map[string]bool{}, cols: map[string]bool{}, known: f.p != nil, opaque: fromItem}
 		for _, it := range s.From {
 			if !sc.known {
 				break
@@ -3070,9 +3066,13 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 				sc.known = false
 				break
 			}
-			sc.quals[r33sFoldIdent(name)] = true
+			own := sc.quals[r33sFoldIdent(name)]
+			if own == nil {
+				own = map[string]bool{}
+				sc.quals[r33sFoldIdent(name)] = own
+			}
 			for _, c := range cols {
-				sc.cols[r33sFoldIdent(c)] = true
+				own[r33sFoldIdent(c)], sc.cols[r33sFoldIdent(c)] = true, true
 			}
 		}
 		if sc.known {
@@ -3095,7 +3095,7 @@ func (f *r41Flat) substSubIn(s *SelectStmt, bName string) (*SelectStmt, bool) {
 		out.Columns = make([]SelectColumn, len(s.Columns))
 		for k, c := range s.Columns {
 			if c.Star {
-				if c.StarQualifier != "" && !sc.quals[r33sFoldIdent(c.StarQualifier)] &&
+				if c.StarQualifier != "" && sc.quals[r33sFoldIdent(c.StarQualifier)] == nil &&
 					((f.dName != "" && equalFoldName(c.StarQualifier, f.dName)) || equalFoldName(c.StarQualifier, f.alias) ||
 						inBody && equalFoldName(c.StarQualifier, bName)) {
 					return s, false
