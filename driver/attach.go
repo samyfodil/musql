@@ -461,10 +461,6 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 				execSQL += "='" + strings.ReplaceAll(stmt.ValueText, "'", "''") + "'"
 			}
 			addTarget(c.path, "")
-		} else if stmt.Name == "page_count" {
-			// C's count is of b-tree pages, which this format has none of. Its
-			// freelist_count of 0 is what an export of this database answers.
-			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
 		} else {
 			addTarget(p, s)
 		}
