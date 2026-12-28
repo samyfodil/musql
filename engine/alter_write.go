@@ -1595,9 +1595,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	}
 	// A TEMP object holding the new name is what C's re-parse of the renamed
 	// schema now finds first, so what depended on the table can fail there.
-	temp := createScope(true)
-	if !tbl.isTemp && (db.findTableMetaIn(temp, newName) != nil || db.findViewMetaIn(temp, newName) != nil ||
-		db.findVtabMetaIn(temp, newName) != nil) {
+	if !tbl.isTemp && db.tempHolds(newName) {
 		if verr := db.schemaObjectsResolveCompiled(tbl, "after rename", true); verr != nil {
 			rollback()
 			return verr
@@ -1613,6 +1611,13 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 
 	db.bumpSchema(tbl.isTemp)
 	return nil
+}
+
+// tempHolds reports whether a TEMP table, view or virtual table is named name.
+func (db *DB) tempHolds(name string) bool {
+	temp := createScope(true)
+	return db.findTableMetaIn(temp, name) != nil || db.findViewMetaIn(temp, name) != nil ||
+		db.findVtabMetaIn(temp, name) != nil
 }
 
 // renameSqliteSequenceRow renames oldName's row in sqlite_sequence, if the

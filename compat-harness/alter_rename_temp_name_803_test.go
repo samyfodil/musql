@@ -158,6 +158,52 @@ func TestAlterRenameTempName803(t *testing.T) {
 			"PRAGMA integrity_check",
 		)},
 	}
+	// The same for a main virtual table.
+	vtab := func(stmts ...string) []string {
+		return with(append([]string{
+			"CREATE VIRTUAL TABLE f USING fts4(a)", "INSERT INTO f VALUES(1)",
+		}, stmts...)...)
+	}
+	cases = append(cases, []struct {
+		name  string
+		stmts []string
+	}{
+		{"vtab: temp view column missing on a temp table", vtab(
+			"CREATE TEMP VIEW tv AS SELECT a FROM f", "CREATE TEMP TABLE x(b)",
+			"ALTER TABLE f RENAME TO x",
+			"SELECT * FROM tv", "SELECT * FROM f",
+		)},
+		{"vtab: temp view hidden column missing", vtab(
+			"CREATE TEMP VIEW tv AS SELECT docid FROM f", "CREATE TEMP TABLE x(a)",
+			"ALTER TABLE f RENAME TO x",
+		)},
+		{"vtab: temp view column missing on a temp view", vtab(
+			"CREATE TEMP VIEW tv AS SELECT a FROM f", "CREATE TEMP VIEW x AS SELECT 3 AS b",
+			"ALTER TABLE f RENAME TO x",
+		)},
+		{"vtab: temp trigger body column missing", vtab(
+			"CREATE TABLE n(y)",
+			"CREATE TEMP TRIGGER tr AFTER INSERT ON n BEGIN SELECT a FROM f; END",
+			"CREATE TEMP TABLE x(b)",
+			"ALTER TABLE f RENAME TO x",
+		)},
+		{"vtab: temp view fits a temp table", vtab(
+			"CREATE TEMP VIEW tv AS SELECT a FROM f", "CREATE TEMP TABLE x(a)", "INSERT INTO x VALUES(2)",
+			"ALTER TABLE f RENAME TO x",
+			"SELECT * FROM tv", "SELECT * FROM main.x",
+		)},
+		{"vtab: temp view fits a temp view", vtab(
+			"CREATE TEMP VIEW tv AS SELECT a FROM f", "CREATE TEMP VIEW x AS SELECT 3 AS a",
+			"ALTER TABLE f RENAME TO x",
+			"SELECT * FROM tv", "SELECT * FROM main.x",
+		)},
+		{"vtab: legacy rename unchecked", vtab(
+			"PRAGMA legacy_alter_table=ON",
+			"CREATE TEMP VIEW tv AS SELECT a FROM f", "CREATE TEMP TABLE x(b)",
+			"ALTER TABLE f RENAME TO x",
+			"SELECT * FROM main.x",
+		)},
+	}...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { differ(t, c.name, c.stmts) })
 	}
