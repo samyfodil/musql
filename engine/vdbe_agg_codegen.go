@@ -1029,8 +1029,7 @@ func (d *aggDrainRow) pop(c *compiler) {
 // query's own cursor becomes an AggInfo column read from the sorter record
 // (expr.c:7454, 4996). Here compileColumn emits OpOuterAggReg into this block;
 // a sub-program still reading this frame's cursors is refused
-// (aggDrainInsnForbidden). RaiseExpr is absent: it cannot occur in a SELECT
-// aggregate argument.
+// (aggDrainInsnForbidden).
 func (d *aggDrainRow) lowerable(c *compiler, e Expr) bool {
 	switch x := e.(type) {
 	case nil:
@@ -1069,7 +1068,7 @@ func (d *aggDrainRow) lowerable(c *compiler, e Expr) bool {
 			return false
 		}
 	case UnaryExpr, BinaryExpr, IsNullExpr, BetweenExpr, LikeExpr, GlobExpr,
-		CollateExpr, CastExpr, CaseExpr, RowExpr:
+		CollateExpr, CastExpr, CaseExpr, RowExpr, RaiseExpr:
 	default:
 		return false
 	}
@@ -1511,11 +1510,8 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 			// falling through: C never counts it, because analyzeAggregate
 			// associates by matching TK_COLUMN cursor numbers and a NEW./OLD.
 			// reference is TK_TRIGGER (expr.c).
-			if c.trig != nil && x.Qualifier != "" {
-				switch r33sFoldIdent(x.Qualifier) {
-				case "new", "old":
-					return
-				}
+			if _, ok := c.trig.pseudoRowSide(x.Qualifier); ok && x.Schema == "" {
+				return
 			}
 			// An upsert's "excluded" is the same kind of reference, answered by
 			// the same opcode: compileColumn resolves it off the enclosing
@@ -1608,6 +1604,8 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 			walk(x.X)
 		case CastExpr:
 			walk(x.X)
+		case RaiseExpr:
+			walk(x.Msg)
 		case CaseExpr:
 			if x.Base != nil {
 				walk(x.Base)
@@ -1667,7 +1665,7 @@ func (c *compiler) noSuchColumn(x ColumnExpr) error {
 		return nil
 	}
 	for cc := c; cc != nil; cc = cc.outer {
-		if cc.trig != nil {
+		if cc.trig.answers(x) {
 			return nil
 		}
 		if _, _, _, found, _, hard := resolveInScopes(cc.scopes, x, cc.pager); found || hard != nil {
