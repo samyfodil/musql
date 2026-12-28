@@ -797,7 +797,8 @@ func scalarSubqueryColumn(ctx *evalCtx, sub *SelectStmt) (columnInfo, bool) {
 	if ctx == nil || ctx.pager == nil || sub == nil {
 		return columnInfo{}, false
 	}
-	cols := ctx.pager.derivedColumnInfos(sub, []string{""})
+	defer ctx.pager.pushSubqueryCTEs(sub)()
+	cols := ctx.pager.subqueryColumnInfos(ctx, sub, []string{""})
 	if len(cols) != 1 {
 		return columnInfo{}, false
 	}

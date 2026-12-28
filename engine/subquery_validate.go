@@ -291,7 +291,7 @@ func (p *ReadOnlyPager) subqueryOutputAffinities(stmt *SelectStmt, outer *evalCt
 	if err != nil || len(outCols) == 0 {
 		return nil, nil, false
 	}
-	ctx := &evalCtx{tables: scopes, outer: outer}
+	ctx := &evalCtx{tables: scopes, outer: outer, pager: p} // pager: a scalar subquery column resolves through it
 	affs = make([]affinity, len(outCols))
 	mats = make([]bool, len(outCols))
 	for i, oc := range outCols {
