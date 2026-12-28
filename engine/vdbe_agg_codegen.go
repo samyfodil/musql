@@ -3659,10 +3659,33 @@ func outColNames(outCols []outputColumn) []string {
 // one implicit row with no columns: a false WHERE leaves every aggregate with
 // zero rows ("SELECT count(*) WHERE 1=0" is 0), and there is always exactly one
 // output row. Items are planned with planNoGroupAggregate and nil scopes, so a
-// bare column is rejected. ORDER BY declines.
+// bare column is rejected. Its ORDER BY is resolved and dropped, as C drops it
+// for an aggregate without GROUP BY; a term holding an aggregate or a window
+// function, which C still computes, declines.
 func compileNoFromAggregate(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*Program, error) {
 	if len(stmt.OrderBy) != 0 {
-		return nil, fmt.Errorf("%w: ORDER BY with a FROM-less aggregate", errVDBEUnsupported)
+		for i, ot := range stmt.OrderBy {
+			if n, ok := orderByOrdinal(stripOrderCollate(ot.Expr)); ok && (n < 1 || int(n) > len(stmt.Columns)) {
+				return nil, semanticf("%s ORDER BY term out of range - should be between 1 and %d",
+					sqliteOrdinalWord(i+1), len(stmt.Columns))
+			}
+		}
+		orderBy := substituteResultAliases(stmt, nil, nil, pager)
+		for _, ot := range orderBy.OrderBy {
+			if e, ok := stripOrderCollate(ot.Expr).(ColumnExpr); ok && e.Qualifier == "" && e.Schema == "" && hasAliasNamed(stmt.Columns, e.Name) {
+				continue
+			}
+			if containsAggregate(ot.Expr) || exprHasWindow(ot.Expr) {
+				return nil, fmt.Errorf("%w: ORDER BY with a FROM-less aggregate", errVDBEUnsupported)
+			}
+		}
+		checked, err := probeSingleRowOrderBy(pager, orderBy, outer, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !checked {
+			return nil, fmt.Errorf("%w: ORDER BY with a FROM-less aggregate", errVDBEUnsupported)
+		}
 	}
 	if stmt.Having != nil {
 		return nil, fmt.Errorf("%w: HAVING without FROM", errVDBEUnsupported)

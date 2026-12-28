@@ -859,6 +859,16 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	}
 	c.emit(Instruction{Op: OpHalt})
 
+	// C resolves the ORDER BY after the other clauses, so their errors come
+	// first. A term the probe cannot compile is left unchecked.
+	orderBy := stmt
+	if trig != nil {
+		orderBy = substituteResultAliases(stmt, nil, nil, pager)
+	}
+	if _, err := probeSingleRowOrderBy(pager, orderBy, outer, trig, rowOuter); err != nil {
+		return nil, err
+	}
+
 	cols := make([]string, len(outCols))
 	for i, oc := range outCols {
 		cols[i] = oc.name
@@ -938,6 +948,102 @@ func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 	out := *stmt
 	out.GroupBy = nil
 	return &out, nil
+}
+
+// probeSingleRowOrderBy proves a FROM-less SELECT's ORDER BY terms resolve. One
+// row needs no sort, so C never codes them: a FROM-less WHERE loop satisfies
+// every term (where.c), and an aggregate without GROUP BY drops the clause
+// (select.c). But it resolves each one first, so "SELECT 1 ORDER BY nosuch" is
+// "no such column: nosuch". An ordinal or a bare result alias resolves as it
+// stands; any other term is compiled as a select list and thrown away, an
+// aggregate call by its arguments. stmt's aliases must already be substituted
+// into its ORDER BY.
+//
+// checked is false when the probe cannot compile a term, which is then left
+// unchecked. An aggregate whose arguments may name an enclosing query's column
+// belongs to that query and makes it an aggregate (resolve.c), which nothing
+// here reproduces, so it declines.
+func probeSingleRowOrderBy(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler, trig *trigCompileCtx, rowOuter *evalCtx) (checked bool, err error) {
+	var probe []SelectColumn
+	escapes := false
+	var split func(Expr)
+	split = func(e Expr) {
+		if e == nil {
+			return
+		}
+		if !containsAggregate(e) {
+			probe = append(probe, SelectColumn{Expr: e})
+			return
+		}
+		if fc, ok := e.(FuncExpr); ok && isAggregateCall(fc) {
+			walkExprOperands(fc, func(a Expr) {
+				if a == nil {
+					return
+				}
+				if (outer != nil || rowOuter != nil || trig != nil) && exprMayNameOuterColumn(a) {
+					escapes = true
+				}
+				probe = append(probe, SelectColumn{Expr: a})
+			})
+			return
+		}
+		walkExprOperands(e, split)
+	}
+	for _, ot := range stmt.OrderBy {
+		e := stripOrderCollate(ot.Expr)
+		if _, ok := orderByOrdinal(e); ok {
+			continue
+		}
+		if c, ok := e.(ColumnExpr); ok && c.Qualifier == "" && c.Schema == "" && hasAliasNamed(stmt.Columns, c.Name) {
+			continue
+		}
+		split(ot.Expr)
+	}
+	if escapes {
+		return false, fmt.Errorf("%w: FROM-less ORDER BY aggregate of an enclosing query", errVDBEUnsupported)
+	}
+	if len(probe) == 0 {
+		return true, nil
+	}
+	check := *stmt
+	check.Columns = probe
+	check.Distinct = false
+	check.Where, check.GroupBy, check.Having, check.OrderBy = nil, nil, nil, nil
+	check.Limit, check.Offset = nil, nil
+	check.LimitParam, check.OffsetParam = nil, nil
+	check.ValuesArms, check.ValuesFold = 0, valuesFoldNone
+	if _, err := compileSelectNoFromTrig(pager, &check, outer, trig, rowOuter, nil); err != nil {
+		if errors.Is(err, errVDBEUnsupported) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// exprMayNameOuterColumn reports whether e names a column or holds a subquery,
+// either of which may reach an enclosing query's row.
+func exprMayNameOuterColumn(e Expr) bool {
+	found := false
+	var walk func(Expr)
+	walk = func(x Expr) {
+		if found || x == nil {
+			return
+		}
+		switch t := x.(type) {
+		case ColumnExpr, SubqueryExpr, ExistsExpr:
+			found = true
+			return
+		case InExpr:
+			if t.Sub != nil {
+				found = true
+				return
+			}
+		}
+		walkExprOperands(x, walk)
+	}
+	walk(e)
+	return found
 }
 
 // enclosingTriggerCtx returns the trigger context of the nearest enclosing
