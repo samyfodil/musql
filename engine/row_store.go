@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 )
 
 // rowStore is one table's rows, keyed by rowid. A nil *rowStore is a table
@@ -90,6 +91,11 @@ type rowStore struct {
 	// segments' index; once that costs what building eqIdx would,
 	// prefersEqIndex builds it.
 	snapWork int
+	// from is the store a frozen copy was taken of, and fromWrites their write
+	// count then (indexed). Weak, as a compiled statement keeps its copy: the
+	// store would outlive its table's reload, with every row written since.
+	from       weak.Pointer[rowStore]
+	fromWrites uint64
 
 	// uqIdx is each UNIQUE index's conflict-probe index, built on the first probe
 	// and maintained by the same three mutators. See row_store_uniqindex.go.
@@ -770,6 +776,31 @@ func (s *rowStore) clone(owner *tableMeta) *rowStore {
 	// of its backing array.
 	cp.over, cp.overValid = nil, false
 	return &cp
+}
+
+// freeze is a clone for a reader that writes nothing: what a frozen source
+// serves.
+func (s *rowStore) freeze(owner *tableMeta) *rowStore {
+	cp := s.clone(owner)
+	if cp != nil {
+		cp.from, cp.fromWrites = weak.Make(s), s.writes
+	}
+	return cp
+}
+
+// indexed is the store whose equality indexes a seek over s asks. A frozen copy
+// asks the store it was taken of for as long as neither has been written since:
+// the two hold the same rows, and that one keeps its indexes, where every copy
+// built its own over the whole table and a write statement takes a copy each
+// time it runs a subquery.
+func (s *rowStore) indexed() *rowStore {
+	if s == nil || s.writes != s.fromWrites {
+		return s
+	}
+	if from := s.from.Value(); from != nil && from.writes == s.fromWrites {
+		return from
+	}
+	return s
 }
 
 // sortedRowidsOf returns s's key set in ascending SIGNED-rowid order, by

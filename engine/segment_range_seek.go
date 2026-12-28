@@ -301,7 +301,7 @@ func (src *segSource) seekIndexRangeRowids(rootPage uint32, col int, r idxSeekRa
 		return nil, false
 	}
 	if live {
-		return rows.snapshotRangeRowids(col, r)
+		return rows.indexed().snapshotRangeRowids(col, r)
 	}
 	segs, ok := src.byRoot[rootPage]
 	if !ok {

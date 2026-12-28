@@ -200,7 +200,7 @@ func (db *DB) compileUpdateFromSource(stmt *updateStmt, tbl *tableMeta, trig *tr
 		return nil, nil, perr
 	}
 	// A trigger body's pass one binds at fire time: compileLiveSubProgram
-	// lowers it again inside runSubOnce against a fresh image (liveLower),
+	// lowers it again inside runSubOnce against a fresh pager (liveLower),
 	// once per firing -- vdbe.c:7581-7582's per-VdbeFrame OP_Once reset.
 	// progPager stays nil so nothing frozen reaches the body Program
 	// (programReadsFrozenSnapshot). A body whose join names NEW./OLD.
