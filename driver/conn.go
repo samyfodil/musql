@@ -451,7 +451,7 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	// side needs to know which file it is on and whether temp is open
 	// (engine/pragma_database_list.go).
 	pager.SetMainPath(path)
-	pager.SetTempOpen(c.tempOpened || c.temp != nil)
+	pager.SetTempOpen(c.tempOpened)
 	c.stampConnState(pager)
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
@@ -866,6 +866,13 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	if db.TempDatabaseOpened() {
 		c.tempOpened = true
 	}
+	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
+		c.tempOpened = false
+		if c.pragmaState == nil {
+			c.pragmaState = &engine.PragmaConnState{}
+		}
+		c.pragmaState.ResetTempSchema(hadCookie)
+	}
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
 	// may have set it, and a statement that reached a reader/writer Vdbe with
 	// autocommit on may have CLEARED it (deferFKAutocommitApply). Reading it
@@ -1019,9 +1026,7 @@ func (c *Conn) execPlainInTx(sqlText string, args []engine.Value) (driver.Result
 	if serr := c.schemaCorruptRefuses(sqlText); serr != nil {
 		return nil, serr
 	}
-	if !c.tempOpened && c.opensTempDatabase(sqlText) { // see execArgsBody
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText) // see execArgsBody
 	// execHeldTxn with nothing to wire on, and without its read-backs: the
 	// auto_vacuum request, the journal modes, temp_store and writable_schema
 	// are set by PRAGMAs, which plain DML is not.
@@ -1049,9 +1054,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// and database/sql routes a row-less caller here whatever the SQL is -- so
 	// this path notices it too. See queryArgs' identical note and
 	// Conn.tempOpened.
-	if !c.tempOpened && c.opensTempDatabase(sqlText) {
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText)
 	// "EXPLAIN <stmt>" describes a statement's program and runs nothing, so it
 	// belongs on the query path whichever database/sql method the caller used
 	// -- C SQLite's own sqlite3_exec("EXPLAIN ...") steps the description
@@ -1077,7 +1080,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	if !c.plainDML(sqlText) {
 		// ATTACH/DETACH DATABASE manage the connection's attached-database set
 		// (attach.go); they never reach the engine's own Exec.
-		if res, handled, err := c.handleAttachDetach(sqlText); handled {
+		if res, handled, err := c.handleAttachDetach(sqlText, args); handled {
 			return res, err
 		}
 		if kind, ok := engine.TxnStmtKind(sqlText); ok {
@@ -2369,9 +2372,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// where the connection notices that the statement OPENED its temp database
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
-	if !c.tempOpened && engine.StatementOpensTempDatabase(sqlText) {
-		c.tempOpened = true
-	}
+	c.noteTempUse(sqlText)
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
 	// one of the is*Pragma helpers above), which fails outright unless
@@ -3225,6 +3226,15 @@ func (c *Conn) plainDML(sqlText string) bool {
 	return plain
 }
 
+// noteTempUse records what preparing sqlText does to the temp database, before
+// the statement runs.
+func (c *Conn) noteTempUse(sqlText string) {
+	c.pragmaState.PrepareTempSchema(sqlText, c.tempOpened)
+	if !c.tempOpened && c.opensTempDatabase(sqlText) {
+		c.tempOpened = true
+	}
+}
+
 // opensTempDatabase is engine.StatementOpensTempDatabase, remembered for the
 // statement asked about last: a pure function of the text.
 func (c *Conn) opensTempDatabase(sqlText string) bool {
@@ -3425,7 +3435,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	return st.QueryContext(ctx, args)
@@ -3438,7 +3448,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	// A statement made for one call has no arena to reuse: size it to the

@@ -345,6 +345,9 @@ func ParsePragma(sqlText string) (*PragmaStmt, error) {
 		name = second
 		i++
 	}
+	if err := paramSyntaxError(toks); err != nil {
+		return nil, err
+	}
 	stmt := &PragmaStmt{Schema: schema, Name: r33sFoldIdent(name)}
 
 	readValue := func() error {
@@ -1257,6 +1260,7 @@ func (db *DB) r35aTempStoreSetter(stmt *PragmaStmt) error {
 	if db.writableSchemaEditsActive() {
 		return fmt.Errorf("%w: PRAGMA temp_store=%s while this session holds a direct sqlite_master write (invalidateTempStorage calls sqlite3ResetAllSchemasOfConnection, which RELOADS main's schema out of the edited page 1 -- the same reload PRAGMA writable_schema=RESET performs, and this engine has none)", errVDBEUnsupported, stmt.ValueText)
 	}
+	db.tempSchemaReset, db.tempResetCookie = true, db.tempHdr().cookie != 0
 	db.DropTempObjects() // (3)
 	db.tempDatabaseHeldObject = false
 	db.tempJournalMode = ""

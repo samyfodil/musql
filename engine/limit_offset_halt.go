@@ -53,10 +53,14 @@ func compileCompoundLimitMismatch(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 	if stmt.LimitParam == nil && stmt.OffsetParam == nil {
 		return nil, false, nil
 	}
-	// A bound parameter's value is not knowable at this compile (see
-	// resolveSubProgramLimitOffset), so it keeps its own decline.
+	// A bound parameter's value is known to a read's compile only (see
+	// resolveSubProgramLimitOffset); elsewhere it keeps its own decline.
+	var args []Value
 	if exprHasParam(stmt.LimitParam) || exprHasParam(stmt.OffsetParam) {
-		return nil, false, nil
+		if !pager.planArgsKnown {
+			return nil, false, nil
+		}
+		args = pager.planArgs
 	}
 	// A LITERAL "LIMIT 0" never reaches limitOffsetMismatchValue's own
 	// zero check, because parseLimitTerm's fast path puts it in stmt.Limit
@@ -64,7 +68,7 @@ func compileCompoundLimitMismatch(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 	if stmt.LimitParam == nil && stmt.Limit != nil && *stmt.Limit == 0 {
 		return nil, false, nil
 	}
-	bad, isOffset, ok := limitOffsetMismatchValue(pager, stmt)
+	bad, isOffset, ok := limitOffsetMismatchValue(pager, stmt, args)
 	if !ok {
 		return nil, false, nil
 	}
@@ -98,7 +102,7 @@ func compileCompoundLimitMismatch(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 // the ordinary route reports with its own message); or the LIMIT is the integer
 // zero, whose OFFSET C never evaluates -- see compileCompoundLimitMismatch's
 // own doc comment.
-func limitOffsetMismatchValue(pager *ReadOnlyPager, stmt *SelectStmt) (bad Value, isOffset bool, ok bool) {
+func limitOffsetMismatchValue(pager *ReadOnlyPager, stmt *SelectStmt, args []Value) (bad Value, isOffset bool, ok bool) {
 	for _, term := range []struct {
 		e        Expr
 		isOffset bool
@@ -106,7 +110,7 @@ func limitOffsetMismatchValue(pager *ReadOnlyPager, stmt *SelectStmt) (bad Value
 		if term.e == nil {
 			continue
 		}
-		v, err := foldLimitOffsetValue(pager, term.e, nil)
+		v, err := foldLimitOffsetValue(pager, term.e, args)
 		if err != nil {
 			return Value{}, false, false
 		}
