@@ -2605,6 +2605,9 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	fresh.plans = n.plans
 
 	old := n.src
+	if old != nil {
+		fresh.src.segs.keepColumnIndexes(old.segs)
+	}
 	n.DB, n.src = fresh.DB, fresh.src
 	n.baseCtr, n.basePages = fresh.baseCtr, fresh.basePages
 	n.endCtr, n.endPages = fresh.endCtr, fresh.endPages

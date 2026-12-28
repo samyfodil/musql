@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -100,11 +99,10 @@ func indexesExact(t *testing.T, path string, s *Session) {
 		if err := f.ensureTableLoaded(ft); err != nil {
 			t.Fatal(err)
 		}
-		for idx, ix := range st.uqIdx {
-			colls, _ := uniqCollations(idx)
-			want := ft.rows.buildUniqIndex(ft, f.uniqueIndexLike(idx, ft), colls)
+		for _, ix := range st.uqIdx {
+			want := ft.rows.buildUniqIndex(ix.cols, ix.colls, ix.ipk)
 			if !sameRowidLists(ix.keys, want.keys) || !slices.Equal(sortedCopy(ix.loose), sortedCopy(want.loose)) {
-				t.Fatalf("%s: the carried UNIQUE probe for %s is not the index of the rows the file holds", tb.name, idx.name)
+				t.Fatalf("%s: the carried UNIQUE probe for columns %v is not the index of the rows the file holds", tb.name, ix.cols)
 			}
 		}
 		for col, ix := range st.eqIdx {
@@ -138,11 +136,12 @@ func sortedCopy(l []uint64) []uint64 {
 	return l
 }
 
-// buildIndexes has s build the indexes a replicated write builds: the UNIQUE
+// buildIndexes has s build the indexes many replicated writes build: the UNIQUE
 // probe of an upsert, and an equality index on p.k.
 func buildIndexes(t *testing.T, s *Session) {
 	t.Helper()
 	mustCommit(t, s, `INSERT INTO c VALUES('t', x'0001', 'a', -1) ON CONFLICT(tbl, pk, col) DO UPDATE SET v = excluded.v`)
+	s.tableNamed("c").rows.buildUniqIndex([]int{0, 1, 2}, make([]uint8, 3), -1)
 	p := s.tableNamed("p")
 	if err := s.ensureTableLoaded(p); err != nil {
 		t.Fatal(err)
@@ -312,7 +311,7 @@ func TestCatchUpKeepsIndexesThroughItsOwnCompaction(t *testing.T) {
 	if a.deltaEnd != segDeltaHdrSize {
 		t.Fatal("a load past the compaction threshold was appended to the delta, not folded in by a rewrite")
 	}
-	after := slices.Collect(maps.Values(a.tableNamed("c").rows.uqIdx))
+	after := a.tableNamed("c").rows.uqIdx
 	if len(after) != 1 || len(before) != 1 || after[0] != before[0] {
 		t.Fatal("the rewrite dropped the UNIQUE probe its stores had built")
 	}
@@ -326,7 +325,7 @@ func TestCatchUpKeepsIndexesThroughItsOwnCompaction(t *testing.T) {
 		if deltaStateOf(a.src) != st {
 			t.Fatal("the catch-up after the rewrite replayed the delta whole")
 		}
-		if now := slices.Collect(maps.Values(a.tableNamed("c").rows.uqIdx)); len(now) != 1 || now[0] != before[0] {
+		if now := a.tableNamed("c").rows.uqIdx; len(now) != 1 || now[0] != before[0] {
 			t.Fatal("the catch-up after the rewrite built the UNIQUE probe again")
 		}
 	}

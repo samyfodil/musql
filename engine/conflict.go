@@ -117,7 +117,10 @@ func hitTargetKey(tbl *tableMeta, hit conflictHit) string {
 // different"). The row being replaced or updated must already be absent from
 // tbl.rows; opInsert checks before storing and opUpdateRow removes the old
 // row first, so there is no exclude parameter.
-func findRowConflicts(db *DB, tbl *tableMeta, candidateRowid uint64, candidateFull []Value) []conflictHit {
+//
+// keeps, when not nil, tells the indexes an UPDATE leaves as they are, which
+// are not asked (keepsEntry).
+func findRowConflicts(db *DB, tbl *tableMeta, candidateRowid uint64, candidateFull []Value, keeps func(*indexMeta) bool) []conflictHit {
 	var hits []conflictHit
 	if tbl.rows.has(candidateRowid) { // existence only: no row decoded
 		hits = append(hits, conflictHit{rowid: candidateRowid, target: []string{"rowid"}})
@@ -130,7 +133,7 @@ func findRowConflicts(db *DB, tbl *tableMeta, candidateRowid uint64, candidateFu
 	// once a DELETE trigger has a side effect.
 	for i := len(db.indexes) - 1; i >= 0; i-- {
 		idx := db.indexes[i]
-		if !idx.unique || !indexBelongsTo(idx, tbl) {
+		if !idx.unique || !indexBelongsTo(idx, tbl) || keeps != nil && keeps(idx) {
 			continue
 		}
 		// An exprOrPartial index cannot be read by the column-keyed path below:
@@ -139,7 +142,8 @@ func findRowConflicts(db *DB, tbl *tableMeta, candidateRowid uint64, candidateFu
 		// in it at all. It gets its own pass, which is what lets a conflict
 		// CLAUSE -- OR IGNORE, OR REPLACE -- resolve against one.
 		if idx.exprOrPartial {
-			hits = append(hits, exprIndexConflicts(db, tbl, idx, candidateRowid, candidateFull)...)
+			more, _ := exprIndexConflicts(db, tbl, idx, candidateRowid, candidateFull)
+			hits = append(hits, more...)
 			continue
 		}
 		cand := make([]Value, len(idx.colIdx))
@@ -215,42 +219,17 @@ func uniqueKeyMatches(db *DB, tbl *tableMeta, idx *indexMeta, cand []Value, rowi
 // not in the index. A NULL key never conflicts, so (NULL,1) and (NULL,2) fit
 // an index on a+b.
 //
-// The WHERE and keys are lowered by compileIndexExprs, the same seam
-// indexEntryOf and validateUniqueIndex use, so "what conflicts" and "what the
-// index holds" have one evaluator. A shape the compiler declines declines for
-// all three.
-func exprIndexConflicts(db *DB, tbl *tableMeta, idx *indexMeta, candidateRowid uint64, candidateFull []Value) []conflictHit {
-	whereProg, keyProgs := compileIndexExprs(tbl, idx)
-	inIndex := func(rowid uint64, vals []Value) ([]Value, bool) {
-		ctx := rowEvalCtx(tbl, rowid, vals, nil, nil, nil)
-		if idx.where != nil {
-			w, err := whereProg.eval(ctx)
-			if err != nil || !isTruthy(w) {
-				return nil, false
-			}
-		}
-		key := make([]Value, len(idx.keys))
-		for i, k := range idx.keys {
-			var v Value
-			if k.colIdx >= 0 {
-				v = indexColumnValue(tbl, rowid, vals, k.colIdx)
-			} else {
-				ev, err := keyProgs[i].eval(ctx)
-				if err != nil {
-					return nil, false
-				}
-				v = ev
-			}
-			if v.Typ == Null {
-				return nil, false
-			}
-			key[i] = v
-		}
-		return key, true
+// The error is the candidate row's own: C computes no other row's entry.
+func exprIndexConflicts(db *DB, tbl *tableMeta, idx *indexMeta, candidateRowid uint64, candidateFull []Value) ([]conflictHit, error) {
+	var entry func(uint64, []Value) ([]Value, bool, error)
+	if ix := tbl.rows.exprUniqIndex(idx); ix != nil {
+		entry = ix.entry // compiled once for a bulk write
+	} else {
+		entry = uniqEntryFunc(tbl, idx)
 	}
-	cand, ok := inIndex(candidateRowid, candidateFull)
+	cand, ok, err := entry(candidateRowid, candidateFull)
 	if !ok {
-		return nil
+		return nil, err
 	}
 	// An expression key has no column to name; a partial index over plain
 	// columns still reports them (uniqueConflictError's own split).
@@ -265,26 +244,72 @@ func exprIndexConflicts(db *DB, tbl *tableMeta, idx *indexMeta, candidateRowid u
 		target = append(target, tbl.cols[k.colIdx].Name)
 	}
 	var hits []conflictHit
-	for rowid, rvals := range tbl.rows.all() {
+	check := func(rowid uint64, rvals []Value) {
 		if rowid == candidateRowid {
-			continue
+			return
 		}
-		other, ok := inIndex(rowid, rvals)
+		other, ok, _ := entry(rowid, rvals)
 		if !ok {
-			continue
+			return
 		}
-		match := true
 		for i := range cand {
 			if compareValuesCollatedEnc(other[i], cand[i], effectiveCollation(idx.keys[i].collation), db.encoding()) != 0 {
-				match = false
-				break
+				return
 			}
 		}
-		if match {
-			hits = append(hits, conflictHit{rowid: rowid, target: target, idxName: idxName})
+		hits = append(hits, conflictHit{rowid: rowid, target: target, idxName: idxName})
+	}
+	rowids, ok := tbl.rows.exprConflictCandidates(db, tbl, idx, cand)
+	if !ok {
+		for rowid, rvals := range tbl.rows.all() {
+			check(rowid, rvals)
+		}
+		return hits, nil
+	}
+	for _, rowid := range rowids {
+		if rvals, have := tbl.rows.get(rowid); have {
+			check(rowid, rvals)
 		}
 	}
-	return hits
+	return hits, nil
+}
+
+// uniqEntryFunc returns the key a row has in the UNIQUE expression or partial
+// index idx, false when a WHERE or a NULL leaves it conflicting with nothing.
+// The WHERE and keys are lowered once, by compileIndexExprs, the same seam
+// indexEntryOf and validateUniqueIndex use, so "what conflicts" and "what the
+// index holds" have one evaluator.
+func uniqEntryFunc(tbl *tableMeta, idx *indexMeta) func(rowid uint64, vals []Value) ([]Value, bool, error) {
+	whereProg, keyProgs := compileIndexExprs(tbl, idx)
+	ctx := rowEvalCtx(tbl, 0, make([]Value, len(tbl.cols)), nil, nil, nil)
+	return func(rowid uint64, vals []Value) ([]Value, bool, error) {
+		ctx.vals, ctx.rowids[0].I = normalizeRow(tbl.name, tbl.cols, tbl.ipkIndex, rowid, vals), int64(rowid)
+		if idx.where != nil {
+			w, err := whereProg.eval(ctx)
+			if err != nil {
+				return nil, false, fmt.Errorf("index %s: WHERE: %w", idx.name, err)
+			}
+			if !isTruthy(w) {
+				return nil, false, nil
+			}
+		}
+		key := make([]Value, len(idx.keys))
+		for i, k := range idx.keys {
+			var err error
+			if k.colIdx < 0 {
+				key[i], err = keyProgs[i].eval(ctx)
+			} else if key[i] = ctx.vals[k.colIdx]; key[i].Typ == valueGenErr {
+				err = genErrOf(key[i])
+			}
+			if err != nil {
+				return nil, false, fmt.Errorf("index %s: %w", idx.name, err)
+			}
+			if key[i].Typ == Null {
+				return nil, false, nil
+			}
+		}
+		return key, true, nil
+	}
 }
 
 // dedupRowids returns the distinct rowids named across hits, in the order
