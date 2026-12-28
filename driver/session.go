@@ -85,8 +85,12 @@ func (c *Conn) refreshOnce(nw *engine.Session) error {
 	} else if !c.lockingMain && nw.LockingModeHeld() {
 		nw.ReleaseLockingMode()
 	}
-	if _, err := nw.RefreshIfStale(); err != nil {
+	rebuilt, err := nw.RefreshIfStale()
+	if err != nil {
 		return err
+	}
+	if rebuilt {
+		c.noteRebuild(nw)
 	}
 	if access && engine.SegmentFileJournalWAL(c.path) {
 		if err := nw.HoldLockingMode(true); err != nil {
@@ -203,8 +207,12 @@ func (c *Conn) sessionFor(path string) (*engine.Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, rerr := nw.RefreshIfStale(); rerr != nil {
+		rebuilt, rerr := nw.RefreshIfStale()
+		if rerr != nil {
 			return nil, rerr
+		}
+		if rebuilt {
+			c.noteRebuild(nw)
 		}
 		// WHERE THE TEMP DATABASE IS, which only the CONNECTION knows: it outlives
 		// every session and a session opened before the first temp object has never

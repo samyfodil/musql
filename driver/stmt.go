@@ -130,6 +130,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 		// RowsAffected; see below.
 		prevChanges := s.conn.changes
 		rows, qerr := s.conn.queryArgs(text, eargs)
+		s.conn.afterStatement(text, qerr)
 		if qerr != nil {
 			return nil, qerr
 		}
@@ -146,6 +147,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 	}
 	s.conn.resultDiscarded = true
 	_, err = s.conn.execArgs(text, eargs)
+	s.conn.afterStatement(text, err)
 	s.conn.resultDiscarded = false
 	if reuse {
 		clear(eargs)
@@ -177,7 +179,9 @@ func (s *Stmt) queryContextImpl(ctx context.Context, args []driver.NamedValue) (
 	if err != nil {
 		return nil, err
 	}
-	return s.conn.queryArgs(text, eargs)
+	rows, err := s.conn.queryArgs(text, eargs)
+	s.conn.afterStatement(text, err)
+	return rows, err
 }
 
 // valuesToNamed converts positional driver.Value args to []driver.NamedValue.
