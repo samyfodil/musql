@@ -351,7 +351,11 @@ func (p *ReadOnlyPager) fkCheckPlans(schemaRows []SchemaRow, tr *SchemaRow, def 
 		}
 		for _, kn := range keyNames {
 			pc := pdef.cols[pragmaColumnIndex(pdef.cols, kn)] // fkCheckParentKey proved it resolves
-			pl.affs = append(pl.affs, typeAffinity(pc.declType))
+			aff := typeAffinity(pc.declType)
+			if aff == affReal {
+				aff = affNumeric // sqlite3IndexAffinityStr's, which rounds no INTEGER to a REAL
+			}
+			pl.affs = append(pl.affs, aff)
 			pl.colls = append(pl.colls, fkCheckCollation(pc.collate))
 		}
 		if pl.parentRows, err = p.fkCheckFetch(pr.Name, keyNames); err != nil {
