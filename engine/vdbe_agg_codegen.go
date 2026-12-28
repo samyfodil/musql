@@ -1511,11 +1511,8 @@ func bindAggOuterRefsReason(c *compiler, allAggs []*aggItem, regRow bool, items 
 			// falling through: C never counts it, because analyzeAggregate
 			// associates by matching TK_COLUMN cursor numbers and a NEW./OLD.
 			// reference is TK_TRIGGER (expr.c).
-			if c.trig != nil && x.Qualifier != "" {
-				switch r33sFoldIdent(x.Qualifier) {
-				case "new", "old":
-					return
-				}
+			if _, ok := c.trig.pseudoRowSide(x.Qualifier); ok && x.Schema == "" {
+				return
 			}
 			// An upsert's "excluded" is the same kind of reference, answered by
 			// the same opcode: compileColumn resolves it off the enclosing
@@ -1667,7 +1664,7 @@ func (c *compiler) noSuchColumn(x ColumnExpr) error {
 		return nil
 	}
 	for cc := c; cc != nil; cc = cc.outer {
-		if cc.trig != nil {
+		if cc.trig.answers(x) {
 			return nil
 		}
 		if _, _, _, found, _, hard := resolveInScopes(cc.scopes, x, cc.pager); found || hard != nil {
