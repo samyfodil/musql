@@ -98,7 +98,8 @@ func annotateJoinSeeks(c *compiler, srcs []joinSource, plan joinPlan) {
 		}
 		eqs = plainUsingRefs(srcs, orCommonConjuncts(eqs))
 		// RIGHT/FULL operands (whose sweep needs the full row list back) and
-		// WITHOUT ROWID tables take only the sorted seek.
+		// WITHOUT ROWID tables take only the sorted seek, which seeks such a
+		// table by its PRIMARY KEY where it can (pkSortedSeek).
 		// A derived table or CTE has no index or rowid to seek; its rows,
 		// built once, take the sorted seek.
 		table := s.derived == nil && s.cteItem == nil

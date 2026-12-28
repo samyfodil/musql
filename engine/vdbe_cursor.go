@@ -264,6 +264,13 @@ type vdbeCursor struct {
 	// serving the seek.
 	segOrder *Instruction
 
+	// pkSought is how many PRIMARY KEY columns the cursor's sorted seeks seek
+	// by (pkSortedSeek), pkProbe their keys, and noPKSeek is set once one
+	// was not such a seek.
+	pkSought int
+	pkProbe  []idxSeekKey
+	noPKSeek bool
+
 	// closed is set by close(); an open makes a fresh cursor.
 	closed bool
 
@@ -1450,12 +1457,17 @@ func (cur *vdbeCursor) rewind() error {
 		// Correlated join seek: the key (idxSeekProbe/seekKey, just re-set by
 		// this iteration's OpSeekIndexHint/OpSeekRowidHint) differs from the
 		// previous outer row's, so drop the previously materialized rows and
-		// re-run the seek below rather than re-iterating the stale set.
+		// re-run the seek below rather than re-iterating the stale set. The
+		// list the last seek positioned on goes too: advance() walks it before
+		// any rows this one builds. It is still here when the loop was left at
+		// its first match (DISTINCT), or when native code made the seeks since
+		// (vmJIT.syncIdxSeek).
 		cur.materialized = false
 		cur.rows = nil
 		cur.lazyNorm = false
 		cur.rowids = nil
 		cur.matched = nil
+		cur.segSrc, cur.segCur = nil, nil
 	}
 	if !cur.materialized {
 		if cur.keyListReady && cur.pointSrc.list {
