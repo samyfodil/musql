@@ -4356,7 +4356,7 @@ func (db *DB) execAutoVacuum(stmt *PragmaStmt) error {
 	if !stmt.HasValue {
 		return nil // the getter; its row is queryPragma's
 	}
-	mode := autoVacuumModeOf(stmt.ValueText)
+	mode := AutoVacuumModeOf(stmt.ValueText)
 	// C's test is "page 1 was never written" (BTS_PAGESIZE_FIXED). Here: no schema
 	// objects, and user_version, application_id and WAL mode untouched (each would
 	// have written page 1 in C). The mode is a catalog field
@@ -4418,11 +4418,11 @@ func autoVacuumResult(stmt *PragmaStmt, mode int) (cols []string, rows [][]Value
 	return []string{"auto_vacuum"}, [][]Value{{{Typ: Int, I: int64(mode)}}}, nil
 }
 
-// autoVacuumModeOf resolves the setter's payload as C does: "none", "full",
+// AutoVacuumModeOf resolves the setter's payload as C does: "none", "full",
 // "incremental" case-insensitively, else the leading decimal integer, with
 // anything outside 0..2 meaning none ("1.0" and "01" are 1; "3", "on", "-1" are
 // 0). ParsePragma has already stripped quotes and a leading "+".
-func autoVacuumModeOf(text string) int {
+func AutoVacuumModeOf(text string) int {
 	s := strings.TrimSpace(text)
 	switch strings.ToLower(s) {
 	case "none":
