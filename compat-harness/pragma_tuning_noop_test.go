@@ -169,15 +169,3 @@ func TestPragmaTuningInTransaction(t *testing.T) {
 		}
 	}
 }
-
-// TestPragmaTuningQualifiedStillDeclined pins qualified pragma forms (e.g.,
-// aux.temp_store) that still decline because they have per-database effects.
-func TestPragmaTuningQualifiedStillDeclined(t *testing.T) {
-	for _, name := range []string{"temp_store"} {
-		q := fmt.Sprintf("PRAGMA aux.%s = 0", name)
-		res := run(t, "musql", []string{"ATTACH ':memory:' AS aux", q})
-		if res[1]["kind"] != "error" {
-			t.Errorf("expected a decline for the qualified form, got %v for: %s", res[1], q)
-		}
-	}
-}

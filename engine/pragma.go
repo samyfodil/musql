@@ -1550,6 +1550,11 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			// became a reader of its own.
 			ok = true
 		}
+		// cache_size is connection state keyed by the qualifier, so an attached
+		// database's is answered here.
+		if !ok && stmt.Name == "cache_size" {
+			_, ok = p.attachedReaderNamed(stmt.Schema)
+		}
 		if !ok {
 			// An attached qualifier routes to that database's pager only for table_list and
 			// foreign_key_check (fkey5.test 13.2), which then resolves locally there. Other

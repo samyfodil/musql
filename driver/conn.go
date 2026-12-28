@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1109,6 +1110,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			if serr := engine.PragmaValueSpellingError(sqlText); serr != nil {
 				return nil, serr
 			}
+			if lerr := c.walLockedByAlias(sqlText); lerr != nil {
+				return nil, lerr
+			}
 			defer func() {
 				if err == nil {
 					err = c.journalModeOfAttached(sqlText)
@@ -2001,10 +2005,11 @@ func (c *Conn) schemaCorruptRefuses(sqlText string) error {
 // Leaving takes effect in the getter at once and the lock survives until the
 // next access ends.
 //
-// Entering the mode with a database attached is declined, as the engine
-// declines it: C's unqualified setter locks every attached file too.
+// The unqualified setter entering the mode with a database attached is
+// declined, as the engine declines it: C's locks every attached file too. The
+// exception is attachments already exclusive, which took it from the default.
 func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
-	if exclusive && !c.lockingMain && len(c.attached) > 0 {
+	if exclusive && bare && slices.ContainsFunc(c.attached, func(a *attachedDB) bool { return !a.lockingExclusive }) {
 		return false, fmt.Errorf("driver: unsupported PRAGMA locking_mode=exclusive while databases are ATTACHed (C SQLite's unqualified setter locks every attached file as well, which this connection would have to hold a descriptor on each of)")
 	}
 	walMode := engine.SegmentFileJournalWAL(c.path)
@@ -2013,6 +2018,12 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 	}
 	if bare {
 		c.lockingDefault = exclusive
+		// The unqualified setter reaches every attachment (pragma.c,
+		// PragTyp_LOCKING_MODE). One in WAL stays exclusive: its wal-index is
+		// on the heap (sqlite3PagerLockingMode).
+		for _, a := range c.attached {
+			a.lockingExclusive = exclusive || a.lockingExclusive && engine.SegmentFileJournalWAL(a.path)
+		}
 	}
 	// LEAVING is refused while the wal-index is heap-backed -- the Wal was
 	// opened while this connection was already exclusive. The DEFAULT above
@@ -2024,6 +2035,28 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 	}
 	c.lockingMain = exclusive
 	return false, nil
+}
+
+// attachedLockingMode answers "PRAGMA <attached>.locking_mode [= <mode>]" from
+// that database's own mode. An attachment is exclusive only by taking the
+// connection default; no lock is held on it, so entering here is declined.
+func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driver.Rows, error) {
+	if a.isMem {
+		return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode on a memory-backed database", a.name)
+	}
+	if want, ok := engine.LockingModeRequested(stmt); ok {
+		if want && !a.lockingExclusive {
+			return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode=exclusive (the lock is held on the main database only)", a.name)
+		}
+		if !want && !engine.SegmentFileJournalWAL(a.path) {
+			a.lockingExclusive = false
+		}
+	}
+	mode := "normal"
+	if a.lockingExclusive {
+		mode = "exclusive"
+	}
+	return &Rows{cols: []string{"locking_mode"}, rows: [][]engine.Value{{{Typ: engine.Text, S: []byte(mode)}}}}, nil
 }
 
 // lockingModePragma answers "PRAGMA [schema.]locking_mode [= <mode>]" on the
@@ -2057,6 +2090,12 @@ func (c *Conn) lockingModePragma(sqlText string) (driver.Rows, bool, error) {
 	}
 	if !c.pragmaSchemaResolves(stmt.Schema) {
 		return nil, true, fmt.Errorf("driver: unknown database %s", stmt.Schema)
+	}
+	for _, a := range c.attached {
+		if r33sIdentEq(a.name, stmt.Schema) {
+			rows, aerr := c.attachedLockingMode(stmt, a)
+			return rows, true, aerr
+		}
 	}
 	// A real mode CHANGE is recorded HERE, on the connection, and takes no
 	// lock yet: C SQLite's own "the change does not actually take effect
