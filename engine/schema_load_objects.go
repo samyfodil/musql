@@ -323,6 +323,7 @@ func (db *DB) loadSchemaObjects(rp *ReadOnlyPager, schemaRows []SchemaRow, what 
 				updateCols:      pct.updateCols,
 				when:            pct.when,
 				body:            pct.body,
+				hasVars:         pct.hasVars,
 			})
 		case "index":
 			if sr.SQL == "" {
