@@ -707,8 +707,7 @@ func (wc *writeCtx) resolveHalt(rerr error) error {
 		if wc.db.txActive {
 			// Undo the WHOLE enclosing transaction, not just this statement
 			// -- including any savepoints open inside it (clearTxnState).
-			wc.db.restoreSnapshot(wc.db.txSnapshot)
-			wc.db.clearTxnState()
+			wc.db.rollbackAll()
 			wc.db.truncateChanges(wc.changeMark)
 			// The rolled-back rows publish changes()==0 (vdbeaux.c:3450). A trigger's rows
 			// stay in total_changes(): each body step already published them.
@@ -4746,22 +4745,22 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 	}
 	switch plan.kind {
 	case ddlCreateTable:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.createTable(plan.sql, m.params))
+		return m.wctx.db.createTable(plan.sql, m.params)
 	case ddlCreateIndex:
 		n := len(m.wctx.db.indexes)
 		err := m.wctx.db.CreateIndex(plan.sql)
 		if err == nil {
 			m.countIndexBuild(n)
 		}
-		return m.wctx.db.noteSchemaChange(err)
+		return err
 	case ddlCreateView:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.CreateView(plan.sql))
+		return m.wctx.db.CreateView(plan.sql)
 	case ddlDropIndex:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.DropIndex(plan.sql))
+		return m.wctx.db.DropIndex(plan.sql)
 	case ddlDropTable:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.DropTable(plan.sql))
+		return m.wctx.db.DropTable(plan.sql)
 	case ddlDropView:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.DropView(plan.sql))
+		return m.wctx.db.DropView(plan.sql)
 	case ddlAlterTable:
 		db := m.wctx.db
 		err := db.AlterTable(plan.sql)
@@ -4771,15 +4770,12 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 				db.restoreSnapshot(undo)
 			}
 		}
-		return db.noteSchemaChange(err)
+		return err
 	case ddlCreateTrigger:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.CreateTrigger(plan.sql))
+		return m.wctx.db.CreateTrigger(plan.sql)
 	case ddlDropTrigger:
-		return m.wctx.db.noteSchemaChange(m.wctx.db.DropTrigger(plan.sql))
+		return m.wctx.db.DropTrigger(plan.sql)
 	case ddlCreateVirtualTable:
-		// The one CREATE the old keyword dispatch did NOT wrap in
-		// noteSchemaChange -- preserved verbatim rather than regularized, since
-		// db.CreateVirtualTable (vtab.go) already publishes what it changed.
 		return m.wctx.db.CreateVirtualTable(plan.sql)
 	case ddlPragma:
 		return m.wctx.db.execPragma(plan.sql)
