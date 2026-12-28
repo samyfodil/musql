@@ -1056,6 +1056,7 @@ func (db *DB) stampPager(p *ReadOnlyPager) {
 	p.tempOpen = db.TempDatabaseOpened()
 	p.journalModeName = db.journalModeName
 	p.tempJournalMode = db.tempJournalMode // the TEMP database's own, see tempJournalModeResult
+	p.queryOnly, p.recursiveTriggers = db.queryOnly, db.recursiveTriggers
 	// Carry any cross-database attached readers onto the snapshot so a source
 	// SELECT / subquery this write session runs (via pager.execSelect) can
 	// resolve a foreign table against the database that owns it -- the write-path

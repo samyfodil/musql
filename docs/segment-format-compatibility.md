@@ -37,6 +37,7 @@ answers 0, which is what an export of that database answers.
 | Shape | Why |
 | --- | --- |
 | `PRAGMA max_page_count` | Its only observable effect is making a write fail once C's pages run out, and this format's pages are not C's. The size cap in this format's own terms is `PRAGMA max_size = <bytes>`: a commit that would leave the database over it fails with "database or disk is full", and nothing of it is written. |
+| `pragma_max_page_count`, `pragma_compile_options`, `pragma_optimize`, `pragma_page_count('<attached>')` | The first and last follow their `PRAGMA` forms above. The options listed are those C SQLite was built with. `optimize` writes, which a table-valued read cannot. |
 | `UPDATE sqlite_schema SET rootpage = ...` naming no object's storage, or aliasing an index | The UPDATE itself is accepted, as in C, and served at the next schema load when the number is the object's own, another compatible table's (two names for one table), or a sibling index's (which fails the load as C's does). A number that names no object's root reads C's raw pages, which this format does not have, so it declines. |
 | `INSERT INTO sqlite_schema` of a table or index with a non-zero rootpage | Same reason. Rows for objects with no storage (views, triggers) are served. |
 | `PRAGMA wal_checkpoint` over a non-empty log, except `TRUNCATE` | Its `log`/`checkpointed` columns count C's page frames; the delta holds row records. Over an empty log, and for `TRUNCATE`, it answers exactly. |

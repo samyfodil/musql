@@ -1483,6 +1483,17 @@ func pragmaReadsSchema(name string) bool {
 	return pragmaObjectScoped[name]
 }
 
+// pragmaKeyedByQualifier are the settings the connection keeps per database
+// name; pragmaReadsAttachedFile the ones an attached database's own reader
+// answers.
+var pragmaKeyedByQualifier = map[string]bool{
+	"cache_size": true, "cache_spill": true, "journal_size_limit": true, "synchronous": true,
+}
+
+var pragmaReadsAttachedFile = map[string]bool{
+	"auto_vacuum": true, "journal_mode": true, "locking_mode": true, "page_size": true,
+}
+
 // ---- read side: schema introspection + header-backed scalars ----
 
 // boolToInt renders a Go bool as the 0/1 Value SQLite itself uses for a
@@ -1547,12 +1558,20 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			// became a reader of its own.
 			ok = true
 		}
-		// cache_size is connection state keyed by the qualifier, so an attached
-		// database's is answered here.
-		if !ok && stmt.Name == "cache_size" {
+		// Connection state keyed by the qualifier: an attached database's is
+		// answered here.
+		if !ok && pragmaKeyedByQualifier[stmt.Name] {
 			_, ok = p.attachedReaderNamed(stmt.Schema)
 		}
 		if !ok {
+			if owner, found := p.attachedReaderNamed(stmt.Schema); found {
+				if pragmaReadsAttachedFile[stmt.Name] {
+					return owner.queryPragmaStmt(stmt)
+				}
+				if stmt.Name == "page_count" {
+					return nil, nil, fmt.Errorf("%w: PRAGMA %s.page_count of an attached database", errVDBEUnsupported, stmt.Schema)
+				}
+			}
 			// An attached qualifier routes to that database's pager only for table_list and
 			// foreign_key_check (fkey5.test 13.2), which then resolves locally there. Other
 			// names answer from connection state an attached pager does not mirror, so they
@@ -1710,6 +1729,20 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: boolToInt64(p.IgnoreCheckConstraints())}}}, nil
 	case "foreign_keys":
 		return []string{"foreign_keys"}, [][]Value{{{Typ: Int, I: boolToInt64(p.foreignKeys)}}}, nil
+	case "query_only", "recursive_triggers":
+		if stmt.HasValue {
+			return nil, nil, fmt.Errorf("%w: PRAGMA %s=%s on the read side (the assignment is a write-path statement -- see execPragma)", errVDBEUnsupported, stmt.Name, stmt.ValueText)
+		}
+		on := p.queryOnly
+		if stmt.Name == "recursive_triggers" {
+			on = p.recursiveTriggers
+		}
+		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: boolToInt64(on)}}}, nil
+	case "analysis_limit":
+		if stmt.HasValue {
+			return nil, nil, fmt.Errorf("%w: PRAGMA analysis_limit=%s on the read side (the assignment is a write-path statement -- see execPragma)", errVDBEUnsupported, stmt.ValueText)
+		}
+		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: int64(p.pragmaState.AnalysisLimitValue())}}}, nil
 	case "automatic_index":
 		// Getter: one INTEGER row "automatic_index", 1 on a fresh connection. An
 		// assignment is routed to the write path.
@@ -1918,6 +1951,26 @@ func (db *DB) SetTextEncoding(enc TextEncoding) { db.textEncoding = enc }
 
 // TextEncoding reports this session's text encoding.
 func (db *DB) TextEncoding() TextEncoding { return db.encoding() }
+
+// SetQueryOnly, SetRecursiveTriggers, SetLegacyAlterTable and SetLockingModes
+// carry the connection's settings onto a read pager, for their getters.
+func (p *ReadOnlyPager) SetQueryOnly(on bool) { p.queryOnly = on }
+
+func (p *ReadOnlyPager) SetRecursiveTriggers(on bool) { p.recursiveTriggers = on }
+
+func (p *ReadOnlyPager) SetLegacyAlterTable(on bool) {
+	if p.pragmaState == nil {
+		if !on {
+			return
+		}
+		p.pragmaState = &PragmaConnState{}
+	}
+	p.pragmaState.LegacyAlterTable = on
+}
+
+func (p *ReadOnlyPager) SetLockingModes(dflt, main bool) {
+	p.lockingDefault, p.lockingMain = dflt, main
+}
 
 // SetForeignKeys carries the connection's "PRAGMA foreign_keys" setting onto a
 // read-only view, so its GETTER reports what the connection set (enforcement

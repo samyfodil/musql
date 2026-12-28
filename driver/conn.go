@@ -453,6 +453,9 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	pager.SetMainPath(path)
 	pager.SetTempOpen(c.tempOpened || c.temp != nil)
 	c.stampConnState(pager)
+	if path == c.path {
+		pager.SetLockingModes(c.lockingDefault, c.lockingMain)
+	}
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
 	}
@@ -899,9 +902,12 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	p.SetAutomaticIndex(!c.noAutomaticIndex)
 	p.SetFullColumnNames(c.fullColumnNames)
 	p.SetShortColumnNames(!c.shortColumnNamesOff)
+	p.SetQueryOnly(c.queryOnly)
+	p.SetRecursiveTriggers(c.recursiveTriggers)
+	p.SetLegacyAlterTable(c.legacyAlterTable)
 	// The per-database tuning values ride along because one of them is now
 	// READABLE from a SELECT: "SELECT * FROM pragma_cache_size" (engine's
-	// pragmaVtabSchemaOnlyHidden). The setter is answered from Conn state
+	// pragmaVtabShape). The setter is answered from Conn state
 	// (tuningPragma) and never reaches a session, so a pager that never heard
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.

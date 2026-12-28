@@ -75,7 +75,7 @@ func TestTailR31PragmaCacheSizeTVF(t *testing.T) {
 	// A schema CONSTRAINT is a declared DECLINE here, not a served shape, so
 	// these run through differAllowingDeclines -- which still fails on any
 	// musql answer that DIFFERS from the oracle's, and only tolerates an error
-	// where the oracle answered rows. See engine's pragmaVtabSchemaOnlyHidden.
+	// where the oracle answered rows. See engine's pragmaVtabShape.
 	differAllowingDeclines(t, "pragma_cache_size schema column", []string{
 		`CREATE TABLE t1(a)`,
 		`SELECT cache_size, schema FROM pragma_cache_size`,
