@@ -8,7 +8,7 @@ import (
 
 // limitExprParamDeclines is how many runs of TestLimitExpressionWithParameter
 // the engine declines where C answers.
-const limitExprParamDeclines = 880
+const limitExprParamDeclines = 556
 
 // TestLimitExpressionWithParameter is #714: LIMIT and OFFSET take any
 // expression, parameters included, through every body, and a prepared
@@ -145,8 +145,7 @@ func TestLimitExpressionWithParameter(t *testing.T) {
 		}
 	}
 	// The declines are of bodies that decline a bare "?" too: a row order not
-	// provably C's, a compound, DISTINCT or grouped subquery, and a recursive
-	// CTE's own bound.
+	// provably C's, and a DISTINCT or grouped subquery.
 	if declined != limitExprParamDeclines {
 		t.Errorf("%d declines, want %d", declined, limitExprParamDeclines)
 	}
