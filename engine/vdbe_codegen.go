@@ -1062,21 +1062,20 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 		}
 	}
 	if len(stmt.Compound) != 0 {
-		if codedLimits > 0 {
-			// A compound has no instructions of its own -- its arms ARE the
-			// frames (Program.Compound) -- so there is nowhere for this
-			// statement's own LIMIT/OFFSET counter to be coded, and the arms
-			// would run unbounded. Refused BEFORE the compile rather than after
-			// it, because this arm returns early and never reaches the
-			// post-condition below. Measured, with the check missing: a trigger
-			// body's "INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT
-			// new.a" wrote THREE rows where 3.53.3 writes two.
-			return nil, fmt.Errorf("%w: a compound SELECT's LIMIT/OFFSET known only when it runs", errVDBEUnsupported)
-		}
 		if armOrdered {
 			pager.armOrderArmed = true
 		}
-		return compileSubProgramCompound(pager, stmt, outer)
+		prog, err := compileSubProgramCompound(pager, stmt, outer)
+		if err != nil || codedLimits == 0 {
+			return prog, err
+		}
+		// A compound has no instructions of its own -- its arms ARE the
+		// frames -- so a clause naming the firing row or a bound parameter is
+		// coded into a program of its own (compoundProgram.bounds).
+		if err := compoundBounds(pager, prog.Compound, stmt, outer); err != nil {
+			return nil, err
+		}
+		return prog, nil
 	}
 	var (
 		prog *Program
@@ -2206,6 +2205,9 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		return 0, false, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
 	}
 	c.poisonSubSinks()
+	if c.pager != nil {
+		c.pager.trigRowReads++
+	}
 	c.emit(Instruction{Op: OpParam, P1: which, P2: col, P3: dst})
 	return dst, true, nil
 }

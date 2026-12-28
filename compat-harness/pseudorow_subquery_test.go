@@ -172,6 +172,22 @@ func TestTriggerBodyLimitNamesFiringRow(t *testing.T) {
 		{"sorted DISTINCT LIMIT new", []string{
 			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT DISTINCT b FROM u ORDER BY b LIMIT new.a; END`,
 			`INSERT INTO t VALUES(2,0)`}},
+		// A compound's LIMIT/OFFSET is coded into compoundProgram.bounds.
+		{"compound LIMIT new", []string{
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT new.a; END`,
+			`INSERT INTO t VALUES(2,0)`}},
+		{"compound LIMIT new OFFSET new", []string{
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT b FROM u UNION ALL SELECT 9 ORDER BY 1 DESC LIMIT new.a OFFSET new.c; END`,
+			`INSERT INTO t VALUES(2,1)`}},
+		{"compound literal LIMIT with a coded OFFSET", []string{
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT 2 OFFSET new.c; END`,
+			`INSERT INTO t VALUES(9,1)`}},
+		{"compound LIMIT new is a datatype mismatch on NULL", []string{
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT new.c; END`,
+			`INSERT INTO t VALUES(1,NULL)`}},
+		{"compound LIMIT 0 never reads the OFFSET", []string{
+			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN INSERT INTO dst SELECT b FROM u UNION SELECT 9 LIMIT new.a OFFSET new.c; END`,
+			`INSERT INTO t VALUES(0,NULL)`}},
 		{"FROM-less LIMIT 0 from the firing row", []string{
 			`CREATE TABLE k(a INTEGER PRIMARY KEY, c INTEGER)`,
 			`INSERT INTO k VALUES(1,10)`,
