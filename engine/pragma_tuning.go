@@ -192,7 +192,8 @@ type PragmaConnState struct {
 	Values map[string]int64
 
 	// See temp_schema_reload.go.
-	tempUnloaded, tempStaleCookie bool
+	tempUnloaded, tempStaleCookie   bool
+	othersUnloaded, mainStaleCookie bool
 
 	// TempStoreDirectory is "PRAGMA temp_store_directory". Empty means unset,
 	// which is what the getter reports as ZERO ROWS rather than as "".

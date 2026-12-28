@@ -240,12 +240,16 @@ type DB struct {
 	// the temp database to the connection (TakeTempSchemaReset).
 	tempSchemaReset, tempResetCookie bool
 
-	// schemasReset and tempSchemaReloaded carry the other schema resets to the
+	// schemasReset and schemaReloaded carry the other schema resets to the
 	// connection (TakeSchemaReset).
-	schemasReset, tempSchemaReloaded bool
+	schemasReset   bool
+	schemaReloaded string
 
-	// alterReadsTemp is the running ALTER TABLE's: it opens the temp database.
-	alterReadsTemp bool
+	// alterReadsTemp, alterSchema and alterReloaded are the running ALTER
+	// TABLE's: it opens the temp database; the database renameReloadSchema
+	// reads again, with temp; it got that far.
+	alterReadsTemp, alterReloaded bool
+	alterSchema                   string
 
 	// tempStore is C SQLite's db->temp_store, the value "PRAGMA temp_store"
 	// last set (0 = compile-time default, 1 = file, 2 = memory), parsed by

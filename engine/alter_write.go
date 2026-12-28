@@ -1062,6 +1062,7 @@ func parseAlterTargetIdent(p *parser) (name string, quoted bool, err error) {
 // coldef, or DROP [COLUMN] name. See this file's package doc comment for
 // exactly what each form supports and declines.
 func (db *DB) AlterTable(sqlText string) error {
+	db.alterReloaded = false
 	err := db.alterTable(sqlText)
 	if err == nil {
 		// Every ALTER TABLE ends by reloading the whole schema
@@ -1071,8 +1072,16 @@ func (db *DB) AlterTable(sqlText string) error {
 		// OP_ParseSchema), and with it the temp trigger hash.
 		db.loadAnalysisFresh()
 		db.rebuildTempTrigHash()
-		db.tempSchemaReloaded = true
+		db.schemaReloaded = db.alterSchema
 		db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
+	} else if db.alterReloaded {
+		// ADD COLUMN checks the existing rows after that reload, and outside a
+		// transaction the failure's sqlite3RollbackAll resets every schema
+		// over the cookie it changed.
+		db.schemaReloaded = db.alterSchema
+		if !db.inTransaction() {
+			db.resetSchemas()
+		}
 	}
 	return err
 }
@@ -1163,6 +1172,10 @@ func (db *DB) alterTable(sqlText string) error {
 	// RENAME and DROP COLUMN read the temp schema table (renameTestSchema,
 	// alter.c), which opens the temp database.
 	db.alterReadsTemp = p.peek().isKw("RENAME") || p.peek().isKw("DROP") && !p.toks[p.pos+1].isKw("CONSTRAINT")
+	db.alterSchema = localSchemaOr(db.localSchema)
+	if t, vm := db.findTableMetaIn(scope, bare), db.findVtabMetaIn(scope, bare); t != nil && t.isTemp || t == nil && vm != nil && vm.isTemp {
+		db.alterSchema = "temp"
+	}
 
 	switch {
 	case p.consumeKeyword("RENAME"):
@@ -4291,6 +4304,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	// C runs the same quick_check over the altered table for three findings, each
 	// raised with a fixed message (alter.c): a CHECK, a NOT NULL, and a STRICT
 	// column whose DEFAULT does not fit its type.
+	db.alterReloaded = true // C runs it after renameReloadSchema
 	if tbl.rows.len() > 0 {
 		if tbl.strict && !def.hasGenerated {
 			if st, ok := strictColTypeOf(col.DeclType); ok && !strictValueFits(st, fillVal) {

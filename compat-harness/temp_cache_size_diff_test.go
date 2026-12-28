@@ -85,30 +85,40 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 
 // diffStatements runs each case's "; "-separated statements on both engines and
 // compares every statement's answer. DIR names a directory of the engine's own.
+// A statement prefixed "B: " runs on a second connection to the same file.
 func diffStatements(t *testing.T, cases []string) {
 	for _, c := range cases {
 		t.Run("", func(t *testing.T) {
-			var dbs [2]*sql.DB
+			var dbs [2][2]*sql.DB
 			var dirs [2]string
 			for i, drv := range []string{"sqlite3", "sqlite"} {
 				dirs[i] = t.TempDir()
-				db, err := sql.Open(drv, filepath.Join(dirs[i], "t.db"))
-				if err != nil {
-					t.Fatal(err)
+				for j := range dbs[i] {
+					db, err := sql.Open(drv, filepath.Join(dirs[i], "t.db"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					db.SetMaxOpenConns(1)
+					dbs[i][j] = db
 				}
-				defer db.Close()
-				db.SetMaxOpenConns(1)
-				dbs[i] = db
 			}
 			for _, stmt := range strings.Split(c, "; ") {
+				conn := 0
+				if s, ok := strings.CutPrefix(stmt, "B: "); ok {
+					stmt, conn = s, 1
+				}
 				var got [2]string
-				for i, db := range dbs {
-					_, rows, err := queryAll(db, strings.ReplaceAll(stmt, "DIR", dirs[i]))
-					// Each engine has its own file.
+				for i := range dbs {
+					_, rows, err := queryAll(dbs[i][conn], strings.ReplaceAll(stmt, "DIR", dirs[i]))
+					// Each engine has its own file, and lists its own program.
 					if stmt == "PRAGMA database_list" {
 						for _, r := range rows {
 							r[2] = ""
 						}
+					}
+					if strings.HasPrefix(stmt, "EXPLAIN PRAGMA") {
+						rows = nil
 					}
 					got[i] = fmt.Sprint(rows, err != nil)
 				}

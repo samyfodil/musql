@@ -104,12 +104,12 @@ func (db *DB) resetSchemas() {
 }
 
 // TakeSchemaReset reports, once, that the schemas were reset, to be read again
-// by a later statement, and that ALTER TABLE already read the temp schema again
-// (renameReloadSchema, alter.c).
-func (db *DB) TakeSchemaReset() (reset, tempReloaded bool) {
-	reset, tempReloaded = db.schemasReset, db.tempSchemaReloaded
-	db.schemasReset, db.tempSchemaReloaded = false, false
-	return reset, tempReloaded
+// by a later statement, and the database whose schema ALTER TABLE already read
+// again, with temp's (renameReloadSchema, alter.c).
+func (db *DB) TakeSchemaReset() (reset bool, reloaded string) {
+	reset, reloaded = db.schemasReset, db.schemaReloaded
+	db.schemasReset, db.schemaReloaded = false, ""
+	return reset, reloaded
 }
 
 // rawCatalogRows reads rp's catalog as VALUES, in the order Schema() reports

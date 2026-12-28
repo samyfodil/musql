@@ -861,7 +861,7 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	}
 	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
 		c.tempOpened = false
-		c.ensurePragmaState().ResetTempSchema(hadCookie)
+		c.ensurePragmaState().ResetSchemas(hadCookie)
 	}
 	c.noteSchemaReset(db)
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
@@ -872,14 +872,41 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	c.deferFKs = db.DeferForeignKeys()
 }
 
-// noteSchemaReset applies the schema resets db's last statement made.
+// noteSchemaReset applies the schema resets db's last statement made, in C's
+// order: an ALTER's reload, then the rollback of its failure.
 func (c *Conn) noteSchemaReset(db *engine.DB) {
 	reset, reloaded := db.TakeSchemaReset()
-	if reset {
-		c.ensurePragmaState().ResetTempSchema(false)
+	if reloaded != "" {
+		c.ensurePragmaState().ReloadSchema(reloaded, c.tempOpened)
 	}
-	if reloaded {
-		c.ensurePragmaState().ReloadTempSchema(c.tempOpened)
+	if reset {
+		c.ensurePragmaState().ResetSchemas(false)
+	}
+}
+
+// noteMainCookie follows main's schema cookie across a statement that ran. A
+// statement that verifies it while it is stale makes OP_Transaction reset main's
+// and temp's schemas, which its reprepare reads again (vdbe.c).
+func (c *Conn) noteMainCookie(sqlText string, err error) {
+	if c.ndb != nil && c.ndb.TakeSchemaMoved() {
+		c.ensurePragmaState().StaleMainCookie()
+	}
+	if c.pragmaState.MainCookieStale() {
+		db := c.tx
+		if db == nil && c.ndb != nil {
+			db = c.ndb.DB
+		}
+		checked, known := false, false
+		if db != nil {
+			checked, known = db.MainCookieChecked(sqlText, err)
+		}
+		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+	}
+	if err == nil && isPragmaStmt(sqlText) {
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
+			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
+			c.ensurePragmaState().StaleMainCookie()
+		}
 	}
 }
 
@@ -974,6 +1001,12 @@ func (c *Conn) ensureFileExistsPath(path string) error {
 // autocommit path's open-ExecArgs-Close-immediately cycle would silently
 // discard a "BEGIN"'s effect the instant it ran.
 func (c *Conn) execArgs(sqlText string, args []engine.Value) (driver.Result, error) {
+	res, err := c.execArgsRouted(sqlText, args)
+	c.noteMainCookie(sqlText, err)
+	return res, err
+}
+
+func (c *Conn) execArgsRouted(sqlText string, args []engine.Value) (driver.Result, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
 	if c.txFresh {
@@ -1954,7 +1987,7 @@ func (c *Conn) writableSchemaPragma(sqlText string) (driver.Rows, bool, error) {
 	}
 	c.writableSchema = on
 	if isReset {
-		c.ensurePragmaState().ResetTempSchema(false)
+		c.ensurePragmaState().ResetSchemas(false)
 	}
 	if on {
 		// Turning it ON lifts corruptSchema's latch: the reload C retries at the
@@ -2349,6 +2382,12 @@ func (c *Conn) pragmaSchemaResolves(schema string) bool {
 // on-disk state (c.tx == nil: a fresh engine.Open, closed again once the
 // rows are collected) -- see Conn's doc comment for the full model.
 func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, error) {
+	rows, err := c.queryArgsRouted(sqlText, args)
+	c.noteMainCookie(sqlText, err)
+	return rows, err
+}
+
+func (c *Conn) queryArgsRouted(sqlText string, args []engine.Value) (driver.Rows, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
 	if c.txFresh {
@@ -2385,6 +2424,13 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
 	c.noteTempUse(sqlText)
+	// C sets writable_schema, and resets the schemas for RESET, while it
+	// prepares the pragma (PragTyp_FLAG, pragma.c), so an EXPLAIN of it does too.
+	if engine.IsExplainStatement(sqlText) {
+		if inner, ok := engine.ExplainedStatement(sqlText); ok {
+			c.writableSchemaPragma(inner)
+		}
+	}
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
 	// one of the is*Pragma helpers above), which fails outright unless
