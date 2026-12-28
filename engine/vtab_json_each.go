@@ -36,6 +36,7 @@ package engine
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 )
 
@@ -232,6 +233,10 @@ type jsonEachCursor struct {
 	aParent    []jsonParent // len is nParent
 	path       jsonString
 	sParse     jsonParse
+	// json is the json column, one value every row shares: a materialized scan
+	// holds all its rows at once, and a copy of the input in each made n items
+	// cost n*n bytes.
+	json Value
 	// enc is the database encoding a non-JSONB BLOB document or root is read
 	// in (vtabEncodingAware).
 	enc TextEncoding
@@ -269,7 +274,13 @@ func (p *jsonEachCursor) Filter(idxNum int, _ string, argv []Value) error {
 			p.reset()
 			return fmt.Errorf("engine: malformed JSON")
 		}
+		p.json = Value{Typ: Text, S: jsonCString(z)}
+	} else {
+		p.json = Value{Typ: Blob, S: p.sParse.aBlob}
 	}
+	// Capped at its length, so that no append grows into the shared bytes
+	// (string8Value).
+	p.json.S = slices.Clip(bytes.Clone(p.json.S))
 	var i uint32
 	if idxNum&jsonEachHasRoot != 0 {
 		zRoot := ctx.valueText(argv[1])
@@ -513,11 +524,7 @@ func (p *jsonEachCursor) Column(iColumn int) (Value, error) {
 		n := p.pathLength()
 		ctx.resultText(append([]byte(nil), p.path.buf[:n]...))
 	case jsonEachColJSON:
-		if p.sParse.isText {
-			ctx.resultText(append([]byte(nil), jsonCString(p.sParse.zJson)...))
-		} else {
-			ctx.resultBlob(append([]byte(nil), p.sParse.aBlob...))
-		}
+		ctx.res = p.json
 	case jsonEachColRoot:
 		ctx.resultText(append([]byte(nil), jsonSubBytes(p.path.buf, 0, int(p.nRoot))...))
 	default:
