@@ -53,6 +53,10 @@ type attachedDB struct {
 	// journalMode is Conn's field of the same name for this database: C keeps
 	// it per database.
 	journalMode string
+
+	// lockingExclusive is this database's "PRAGMA locking_mode", which a new
+	// attachment takes from the connection default (attach.c, db->dfltLockMode).
+	lockingExclusive bool
 }
 
 // attachmentAt is the ATTACHed database whose file is path, nil for main's.
@@ -93,6 +97,38 @@ func (c *Conn) journalModeOfAttached(sqlText string) error {
 		if _, err := c.execArgs("PRAGMA "+quote(a.name, `"`)+".journal_mode="+quote(stmt.ValueText, "'"), nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// walLockedByAlias is C's "database is locked" for an unqualified
+// "PRAGMA journal_mode=wal" when one file is open under two names: OP_JournalMode
+// runs on each database in turn, and the lock the first takes on the file refuses
+// the second. C leaves the databases it had already switched in WAL; this refuses
+// before switching any.
+func (c *Conn) walLockedByAlias(sqlText string) error {
+	if len(c.attached) == 0 || c.tx != nil {
+		return nil
+	}
+	stmt, err := engine.ParsePragma(sqlText)
+	if err != nil || stmt.Name != "journal_mode" || stmt.Schema != "" ||
+		!strings.EqualFold(strings.TrimSpace(stmt.ValueText), "wal") {
+		return nil
+	}
+	paths := []string{c.path}
+	for _, a := range c.attached {
+		paths = append(paths, a.path)
+	}
+	var seen []os.FileInfo
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if !engine.SegmentFileJournalWAL(p) && slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+			return errors.New("driver: database is locked")
+		}
+		seen = append(seen, fi)
 	}
 	return nil
 }
@@ -213,6 +249,7 @@ func (c *Conn) attach(name, path string) error {
 	if err := c.checkAttachEncoding(ad); err != nil {
 		return err
 	}
+	ad.lockingExclusive = c.lockingDefault
 	c.attached = append(c.attached, ad)
 	return nil
 }
@@ -292,6 +329,11 @@ func (c *Conn) detach(name string) error {
 				return fmt.Errorf("driver: database %s is locked", name)
 			}
 			c.attached = append(c.attached[:i], c.attached[i+1:]...)
+			// Per-database settings end with the database.
+			c.pragmaState.ForgetDatabase(name)
+			if c.ndb != nil {
+				c.ndb.SetPragmaTuningValues(c.pragmaState)
+			}
 			if a.isMem {
 				// An in-memory database ends here: its session first (which
 				// holds its mapping and its lock), then every file of it.
@@ -412,14 +454,16 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 			}
 		} else if stmt, p, s, ok := c.attachedPragma(sqlText); !ok {
 			addTarget(c.path, "")
-		} else if stmt.Name == "database_list" || (stmt.Name == "encoding" || stmt.Name == "temp_store") && !stmt.HasValue {
+		} else if stmt.Name == "database_list" || stmt.Name == "temp_store" || stmt.Name == "encoding" && !stmt.HasValue {
 			// About the connection: C ignores the qualifier.
 			execSQL = "PRAGMA " + stmt.Name
+			if stmt.HasValue {
+				execSQL += "='" + strings.ReplaceAll(stmt.ValueText, "'", "''") + "'"
+			}
 			addTarget(c.path, "")
-		} else if stmt.Name == "page_count" || stmt.Name == "freelist_count" || stmt.Name == "temp_store" {
-			// C's page counts are of b-tree pages, which this format has none
-			// of. A temp_store assignment reaches the temp database, which an
-			// attachment's session does not own.
+		} else if stmt.Name == "page_count" {
+			// C's count is of b-tree pages, which this format has none of. Its
+			// freelist_count of 0 is what an export of this database answers.
 			return "", "", "", "", fmt.Errorf("driver: unsupported PRAGMA %s.%s", s, stmt.Name)
 		} else {
 			addTarget(p, s)

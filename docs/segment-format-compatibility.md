@@ -29,6 +29,9 @@ None of the three is C's number for the same data in general, since C's depend o
 its b-tree packing and page reuse. The differential harness compares every other
 column and treats these three as implementation detail.
 
+`PRAGMA <attached>.page_count` declines. `PRAGMA <attached>.freelist_count`
+answers 0, which is what an export of that database answers.
+
 ## What declines
 
 | Shape | Why |
@@ -37,6 +40,7 @@ column and treats these three as implementation detail.
 | `UPDATE sqlite_schema SET rootpage = ...` naming no object's storage, or aliasing an index | The UPDATE itself is accepted, as in C, and served at the next schema load when the number is the object's own, another compatible table's (two names for one table), or a sibling index's (which fails the load as C's does). A number that names no object's root reads C's raw pages, which this format does not have, so it declines. |
 | `INSERT INTO sqlite_schema` of a table or index with a non-zero rootpage | Same reason. Rows for objects with no storage (views, triggers) are served. |
 | `PRAGMA wal_checkpoint` over a non-empty log, except `TRUNCATE` | Its `log`/`checkpointed` columns count C's page frames; the delta holds row records. Over an empty log, and for `TRUNCATE`, it answers exactly. |
+| `PRAGMA locking_mode=exclusive` with a database attached, and `PRAGMA <attached>.locking_mode=exclusive` | C locks each attached file too; the lock here is held on main only. `PRAGMA main.locking_mode=exclusive` is served. |
 | `VACUUM temp INTO 'file'` | C reports success and writes no file. |
 | Exporting an index on a VIRTUAL generated column whose expression raises for some row | Only a file written before #671 can hold one: its expression, re-parsed with C's `\|\|` precedence, now raises where the old parse did not. C computes every key to write an index and raises the same error, so the export does too; dropping the index exports the rows. |
 
