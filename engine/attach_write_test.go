@@ -415,6 +415,50 @@ func TestAttachedPragmaAcceptDeclineSplit(t *testing.T) {
 	}
 }
 
+// TestAttachedPragmaPageCount: a snapshot with its attachments answers an
+// attachment's page_count and freelist_count from that database's own pager.
+func TestAttachedPragmaPageCount(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Create(filepath.Join(dir, "main.musq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Discard()
+	for _, s := range []string{
+		`CREATE TABLE m1(a)`,
+		`ATTACH '` + filepath.Join(dir, "aux.musq") + `' AS aux`,
+		`CREATE TABLE aux.x1(a)`,
+		`INSERT INTO aux.x1 SELECT randomblob(900) FROM generate_series(1, 300)`,
+	} {
+		if e := db.Exec(s); e != nil {
+			t.Fatalf("%s: %v", s, e)
+		}
+	}
+	p, err := db.SnapshotPager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetAttachedReadersForTest(db)
+	aux, ok := p.attachedReaderNamed("aux")
+	if !ok {
+		t.Fatal("no reader for aux")
+	}
+	for _, name := range []string{"page_count", "freelist_count"} {
+		_, got, err := p.QueryArgs("PRAGMA aux."+name, nil)
+		if err != nil {
+			t.Errorf("PRAGMA aux.%s: %v", name, err)
+			continue
+		}
+		_, want, err := aux.QueryArgs("PRAGMA "+name, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("PRAGMA aux.%s = %v, aux's own pager answers %v", name, got, want)
+		}
+	}
+}
+
 func TestAttachedPragmaJournalModeHonoursMemoryBacking(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Create(filepath.Join(dir, "main.musq"))
