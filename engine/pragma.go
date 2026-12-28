@@ -1568,9 +1568,6 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 				if pragmaReadsAttachedFile[stmt.Name] {
 					return owner.queryPragmaStmt(stmt)
 				}
-				if stmt.Name == "page_count" {
-					return nil, nil, fmt.Errorf("%w: PRAGMA %s.page_count of an attached database", errVDBEUnsupported, stmt.Schema)
-				}
 			}
 			// An attached qualifier routes to that database's pager only for table_list and
 			// foreign_key_check (fkey5.test 13.2), which then resolves locally there. Other

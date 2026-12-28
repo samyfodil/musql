@@ -27,7 +27,6 @@ var pragmaTVFPlainNames = []string{"analysis_limit", "application_id", "automati
 // the plain PRAGMA is refused too.
 var pragmaTVFDeclines = []string{
 	"pragma_max_page_count", "pragma_compile_options", "pragma_optimize",
-	"pragma_page_count('aux')", "pragma_page_count WHERE schema='aux'",
 	"pragma_page_count('temp')", "pragma_auto_vacuum('temp')", "pragma_page_size('temp')",
 	"pragma_cache_spill('temp')",
 	// temp_store=MEMORY has been set by then.
