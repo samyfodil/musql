@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -49,6 +50,9 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 			}
 			body, colNames = pcv.selectStmt, pcv.colNames
 		}
+	}
+	if body != nil {
+		body = p.r41SpellStars(body)
 	}
 	if body == nil || !p.cVolatile(body) && !r41FlattenPlainJoin(stmt, body) || it.Join != JoinInner && it.Join != JoinCross ||
 		len(it.Using) != 0 || it.Natural || it.IndexedBy != "" || it.NotIndexed {
@@ -456,6 +460,51 @@ func r41MaySubtype(e Expr) bool {
 		name := r33sFoldIdent(f.Name)
 		return !strings.HasPrefix(name, "json") && udfs[name] == nil
 	})
+}
+
+// r41SpellStars is body with each "*" and "t.*" of its result list spelled as
+// the columns it stands for, as selectExpander leaves it (select.c, "This
+// expression is a '*' or a 'TABLE.*'"). It is body itself where there is none,
+// or where it is a compound, hides a USING column, or reads anything but tables
+// and views, whose columns are not looked up here.
+func (p *ReadOnlyPager) r41SpellStars(body *SelectStmt) *SelectStmt {
+	if !slices.ContainsFunc(body.Columns, func(c SelectColumn) bool { return c.Star }) || len(body.Compound) != 0 || body.FromNestedParenJoin {
+		return body
+	}
+	names, cols := make([]string, len(body.From)), make([][]string, len(body.From))
+	for i, it := range body.From {
+		if it.Subquery != nil || it.TableFunc || len(it.Using) != 0 || it.Natural || it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 {
+			return body
+		}
+		it.On = nil
+		if _, table := p.r37cOrdinaryBase(it); !table && (len(p.cteScopes) != 0 || len(body.CTEs) != 0) {
+			return body // a CTE, or a view whose own names a CTE here could take
+		}
+		if slices.ContainsFunc(body.CTEs, func(d CTEDef) bool { return equalFoldName(d.Name, it.Table) }) {
+			return body
+		}
+		var ok bool
+		if names[i], cols[i], ok = p.r41ItemNames(it); !ok {
+			return body
+		}
+	}
+	cp := *body
+	cp.Columns = nil
+	for _, c := range body.Columns {
+		if !c.Star {
+			cp.Columns = append(cp.Columns, c)
+			continue
+		}
+		for i, name := range names {
+			if c.StarQualifier != "" && !equalFoldName(c.StarQualifier, name) {
+				continue
+			}
+			for _, col := range cols[i] {
+				cp.Columns = append(cp.Columns, SelectColumn{Expr: ColumnExpr{Qualifier: name, Name: col}, Text: col})
+			}
+		}
+	}
+	return &cp
 }
 
 // r41FlattenPlainJoin reports whether a body without random() is still one
