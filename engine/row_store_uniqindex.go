@@ -9,7 +9,9 @@ import (
 // Package engine implements a UNIQUE INDEX conflict probe for row store writes.
 // A key maps to candidate rowids that may conflict; a comparator re-checks each.
 // Supports BINARY, NOCASE, and RTRIM collations. Null keys are excluded.
-// The index is maintained by put/drop/clear and rebuilt if schema changes.
+// The index is maintained by put/drop/clear. It is found by the key it is over
+// (uniqIndexOn), not by the indexMeta that asked for it: a ROLLBACK puts a copy
+// in place of each indexMeta and leaves the store, whose rows it undoes.
 type rsUniqIndex struct {
 	cols  []int
 	colls []uint8 // uqBinary, uqNocase or uqRtrim, per key column
@@ -36,9 +38,12 @@ func (s *rowStore) uniqConflictCandidates(tbl *tableMeta, idx *indexMeta, cand [
 	if !ok {
 		return nil, false
 	}
-	ix := s.uqIdx[idx]
-	if ix == nil || ix.ipk != tbl.ipkIndex || !slices.Equal(ix.cols, idx.colIdx) || !slices.Equal(ix.colls, colls) {
-		ix = s.buildUniqIndex(tbl, idx, colls)
+	ix := s.uniqIndexOn(idx.colIdx, colls, tbl.ipkIndex)
+	if ix == nil {
+		if rowids, ok := s.segUniqCandidates(tbl, idx.colIdx, colls, cand); ok {
+			return rowids, true
+		}
+		ix = s.buildUniqIndex(idx.colIdx, colls, tbl.ipkIndex)
 	}
 	key, keyed := ix.keyOf(cand)
 	if !keyed {
@@ -52,6 +57,54 @@ func (s *rowStore) uniqConflictCandidates(tbl *tableMeta, idx *indexMeta, cand [
 	out = append(out, hits...)
 	return append(out, ix.loose...), true
 }
+
+// segUniqCandidates is uniqConflictCandidates from the segments' own column
+// index, by the key column the fewest committed rows match: building the
+// conflict index reads the whole table, for a transaction that writes one row
+// too. false where no key column can be asked, and once the seeks have cost a
+// 32nd of building it, so that a bulk write builds it having lost little.
+func (s *rowStore) segUniqCandidates(tbl *tableMeta, cols []int, colls []uint8, cand []Value) ([]uint64, bool) {
+	if i := slices.Index(cols, tbl.ipkIndex); i >= 0 && cand[i].Typ == Int {
+		return []uint64{uint64(cand[i].I)}, true // the rowid's alias names the one row
+	}
+	if s.seg == nil || s.seg.rp == nil || s.seg.rp.segs == nil {
+		return nil, false
+	}
+	at, least := -1, math.MaxInt
+	for i, c := range cols {
+		if c == tbl.ipkIndex || cand[i].Typ == Text && colls[i] != uqBinary || tbl.cols[c].IsGenerated() && !tbl.cols[c].GeneratedStored {
+			continue // stored NULL; the index holds bytes, and no VIRTUAL column
+		}
+		if n := s.segEqEstimate(c, cand[i]); n < least {
+			at, least = i, n
+		}
+	}
+	if at < 0 {
+		return nil, false
+	}
+	base := s.seg.rp.segs
+	rows, walked := len(s.m), len(s.m)
+	for _, sg := range base.byRoot[s.seg.root] {
+		rows += sg.nRows
+	}
+	if ti, ok := base.tableOf[s.seg.root]; ok && base.delta != nil {
+		rows += len(base.delta.live[ti])
+		walked += base.delta.eqWalk(ti, cols[at])
+	}
+	s.uqWork += uniqSeekCost + least + walked/uniqWalkShare
+	if s.uqWork > rows/32 {
+		return nil, false
+	}
+	return s.segEqRowids(cols[at], cand[at])
+}
+
+// What a seek costs, in rows added to a conflict index, 270 to 740 ns each at
+// 500,000 rows: 0.5 to 8 us for the seek, and 20 to 50 ns for each written row
+// tested beside it.
+const (
+	uniqSeekCost  = 8
+	uniqWalkShare = 16
+)
 
 // uniqCollations maps idx's per-column collations onto the three this index can
 // normalize for, or false.
@@ -72,20 +125,46 @@ func uniqCollations(idx *indexMeta) ([]uint8, bool) {
 	return colls, true
 }
 
-func (s *rowStore) buildUniqIndex(tbl *tableMeta, idx *indexMeta, colls []uint8) *rsUniqIndex {
+// uniqIndexOn is the conflict index s holds over cols under colls, in a table
+// whose INTEGER PRIMARY KEY is column ipk, or nil.
+func (s *rowStore) uniqIndexOn(cols []int, colls []uint8, ipk int) *rsUniqIndex {
+	for _, ix := range s.uqIdx {
+		if ix.ipk == ipk && slices.Equal(ix.cols, cols) && slices.Equal(ix.colls, colls) {
+			return ix
+		}
+	}
+	return nil
+}
+
+// dropUnaskedUniqIndexes drops the conflict indexes of tbl's store that no
+// UNIQUE index finds its conflicts in, after a change of the schema: they would
+// stay, and every write maintain them.
+func (db *DB) dropUnaskedUniqIndexes(tbl *tableMeta) {
+	if tbl.rows == nil {
+		return
+	}
+	tbl.rows.uqIdx = slices.DeleteFunc(tbl.rows.uqIdx, func(ix *rsUniqIndex) bool {
+		return ix.ipk != tbl.ipkIndex || !slices.ContainsFunc(db.indexes, func(idx *indexMeta) bool {
+			if !idx.unique || idx.exprOrPartial || !slices.Equal(idx.colIdx, ix.cols) || !indexBelongsTo(idx, tbl) {
+				return false
+			}
+			colls, ok := uniqCollations(idx)
+			return ok && slices.Equal(colls, ix.colls)
+		})
+	})
+}
+
+func (s *rowStore) buildUniqIndex(cols []int, colls []uint8, ipk int) *rsUniqIndex {
 	ix := &rsUniqIndex{
-		cols:  slices.Clone(idx.colIdx),
+		cols:  slices.Clone(cols),
 		colls: colls,
-		ipk:   tbl.ipkIndex,
+		ipk:   ipk,
 		keys:  make(map[string][]uint64, len(s.m)),
 	}
 	for rid, vals := range s.all() {
 		ix.add(rid, vals)
 	}
-	if s.uqIdx == nil {
-		s.uqIdx = map[*indexMeta]*rsUniqIndex{}
-	}
-	s.uqIdx[idx] = ix
+	s.uqIdx = append(s.uqIdx, ix)
 	return ix
 }
 

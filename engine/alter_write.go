@@ -4678,6 +4678,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 			}
 		}
 	}
+	db.dropUnaskedUniqIndexes(tbl)
 	for _, r := range kept {
 		if len(r.vals) > dropIdx {
 			tbl.rows.rewrite(r.rowid, append(r.vals[:dropIdx:dropIdx], r.vals[dropIdx+1:]...))

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/binary"
+	"maps"
 	"os"
 	"slices"
 
@@ -329,7 +330,8 @@ func batchTouched(body []byte, rows map[int][]int64, segs map[int]bool) bool {
 type carriedTable struct {
 	t    *tableMeta
 	ti   int
-	uq   map[*indexMeta]*rsUniqIndex
+	uq   []*rsUniqIndex
+	uqw  int
 	eq   map[int]*rsEqIndex
 	rids []int64
 	was  [][]Value
@@ -431,14 +433,14 @@ func (n *Session) carryOut(rows map[int][]int64, segs map[int]bool) []carriedTab
 		// Rows written since the last commit may not be in any batch, so no batch
 		// would move them out of the indexes.
 		if s == nil || t.isTemp || t.aliasOf != "" || t.rowsWrittenSinceCommit || t.bulk != nil ||
-			len(s.uqIdx) == 0 && len(s.eqIdx) == 0 {
+			len(s.uqIdx) == 0 && len(s.eqIdx) == 0 && s.uqWork == 0 {
 			continue
 		}
 		ti, inFile := n.tableIndex[t.name]
 		if !inFile || segs[ti] {
 			continue
 		}
-		c := carriedTable{t: t, ti: ti, uq: s.uqIdx, eq: map[int]*rsEqIndex{}}
+		c := carriedTable{t: t, ti: ti, uq: s.uqIdx, uqw: s.uqWork, eq: map[int]*rsEqIndex{}}
 		for col, ix := range s.eqIdx {
 			if ix != nil {
 				c.eq[col] = ix
@@ -466,24 +468,42 @@ func (n *Session) carryIn(carried []carriedTable) {
 			ft.rootPage != c.t.rootPage || ft.ipkIndex != c.t.ipkIndex || len(ft.cols) != len(c.t.cols) {
 			continue
 		}
-		uq := map[*indexMeta]*rsUniqIndex{}
-		for idx, ix := range c.uq {
-			if fi := n.DB.uniqueIndexLike(idx, ft); fi != nil {
-				uq[fi] = ix
-			}
-		}
-		if len(uq) == 0 && len(c.eq) == 0 {
-			continue
-		}
 		if err := n.DB.ensureTableLoaded(ft); err != nil || ft.rows == nil {
 			continue
 		}
 		fs := ft.rows
-		fs.uqIdx, fs.eqIdx = uq, c.eq
+		fs.uqIdx, fs.uqWork, fs.eqIdx = c.uq, c.uqw, c.eq
 		for i, r := range c.rids {
 			now := fs.row(uint64(r))
 			fs.noteWrite(uint64(r), c.was[i], now)
 			fs.noteUniqWrite(uint64(r), c.was[i], now)
+		}
+	}
+}
+
+// keepColumnIndexes gives the segments of src the column indexes old opened
+// over the same mapped bytes. Opening one reads the whole of it, to check it.
+func (src *segSource) keepColumnIndexes(old *segSource) {
+	if src == nil || old == nil {
+		return
+	}
+	for root, segs := range src.byRoot {
+		was := old.byRoot[root]
+		for i, s := range segs[:min(len(segs), len(was))] {
+			w := was[i]
+			if s == w || len(s.buf) == 0 || len(w.buf) != len(s.buf) || &w.buf[0] != &s.buf[0] {
+				continue
+			}
+			w.eqMu.Lock()
+			s.diskIdx, s.partIdx = maps.Clone(w.diskIdx), maps.Clone(w.partIdx)
+			w.eqMu.Unlock()
+			for col, x := range s.diskIdx {
+				if x != nil && x.rowBytes != nil { // it reads the old segment
+					y := *x
+					y.rowBytes = func(i int) ([]byte, bool) { return s.cellBytes(col, i) }
+					s.diskIdx[col] = &y
+				}
+			}
 		}
 	}
 }
@@ -493,18 +513,6 @@ func (db *DB) tableNamed(name string) *tableMeta {
 	for _, t := range db.tables {
 		if !t.isTemp && equalFoldName(t.name, name) {
 			return t
-		}
-	}
-	return nil
-}
-
-// uniqueIndexLike is db's UNIQUE index on tbl with idx's name and key columns,
-// or nil.
-func (db *DB) uniqueIndexLike(idx *indexMeta, tbl *tableMeta) *indexMeta {
-	for _, fi := range db.indexes {
-		if fi.unique && !fi.exprOrPartial && equalFoldName(fi.name, idx.name) && indexBelongsTo(fi, tbl) &&
-			slices.Equal(fi.colIdx, idx.colIdx) && slices.Equal(fi.colCollation, idx.colCollation) {
-			return fi
 		}
 	}
 	return nil

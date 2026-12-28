@@ -842,6 +842,17 @@ func (st *segDeltaState) eqIndexOf(ti, col int, live map[int64][]Value) *deltaEq
 	return e.idx
 }
 
+// eqWalk is how many rows eqCandidates tests one by one for (ti, col): none
+// once eqIndexOf keeps an index of them.
+func (st *segDeltaState) eqWalk(ti, col int) int {
+	st.posMu.Lock()
+	defer st.posMu.Unlock()
+	if e := st.eqCache[[2]int{ti, col}]; e != nil && e.idx != nil && e.batches == st.batches && e.nLive == len(st.live[ti]) {
+		return 0
+	}
+	return len(st.live[ti])
+}
+
 func buildDeltaEqIndex(live map[int64][]Value, col int) *deltaEqIndex {
 	x := &deltaEqIndex{ints: map[int64][]int64{}, floats: map[float64][]int64{},
 		texts: map[string][]int64{}, blobs: map[string][]int64{}}
