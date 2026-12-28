@@ -5088,6 +5088,10 @@ func (c *compiler) compileFunc(x FuncExpr) (int, error) {
 		c.emit(Instruction{Op: OpSCopy, P1: r, P2: base + i})
 	}
 	d := c.alloc()
+	if coll := c.funcCollation(x); !equalFoldName(coll, "BINARY") {
+		c.compileCollatedFunc(x.Name, base, len(x.Args), d, coll)
+		return d, nil
+	}
 	// P5 is C SQLite's OP_PureFunc: when this call is being compiled INTO
 	// a schema expression whose value must be deterministic, the opcode
 	// carries which one, and the date/time functions then refuse to read the
@@ -5103,6 +5107,75 @@ func (c *compiler) compileFunc(x FuncExpr) (int, error) {
 	}
 	c.emit(Instruction{Op: OpFunction, P1: base, P2: len(x.Args), P3: d, P4: x.Name, P5: pure, family: scalarFamilyOf(x.Name)})
 	return d, nil
+}
+
+// funcCollation is the collation nullif() and the min() and max() of several
+// arguments compare under (SQLITE_FUNC_NEEDCOLL): the first argument's that
+// has one, a column's declared one included (expr.c:5400). BINARY for any
+// other function.
+func (c *compiler) funcCollation(x FuncExpr) string {
+	switch x.Name {
+	case "nullif", "min", "max":
+		ctx := c.affCtx()
+		for _, a := range x.Args {
+			if name, ok := topExprCollation(ctx, a); ok && !isRowidOperand(ctx, a) {
+				return name
+			}
+		}
+	}
+	return "BINARY"
+}
+
+// isRowidOperand reports whether e is an INTEGER PRIMARY KEY, through a CAST or
+// a unary "+": the rowid, which has no collation (sqlite3ExprCollSeq's iColumn
+// test), where columnDeclaredCollation answers the column's BINARY.
+func isRowidOperand(ctx *evalCtx, e Expr) bool {
+	switch x := e.(type) {
+	case CastExpr:
+		return isRowidOperand(ctx, x.X)
+	case UnaryExpr:
+		return x.Op == "+" && isRowidOperand(ctx, x.X)
+	case ColumnExpr:
+		_, _, col, _, err := resolveColumnEx(ctx, x)
+		return err == nil && col != nil && col.IsRowidAlias
+	}
+	return false
+}
+
+// compileCollatedFunc codes a function funcCollation names over the n
+// registers from base into d, the comparisons under coll: nullifFunc and
+// minmaxFunc (func.c).
+func (c *compiler) compileCollatedFunc(name string, base, n, d int, coll string) {
+	var nulls []int
+	if name != "nullif" {
+		for i := range n {
+			nulls = append(nulls, c.emit(Instruction{Op: OpIsNull, P1: base + i}))
+		}
+	}
+	c.emit(Instruction{Op: OpSCopy, P1: base, P2: d})
+	for i := 1; i < n; i++ {
+		// Past the copy when d stays: r[P3] op r[P1].
+		keep := Instruction{Op: OpNe, P1: base + i, P3: d, P4: coll, P5: p5JumpIfNull}
+		switch name {
+		case "min":
+			keep.Op = OpLt
+		case "max":
+			keep.Op = OpGe
+		}
+		j := c.emit(keep)
+		if name == "nullif" {
+			nulls = append(nulls, c.emit(Instruction{Op: OpGoto}))
+		} else {
+			c.emit(Instruction{Op: OpSCopy, P1: base + i, P2: d})
+		}
+		c.patch(j, c.here())
+	}
+	end := c.emit(Instruction{Op: OpGoto})
+	for _, j := range nulls {
+		c.patch(j, c.here())
+	}
+	c.emit(Instruction{Op: OpNull, P2: d})
+	c.patch(end, c.here())
 }
 
 // compileCoalesce codes coalesce() and ifnull() inline, as C's
