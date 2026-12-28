@@ -169,6 +169,11 @@ func compileScanAggregate(c *compiler, stmt *SelectStmt, srcs []joinSource, scop
 
 	plan := &aggPlan{scopes: scopes, nCols: totalCols(srcs), cursors: cursorsOf(srcs), gathers: gathersOf(srcs), outPlans: items, magnet: magnet}
 	plan.distinctSat = len(srcs) == 1 && (srcs[0].distinctSat || distinctArgIsRowid(stmt, srcs, scopes))
+	if len(srcs) == 1 && srcs[0].distinctSat && srcs[0].pinConverts {
+		for _, it := range allAggs {
+			it.distinctRuns = it.distinct && !it.obUnique
+		}
+	}
 
 	// HAVING is planned exactly as compileScanGroupBy plans it (planGroupByStmt,
 	// sql_group.go): the same planGroupItem call and, for a whole-table
@@ -2156,7 +2161,11 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	}) {
 		return nil, fmt.Errorf("%w: a GROUP BY with no ORDER BY, over a table carrying an index that could deliver the grouping, in a statement the ported planner declined -- so WHICH ORDER THE GROUPS come out in (select.c's groupBySort==0 arm) is not reproducible", errVDBEUnsupported)
 	}
-	scanOrderGroups := !hasOrder && groupsArriveOutOfKeyOrder(srcs, scopes, gp)
+	// Where a term the loop takes as pinned converts the column, C's groups
+	// are the runs of rows equal as stored, in the loop's order, which only
+	// that order reproduces: the rows are not sorted, and no hash groups them.
+	runs := cGroupsByRuns(srcs)
+	scanOrderGroups := runs || !hasOrder && groupsArriveOutOfKeyOrder(srcs, scopes, gp)
 	// select.c drops the ORDER BY sorter of a GROUP BY whose groups come out
 	// in its order (orderByGrp).
 	cOrderSorts := hasOrder && (!orderIsGroupKeyOrder(stmt, gp) || cGroupOrderSorts(srcs))
@@ -2237,7 +2246,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// key order, descending in the keys the ORDER BY pushed DESC onto
 	// (groupDesc), so the emission ordinals that break its ties are the same.
 	ordered := hasOrder && (!orderIsGroupKeyOrder(stmt, gp) || cGroupOrderSorts(srcs) && c.pager.mayHoldIntReal())
-	hashed := !useDistinctBatch && !gp.selectHasSubquery &&
+	hashed := !useDistinctBatch && !gp.selectHasSubquery && !runs &&
 		!joinHasCoalescedColumns(plan.scopes) &&
 		!anyNonBinaryCollation(gp.groupColls) && (!scanOrderGroups || !hasLimitOrOffset(stmt))
 	// A LIMIT that stops the loop before rows that may raise: the hash path
@@ -2513,7 +2522,7 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// its own (an index walk delivering the groups together). The groups then
 	// arrive, and finish, exactly as before; only the order of rows within one,
 	// which nothing here reads, moves.
-	c.rowOrderFree = rowOrderFreeGroups(c, stmt, srcs, jplan, aggs, rowFree)
+	c.rowOrderFree = !runs && rowOrderFreeGroups(c, stmt, srcs, jplan, aggs, rowFree)
 	gotoSetup, scanStart := -1, -1
 	if stream {
 		gotoSetup = c.emit(Instruction{Op: OpGoto})
@@ -2608,6 +2617,8 @@ func compileScanGroupBy(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, srcs []
 	// It is emitted twice (at a boundary, and for the final group),
 	// self-contained each time.
 	omit, byMade, conv := aggConvOrder(plan, gp, hasOrder && !useDistinctBatch)
+	// Runs C does not sort come out as they are made.
+	byMade = byMade || runs && hasOrder && !cOrderSorts
 	emitGroup := func() {
 		skipJumps := c.emitGroupOutputs(stmt, plan, gp, nOut, outBase, havingReg, curKeyRec, omit, conv, offsetGate)
 		switch {
@@ -5623,6 +5634,13 @@ func cGroupBySorts(srcs []joinSource) bool {
 // the groups, and C opens no sorter for them.
 func cGroupsDelivered(srcs []joinSource) bool {
 	return len(srcs) > 0 && srcs[0].groupsKnown && srcs[0].groupsSorted
+}
+
+// cGroupsByRuns is cGroupsDelivered where a GROUP BY term the loop takes as
+// pinned converts the column (joinSource.pinConverts): C, comparing each row
+// with the one before as stored, opens a group wherever the value changes.
+func cGroupsByRuns(srcs []joinSource) bool {
+	return cGroupsDelivered(srcs) && srcs[0].pinConverts
 }
 
 // Where a GROUP BY key can take a MEM_IntReal from, on a GROUP BY C reads back

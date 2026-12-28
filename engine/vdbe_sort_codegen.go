@@ -342,8 +342,10 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			return nil, err
 		}
 	}
-	bounded := bound > 0 || early && haveLimit
-	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, bound: bound, results: true}
+	ki := &sorterKeyInfo{nKey: len(orderKeys), desc: desc, nulls: nulls, coll: coll, results: true}
+	// The terms the loop delivers through a pinned term that converts the
+	// column (wherePathPinConverts), which C does not sort on.
+	var pinned uint64
 	if !revSat && !(distinct && srcs[0].distinctGroupSorter) {
 		ki.explain = "ORDER BY"
 		n := 0
@@ -356,10 +358,19 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			if len(orderKeys)-n > 1 {
 				ki.explain = "LAST " + strconv.Itoa(len(orderKeys)-n) + " TERMS OF ORDER BY"
 			}
+			ki.cut = srcs[0].pinConvOB&(1<<n-1) != 0
 		}
+	} else if reload < 0 {
+		pinned = srcs[0].pinConvOB
 	}
+	if ki.cut {
+		// Each run is sorted whole and the drain counts the LIMIT.
+		bound = 0
+	}
+	ki.bound = bound
+	bounded := bound > 0 || early && haveLimit && !ki.cut
 	open := Instruction{Op: OpSorterOpen, P1: sorterNum, P4: ki}
-	if early && haveLimit {
+	if bounded && early && haveLimit {
 		open.P2, open.P5 = limitReg, p5RunLimit
 		if haveOffset {
 			open.P3, open.P5 = offsetReg, p5RunLimit|p5RunOffset
@@ -377,8 +388,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 	resultBase := c.allocN(len(outCols))
 	recReg := c.allocRec()
 
+	// A DISTINCT the loop delivers through a pinned term that converts the
+	// column: C tests each row against the one before (WHERE_DISTINCT_ORDERED).
+	distinctRuns := distinct && len(srcs) == 1 && srcs[0].distinctSat && srcs[0].pinConverts
 	var best *distinctBestPlan
-	if distinct {
+	if distinct && !distinctRuns {
 		best = srcs[0].distinctBest
 	}
 	var bestBase int
@@ -386,8 +400,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 		// Right after the output registers: OpDistinct reads both as one row.
 		bestBase = c.allocN(len(best.cols))
 	}
-	var distinctNum, distinctRecReg int
-	if distinct {
+	var distinctNum, distinctRecReg, distinctPrev, distinctHaveReg int
+	if distinctRuns {
+		distinctPrev, distinctHaveReg = c.allocN(len(outCols)), c.alloc()
+		c.emit(literalIntInstr(0, distinctHaveReg))
+	} else if distinct {
 		distinctNum = c.allocDistinct()
 		distinctRecReg = c.allocRec()
 		// A DISTINCT C rewrote into a GROUP BY dedups in its GROUP BY sorter,
@@ -419,7 +436,7 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 			ref := -1
 			if deferLoad {
 				for k := ki.nOBSat; k < len(orderKeys); k++ {
-					if orderKeys[k].outColIdx == i {
+					if orderKeys[k].outColIdx == i && pinned&(1<<k) == 0 {
 						ref = k
 					}
 				}
@@ -489,6 +506,11 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 				c.emit(Instruction{Op: OpSCopy, P1: reg, P2: keyBase + i})
 			}
 		}
+		for i := range orderKeys {
+			if pinned&(1<<i) != 0 {
+				c.emit(Instruction{Op: OpNull, P2: keyBase + i})
+			}
+		}
 
 		// DISTINCT: test the just-computed output columns against every row
 		// already inserted; a duplicate skips straight to bodyEnd (see this
@@ -531,6 +553,8 @@ func compileScanSorted(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols
 				}
 			}
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: resultBase, P4: best, P5: uint16(len(outCols))})
+		} else if distinctRuns {
+			distinctJump = emitDistinctRun(c, outCols, resultBase, distinctPrev, distinctHaveReg)
 		} else if distinct {
 			c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
 			distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})

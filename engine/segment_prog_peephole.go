@@ -265,6 +265,9 @@ func (src *segProgSource) lower(kinds *segKinds) ([]*segLowered, *segLowered, bo
 		}
 	}
 	for j, a := range src.aggs {
+		if a.distinctRuns {
+			return nil, nil, false
+		}
 		argReg := 0
 		switch a.kind {
 		case aggCountStar:

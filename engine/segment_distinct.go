@@ -195,7 +195,7 @@ func (m *vdbe) segDistinctWalk(cur *vdbeCursor, plan *segProgPlan, insns []Instr
 		return nil, false, nil
 	}
 	for _, a := range ps.aggs {
-		if !a.distinct || a.filter != nil || a.orderBy != nil {
+		if !a.distinct || a.distinctRuns || a.filter != nil || a.orderBy != nil {
 			return nil, false, nil
 		}
 		switch a.kind {

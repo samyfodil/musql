@@ -371,7 +371,7 @@ func (m *vdbe) windowSubLimit(plan *windowPlan, batch *windowRows, vals [][]Valu
 		return order[:0], nil
 	}
 	lvl := plan.calls[plan.subLimitCall]
-	parts, _, err := m.partitionAndOrder(plan, lvl, batch, vals, order, false)
+	parts, _, err := m.partitionAndOrder(plan, lvl, batch, vals, order, false, false)
 	if err != nil {
 		return nil, err
 	}
