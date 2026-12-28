@@ -2228,7 +2228,7 @@ func (m *vdbe) openSegJoin(plan *segJoinPlan) (*segJoinWalk, bool) {
 		if !ok {
 			return nil, false
 		}
-		resolved, ok := m.segPlanPreds(&segFilterPlan{preds: preds})
+		resolved, ok := m.segPlanPreds(&segFilterPlan{preds: preds}, w.tabs[i].tbl.cols)
 		if !ok {
 			return nil, false
 		}
