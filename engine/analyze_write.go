@@ -701,6 +701,7 @@ func (db *DB) storeStat1Scoped(rows []stat1Row, delCol int, delName string) erro
 	if t == nil {
 		return fmt.Errorf("engine: storeStat1Scoped: sqlite_stat1 missing after ensureStat1Table")
 	}
+	t.rowsOutsideLog = true
 	for _, r := range rows {
 		rowid, rerr := nextRowidForTable(t)
 		if rerr != nil {
@@ -779,6 +780,7 @@ func (db *DB) clearStat1Rows(col int, name string) error {
 			doomed = append(doomed, rowid)
 		}
 	}
+	t.rowsOutsideLog = true
 	for _, rowid := range doomed {
 		t.dropRow(rowid)
 	}

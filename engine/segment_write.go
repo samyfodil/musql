@@ -1270,8 +1270,28 @@ func (db *DB) mutatedOutsideChangeLog(changes *changeLog) bool {
 		// A direct-path load's rows are never in the log: a transaction that
 		// emptied the table and inserted again lost them when only its kills
 		// were appended.
-		if t.bulk != nil || !described[strings.ToLower(t.name)] {
+		if t.bulk != nil || !described[strings.ToLower(t.name)] || db.engineWrote(t) {
 			return true
+		}
+	}
+	return false
+}
+
+// engineWrote reports whether the engine may have written rows of t itself
+// since the last commit, unlogged, beside those a statement wrote: ANALYZE's
+// table, sqlite_sequence under full capture, a virtual table's shadow table.
+func (db *DB) engineWrote(t *tableMeta) bool {
+	if t.rowsOutsideLog {
+		return true
+	}
+	for _, v := range db.vtabs {
+		if v.isTemp != t.isTemp || len(t.name) <= len(v.name) || !equalFoldName(t.name[:len(v.name)], v.name) {
+			continue
+		}
+		for _, suffix := range vtabShadowSuffixes[r33sFoldIdent(v.module)] {
+			if equalFoldName(t.name[len(v.name):], "_"+suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1283,7 +1303,7 @@ func (db *DB) clearWrittenSinceCommit() {
 	db.appendSeen = nil
 	for _, t := range db.tables {
 		if !t.isTemp { // the TEMP file's commit clears its own (temp_file.go)
-			t.rowsWrittenSinceCommit = false
+			t.rowsWrittenSinceCommit, t.rowsOutsideLog = false, false
 		}
 	}
 }

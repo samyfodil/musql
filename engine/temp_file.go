@@ -178,7 +178,7 @@ func (db *DB) tempMutatedOutsideChangeLog(changes *changeLog) bool {
 		}
 	}
 	for _, t := range db.tables {
-		if t.isTemp && t.rowsWrittenSinceCommit && t.rows != nil && (t.bulk != nil || !described[strings.ToLower(t.name)]) {
+		if t.isTemp && t.rowsWrittenSinceCommit && t.rows != nil && (t.bulk != nil || !described[strings.ToLower(t.name)] || db.engineWrote(t)) {
 			return true
 		}
 	}
@@ -199,7 +199,7 @@ func (db *DB) commitTempFile(changes *changeLog) (err error) {
 		}
 		for _, t := range db.tables {
 			if t.isTemp {
-				t.rowsWrittenSinceCommit = false
+				t.rowsWrittenSinceCommit, t.rowsOutsideLog = false, false
 			}
 		}
 	}()

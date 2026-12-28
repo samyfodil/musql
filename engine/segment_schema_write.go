@@ -482,7 +482,7 @@ func (db *DB) reloadSchemaFromSegmentCatalog(cookieMoved bool) (reloaded bool) {
 		}
 		t.rows, t.loaded = old.rows, true
 		t.rowsMutatedThisSession = old.rowsMutatedThisSession
-		t.rowsWrittenSinceCommit = old.rowsWrittenSinceCommit
+		t.rowsWrittenSinceCommit, t.rowsOutsideLog = old.rowsWrittenSinceCommit, old.rowsOutsideLog
 	}
 	db.wsEdits = nil
 	db.noteReloadedFromImage()
