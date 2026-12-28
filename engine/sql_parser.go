@@ -132,9 +132,10 @@ type parser struct {
 	// DEFAULT cannot contain a subquery or nested SELECT.
 	inColumnDefault bool
 
-	// authSpans, set only by an authorizer's parse (authorizer.go), collects
-	// the span of every column reference and function call, which each node
-	// numbers in its authRef.
+	// authSpans, set only by an authorizer's parse (authorizer.go) and by
+	// RENAME COLUMN's (alter_rename_derived.go), collects the span of every
+	// column reference and function call, which each node numbers in its
+	// authRef.
 	authSpans *[]byteSpan
 }
 

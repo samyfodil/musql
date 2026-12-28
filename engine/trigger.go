@@ -593,11 +593,18 @@ func isCreateTriggerStmt(toks []token) bool {
 // definition and its materialized-then-reread definition can never disagree
 // (mirrors view.go's parseCreateViewStmt).
 func parseCreateTriggerStmt(sqlText string) (*parsedCreateTrigger, error) {
+	return parseCreateTriggerSpans(sqlText, nil)
+}
+
+// parseCreateTriggerSpans is parseCreateTriggerStmt recording each column
+// reference's span in spans when it is not nil (parser.authSpans).
+func parseCreateTriggerSpans(sqlText string, spans *[]byteSpan) (*parsedCreateTrigger, error) {
 	toks, err := lex(sqlText)
 	if err != nil {
 		return nil, err
 	}
 	p := newParser(sqlText, toks)
+	p.authSpans = spans
 	if !p.consumeKeyword("CREATE") {
 		return nil, fmt.Errorf("engine: CREATE TRIGGER: expected CREATE, got %q", p.tokenDesc(p.peek()))
 	}

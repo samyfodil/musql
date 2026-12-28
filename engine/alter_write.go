@@ -1796,7 +1796,11 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 			// to some OTHER table than the one being altered -- see
 			// r45TriggerColumnRenameSkips. The caller proved these recoverable
 			// for every affected trigger, or declined.
-			if others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol); ok {
+			others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol)
+			if dr := triggerDerivedRename(tr, ownerTable, oldName, hasCol); dr.need && dr.ok {
+				others, ok = append(spansOutside(others, dr.refs), dr.skip...), true
+			}
+			if ok {
 				skips.spans = append(skips.spans, others...)
 			}
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)
@@ -1901,6 +1905,15 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 		}
 	}
 	for _, tr := range affected {
+		// Where a reference can bind to a derived table's column, every one is
+		// attributed by resolution (triggerDerivedRename), and the rewritten
+		// trigger's re-resolution reports what C's does.
+		if dr := triggerDerivedRename(tr, tbl.name, oldName, db.tableHasColumn); dr.need {
+			if !dr.ok {
+				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
+			}
+			continue
+		}
 		for _, sel := range r34vTriggerSelects(tr) {
 			if r34vDerivedRebindsColumn(sel, oldName) {
 				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
@@ -2645,6 +2658,17 @@ type byteSpan struct{ start, end int }
 
 func (s byteSpan) contains(pos int) bool { return pos >= s.start && pos < s.end }
 
+// spansOutside is spans less those starting inside one of within.
+func spansOutside(spans, within []byteSpan) []byteSpan {
+	var out []byteSpan
+	for _, s := range spans {
+		if !spansContain(within, s.start) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func spansContain(spans []byteSpan, pos int) bool {
 	for _, s := range spans {
 		if s.contains(pos) {
@@ -3009,12 +3033,12 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 	}
 	for _, v := range affected {
 		// A reference that binds to a derived table's own column is not rewritten
-		// (alter.c:1022) while the subquery's inner one is, so the view no longer
-		// resolves; r34vDerivedRebindsColumn is the trigger cascade's test for it.
-		// A column the derived table names with an alias keeps its name, so
-		// the reference still binds: the rename goes ahead, leaving it, once
-		// r45ViewColumnRenameSkips attributes every reference.
-		if r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
+		// (alter.c:1022) while the subquery's inner one is. Wherever a derived
+		// table may expose the name, every reference is attributed by resolution
+		// (see triggerDerivedRename), and the view's re-resolution after the
+		// rewrite reports what C's does.
+		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, db.tableHasColumn)
+		if dr.need && !dr.ok || !dr.need && r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
 			(r34vDerivedRebindsColumnBy(v.selectStmt, oldName, false) || !viewColumnRenameAttributable(v, tbl.name, oldName, db.tableHasColumn)) {
 			return nil, fmt.Errorf("engine: unsupported: %s: renaming %s.%s, which view %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the view-body rewrite could not tell the two apart)", verb, tbl.name, oldName, v.name)
 		}
@@ -3097,11 +3121,17 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			if strs, ok := r45FlatViewNameStrings(v.sql, oldName); ok {
 				extra = append(extra, strs...)
 			}
-		} else if tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol); ok {
+		} else {
 			// A COLUMN rename over a single-table view body -- see
 			// r45ViewColumnRenameSkips. The caller has already proved
 			// these are recoverable for every affected view, or declined.
-			skips.spans = append(skips.spans, tableRefs...)
+			tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol)
+			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, hasCol); dr.need && dr.ok {
+				tableRefs, ok = append(spansOutside(tableRefs, dr.refs), dr.skip...), true
+			}
+			if ok {
+				skips.spans = append(skips.spans, tableRefs...)
+			}
 		}
 		if !repl.isTable && ownerTable != "" && hasCol != nil {
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)

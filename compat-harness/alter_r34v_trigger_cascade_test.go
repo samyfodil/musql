@@ -1,7 +1,6 @@
 package compat
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -19,10 +18,6 @@ func TestR34VAlterTriggerCascade(t *testing.T) {
 			for _, a := range r34vAlters {
 				name := fmt.Sprintf("%s/%s/%s", b.name, w.name, a.name)
 				t.Run(name, func(t *testing.T) {
-					if b.openOn != "" && b.openOn == a.name {
-						r34vAssertStillOpen(t, name, r34vCase(b, w, a))
-						return
-					}
 					differ(t, "r34v-"+name, r34vCase(b, w, a))
 				})
 			}
@@ -35,7 +30,6 @@ type r34vBody struct {
 	event            string // trigger event clause
 	sql              string // body between BEGIN and END
 	usesNew, usesOld bool   // constrain WHEN clauses
-	openOn           string // known-unsupported ALTER
 }
 
 type r34vWhen struct {
@@ -51,34 +45,34 @@ type r34vAlter struct {
 
 // r34vBodies covers trigger bodies naming t1's columns from various positions.
 var r34vBodies = []r34vBody{
-	{"values", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(new.p, new.p);`, true, false, ""},
-	{"insert-select", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1;`, false, false, ""},
-	{"insert-select-where", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1 WHERE b = new.p;`, true, false, ""},
-	{"groupby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT count(*), 1 FROM t1 GROUP BY b;`, false, false, ""},
-	{"groupby-having", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT count(*), 1 FROM t1 GROUP BY a HAVING count(b)>0;`, false, false, ""},
-	{"groupby-alias", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT b AS z, count(*) FROM t1 GROUP BY z HAVING z IS NOT NULL;`, false, false, ""},
-	{"compound", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, a FROM t1 UNION ALL SELECT b, b FROM t1;`, false, false, ""},
-	{"compound-orderby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, a FROM t1 UNION ALL SELECT b, b FROM t1 ORDER BY 1;`, false, false, ""},
-	{"cte-named-a", "AFTER INSERT", `INSERT INTO t1(a,b) WITH a AS (SELECT 1 AS z) SELECT z, z FROM a;`, false, false, ""},
-	{"cte-named-b", "AFTER INSERT", `INSERT INTO t1(a,b) WITH b AS (SELECT 1 AS z) SELECT z, z FROM b;`, false, false, ""},
-	{"cte-collist", "AFTER INSERT", `INSERT INTO t1(a,b) WITH a(a) AS (SELECT 1) SELECT a, a FROM a;`, false, false, "rename-a"},
-	{"alias-a", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a.a, a.b FROM t1 AS a;`, false, false, ""},
-	{"alias-bare", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT x.a, x.b FROM t1 x;`, false, false, ""},
-	{"derived-alias-a", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a.z, a.z FROM (SELECT 1 AS z) AS a;`, false, false, ""},
-	{"comma-join", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT t1.a, t1.b FROM t1, t2;`, false, false, ""},
-	{"inner-join-on", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT t1.a, t1.b FROM t1 JOIN t2 ON t1.a = t2.p;`, false, false, ""},
-	{"derived", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM (SELECT a, b FROM t1);`, false, false, ""},
-	{"scalar-subquery", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT 1, (SELECT max(b) FROM t1);`, false, false, ""},
-	{"orderby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1 ORDER BY b;`, false, false, ""},
-	{"window", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, count(*) OVER w FROM t1 WINDOW w AS (PARTITION BY b);`, false, false, ""},
-	{"upsert", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(new.p,1) ON CONFLICT(a) DO UPDATE SET b=b+1;`, true, false, ""},
-	{"update-set", "AFTER UPDATE", `UPDATE t1 SET a = b WHERE b IS NOT NULL;`, false, false, ""},
-	{"update-set-new", "AFTER UPDATE", `UPDATE t1 SET b = new.p WHERE a = old.p;`, true, true, ""},
-	{"delete-where", "AFTER DELETE", `DELETE FROM t1 WHERE a = old.p;`, false, true, ""},
-	{"bare-select", "AFTER INSERT", `SELECT b FROM t1;`, false, false, ""},
-	{"bare-select-groupby", "AFTER INSERT", `SELECT count(*) FROM t1 GROUP BY b;`, false, false, ""},
-	{"raise", "BEFORE INSERT", `SELECT RAISE(IGNORE) WHERE new.p < 0;`, true, false, ""},
-	{"two-steps", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(1,2); UPDATE t1 SET b = a;`, false, false, ""},
+	{"values", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(new.p, new.p);`, true, false},
+	{"insert-select", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1;`, false, false},
+	{"insert-select-where", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1 WHERE b = new.p;`, true, false},
+	{"groupby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT count(*), 1 FROM t1 GROUP BY b;`, false, false},
+	{"groupby-having", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT count(*), 1 FROM t1 GROUP BY a HAVING count(b)>0;`, false, false},
+	{"groupby-alias", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT b AS z, count(*) FROM t1 GROUP BY z HAVING z IS NOT NULL;`, false, false},
+	{"compound", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, a FROM t1 UNION ALL SELECT b, b FROM t1;`, false, false},
+	{"compound-orderby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, a FROM t1 UNION ALL SELECT b, b FROM t1 ORDER BY 1;`, false, false},
+	{"cte-named-a", "AFTER INSERT", `INSERT INTO t1(a,b) WITH a AS (SELECT 1 AS z) SELECT z, z FROM a;`, false, false},
+	{"cte-named-b", "AFTER INSERT", `INSERT INTO t1(a,b) WITH b AS (SELECT 1 AS z) SELECT z, z FROM b;`, false, false},
+	{"cte-collist", "AFTER INSERT", `INSERT INTO t1(a,b) WITH a(a) AS (SELECT 1) SELECT a, a FROM a;`, false, false},
+	{"alias-a", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a.a, a.b FROM t1 AS a;`, false, false},
+	{"alias-bare", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT x.a, x.b FROM t1 x;`, false, false},
+	{"derived-alias-a", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a.z, a.z FROM (SELECT 1 AS z) AS a;`, false, false},
+	{"comma-join", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT t1.a, t1.b FROM t1, t2;`, false, false},
+	{"inner-join-on", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT t1.a, t1.b FROM t1 JOIN t2 ON t1.a = t2.p;`, false, false},
+	{"derived", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM (SELECT a, b FROM t1);`, false, false},
+	{"scalar-subquery", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT 1, (SELECT max(b) FROM t1);`, false, false},
+	{"orderby", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, b FROM t1 ORDER BY b;`, false, false},
+	{"window", "AFTER INSERT", `INSERT INTO t1(a,b) SELECT a, count(*) OVER w FROM t1 WINDOW w AS (PARTITION BY b);`, false, false},
+	{"upsert", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(new.p,1) ON CONFLICT(a) DO UPDATE SET b=b+1;`, true, false},
+	{"update-set", "AFTER UPDATE", `UPDATE t1 SET a = b WHERE b IS NOT NULL;`, false, false},
+	{"update-set-new", "AFTER UPDATE", `UPDATE t1 SET b = new.p WHERE a = old.p;`, true, true},
+	{"delete-where", "AFTER DELETE", `DELETE FROM t1 WHERE a = old.p;`, false, true},
+	{"bare-select", "AFTER INSERT", `SELECT b FROM t1;`, false, false},
+	{"bare-select-groupby", "AFTER INSERT", `SELECT count(*) FROM t1 GROUP BY b;`, false, false},
+	{"raise", "BEFORE INSERT", `SELECT RAISE(IGNORE) WHERE new.p < 0;`, true, false},
+	{"two-steps", "AFTER INSERT", `INSERT INTO t1(a,b) VALUES(1,2); UPDATE t1 SET b = a;`, false, false},
 }
 
 var r34vWhens = []r34vWhen{
@@ -97,32 +91,6 @@ var r34vAlters = []r34vAlter{
 	{"rename-table", `ALTER TABLE t1 RENAME TO t1x`},
 	{"add-col", `ALTER TABLE t1 ADD COLUMN c`},
 	{"rename-p", `ALTER TABLE t2 RENAME COLUMN p TO ppp`},
-}
-
-// r34vAssertStillOpen runs a case this engine is KNOWN to decline and fails only
-// if it has started AGREEING with the oracle -- the self-verifying form of a
-// known-gap marker, so the marker cannot outlive the gap.
-//
-// The one case it guards is a CTE whose declared COLUMN list rebinds the renamed
-// name ("WITH a(a) AS (SELECT 1) SELECT a, a FROM a"): both select-list "a"s
-// resolve to the CTE's column, so 3.53.3 rewrites neither, and the two positions
-// a whole-text rewrite CAN tell apart (the WITH prelude's name and its FROM
-// reference, r34vBoundNameToken in engine/alter_write.go) are not enough here.
-// engine/alter_write.go's r34vCTEOutputsColumn therefore declines the rename.
-// Serving it needs the rewrite to be driven by RESOLUTION rather than by token
-// position -- i.e. a byte span recorded on every ColumnExpr, not just the bare
-// double-quoted one (ColumnExpr.R32NDQSpan, engine/sql_ast.go) -- at which point
-// this marker must be deleted along with r34vCTEOutputsColumn's CTE branch.
-func r34vAssertStillOpen(t *testing.T, name string, stmts []string) {
-	t.Helper()
-	got := map[string][]byte{}
-	for _, eng := range engineOrder {
-		b, _ := json.Marshal(run(t, eng, stmts))
-		got[eng] = b
-	}
-	if string(got["cgo"]) == string(got["musql"]) {
-		t.Fatalf("[%s] now AGREES with C SQLite. The known gap is closed: delete this body's openOn marker so the case joins the sweep, and re-check whether engine/alter_write.go's r34vCTEOutputsColumn branch is still needed.\n  sql: %v", name, stmts)
-	}
 }
 
 // r34vWhenFits keeps a WHEN clause off a trigger whose event does not define the
