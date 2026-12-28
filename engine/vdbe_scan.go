@@ -671,6 +671,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	// instead of full-scanning it per outer row. Pure candidate-set restriction
 	// (the join condition is still re-evaluated on every fetched inner row) --
 	// result- and order-neutral. See annotateJoinSeeks (vdbe_join_seek.go).
+	planPropagatedKeySeek(c, srcs, plan.execOrder, stmt.Where)
 	annotateJoinSeeks(c, srcs, plan)
 	deferredWhere := andConjuncts(plan.deferred)
 
@@ -1339,7 +1340,7 @@ func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange
 		srcs[idx].seekSet, seeked = keys, idx
 	} else if ms := planMultiOrSeek(c, srcs, where); ms != nil {
 		srcs[0].orSeek, seeked = ms, 0
-	} else if idx, plan, ok := detectIndexSeekKey(c, srcs, where, scanRanges && len(srcs) == 1); ok {
+	} else if idx, plan, ok := detectIndexSeekKey(c, srcs, where, scanRanges && len(srcs) == 1, -1); ok {
 		plan.plan = srcs[idx].planExplain
 		srcs[idx].idxSeek, seeked = plan, idx
 	}
@@ -1351,6 +1352,119 @@ func planConstantKeySeeks(c *compiler, srcs []joinSource, where Expr, rowidRange
 		}
 	}
 	planBillBounds(c, srcs, where)
+}
+
+// planPropagatedKeySeek gives the outermost loop, where no constant names one
+// of its columns, the seek of a constant the join's equalities carry to it:
+// "a.x = b.y AND a.x = 5" leaves b only the rows whose y is 5. C's planner reads
+// "b.y = 5" there too (propagateConstants, select.c), and the plan was made on
+// it. As with planConstantKeySeeks the seek only restricts the rows: the WHERE
+// is tested as it is written.
+//
+// An equality carries a constant between two columns of numbers, two of TEXT
+// or two of no type, whose values are then the same number or the same bytes:
+// compared under BINARY, or, into the outermost table's own column, under that column's
+// collation, which the seek compares by. An INT and a TEXT column are compared
+// as numbers, so '5.0' passes there and is not "= 5" as a text.
+func planPropagatedKeySeek(c *compiler, srcs []joinSource, order []int, where Expr) {
+	if len(srcs) < 2 || len(order) != len(srcs) {
+		return
+	}
+	at := order[0]
+	s := &srcs[at]
+	if s.seekKeyExpr != nil || s.seekSet != nil || s.orSeek != nil || s.idxSeek != nil {
+		return
+	}
+	type equality struct {
+		cols  [2]ColumnExpr
+		exact bool // compared under BINARY
+	}
+	var equal []equality
+	var known []BinaryExpr // "column = constant", the column's value the constant's own
+	plain := func(e Expr) (ColumnExpr, bool) {
+		ce, ok := e.(ColumnExpr)
+		return ce, ok && !ce.UsingRepr && !ce.UsingPinned && ce.Schema == ""
+	}
+	conjuncts := seekConjuncts(where)
+	for _, o := range srcs {
+		if o.rightOuter {
+			return
+		}
+		if !o.left {
+			conjuncts = append(conjuncts[:len(conjuncts):len(conjuncts)], seekConjuncts(o.on)...)
+		}
+	}
+	for _, cj := range plainUsingRefs(srcs, conjuncts) {
+		be, ok := cj.(BinaryExpr)
+		if !ok || be.Op != "=" && be.Op != "==" {
+			continue
+		}
+		coll := effectiveCollation(resolveCompareCollation(c.affCtx(), be.L, be.R))
+		l, lok := plain(be.L)
+		r, rok := plain(be.R)
+		switch {
+		case lok && rok:
+			equal = append(equal, equality{[2]ColumnExpr{l, r}, equalFoldName(coll, "BINARY")})
+		case lok && isSeekKeyCandidate(be.R) && equalFoldName(coll, "BINARY"):
+			known = append(known, BinaryExpr{Op: "=", L: l, R: be.R})
+		case rok && isSeekKeyCandidate(be.L) && equalFoldName(coll, "BINARY"):
+			known = append(known, BinaryExpr{Op: "=", L: r, R: be.L})
+		}
+	}
+	class := func(e ColumnExpr) affinity {
+		aff := exprAffinity(c.affCtx(), e)
+		if isNumericAffinity(aff) {
+			return affNumeric
+		}
+		return aff
+	}
+	same := func(a, b ColumnExpr) bool {
+		ac, ai, ar, aok, _, aerr := resolveInScopes(c.scopes, a, c.pager)
+		bc, bi, br, bok, _, berr := resolveInScopes(c.scopes, b, c.pager)
+		return aok && bok && aerr == nil && berr == nil && ac == bc && ai == bi && ar == br
+	}
+	var reached []Expr
+	for i := 0; i < len(known); i++ {
+		for n := 0; n < len(equal); n++ {
+			e := equal[n]
+			from := 0
+			if !same(e.cols[0], known[i].L.(ColumnExpr)) {
+				from = 1
+				if !same(e.cols[1], known[i].L.(ColumnExpr)) {
+					continue
+				}
+			}
+			to := e.cols[1-from]
+			if class(to) != class(e.cols[from]) {
+				continue
+			}
+			_, column := scopeColumnIndex(c, *s, to)
+			if column || isScopeRowidRef(c, *s, to) {
+				if e.exact || equalFoldName(effectiveCollation(resolveCompareCollation(c.affCtx(), e.cols[0], e.cols[1])),
+					effectiveCollation(resolveCompareCollation(c.affCtx(), to, known[i].R))) {
+					reached = append(reached, BinaryExpr{Op: "=", L: to, R: known[i].R})
+				}
+			} else if e.exact {
+				known = append(known, BinaryExpr{Op: "=", L: to, R: known[i].R})
+			}
+			equal = append(equal[:n:n], equal[n+1:]...)
+			n--
+		}
+	}
+	if len(reached) == 0 {
+		return
+	}
+	if _, key, ok := detectRowidSeekKey(c, srcs, andConjuncts(reached)); ok {
+		s.seekKeyExpr, s.rowidRange, s.billKeys, s.billKinds = key, nil, nil, nil
+		return
+	}
+	if where != nil {
+		reached = append([]Expr{where}, reached...)
+	}
+	if _, plan, ok := detectIndexSeekKey(c, srcs, andConjuncts(reached), false, at); ok {
+		plan.plan = s.planExplain
+		s.idxSeek, s.rowidRange = plan, nil
+	}
 }
 
 // isSeekKeyCandidate reports whether e is a column-free constant seek key: a
@@ -1436,14 +1550,16 @@ type indexSeekPlan struct {
 // and compared under the index's leading collation, which equals
 // resolveCompareCollation's. SeekIndexRowidsSegments returns rows in rowid
 // order, matching a full scan.
-func detectIndexSeekKey(c *compiler, srcs []joinSource, where Expr, ranges bool) (int, *indexSeekPlan, bool) {
+//
+// only, unless it is -1, is the one source to look at.
+func detectIndexSeekKey(c *compiler, srcs []joinSource, where Expr, ranges bool, only int) (int, *indexSeekPlan, bool) {
 	if c == nil || c.pager == nil || where == nil || indexSeeksOffForTest {
 		return 0, nil, false
 	}
 	conjuncts, at := seekConjunctsAt(where)
 	cjs := splitTopLevelAnd(where)
 	for i, s := range srcs {
-		if s.derived != nil || s.tbl == nil || s.left || s.rightOuter {
+		if s.derived != nil || s.tbl == nil || s.left || s.rightOuter || only >= 0 && i != only {
 			continue
 		}
 		if s.notIndexed {
