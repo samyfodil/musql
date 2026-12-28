@@ -172,6 +172,7 @@ var opNames = [numOpCodes]string{
 	OpRecQueueFill:         "RecQueueFill",
 	OpRecQueuePush:         "RecQueuePush",
 	OpRecQueueCheck:        "RecQueueCheck",
+	OpRecQueueBounds:       "RecQueueBounds",
 	OpRecSelfColumn:        "RecSelfColumn",
 	OpRowidBound:           "RowidBound",
 	OpRecQueuePop:          "RecQueuePop",
