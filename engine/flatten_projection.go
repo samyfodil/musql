@@ -1986,7 +1986,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		body.Limit != nil || body.LimitParam != nil ||
 		body.Offset != nil || body.OffsetParam != nil || len(body.Windows) != 0 ||
 		len(body.CTEs) != 0 || body.ValuesArms != 0 ||
-		body.FromNestedParenJoin || len(body.From) != 1 || p.r41BodyRowidRefused(body) {
+		body.FromNestedParenJoin || len(body.From) != 1 || p.r41BodyRowidRefused(body) || p.namedAsFiringRow(it) {
 		return nil, false
 	}
 	b := body.From[0]
@@ -2097,8 +2097,10 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		}
 		decl, ok := f.base[r33sFoldIdent(ce.Name)]
 		if !ok {
-			// The rowid of the base table, which the parent reads as its own.
-			if !isRowidName(r33sFoldIdent(ce.Name)) || tbl.withoutRowid || b.TableFunc {
+			// The rowid of the base table, which the parent reads as its own,
+			// unless it is a trigger's NEW.rowid or OLD.rowid.
+			_, firing := p.trig.pseudoRowSide(ce.Qualifier)
+			if !isRowidName(r33sFoldIdent(ce.Name)) || tbl.withoutRowid || b.TableFunc || firing {
 				return nil, false
 			}
 			return ColumnExpr{Qualifier: f.alias, Name: ce.Name}, true
@@ -2283,6 +2285,15 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 		bodyWhere = w
 	}
 	return &r41ArmFlat{f: f, b: b, where: bodyWhere, order: bodyOrder, p: p, baseTbl: tbl}, true
+}
+
+// namedAsFiringRow is whether it is named "new" or "old" in a trigger that has
+// that row. C resolves names before it flattens, and the flattener copies them
+// unresolved onto a base table that takes the item's name: a rowid would become
+// the firing row's, and a firing row's column that a subquery reads the item's.
+func (p *ReadOnlyPager) namedAsFiringRow(it FromItem) bool {
+	_, ok := p.trig.pseudoRowSide(it.Alias)
+	return ok
 }
 
 // r41BodyRowidRefused is whether body may name a rowid anywhere but in its

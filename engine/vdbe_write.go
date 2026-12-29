@@ -2642,7 +2642,7 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Progra
 	// ROWID tables qualify (delete.c:487).
 	if stmt.where == nil && beforePlan == nil && firePlan == nil && stmt.returning == nil &&
 		trig == nil && !db.fkEnforce && !db.captureChanges {
-		c := newWriteScanCompilerAs(tbl, stmt.alias)
+		c := newWriteScanCompilerAs(tbl, stmt.alias, nil)
 		c.ownSchema = db.targetSchemaName(tbl)
 		initAddr := c.emit(Instruction{Op: OpInit})
 		c.patch(initAddr, 1)
@@ -2650,9 +2650,8 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Progra
 		c.emit(Instruction{Op: OpHalt})
 		return &Program{Insns: c.insns, NReg: c.nReg, NCursors: c.nCursor, NSubCache: c.nSub}, nil
 	}
-	c := newWriteScanCompilerAs(tbl, stmt.alias)
+	c := newWriteScanCompilerAs(tbl, stmt.alias, trig)
 	c.ownSchema = db.targetSchemaName(tbl)
-	c.trig = trig
 	// nQueryLoop 0 outside the loop; the WHERE span, and for an UPDATE the
 	// one-pass kind, say what it is inside (whereSpan, update.c:804).
 	c.nQueryLoopKnown = true
@@ -2972,9 +2971,8 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 			return nil, uerr
 		}
 	}
-	c := newWriteScanCompilerAs(tbl, stmt.alias)
+	c := newWriteScanCompilerAs(tbl, stmt.alias, trig)
 	c.ownSchema = db.targetSchemaName(tbl)
-	c.trig = trig
 	// nQueryLoop 0 outside the loop; the WHERE span, and for an UPDATE the
 	// one-pass kind, say what it is inside (whereSpan, update.c:804).
 	c.nQueryLoopKnown = true
@@ -3484,12 +3482,13 @@ func (db *DB) compileDdlWrite(kind ddlKind, sqlText string) (*Program, error) {
 // noRowid: a WITHOUT ROWID table has no rowid pseudo-column, so "rowid" fails
 // "no such column" at name resolution (resolve.c:628, build.c:2731) instead of
 // binding the row store's internal key.
-func newWriteScanCompilerAs(tbl *tableMeta, alias string) *compiler {
+func newWriteScanCompilerAs(tbl *tableMeta, alias string, trig *trigCompileCtx) *compiler {
 	scope := compileScope{
 		tableScope: tableScope{name: writeScopeName(alias, tbl), cols: tbl.cols, colIndex: buildColIndex(tbl.cols), offset: 0, noRowid: tbl.withoutRowid},
 		cursor:     0,
 	}
-	return &compiler{scopes: []compileScope{scope}, nCursor: 1, writeTbl: tbl, writeAlias: alias}
+	_, scope.firingRowid = trig.pseudoRowSide(scope.name)
+	return &compiler{scopes: []compileScope{scope}, nCursor: 1, writeTbl: tbl, writeAlias: alias, trig: trig}
 }
 
 // emitSetValue compiles one SET right-hand side. When selfRead says it holds a

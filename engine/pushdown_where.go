@@ -111,8 +111,12 @@ func (p *ReadOnlyPager) r41ReducedJoins(stmt *SelectStmt) *SelectStmt {
 	for i, it := range stmt.From {
 		srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
 	}
+	scopes := buildScopes(jts)
+	for i := range scopes {
+		_, scopes[i].firingRowid = p.trig.pseudoRowSide(scopes[i].name)
+	}
 	var cp *SelectStmt
-	for i, r := range wherePlanOuterJoinsReduced(jts, buildScopes(jts), srcs, stmt.Where) {
+	for i, r := range wherePlanOuterJoinsReduced(jts, scopes, srcs, stmt.Where) {
 		if !r {
 			continue
 		}

@@ -90,6 +90,11 @@ type tableScope struct {
 	// pseudo-rowid on this scope. false for every ordinary table scope.
 	noRowid bool
 
+	// firingRowid marks a FROM item named "new" or "old" in a trigger that has
+	// that row (pseudoRowSide): "new.rowid" is the row's, never this item's,
+	// because lookupName takes a FROM item's rowid last (resolve.c:620).
+	firingRowid bool
+
 	// lift, for a subquery, view or CTE of a FROM clause, answers how C reads
 	// its columns from a window query nested in that SELECT (cFlatLift).
 	lift *cFlatLift
@@ -481,6 +486,9 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 				}
 				if isRowidAliasName(lname) && laterScopeHasColumn(len(c.tables)-i-1, func(k int) *tableScope { return &c.tables[i+1+k] }, qualifier, lname) {
 					continue // a later item's real column wins (resolveInScopes)
+				}
+				if ts.namesFiringRowid(ce) {
+					continue
 				}
 				if isRowidAliasName(lname) && !ts.noRowid {
 					// Two FROM items share this qualifier (an unaliased self-join, or
@@ -898,6 +906,12 @@ func isMaterializedRef(ctx *evalCtx, e Expr) bool {
 	default:
 		return false
 	}
+}
+
+// namesFiringRowid reports that x, spelled like ts's rowid, is the firing row's
+// (firingRowid): "rowid" and "main.new.rowid" are still ts's.
+func (ts *tableScope) namesFiringRowid(x ColumnExpr) bool {
+	return ts.firingRowid && x.Qualifier != "" && x.Schema == "" && isRowidAliasName(x.Name)
 }
 
 // spanHidesName reports whether a qualifier naming ts cannot reach it: inside

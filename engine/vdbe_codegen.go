@@ -1069,7 +1069,8 @@ func enclosingTriggerCtx(outer *compiler) *trigCompileCtx {
 func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*Program, error) {
 	if pager != nil {
 		pager.subNest++
-		defer func() { pager.subNest-- }()
+		defer func(trig *trigCompileCtx) { pager.subNest--; pager.trig = trig }(pager.trig)
+		pager.trig = enclosingTriggerCtx(outer)
 	}
 	// Taken before anything below compiles a statement of its own.
 	sortDefers := pager != nil && pager.sortDeferArmed
@@ -2149,11 +2150,6 @@ func (c *compiler) fillAffCtxOuter(ctx *evalCtx, outer *evalCtx) *evalCtx {
 			ctx.tables = append(ctx.tables, *rs.scope)
 		}
 	}
-	// Inside a trigger body, expose NEW/OLD as resolvable scopes so a
-	// comparison's collation (columnDeclaredCollation) picks up a NEW.col /
-	// OLD.col column's DECLARED collation -- e.g. "WHEN new.a = 'a'" on a
-	// COLLATE NOCASE column must compare case-insensitively (collate6.test).
-	ctx.tables = append(ctx.tables, trigPseudoRowScopes(c.trig)...)
 	// The compiler chain first, then the live enclosing-row scope (rowOuter) at the
 	// level that holds it. compileColumn bakes such a reference in as a literal,
 	// which carries no affinity or collation, so without this a comparison against
@@ -2172,6 +2168,26 @@ func (c *compiler) fillAffCtxOuter(ctx *evalCtx, outer *evalCtx) *evalCtx {
 		// compiled. Metadata only: compiler.outer stays nil so no OpOuterColumn targets
 		// finished cursors.
 		ctx.outer = c.bufOut.aff
+	}
+	// Inside a trigger body, expose NEW/OLD as resolvable scopes so a
+	// comparison's collation (columnDeclaredCollation) picks up a NEW.col /
+	// OLD.col column's DECLARED collation -- e.g. "WHEN new.a = 'a'" on a
+	// COLLATE NOCASE column must compare case-insensitively (collate6.test).
+	// Behind the scopes above, not among them: a FROM item named "new" that has
+	// the column is the one compileColumn reads (ownLevelColumn).
+	if ps := trigPseudoRowScopes(c.trig); ps != nil {
+		ctx.outer = &evalCtx{tables: ps, pager: c.pager, outer: ctx.outer}
+	}
+	return ctx
+}
+
+// subAffCtx is what a name the FROM clause of a subquery here does not supply
+// resolves against: the firing row, which lookupName tries at every level
+// (resolve.c:522), then affCtx.
+func (c *compiler) subAffCtx() *evalCtx {
+	ctx := c.affCtx()
+	if ps := trigPseudoRowScopes(c.trig); ps != nil {
+		ctx = &evalCtx{tables: ps, pager: c.pager, outer: ctx}
 	}
 	return ctx
 }
@@ -2276,10 +2292,18 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		// Not a column of the pseudo-row (a view or WITHOUT ROWID table has
 		// no rowid either): lookupName goes on to the enclosing levels and
 		// reports "no such column" (resolve.c:563-568). The pseudo-row still
-		// counts as a candidate for a rowid, so a FROM item of this level
-		// with one makes it two: "ambiguous" (resolve.c:620-627).
-		if isRowidAliasName(x.Name) && c.ownLevelRowid(x.Qualifier) {
-			return 0, false, semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+		// counts as a candidate for a rowid, so a FROM item with one, of
+		// this level or an enclosing one, makes it two: "ambiguous"
+		// (resolve.c:620-627; cntTab is not reset between levels).
+		if isRowidAliasName(x.Name) {
+			for cc := c; cc != nil && !cc.ownLevelColumn(x); cc = cc.outer {
+				if cc.ownLevelRowid(x.Qualifier) {
+					if c.pager != nil {
+						c.pager.trigRowReads++
+					}
+					return 0, false, semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+				}
+			}
 		}
 		return 0, false, nil
 	}
@@ -2323,13 +2347,15 @@ func (c *compiler) ownLevelColumn(x ColumnExpr) bool {
 // ownLevelRowid reports that a FROM item of this compile's own level, named
 // qualifier, has a rowid (resolve.c:470's cntTab).
 func (c *compiler) ownLevelRowid(qualifier string) bool {
+	has := func(s *tableScope) bool {
+		return s != nil && equalFoldName(s.name, qualifier) && !spanHidesName(s) && !s.noRowid
+	}
 	for i := range c.scopes {
-		s := &c.scopes[i].tableScope
-		if equalFoldName(s.name, qualifier) && !spanHidesName(s) && !s.noRowid {
+		if has(&c.scopes[i].tableScope) {
 			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(c.regScopes, func(rs regScope) bool { return has(rs.scope) })
 }
 
 // answers reports that x is a column or rowid of a pseudo-row the event has.
@@ -2553,7 +2579,7 @@ func (c *compiler) resolveRowReg(x ColumnExpr) (int, bool, error) {
 					errVDBEUnsupported, x.Name)
 			}
 			hit = rs.regs[idx]
-		} else if !rs.scope.noRowid && isRowidAliasName(r33sFoldIdent(x.Name)) {
+		} else if !rs.scope.noRowid && isRowidAliasName(r33sFoldIdent(x.Name)) && !rs.scope.namesFiringRowid(x) {
 			// A real column of that name SHADOWS the pseudo-column, which the
 			// colIndex arm above already took -- the same order resolveColumnEx
 			// uses.
@@ -3392,6 +3418,9 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 				// candidates only while no real column matched).
 				continue
 			}
+			if s.namesFiringRowid(x) {
+				continue
+			}
 			if isRowidAliasName(x.Name) && !s.noRowid {
 				// Mirrors resolveColumnEx's identical rule: two
 				// FROM items sharing this qualifier both offer the pseudo-rowid,
@@ -3828,8 +3857,8 @@ func (c *compiler) compileRowSubCompare(op string, probe RowExpr, sub *SelectStm
 		}
 		c.emit(Instruction{Op: OpSCopy, P1: reg, P2: xBase + i})
 	}
-	subAffs, subMats, _ := c.pager.subqueryOutputAffinities(sub, c.affCtx())
-	subColls, _ := c.pager.subqueryOutputCollations(sub, c.affCtx())
+	subAffs, subMats, _ := c.pager.subqueryOutputAffinities(sub, c.subAffCtx())
+	subColls, _ := c.pager.subqueryOutputCollations(sub, c.subAffCtx())
 	affs := make([]affinity, arity)
 	colls := make([]string, arity)
 	// See the decline below: these three operators, and only these three, are
@@ -4507,8 +4536,8 @@ func (c *compiler) rowSubqueryProbe(x Expr) (sub *SelectStmt, affs []affinity, m
 		// the other operand decide".
 		return sq.Stmt, make([]affinity, n), make([]bool, n), make([]Expr, n), nil
 	}
-	affs, mats, aok := c.pager.subqueryOutputAffinities(sq.Stmt, c.affCtx())
-	colls, cok := c.pager.subqueryOutputCollations(sq.Stmt, c.affCtx())
+	affs, mats, aok := c.pager.subqueryOutputAffinities(sq.Stmt, c.subAffCtx())
+	colls, cok := c.pager.subqueryOutputCollations(sq.Stmt, c.subAffCtx())
 	if !aok || !cok || len(affs) != n || len(colls) != n {
 		return nil, nil, nil, nil, fmt.Errorf("%w: a row-value subquery operand whose per-column affinity/collation cannot be analyzed; comparing it under BINARY would be indistinguishable from a real answer", errVDBEUnsupported)
 	}
@@ -4606,8 +4635,8 @@ func (c *compiler) compileInSubquery(x InExpr) (int, error) {
 	// Per-column affinity and collation combine both sides (unlike the IN-list
 	// form), e.g. TEXT x IN (SELECT intcol) coerces numerically (subquery.test).
 	// See inSubCollation. An unanalyzable subquery leaves each column to X[i].
-	subAffs, subMats, _ := c.pager.subqueryOutputAffinities(x.Sub, c.affCtx())
-	subColls, _ := c.pager.subqueryOutputCollations(x.Sub, c.affCtx())
+	subAffs, subMats, _ := c.pager.subqueryOutputAffinities(x.Sub, c.subAffCtx())
+	subColls, _ := c.pager.subqueryOutputCollations(x.Sub, c.subAffCtx())
 	// A SUBQUERY probe has no element expressions, so its per-column operands
 	// are the synthetic affExpr/collExpr its own output columns yielded -- the
 	// same stand-ins the RIGHT side already uses, just on the left.

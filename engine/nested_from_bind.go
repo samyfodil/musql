@@ -1455,6 +1455,12 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 				}
 			}
 		}
+		if _, ok := b.p.trig.pseudoRowSide(zTab); ok && cnt == 0 && zDb == "" {
+			if b.p.trig.answers(ce) {
+				return nfLookup{unknown: true}, nil // compileColumn reads it
+			}
+			cntTab++
+		}
 		if cnt == 0 && cntTab >= 1 && pMatch != nil && isRowidAliasName(zCol) && (pMatch.visRow || pMatch.nested != nil) {
 			cnt = cntTab
 			if pMatch.nested == nil {

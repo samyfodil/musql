@@ -934,6 +934,10 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 	}
 	annotateNestedRowidNames(items, srcs, absToSrcs)
 	annotateNestedColNames(items, srcs, absToSrcs)
+	trig := enclosingTriggerCtx(c)
+	for i := range srcs {
+		_, srcs[i].scope.firingRowid = trig.pseudoRowSide(srcs[i].scope.name)
+	}
 	return srcs, nil
 }
 
@@ -2279,6 +2283,11 @@ func (p *ReadOnlyPager) resolveCorrelatedCTESource(c *compiler, state *joinDesug
 	trigReads := p.trigRowReads
 	prog, perr := compileSubProgram(p, b.core, barrier)
 	leave()
+	if perr != nil && p.trigRowReads != trigReads {
+		// The caller's path knows no firing row: a FROM item named "new" would
+		// answer there.
+		return joinSource{}, false, perr
+	}
 	if perr == nil && !prog.Correlated && p.trigRowReads != trigReads {
 		// A body that reads a trigger's NEW/OLD differs per firing row, which
 		// runCTEOnce cannot see: it runs as a derived table of this firing's

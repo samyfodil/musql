@@ -880,7 +880,7 @@ func windowProjScopeOffers(scopes []tableScope, x ColumnExpr) bool {
 		if _, ok := s.colIndex[lname]; ok {
 			return true
 		}
-		if !s.noRowid && isRowidAliasName(lname) {
+		if !s.noRowid && isRowidAliasName(lname) && !s.namesFiringRowid(x) {
 			return true
 		}
 	}
