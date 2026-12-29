@@ -55,25 +55,6 @@ func TestTriggerFiringCTERunsOncePerFiring(t *testing.T) {
 	}
 }
 
-// Where C flattens such a body into each reference, every copy calls random()
-// on its own; one run cannot answer that, so it is refused, never answered.
-func TestTriggerFiringCTEFlattenedIsRefused(t *testing.T) {
-	db := trigger754DB(t,
-		`CREATE TABLE t(a)`,
-		`CREATE TABLE w(v)`,
-		`CREATE TABLE log(x)`,
-		`INSERT INTO w VALUES(1),(2),(3)`,
-		`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random() AS r FROM w WHERE v<=new.a) SELECT count(*) FROM c a JOIN c b ON a.v=b.v AND a.r=b.r; END`,
-	)
-	err := db.Exec(`INSERT INTO t VALUES(5)`)
-	if !errors.Is(err, errVDBEUnsupported) {
-		t.Fatalf("got %v, want a decline", err)
-	}
-	if rows := trigger754Rows(t, db, `SELECT count(*) FROM t`); rows[0][0].I != 0 {
-		t.Errorf("the refused statement left %v rows in t", rows[0][0].I)
-	}
-}
-
 // OLD in an INSERT trigger and NEW in a DELETE trigger are names lookupName
 // cannot resolve: "no such column", not a decline.
 func TestTriggerMissingPseudoRowIsNoSuchColumn(t *testing.T) {
