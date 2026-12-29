@@ -235,6 +235,7 @@ func viewTriggerSchemaCtx(viewCols []columnInfo, event triggerEventKind) *evalCt
 func (db *DB) validateViewTriggerExprsOnce(viewCols []columnInfo, event triggerEventKind, trs []*triggerMeta) error {
 	schemaOuter := viewTriggerSchemaCtx(viewCols, event)
 	for _, tr := range trs {
+		tr = db.pinnedTrigger(tr)
 		if tr.when != nil {
 			if err := validateColumnRefs(tr.when, schemaOuter); err != nil {
 				return err
