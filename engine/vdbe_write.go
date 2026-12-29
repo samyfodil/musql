@@ -4756,13 +4756,17 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 	case ddlCreateView:
 		return m.wctx.db.CreateView(plan.sql)
 	case ddlDropIndex:
+		m.wctx.db.noteDDLTarget(plan.sql)
 		return m.wctx.db.DropIndex(plan.sql)
 	case ddlDropTable:
+		m.wctx.db.noteDDLTarget(plan.sql)
 		return m.wctx.db.DropTable(plan.sql)
 	case ddlDropView:
+		m.wctx.db.noteDDLTarget(plan.sql)
 		return m.wctx.db.DropView(plan.sql)
 	case ddlAlterTable:
 		db := m.wctx.db
+		db.noteDDLTarget(plan.sql)
 		err := db.AlterTable(plan.sql)
 		if undo := db.wsAlterUndo; undo != nil {
 			db.wsAlterUndo = nil
@@ -4774,6 +4778,7 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 	case ddlCreateTrigger:
 		return m.wctx.db.CreateTrigger(plan.sql)
 	case ddlDropTrigger:
+		m.wctx.db.noteDDLTarget(plan.sql)
 		return m.wctx.db.DropTrigger(plan.sql)
 	case ddlCreateVirtualTable:
 		return m.wctx.db.CreateVirtualTable(plan.sql)
