@@ -82,8 +82,9 @@ type ColumnExpr struct {
 	// qualified resolver branch tell the two apart.
 	UsingRepr bool
 
-	// authRef numbers this reference's span in the text an authorizer's parse
-	// recorded (authPass.spans, from 1); 0 in every other parse. It sits in
+	// authRef numbers this reference's span in the text an authorizer's or a
+	// RENAME COLUMN's parse recorded (parser.authSpans, from 1); 0 in every
+	// other parse. It sits in
 	// the padding after UsingRepr.
 	authRef int32
 
