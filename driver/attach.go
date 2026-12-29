@@ -243,10 +243,12 @@ func (c *Conn) attach(name, path string) error {
 		// /nonexistent/dir/x.db: no such file or directory" -- accepting where
 		// C rejects, which is worse than any message difference.
 		if err := attachPathOpenable(path); err != nil {
+			c.ensurePragmaState().ResetSchemas(false) // attachFunc's failure path
 			return err
 		}
 	}
 	if err := c.checkAttachEncoding(ad); err != nil {
+		c.ensurePragmaState().ResetSchemas(false)
 		return err
 	}
 	ad.lockingExclusive = c.lockingDefault
@@ -811,6 +813,8 @@ func (c *Conn) wireAttachedReaders(primary attachedReaderTarget) (closeAll func(
 		rp.SetLocalSchema(a.name)
 		rp.SetInMemory(a.isMem) // see memdb.go's memBacked
 		c.stampConnState(rp)    // carries PRAGMA trusted_schema too; see Conn.untrustedSchema
+		rp.SetJournalMode(a.journalMode)
+		rp.SetLockingModes(c.lockingDefault, a.lockingExclusive)
 		opened = append(opened, rp)
 		dbs = append(dbs, engine.AttachedDatabase{
 			Name: a.name, Pager: rp,

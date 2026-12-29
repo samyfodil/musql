@@ -13,6 +13,12 @@ import (
 // IsExplainStatement reports whether sqlText is an EXPLAIN (either form).
 func IsExplainStatement(sqlText string) bool { return stmtTextFlagsFor(sqlText).isExplain }
 
+// ExplainedStatement returns the statement an EXPLAIN, of either form, wraps.
+func ExplainedStatement(sqlText string) (string, bool) {
+	inner, mode := splitExplain(strings.TrimSpace(sqlText))
+	return inner, mode != explainNone
+}
+
 // ExplainWrapsWrite reports whether sqlText is an EXPLAIN of a write statement.
 func ExplainWrapsWrite(sqlText string) bool {
 	inner, mode := splitExplain(strings.TrimSpace(sqlText))

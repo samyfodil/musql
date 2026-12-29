@@ -96,6 +96,22 @@ func (db *DB) TakeTempSchemaReset() (reset, hadCookie bool) {
 	return reset, hadCookie
 }
 
+// resetSchemas is sqlite3ResetAllSchemasOfConnection's effect on what this
+// engine keeps of a loaded schema.
+func (db *DB) resetSchemas() {
+	db.rtreeConns.reset()
+	db.schemasReset = true
+}
+
+// TakeSchemaReset reports, once, that the schemas were reset, to be read again
+// by a later statement, and the database whose schema ALTER TABLE already read
+// again, with temp's (renameReloadSchema, alter.c).
+func (db *DB) TakeSchemaReset() (reset bool, reloaded string) {
+	reset, reloaded = db.schemasReset, db.schemaReloaded
+	db.schemasReset, db.schemaReloaded = false, ""
+	return reset, reloaded
+}
+
 // rawCatalogRows reads rp's catalog as VALUES, in the order Schema() reports
 // its rows, so a row can be inspected with its own NULLs intact.
 func rawCatalogRows(rp *ReadOnlyPager) ([][]Value, error) {

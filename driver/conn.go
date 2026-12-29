@@ -414,6 +414,11 @@ type Conn struct {
 	// FROM sqlite_temp_master" is an opener), and once open it stays open.
 	tempOpened bool
 
+	// cookieWatch is set while main's schema cookie may be stale, or the running
+	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
+	// does a statement pay for followMainCookie.
+	cookieWatch bool
+
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
 	// that makes a temp object and dropped by Close; C's temp database belongs
@@ -453,6 +458,9 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	pager.SetMainPath(path)
 	pager.SetTempOpen(c.tempOpened)
 	c.stampConnState(pager)
+	if path == c.path {
+		pager.SetLockingModes(c.lockingDefault, c.lockingMain)
+	}
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
 	}
@@ -868,17 +876,103 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	}
 	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
 		c.tempOpened = false
-		if c.pragmaState == nil {
-			c.pragmaState = &engine.PragmaConnState{}
-		}
-		c.pragmaState.ResetTempSchema(hadCookie)
+		c.ensurePragmaState().ResetSchemas(hadCookie)
 	}
+	c.noteSchemaReset(db)
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
 	// may have set it, and a statement that reached a reader/writer Vdbe with
 	// autocommit on may have CLEARED it (deferFKAutocommitApply). Reading it
 	// back rather than deciding here is what keeps that rule in one place.
 	// See Conn.deferFKs.
 	c.deferFKs = db.DeferForeignKeys()
+}
+
+// noteSchemaReset applies the schema resets db's last statement made, in C's
+// order: an ALTER's reload, then the rollback of its failure.
+func (c *Conn) noteSchemaReset(db *engine.DB) {
+	reset, reloaded := db.TakeSchemaReset()
+	if reloaded != "" {
+		c.ensurePragmaState().ReloadSchema(reloaded, c.tempOpened)
+	}
+	if reset {
+		c.ensurePragmaState().ResetSchemas(false)
+	}
+}
+
+// mayLeadWith reports whether sqlText can begin with a word whose first letter
+// is lower: one that begins with any other letter cannot, and anything else
+// (space, a comment) is left to the full test.
+func mayLeadWith(sqlText string, lower byte) bool {
+	if sqlText == "" {
+		return false
+	}
+	b := sqlText[0] | 0x20
+	return b == lower || b < 'a' || b > 'z'
+}
+
+// noteRebuild marks main's schema cookie stale when rebuilding main's session
+// found it moved by another connection, which C finds when a statement next
+// verifies it.
+func (c *Conn) noteRebuild(nw *engine.Session) {
+	if nw == c.ndb && nw.TakeSchemaMoved() {
+		c.ensurePragmaState().StaleMainCookie()
+		c.cookieWatch = true
+	}
+}
+
+// afterStatement follows main's schema cookie after a statement the caller ran,
+// when cookieWatch asks for it. execArgs and queryArgs leave this to their
+// callers, so a statement they run for another is followed once, as that one.
+func (c *Conn) afterStatement(sqlText string, err error) {
+	if c.cookieWatch {
+		c.followMainCookie(sqlText, err)
+	}
+}
+
+// execArgsFollowed and queryArgsFollowed are execArgs and queryArgs for a
+// statement of the caller's own (afterStatement).
+func (c *Conn) execArgsFollowed(sqlText string, args []engine.Value) (driver.Result, error) {
+	res, err := c.execArgs(sqlText, args)
+	c.afterStatement(sqlText, err)
+	return res, err
+}
+
+func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Rows, error) {
+	rows, err := c.queryArgs(sqlText, args)
+	c.afterStatement(sqlText, err)
+	return rows, err
+}
+
+// followMainCookie follows main's schema cookie across a statement that ran
+// under cookieWatch. A statement that verifies it while it is stale makes
+// OP_Transaction reset main's and temp's schemas, which its reprepare reads
+// again (vdbe.c).
+func (c *Conn) followMainCookie(sqlText string, err error) {
+	if c.pragmaState.MainCookieStale() {
+		db := c.tx
+		if db == nil && c.ndb != nil {
+			db = c.ndb.DB
+		}
+		checked, known := false, false
+		if db != nil {
+			checked, known = db.MainCookieChecked(sqlText, err)
+		}
+		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+	}
+	if err == nil && isPragmaStmt(sqlText) {
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
+			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
+			c.ensurePragmaState().StaleMainCookie()
+		}
+	}
+	c.cookieWatch = c.pragmaState.MainCookieStale()
+}
+
+func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
+	if c.pragmaState == nil {
+		c.pragmaState = &engine.PragmaConnState{}
+	}
+	return c.pragmaState
 }
 
 // stampConnState is noteConnState's read-side mirror: it puts this Conn's
@@ -913,9 +1007,12 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	p.SetAutomaticIndex(!c.noAutomaticIndex)
 	p.SetFullColumnNames(c.fullColumnNames)
 	p.SetShortColumnNames(!c.shortColumnNamesOff)
+	p.SetQueryOnly(c.queryOnly)
+	p.SetRecursiveTriggers(c.recursiveTriggers)
+	p.SetLegacyAlterTable(c.legacyAlterTable)
 	// The per-database tuning values ride along because one of them is now
 	// READABLE from a SELECT: "SELECT * FROM pragma_cache_size" (engine's
-	// pragmaVtabSchemaOnlyHidden). The setter is answered from Conn state
+	// pragmaVtabShape). The setter is answered from Conn state
 	// (tuningPragma) and never reaches a session, so a pager that never heard
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
@@ -1078,6 +1175,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// saw the statement. plainDML caches that verdict per statement text (see
 	// Conn.plainStmts) and skips them outright once it is known.
 	if !c.plainDML(sqlText) {
+		if mayLeadWith(sqlText, 'p') {
+			c.cookieWatch = true // it may set schema_version
+		}
 		// ATTACH/DETACH DATABASE manage the connection's attached-database set
 		// (attach.go); they never reach the engine's own Exec.
 		if res, handled, err := c.handleAttachDetach(sqlText, args); handled {
@@ -1944,6 +2044,9 @@ func (c *Conn) writableSchemaPragma(sqlText string) (driver.Rows, bool, error) {
 		return nil, false, nil // let the engine reload it, or decline in its own wording
 	}
 	c.writableSchema = on
+	if isReset {
+		c.ensurePragmaState().ResetSchemas(false)
+	}
 	if on {
 		// Turning it ON lifts corruptSchema's latch: the reload C retries at the
 		// next prepare takes the silent arm (prepare.c:45-46), as the engine's own
@@ -2373,6 +2476,13 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
 	c.noteTempUse(sqlText)
+	// C sets writable_schema, and resets the schemas for RESET, while it
+	// prepares the pragma (PragTyp_FLAG, pragma.c), so an EXPLAIN of it does too.
+	if mayLeadWith(sqlText, 'e') {
+		if inner, ok := engine.ExplainedStatement(sqlText); ok {
+			c.writableSchemaPragma(inner)
+		}
+	}
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
 	// one of the is*Pragma helpers above), which fails outright unless
@@ -2384,6 +2494,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// each one returns) instead of paying for every single one on every
 	// non-pragma query.
 	if isPragmaStmt(sqlText) {
+		c.cookieWatch = true // it may set schema_version
 		// The same decline the Exec path applies, for the same reason: a getter
 		// answering a value for a mechanism the format does not have is a wrong
 		// answer, not a courtesy. See pragmaDeclines.
@@ -3106,12 +3217,14 @@ func (c *Conn) execSavepointStmt(kind engine.SavepointKind, name, sqlText string
 	if err := c.tx.Exec(sqlText); err != nil {
 		return nil, err
 	}
+	c.noteSchemaReset(c.tx) // ROLLBACK TO
 	// Every joined attachment keeps the same savepoint stack as main, so a
 	// ROLLBACK TO undoes its writes too (auxTxnDB).
 	for _, db := range c.txAux {
 		if err := db.Exec(sqlText); err != nil {
 			return nil, err
 		}
+		c.noteSchemaReset(db)
 	}
 	// Did that statement end the transaction the savepoint started? Ask the
 	// ENGINE rather than compare names: RELEASE frees the INNERMOST savepoint

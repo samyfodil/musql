@@ -810,19 +810,6 @@ func tableColListEnd(sqlText string) (int, bool) {
 	return 0, false
 }
 
-// noteSchemaChange records that a DDL statement succeeded, for
-// rollbackTxn/rollbackToSavepoint (DB.txSchemaChanged). Called only from
-// opDdl's CREATE/DROP/ALTER cases around each Create*/Drop*/AlterTable call.
-// The mutators are all-or-nothing, so err==nil matches build.c's
-// unconditional DBFLAG_SchemaChange sites (build.c:588/885/2961/4407,
-// trigger.c:768, vdbe.c:4265/7141).
-func (db *DB) noteSchemaChange(err error) error {
-	if err == nil {
-		db.txSchemaChanged = true
-	}
-	return err
-}
-
 // sqlWellFormedStatement reports whether sqlText lexes and balances its
 // parentheses, a coarse stand-in for "sqlite3Prepare would accept some
 // statement" (sqlite3InitCallback, prepare.c:96, 145, ignores the row's
