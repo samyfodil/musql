@@ -392,13 +392,108 @@ func (p *ReadOnlyPager) upfromFlattenedJoin(sel *SelectStmt, tbl *tableMeta) *Se
 		}) || rebinds {
 			return nil
 		}
-		if it.Join != JoinLeft {
+	}
+	// Every ON clause sits ahead of the WHERE, an outer join's too, and a
+	// LEFT JOIN the WHERE turns into an inner one (tag-select-0220) leaves its
+	// ON there as an inner join's.
+	var jts []joinedTable
+	var reduced []bool
+	if slices.ContainsFunc(from, func(it FromItem) bool { return it.Join == JoinLeft }) {
+		var err error
+		if jts, err = p.resolveFromColumns(from); err != nil || len(jts) != len(from) {
+			return nil
+		}
+		srcs := make([]joinSource, len(from))
+		for i, it := range from {
+			srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
+		}
+		scopes := buildScopes(jts)
+		reduced = cOuterJoinsReduced(jts, scopes, srcs, u.Where, true)
+		for i := range srcs {
+			srcs[i].left = srcs[i].left && !reduced[i]
+		}
+		if more := cOuterJoinsReduced(jts, scopes, srcs, u.Where, true); slices.Contains(more, true) {
+			// C runs the loop again once it flattens a subquery, and an
+			// earlier join reduces through a later one's ON then.
+			if !p.upfromRestarts(u, from, reduced) {
+				return nil
+			}
+			for i := range more {
+				if more[i] {
+					reduced[i], srcs[i].left = true, false
+				}
+			}
+			if slices.Contains(cOuterJoinsReduced(jts, scopes, srcs, u.Where, true), true) {
+				return nil
+			}
+		}
+	}
+	for i := 1; i < len(from); i++ {
+		it := &from[i]
+		if it.Join == JoinLeft && reduced[i] {
+			it.Join = JoinInner
+		}
+		if it.On != nil && it.Join != JoinLeft {
 			and(it.On)
 			it.On = nil
 		}
 	}
 	and(u.Where)
+	if jts != nil {
+		// The planner reduces the joins again, with the ON clauses after the
+		// WHERE: it must find none that C left outer.
+		srcs := make([]joinSource, len(from))
+		for i, it := range from {
+			srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
+		}
+		if slices.Contains(wherePlanOuterJoinsReduced(jts, buildScopes(jts), srcs, where), true) {
+			return nil
+		}
+	}
 	out := *u
 	out.From, out.Where = from, where
 	return &out
+}
+
+// upfromRestarts reports that C's FROM loop over from, the pass-one join of
+// u with the target first, flattens a subquery at or past the last join it
+// reduced, and so runs again (select.c:7882, "i = -1"). False where that is
+// not certain.
+func (p *ReadOnlyPager) upfromRestarts(u *SelectStmt, from []FromItem, reduced []bool) bool {
+	last := -1
+	for i, r := range reduced {
+		if r {
+			last = i
+		}
+	}
+	items := slices.Clone(from)
+	for i := range items {
+		if reduced[i] {
+			items[i].Join = JoinInner
+		}
+	}
+	parent := *u
+	parent.From = items
+	for j := 1; j < len(items); j++ {
+		body, _, _, ok := p.cSubqueryBody(items[j])
+		if !ok || body == nil {
+			continue
+		}
+		if j < last {
+			// Flattened, its ORDER BY or LIMIT would move onto the parent
+			// and change what follows.
+			if len(body.OrderBy) != 0 || body.Limit != nil || body.LimitParam != nil {
+				return false
+			}
+			continue
+		}
+		flat, certain := p.cFlattens(&parent, items, j)
+		if !certain {
+			return false
+		}
+		if flat {
+			return true
+		}
+	}
+	return false
 }
