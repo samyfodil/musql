@@ -1636,12 +1636,13 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	return nil
 }
 
-// triggerOnTemp reports whether C's re-parse of tr binds it to a TEMP object.
-// sqlite3BeginTrigger looks an ON clause that names no database up TEMP-first
-// and, finding it in TEMP, moves the trigger there (iDb 1): its NEW and OLD are
-// that object's and its body is not pinned. on is the name as written.
+// triggerOnTemp reports whether C's re-parse of tr, bound to a table outside
+// TEMP, binds it to a TEMP object instead. sqlite3BeginTrigger looks an ON
+// clause that names no database up TEMP-first and, finding it in TEMP, moves the
+// trigger there (iDb 1): its NEW and OLD are that object's and its body is not
+// pinned. on is the name as written.
 func (db *DB) triggerOnTemp(tr *triggerMeta) (on string, ok bool) {
-	if tr.isTemp || tr.tableAttachName != "" || !db.tempHolds(tr.table) {
+	if tr.tableIsTemp || tr.tableAttachName != "" || !db.tempHolds(tr.table) {
 		return "", false
 	}
 	stmt, err := parseCreateTriggerStmt(tr.sql)

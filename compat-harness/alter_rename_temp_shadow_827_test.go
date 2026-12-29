@@ -157,6 +157,18 @@ func TestAlterRenameTempShadow827(t *testing.T) {
 			"CREATE TEMP TABLE o(z)",
 			"ALTER TABLE m RENAME TO y",
 		)},
+		{"2 unqualified temp trigger on a main table", with(
+			"CREATE TABLE m(x)", "CREATE TABLE o(k)",
+			"CREATE TEMP TRIGGER tr AFTER INSERT ON o BEGIN SELECT new.k; END",
+			"CREATE TEMP TABLE o(z)",
+			"ALTER TABLE m RENAME TO y",
+		)},
+		{"2 unqualified temp trigger on a main table, temp view shadow", with(
+			"CREATE TABLE m(x)", "CREATE TABLE o(k)",
+			"CREATE TEMP TRIGGER tr BEFORE INSERT ON o BEGIN SELECT new.k; END",
+			"CREATE TEMP VIEW o AS SELECT 1 AS k",
+			"ALTER TABLE m RENAME TO y",
+		)},
 		{"3 view over the shadowed name", with(
 			"CREATE TABLE m(x)", "CREATE TABLE o(k)", "INSERT INTO o VALUES(4)",
 			"CREATE VIEW vo AS SELECT k FROM o",
