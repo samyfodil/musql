@@ -268,7 +268,7 @@ func viewInsertColIdx(cols []string, viewName string, viewCols []columnInfo) ([]
 	for i, cn := range cols {
 		idx, ok := ci[r33sFoldIdent(cn)]
 		if !ok {
-			return nil, fmt.Errorf("engine: table %s has no column named %s", viewName, cn)
+			return nil, checkSchema(fmt.Errorf("engine: table %s has no column named %s", viewName, cn))
 		}
 		colIdx[i] = idx
 	}

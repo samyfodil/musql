@@ -119,7 +119,7 @@ func buildUpdateFromSelect(stmt *updateStmt, tbl *tableMeta, lookup func(FromIte
 		folded := r33sFoldIdent(name)
 		if seenNames[folded] {
 			if lookup == nil {
-				return nil, 0, semanticf("engine: ambiguous column name: %s", name)
+				return nil, 0, checkSchema(semanticf("engine: ambiguous column name: %s", name))
 			}
 			if err := updateFromDupError(stmt, tbl, targetName, lookup); err != nil {
 				return nil, 0, err

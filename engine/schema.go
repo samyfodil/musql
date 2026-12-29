@@ -101,7 +101,7 @@ func (p *ReadOnlyPager) TableRoot(name string) (uint32, error) {
 			return r.RootPage, nil
 		}
 	}
-	return 0, fmt.Errorf("engine: no such table: %s", name)
+	return 0, checkSchema(fmt.Errorf("engine: no such table: %s", name))
 }
 
 // Rows reads every row of the named table, in ascending rowid order. It is a

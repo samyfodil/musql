@@ -405,7 +405,7 @@ func (p *ReadOnlyPager) resolveCTERows(name string, b *cteBinding, params []Valu
 			return nil, nil, fmt.Errorf("engine: circular reference: %s", name)
 		}
 	}
-	if t := p.cookieTrace; t != nil && t.on {
+	if t := p.trace(); t != nil {
 		t.ranCTE(b)
 	}
 	p.cteExpansion = append(p.cteExpansion, cteExpansionFrame{name: name, b: b})

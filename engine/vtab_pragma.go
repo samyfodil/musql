@@ -330,8 +330,8 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 	if schemaV.Typ != Null {
 		stmt.Schema = valueToText(schemaV)
 	}
-	if p != nil && p.cookieTrace != nil && p.cookieTrace.on {
-		p.cookieTrace.ranPragma(p, stmt)
+	if tr := p.trace(); tr != nil {
+		defer tr.ranPragma()()
 	}
 	// No argument (absent, or an explicit NULL) for an arg-taking pragma: zero
 	// rows, except the whole-database listings.

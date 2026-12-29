@@ -2284,7 +2284,7 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		// counts as a candidate for a rowid, so a FROM item of this level
 		// with one makes it two: "ambiguous" (resolve.c:620-627).
 		if isRowidAliasName(x.Name) && c.ownLevelRowid(x.Qualifier) {
-			return 0, false, semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+			return 0, false, checkSchema(semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 		}
 		return 0, false, nil
 	}
@@ -2499,7 +2499,7 @@ func (c *compiler) emitExcludedParam(ec *exclCompileCtx, x ColumnExpr) (int, boo
 	if idx, ok := buildColIndex(ec.cols)[r33sFoldIdent(x.Name)]; ok {
 		col = idx
 	} else if !isRowidAliasName(r33sFoldIdent(x.Name)) || ec.noRowid {
-		return 0, false, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+		return 0, false, checkSchema(semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name))
 	}
 	dst := c.allocN(1)
 	c.poisonSubSinks()
@@ -2581,7 +2581,7 @@ func (c *compiler) resolveRowReg(x ColumnExpr) (int, bool, error) {
 	// hit otherwise), so exactly one match is the answer and a second is the
 	// "ambiguous column name" C SQLite raises (resolve.c:784).
 	if hits > 1 {
-		return 0, false, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, false, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if hits != 1 {
 		return 0, false, nil
@@ -2702,7 +2702,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 				return 0, semanticf("%v", serr)
 			}
 			if !ok {
-				return 0, semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name)
+				return 0, checkSchema(semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 			}
 		case c.ownSchema != "" && ownSchemaQualifier(c.ownSchema, x.Schema):
 			// No pager but a live write session: the qualifier is still decidable,
@@ -2972,9 +2972,9 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 		// unknown QUALIFIER is still "no such column: nosuch.a", not "no such
 		// table". semanticf because C rejects it at prepare time.
 		if x.Schema != "" {
-			return 0, semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name)
+			return 0, checkSchema(semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 		}
-		return 0, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+		return 0, checkSchema(semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name))
 	}
 	// An unquoted TRUE/FALSE that resolves to no column anywhere falls back to 1/0,
 	// as the row read does (columnRowValue). Only a plain "no such column" miss
@@ -2988,7 +2988,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 	// reached RUN state (vdbeaux.c:3335, 3481). Qualified forms keep declining:
 	// the write compiler declines some shapes before building the scope set a
 	// qualifier is resolved against.
-	return 0, semanticf("engine: no such column: %s", x.Name)
+	return 0, checkSchema(semanticf("engine: no such column: %s", x.Name))
 }
 
 // emitColumnRead emits the read of an already-resolved column/rowid: at level 0
@@ -3377,7 +3377,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 				// synthesized condition against a chosen representative, not a
 				// reference the user wrote.
 				if !x.UsingRepr && !x.UsingPinned && qualifiedScopeAmbiguous(scopes, i, lname, wantDBIdx, filterByDB) {
-					return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+					return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 				}
 				// A desugared USING/NATURAL condition (x.UsingRepr) reading its representative
 				// takes the RIGHT/FULL coalesce fallback too, but only from items strictly
@@ -3410,7 +3410,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 						continue
 					}
 					if equalFoldName(other.name, x.Qualifier) && !other.noRowid {
-						return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+						return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 					}
 				}
 				return s.cursor, 0, true, true, fb, nil
@@ -3421,7 +3421,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 				// qualifier are ambiguous as above.
 				for _, other := range scopes[i+1:] {
 					if equalFoldName(other.name, x.Qualifier) && (!other.noRowid || other.groupMemberRowid) {
-						return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+						return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 					}
 				}
 				return s.cursor, s.colBase + s.groupRowidRel, false, true, fb, nil
@@ -3520,13 +3520,13 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 		}
 	}
 	if foundCursor == -1 && rowidCands > 1 {
-		return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if unknownRowid && foundCursor == -1 {
 		return 0, 0, false, false, fb, fmt.Errorf("%w: %s with a member of a re-wrapped parenthesized join group in scope", errVDBEUnsupported, x.Name)
 	}
 	if ambiguous {
-		return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if restarted {
 		return foundCursor, foundIdx, false, true, fb, nil

@@ -423,11 +423,8 @@ type Conn struct {
 	// statement may make one so (a PRAGMA, a rebuild of main's session): only
 	// then does a statement pay for following them (beforeStatement).
 	cookieWatch bool
-	// cookieText is the statement beforeStatement classified, cookieVerdict
-	// what it verifies by rule, and cookieTraced that its programs say the rest.
-	cookieText    string
-	cookieVerdict engine.CookieVerdict
-	cookieTraced  bool
+	// cookieText is the statement cookieTrace follows.
+	cookieText string
 	// cookieTrace is set on the connection's sessions and pagers once a
 	// statement is followed: for a stale cookie, or for main's transaction.
 	cookieTrace *engine.CookieTrace
@@ -1058,7 +1055,7 @@ func mayLeadWith(sqlText string, lower byte) bool {
 func (c *Conn) noteRebuild(nw *engine.Session) {
 	if nw == c.ndb && nw.TakeSchemaMoved() {
 		c.ensurePragmaState().StaleCookie("main")
-		if !c.cookieWatch {
+		if !c.cookieTrace.On() {
 			// The statement being run was not followed: it is now.
 			c.cookieWatch = true
 			c.classifyCookies(c.stmtText)
@@ -1098,19 +1095,15 @@ func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Ro
 	return rows, err
 }
 
-// classifyCookies readies sqlText's cookie checks: its programs report them
-// as they start (engine.CookieTrace), and the other statements are classified
-// against the catalog they prepare with.
+// classifyCookies follows sqlText's cookie checks: its programs report them as
+// they start, and the other statements' implementations where C codes them
+// (engine.CookieTrace).
 func (c *Conn) classifyCookies(sqlText string) {
-	c.cookieText, c.cookieTraced = "", false
+	c.cookieText = ""
 	if !c.pragmaState.CookiesStale() && !c.followsMain() {
 		return
 	}
 	c.cookieText = sqlText
-	if !engine.CookieProgramVerb(sqlText) {
-		c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
-		return
-	}
 	if c.cookieTrace == nil {
 		c.cookieTrace = &engine.CookieTrace{}
 		if c.ndb != nil {
@@ -1120,52 +1113,30 @@ func (c *Conn) classifyCookies(sqlText string) {
 	if c.tx != nil {
 		c.tx.SetCookieTrace(c.cookieTrace)
 	}
-	c.cookieTrace.Start(c.pragmaState, c.cookieDB(), cookieCatalog{c}, c.tempOpened)
-	c.cookieTraced = true
-	// CREATE TABLE ... AS writes its own database as well.
-	c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
+	c.cookieTrace.Start(c.pragmaState, cookieCatalog{c}, c.tempOpened)
 }
 
 // followCookies applies a statement that ran under cookieWatch: one that
 // verifies a stale cookie makes OP_Transaction reset that database's schema
 // and temp's, which its reprepare reads again (vdbe.c).
 func (c *Conn) followCookies(sqlText string, err error) {
-	mainV, known := c.cookieVerdict, c.cookieText != "" && c.cookieText == sqlText
-	if c.cookieTraced || c.pragmaState.CookiesStale() {
-		e := engine.CookieErrRan
-		if err != nil {
-			e = engine.CookieCheckOfError(sqlText, err)
-		}
-		switch {
-		case !c.cookieTraced:
-			v := c.cookieVerdict
-			if c.cookieText != sqlText {
-				v = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, true)
-			}
-			c.pragmaState.CheckCookies(v, e, c.tempOpened)
-		default:
-			// The programs that started applied their own checks.
-			began, unsure := c.cookieTrace.Stop()
-			v := c.cookieVerdict
-			if verb, _ := engine.LeadingStatementVerb(strings.TrimSpace(sqlText)); unsure || !began && e == engine.CookieErrRan && verb != "CREATE" {
-				// Checks that never ran (a CTE body's, a pragma table's), or a
-				// statement that ran no program this saw.
-				v.All = true
-			}
-			c.pragmaState.CheckCookies(v, e, c.tempOpened)
-			opened, all := c.cookieTrace.Opened()
-			mainV = v
-			mainV.Sure = slices.Concat(v.Sure, opened)
-			mainV.All = v.All || all
-		}
+	var v engine.CookieVerdict
+	prepared, known := true, c.cookieText != "" && c.cookieText == sqlText
+	switch {
+	case known:
+		v, prepared = c.cookieTrace.Stop(err)
+	case c.pragmaState.CookiesStale():
+		// Not followed from its start: it may have checked any.
+		v.All = true
+		c.pragmaState.CheckCookies(v, c.tempOpened)
 	}
-	c.cookieText, c.cookieTraced = "", false
+	c.cookieText = ""
 	if err == nil && isPragmaStmt(sqlText) {
 		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue {
 			c.ensurePragmaState().StaleCookie(stmt.Schema)
 		}
 	}
-	c.followMainTxn(sqlText, err, mainV, known)
+	c.followMainTxn(sqlText, err, v, prepared, known)
 	c.cookieWatch = c.pragmaState.CookiesStale() || c.followsMain()
 }
 
@@ -1175,17 +1146,7 @@ func (c *Conn) followsMain() bool {
 	return c.shownAutoVacuum != 0 || c.tx != nil && c.watchMain && !c.mainHeld
 }
 
-func (c *Conn) cookieDB() *engine.DB {
-	if c.tx != nil {
-		return c.tx
-	}
-	if c.ndb != nil {
-		return c.ndb.DB
-	}
-	return nil
-}
-
-// cookieCatalog is the connection's attached databases, for the classifier.
+// cookieCatalog is the connection's attached databases, for the trace.
 type cookieCatalog struct{ c *Conn }
 
 func (k cookieCatalog) AttachedNames() []string {
@@ -1196,21 +1157,10 @@ func (k cookieCatalog) AttachedNames() []string {
 	return names
 }
 
-func (k cookieCatalog) TempOpen() bool { return k.c.tempOpened }
-
-func (k cookieCatalog) HasObject(schema, name string, types ...string) bool {
-	for _, a := range k.c.attached {
-		if r33sIdentEq(a.name, schema) {
-			return k.c.dbHasTable(a.path, name, types...)
-		}
-	}
-	return false
-}
-
 // followMainTxn drops shownAutoVacuum when a statement starts main's
 // transaction, which reads the file's mode again (lockBtree); one already held
 // reads nothing.
-func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.CookieVerdict, known bool) {
+func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.CookieVerdict, prepared, known bool) {
 	held := c.tx != nil && c.mainHeld
 	if held || c.shownAutoVacuum == 0 && !(c.tx != nil && c.watchMain) {
 		return
@@ -1222,7 +1172,7 @@ func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.Cooki
 	starts, sure := true, true
 	if db != nil {
 		var none bool
-		none, sure = db.StartsNoMainTransaction(sqlText, failed, verified, known)
+		none, sure = db.StartsNoMainTransaction(sqlText, failed, verified, prepared, known)
 		starts = !none
 	}
 	// ATTACH and DETACH may change what another name means.

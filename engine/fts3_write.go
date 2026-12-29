@@ -806,7 +806,7 @@ func (db *DB) updateFts3(vm *vtabMeta, m fts3Module, stmt *updateStmt, args []Va
 			pos = fts3SetRowidSynonymNoOp
 		}
 		if pos < 0 && pos != fts3SetRowidSynonymNoOp {
-			return 0, fmt.Errorf("engine: UPDATE %s: no such column: %s", stmt.table, a.col)
+			return 0, checkSchema(fmt.Errorf("engine: UPDATE %s: no such column: %s", stmt.table, a.col))
 		}
 		setIdx[i] = pos
 	}

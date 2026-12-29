@@ -124,7 +124,7 @@ func checkGeneratedColumnExpr(e Expr, idx map[string]int, seen map[int]bool) err
 				if x.FallbackLiteral != nil {
 					return nil
 				}
-				return fmt.Errorf("engine: no such column: %s", x.Name)
+				return checkSchema(fmt.Errorf("engine: no such column: %s", x.Name))
 			}
 			seen[i] = true
 			return nil

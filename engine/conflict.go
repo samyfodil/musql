@@ -347,7 +347,7 @@ func validateUpsertTarget(db *DB, tbl *tableMeta, targetCols, targetCollations [
 	// or UNIQUE constraint" here, which is true and is not what C says.
 	for _, n := range targetCols {
 		if _, ok := resolveColumnOrRowidTarget(tbl, n); !ok {
-			return semanticf("engine: no such column: %s", n)
+			return checkSchema(semanticf("engine: no such column: %s", n))
 		}
 	}
 	key := targetKey(targetCols)

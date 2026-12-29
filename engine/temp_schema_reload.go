@@ -76,25 +76,16 @@ func cookieDatabase(schema string) string {
 func (st *PragmaConnState) CookiesStale() bool { return st != nil && len(st.staleCookies) > 0 }
 
 // CheckCookies applies a statement that ran while a cookie was stale: v is
-// what it verifies and e what its error did. Each OP_Transaction that finds a
-// stale cookie resets that database's schema and temp's
-// (sqlite3ResetOneSchema), which the reprepare reads again.
-func (st *PragmaConnState) CheckCookies(v CookieVerdict, e CookieErrCheck, tempOpen bool) {
+// what it verified. Each OP_Transaction that finds a stale cookie resets that
+// database's schema and temp's (sqlite3ResetOneSchema), which the reprepare
+// reads again.
+func (st *PragmaConnState) CheckCookies(v CookieVerdict, tempOpen bool) {
 	if st == nil || len(st.staleCookies) == 0 {
 		return
 	}
 	level := func(d string) uint8 {
 		switch {
-		case e == CookieErrAll:
-			return 2
-		case e == CookieErrPrepare:
-			return 0
-		case e == CookieErrUnknown:
-			return 1
-		case slices.Contains(v.Sure, d):
-			if e == CookieErrPerhapsRan {
-				return 1
-			}
+		case v.Every, slices.Contains(v.Sure, d):
 			return 2
 		case v.All || slices.Contains(v.Maybe, d):
 			return 1

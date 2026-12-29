@@ -635,7 +635,7 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 		// (select.c:5487). Checked before the branch dispatch, since those branches
 		// return early. "NOT INDEXED" never sets IndexedBy.
 		if it.IndexedBy != "" && itemHasNoIndexChain(p, it) {
-			return nil, semanticf("engine: no such index: %s", it.IndexedBy)
+			return nil, checkSchema(semanticf("engine: no such index: %s", it.IndexedBy))
 		}
 		// A table-valued function call ("generate_series(1,10)", vtab.go)
 		// resolves to a materialized virtual-table row source -- see
@@ -798,7 +798,7 @@ func resolveJoinSources(p *ReadOnlyPager, c *compiler, items []FromItem) ([]join
 			// even when an index of that name exists on some other table.
 			// Verified directly (indexedby.test).
 			if it.IndexedBy != "" {
-				return nil, fmt.Errorf("engine: no such index: %s", it.IndexedBy)
+				return nil, checkSchema(fmt.Errorf("engine: no such index: %s", it.IndexedBy))
 			}
 			vs, vserr := rp.resolveViewSource(c, &state, i, it, pcv, offset)
 			if vserr != nil {
@@ -1452,7 +1452,7 @@ func checkOneRebuiltGroup(members []FromItem, scopes map[int]compileScope, base 
 		// (selectExpander, the bUsingTerm entry), and lookupName skips only the
 		// members whose own USING names it: two others make it ambiguous.
 		if declaring > coalesceCount[ln]+1 {
-			return semanticf("engine: ambiguous column name: %s", n)
+			return checkSchema(semanticf("engine: ambiguous column name: %s", n))
 		}
 	}
 	if len(coalesced) > 0 {
@@ -1896,6 +1896,10 @@ func (p *ReadOnlyPager) resolveVtabSource(c *compiler, state *joinDesugarState, 
 	for ci, vc := range vcols {
 		cols[ci] = columnInfo{Name: vc.Name, DeclType: vc.Type, Aff: vtabColumnAffinity(vc), Hidden: vc.Hidden, Unindexed: vc.Unindexed}
 	}
+	if h := hiddenColIndices(cols); len(it.TableFuncArgs) > len(h) {
+		// whereexpr.c:1922, as C codes the table.
+		return joinSource{}, semanticf("engine: too many arguments on %s() - max %d", r33sFoldIdent(it.Table), len(h))
+	}
 	name := it.Alias
 	if name == "" {
 		name = it.Table
@@ -1961,7 +1965,7 @@ func viewBodyNoSuchTableRewrite(err error) error {
 		return err
 	}
 	rewritten := rewriteViewNoSuchTable(fmt.Errorf("%s", err.Error()))
-	return semanticf("%s", rewritten.Error())
+	return keepCheckSchema(err, semanticf("%s", rewritten.Error()))
 }
 
 // resolveViewColumns computes a view's output columns (the compiled body's

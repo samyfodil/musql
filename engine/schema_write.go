@@ -257,7 +257,7 @@ func (db *DB) createTable(createSQL string, params []Value) error {
 		return err
 	}
 	if err := db.checkReservedObjectName(name); err != nil {
-		return err
+		return checkSchema(err)
 	}
 	// Every collision below is scoped to the catalog this table is being
 	// created in: "CREATE TEMP TABLE tbl" and "CREATE TABLE main.tbl" both
@@ -266,19 +266,20 @@ func (db *DB) createTable(createSQL string, params []Value) error {
 	scope := createScope(isTemp)
 	if db.findTableMetaIn(scope, name) != nil {
 		if ifNotExists {
+			db.trace().verify(nil, db.cookieOf(isTemp))
 			return nil // "CREATE TABLE IF NOT EXISTS" over an existing table is a no-op
 		}
-		return fmt.Errorf("engine: table %s already exists", name)
+		return checkSchema(fmt.Errorf("engine: table %s already exists", name))
 	}
 	if db.findViewMetaIn(scope, name) != nil {
-		return fmt.Errorf("engine: view %s already exists", name)
+		return checkSchema(fmt.Errorf("engine: view %s already exists", name))
 	}
 	// An INDEX of the same name collides too -- tables, views and indexes
 	// share ONE namespace in SQLite (only triggers get their own). Verified
 	// directly: this is a hard error even under IF NOT EXISTS, which only
 	// ever suppresses a same-kind collision.
 	if db.findIndexMetaIn(scope, name) != nil {
-		return fmt.Errorf("engine: there is already an index named %s", name)
+		return checkSchema(fmt.Errorf("engine: there is already an index named %s", name))
 	}
 	withoutRowid, strict, err := parseTableTailClauses(createSQL)
 	if err != nil {
@@ -325,6 +326,8 @@ func (db *DB) createTable(createSQL string, params []Value) error {
 	if err != nil {
 		return err
 	}
+	// sqlite3StartTable's sqlite3BeginWriteOperation.
+	db.trace().verify(nil, db.cookieOf(isTemp))
 	db.tables = append(db.tables, &tableMeta{
 		schemaSeq:     db.nextSchemaSeq(isTemp),
 		isTemp:        isTemp,
@@ -890,27 +893,31 @@ func tryParseCreateTableAsSelect(createSQL string) (name string, isTemp bool, st
 // row through insertRowFromValues.
 func (db *DB) createTableAsSelect(name string, isTemp bool, sel *SelectStmt, ifNotExists bool, params []Value) error {
 	if err := db.checkReservedObjectName(name); err != nil {
-		return err
+		return checkSchema(err)
 	}
 	scope := createScope(isTemp)
 	if db.findTableMetaIn(scope, name) != nil {
 		if ifNotExists {
+			db.trace().verify(nil, db.cookieOf(isTemp))
 			db.journalCTAS(params, "")
 			return nil // sqlite3StartTable: IF NOT EXISTS over an existing table makes no table and runs no SELECT
 		}
-		return fmt.Errorf("engine: table %s already exists", name)
+		return checkSchema(fmt.Errorf("engine: table %s already exists", name))
 	}
 	if db.findViewMetaIn(scope, name) != nil {
-		return fmt.Errorf("engine: view %s already exists", name)
+		return checkSchema(fmt.Errorf("engine: view %s already exists", name))
 	}
 	if db.findIndexMetaIn(scope, name) != nil {
-		return fmt.Errorf("engine: there is already an index named %s", name)
+		return checkSchema(fmt.Errorf("engine: there is already an index named %s", name))
 	}
 	for _, c := range sel.Columns {
 		if c.Star && len(sel.From) == 0 {
 			return fmt.Errorf("engine: CREATE TABLE %s AS SELECT: no tables specified", name)
 		}
 	}
+	// sqlite3StartTable's write, then the SELECT's own checks as it runs.
+	db.trace().verify(nil, db.cookieOf(isTemp))
+	defer db.trace().inDDL(false)()
 
 	pager, err := db.SnapshotPager()
 	if err != nil {
@@ -1915,7 +1922,7 @@ func checkNoQualifiedColumnRef(tblName string, e Expr) error {
 		return errCheckParams
 	case ColumnExpr:
 		if x.Qualifier != "" && !equalFoldName(x.Qualifier, tblName) {
-			return fmt.Errorf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+			return checkSchema(fmt.Errorf("engine: no such column: %s.%s", x.Qualifier, x.Name))
 		}
 		return nil
 	case FuncExpr:

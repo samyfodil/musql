@@ -1,17 +1,24 @@
 package engine
 
 import (
+	"cmp"
+	"errors"
 	"slices"
 	"strings"
 )
 
 // CookieTrace follows, while a schema cookie is stale, the databases whose
-// cookies one statement's programs check. C codes an OP_Transaction with the
-// check for each database whose table, view or virtual table the statement
-// opens (sqlite3WhereBegin and sqlite3FindInIndex call sqlite3CodeVerifySchema)
-// or writes (sqlite3BeginWriteOperation), and runs them all before the first
-// row is read. So each program applies the checks of what it opens as it
-// starts, and a statement that never starts one checked nothing.
+// cookies one statement checks. C codes an OP_Transaction with the check for
+// each database whose table, view or virtual table the statement opens
+// (sqlite3WhereBegin and sqlite3FindInIndex call sqlite3CodeVerifySchema) or
+// writes (sqlite3BeginWriteOperation), and runs them all before the first row
+// is read. So each program applies the checks of what it opens as it starts,
+// and a statement that never starts one checked nothing.
+//
+// A DDL statement, ANALYZE, REINDEX and a PRAGMA run no program this sees:
+// their implementations call verify where C's entry points call
+// sqlite3CodeVerifySchema and sqlite3BeginWriteOperation. Those checks apply
+// once the statement runs (run), or when it ends without an error.
 type CookieTrace struct {
 	on       bool
 	state    *PragmaConnState
@@ -24,41 +31,235 @@ type CookieTrace struct {
 	// pragmas counts the pragma_* tables the programs scan, and sources every
 	// table, view, subquery and CTE they read or write. A pragma table's xFilter
 	// prepares and runs its PRAGMA (pragmaVtabFilter), which verifies what that
-	// pragma does; pragmaRan says it ran.
-	pragmas, sources int
-	pragmaRan        bool
-	db               *DB
-	cat              CookieCatalog
-	// opened is every database the started programs check, and openedAll
-	// that one may check any.
+	// pragma does; pragmaRan says it ran, and pragmaMaybe that what it verifies
+	// may not be checked.
+	pragmas, sources       int
+	pragmaRan, pragmaMaybe bool
+	// foldFailed says a program the compile ran for a value failed: C fails as
+	// its own program runs, after its checks.
+	foldFailed bool
+	// ddl says a DDL statement is being carried out (inDDL).
+	ddl bool
+	cat CookieCatalog
+	// verified is what verify recorded before the statement ran, Sure and
+	// Maybe.
+	verified CookieVerdict
+	// opened is every database the statement checks, and openedAll that it may
+	// check any.
 	opened    []string
 	openedAll bool
 }
 
-// Start follows the next statement, applying its checks to st. db and cat
-// are what a pragma table's PRAGMA resolves against.
-func (t *CookieTrace) Start(st *PragmaConnState, db *DB, cat CookieCatalog, tempOpen bool) {
-	t.on, t.state, t.tempOpen, t.began = true, st, tempOpen, false
-	t.db, t.cat = db, cat
-	t.pragmas, t.sources, t.pragmaRan = 0, 0, false
+// CookieCatalog is the connection's attached databases.
+type CookieCatalog interface {
+	// AttachedNames lists them in attach order.
+	AttachedNames() []string
+}
+
+// CookieVerdict is which databases' cookies a statement verified: Sure ones,
+// and Maybe ones C may have optimized the code naming away. All is a
+// statement that may have verified any, Every one that verified every one
+// (schemaIsValid). Names are lower case.
+type CookieVerdict struct {
+	Sure, Maybe []string
+	All, Every  bool
+}
+
+// checkSchemaError is an error C raises with Parse.checkSchema set: a name
+// that did not resolve, or a name CREATE finds taken, which a stale schema may
+// explain. sqlite3Prepare then checks every cookie (schemaIsValid, prepare.c).
+type checkSchemaError struct{ err error }
+
+func (e *checkSchemaError) Error() string { return e.err.Error() }
+func (e *checkSchemaError) Unwrap() error { return e.err }
+
+func checkSchema(err error) error { return &checkSchemaError{err} }
+
+// prepareError is an error C raises preparing the statement that this engine
+// raises as it runs: C checked nothing.
+type prepareError struct{ err error }
+
+func (e *prepareError) Error() string { return e.err.Error() }
+func (e *prepareError) Unwrap() error { return e.err }
+
+// keepCheckSchema is restated, an error that replaces err, marked as err is.
+func keepCheckSchema(err, restated error) error {
+	var cs *checkSchemaError
+	if errors.As(err, &cs) {
+		return checkSchema(restated)
+	}
+	return restated
+}
+
+// Start follows the next statement, applying its checks to st.
+func (t *CookieTrace) Start(st *PragmaConnState, cat CookieCatalog, tempOpen bool) {
+	t.on, t.state, t.tempOpen, t.began, t.ddl = true, st, tempOpen, false, false
+	t.cat = cat
+	t.pragmas, t.sources, t.pragmaRan, t.pragmaMaybe, t.foldFailed = 0, 0, false, false, false
+	t.verified = CookieVerdict{Sure: t.verified.Sure[:0], Maybe: t.verified.Maybe[:0]}
 	t.opened, t.openedAll = t.opened[:0], false
 	clear(t.noted)
 	clear(t.pending)
 }
 
-// Stop ends the statement. began reports whether a program of it started, and
-// unsure whether it named a CTE whose body never ran or a pragma table that
-// never ran, whose checks are unknown.
-func (t *CookieTrace) Stop() (began, unsure bool) {
+// On reports whether a statement is being followed.
+func (t *CookieTrace) On() bool { return t != nil && t.on }
+
+// Stop ends the statement, which ended with err, and applies what it checked
+// that no program applied as it started. It reports every database the
+// statement checked; prepared is false when it failed to prepare, checking
+// nothing.
+func (t *CookieTrace) Stop(err error) (v CookieVerdict, prepared bool) {
 	t.on = false
-	return t.began, len(t.pending) > 0 || t.pragmas > 1 || t.pragmas == 1 && !t.pragmaRan
+	prepared = true
+	var cs *checkSchemaError
+	var pe *prepareError
+	switch {
+	case err == nil:
+		v.Sure, v.Maybe = t.verified.Sure, t.verified.Maybe
+	case errors.As(err, &cs):
+		v.Every = true
+	case errors.As(err, &pe):
+		prepared = false
+	case errors.Is(err, errVDBEUnsupported):
+		// Declined: C may have run it.
+		v.All = true
+	case t.began:
+	case t.foldFailed:
+		v.All = true
+	case len(t.verified.Sure)+len(t.verified.Maybe) > 0:
+		// A prepare error past a check C may have coded before it.
+		v.Maybe = slices.Concat(t.verified.Sure, t.verified.Maybe)
+	default:
+		prepared = false
+	}
+	if prepared && (len(t.pending) > 0 || t.pragmas > 1 || t.pragmas == 1 && !t.pragmaRan) {
+		// A CTE body or a pragma table that never ran, whose checks are unknown.
+		v.All = true
+	}
+	t.state.CheckCookies(v, t.tempOpen)
+	v.Sure = slices.Concat(v.Sure, t.opened)
+	v.All = v.All || t.openedAll
+	return v, prepared
 }
 
-// Opened reports, after Stop, the databases the statement's programs check:
-// all is set when they may check any.
-func (t *CookieTrace) Opened() (names []string, all bool) { return t.opened, t.openedAll }
+func (t *CookieTrace) running() bool { return t != nil && t.on }
+
+// attached is every attached database's name.
+func (t *CookieTrace) attached() []string {
+	if !t.running() || t.cat == nil {
+		return nil
+	}
+	return t.cat.AttachedNames()
+}
+
+// verify is sqlite3CodeVerifySchema for databases names, by a statement
+// that runs on p (nil for a write session's DDL).
+func (t *CookieTrace) verify(p *ReadOnlyPager, names ...string) {
+	if t.running() {
+		t.note(p, !t.pragmaMaybe, names)
+	}
+}
+
+// verifyMaybe is verify for databases C may not check.
+func (t *CookieTrace) verifyMaybe(p *ReadOnlyPager, names ...string) { t.note(p, false, names) }
+
+func (t *CookieTrace) note(p *ReadOnlyPager, sure bool, names []string) {
+	if !t.running() {
+		return
+	}
+	for i, n := range names {
+		names[i] = cookieDatabase(n)
+	}
+	var v CookieVerdict
+	list := &v.Sure
+	if !t.began {
+		v = t.verified
+		defer func() { t.verified = v }()
+	}
+	if !sure {
+		list = &v.Maybe
+	}
+	for _, n := range names {
+		if !slices.Contains(*list, n) {
+			*list = append(*list, n)
+		}
+	}
+	if t.began {
+		t.check(p, v)
+	}
+}
+
+// verifyNamed is sqlite3CodeVerifyNamedSchema: database schema, or every
+// one. Temp is named even when closed, where it has no stale cookie.
+func (t *CookieTrace) verifyNamed(p *ReadOnlyPager, schema string) {
+	if !t.running() {
+		return
+	}
+	if schema != "" {
+		t.verify(p, schema)
+		return
+	}
+	t.verify(p, "main", "temp")
+	t.verify(p, t.attached()...)
+}
+
+// pragmaVerify is pragma.c's checks for the pragmas whose qualifier alone
+// says what they verify, run in a session or on a pager whose own database is
+// main. The pragmas that resolve an object verify where they find it.
+func (t *CookieTrace) pragmaVerify(p *ReadOnlyPager, stmt *PragmaStmt, main string) {
+	if !t.running() {
+		return
+	}
+	schema := cookieQualifier(stmt.Schema, main)
+	switch stmt.Name {
+	case "page_count", "max_page_count", "incremental_vacuum":
+		t.verify(p, cmp.Or(schema, main))
+	case "table_info", "table_xinfo":
+		if stmt.HasValue {
+			t.verifyNamed(p, schema)
+		}
+	case "table_list", "integrity_check", "quick_check":
+		t.verifyNamed(p, schema)
+	case "optimize":
+		// Every database but temp.
+		switch {
+		case schema == "":
+			t.verify(p, main)
+			t.verify(p, t.attached()...)
+		case !isTempSchemaQualifier(schema):
+			t.verify(p, schema)
+		}
+	}
+}
+
+// run marks where a statement that runs no program starts to run: what it
+// verified is checked from here, and a later error is one C raises as it runs.
+func (t *CookieTrace) run() {
+	if !t.running() || t.began {
+		return
+	}
+	t.began = true
+	t.check(nil, t.verified)
+	t.verified = CookieVerdict{Sure: t.verified.Sure[:0], Maybe: t.verified.Maybe[:0]}
+}
 
 func (db *DB) SetCookieTrace(t *CookieTrace) { db.cookieTrace = t }
+
+// trace is the trace following this statement, or nil.
+func (db *DB) trace() *CookieTrace {
+	if db == nil || !db.cookieTrace.running() {
+		return nil
+	}
+	return db.cookieTrace
+}
+
+func (p *ReadOnlyPager) trace() *CookieTrace {
+	if p == nil || !p.cookieTrace.running() {
+		return nil
+	}
+	return p.cookieTrace
+}
 
 // cookieName is the database this session writes.
 func (db *DB) cookieName() string {
@@ -68,18 +269,79 @@ func (db *DB) cookieName() string {
 	return r33sFoldIdent(db.localSchema)
 }
 
+// cookieOf is the database of an object of this session, temp's or its own.
+func (db *DB) cookieOf(temp bool) string {
+	if temp {
+		return "temp"
+	}
+	return db.cookieName()
+}
+
+// cookieQualifier is the database a qualifier names in a session or pager
+// whose own database is main, "" for none: the driver rewrites an attached
+// database's qualifier to main.
+func cookieQualifier(schema, main string) string {
+	switch {
+	case schema == "":
+		return ""
+	case isTempSchemaQualifier(schema):
+		return "temp"
+	case equalFoldName(schema, "main"):
+		return main
+	}
+	return schema
+}
+
+// cookieScope is the database a DDL qualifier's scope names, "" for none.
+func (db *DB) cookieScope(scope schemaScope) string {
+	switch scope {
+	case scopeTemp:
+		return "temp"
+	case scopeMain:
+		return db.cookieName()
+	}
+	return ""
+}
+
+// cookieName is the database this pager reads.
+func (p *ReadOnlyPager) cookieName() string {
+	if p.localSchema == "" {
+		return "main"
+	}
+	return r33sFoldIdent(p.localSchema)
+}
+
+// cookieOfRow is the database of r, an object of this pager's schema.
+func (p *ReadOnlyPager) cookieOfRow(r *SchemaRow) string {
+	if r.Temp {
+		return "temp"
+	}
+	return p.cookieName()
+}
+
 func (p *ReadOnlyPager) SetCookieTrace(t *CookieTrace) { p.cookieTrace = t }
 
 // started applies the checks of prog, which starts on pager p. write is the
 // database a write program's targets are in, "" for a read.
 func (t *CookieTrace) started(prog *Program, p *ReadOnlyPager, write string) {
-	if t.noted[prog] {
+	if t.noted[prog] || t.ddl {
 		return
 	}
-	t.began = true
+	t.run()
 	w := cookieWalk{t: t, write: write}
 	w.prog(p, prog)
 	t.check(p, CookieVerdict{Sure: w.names, All: w.unsure})
+}
+
+// inDDL marks a DDL statement being carried out: it verifies where C's
+// program would, and the programs it runs on the way are its own.
+func (t *CookieTrace) inDDL(on bool) (restore func()) {
+	if !t.running() {
+		return func() {}
+	}
+	was := t.ddl
+	t.ddl = on
+	return func() { t.ddl = was }
 }
 
 func (t *CookieTrace) check(p *ReadOnlyPager, v CookieVerdict) {
@@ -92,24 +354,20 @@ func (t *CookieTrace) check(p *ReadOnlyPager, v CookieVerdict) {
 	if t.state == nil {
 		return
 	}
-	t.state.CheckCookies(v, CookieErrRan, t.tempOpen)
+	t.state.CheckCookies(v, t.tempOpen)
 	if p != nil && p.pragmaState != nil && p.pragmaState != t.state {
 		p.pragmaState.takeCacheSizes(t.state)
 	}
 }
 
-// ranPragma applies the checks of the PRAGMA a pragma table's scan ran. Its
-// xFilter runs when C's loop reaches it, which only a scan of that table
-// alone is sure to do.
-func (t *CookieTrace) ranPragma(p *ReadOnlyPager, stmt *PragmaStmt) {
+// ranPragma follows the PRAGMA a pragma table's scan runs. Its xFilter runs
+// when C's loop reaches it, which only a scan of that table alone is sure to
+// do: elsewhere what the PRAGMA verifies may not be checked.
+func (t *CookieTrace) ranPragma() (done func()) {
 	t.pragmaRan = true
-	w := &cookieWalker{db: t.db, cat: t.cat}
-	w.pragma(stmt)
-	v := w.v
-	if t.pragmas != 1 || t.sources != 1 {
-		v = CookieVerdict{Maybe: append(v.Maybe, v.Sure...), All: v.All}
-	}
-	t.check(p, v)
+	was := t.pragmaMaybe
+	t.pragmaMaybe = t.pragmas != 1 || t.sources != 1
+	return func() { t.pragmaMaybe = was }
 }
 
 // besideBoolKeyword reports an AND or OR beside a bare TRUE or FALSE, which C
@@ -124,10 +382,28 @@ func besideBoolKeyword(x BinaryExpr) bool {
 	return false
 }
 
+// keptFoldUnsure marks a program whose WHERE keeps a subquery C's parse drops
+// (keptFold): the checks of that subquery are not C's.
+func keptFoldUnsure(prog **Program, kept bool) {
+	if kept && *prog != nil {
+		(*prog).cookieMaybe = true
+	}
+}
+
 // markCookieMaybe marks the subqueries compiled since instruction from, which
 // C may not code at all: their tables leave the cookie checks unsure.
-func (c *compiler) markCookieMaybe(from int) {
-	for _, in := range c.insns[min(from, len(c.insns)):] {
+func (c *compiler) markCookieMaybe(from int) { subqueriesMaybe(c.insns[min(from, len(c.insns)):]) }
+
+// keptFoldWrite is keptFoldUnsure for a write, whose target C writes either
+// way: only its subqueries are unsure.
+func keptFoldWrite(prog **Program, kept bool) {
+	if kept && *prog != nil {
+		subqueriesMaybe((*prog).Insns)
+	}
+}
+
+func subqueriesMaybe(insns []Instruction) {
+	for _, in := range insns {
 		var sub *Program
 		switch p4 := in.P4.(type) {
 		case *Program:
@@ -155,6 +431,7 @@ func (p *ReadOnlyPager) execFold(prog *Program, args []Value) ([][]Value, error)
 	began := t.began
 	rows, err := prog.exec(p, args)
 	t.began = began
+	t.foldFailed = t.foldFailed || err != nil
 	return rows, err
 }
 

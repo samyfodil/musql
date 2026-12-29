@@ -8,13 +8,18 @@ import (
 // StartsNoMainTransaction reports that sqlText, which ended with failed, has C
 // start no transaction on main: it codes no OP_Transaction there
 // (sqlite3CodeVerifySchema, build.c) and no error makes it check the cookies
-// (schemaIsValid, prepare.c). verified is what the statement checks: what its
-// programs opened as they started (CookieTrace), and for one that opens no
-// cursor what the rules ported from C's call sites give (CookiesVerified).
-// known says it was followed from before it ran. sure is false when what it
-// checks is not known.
-func (db *DB) StartsNoMainTransaction(sqlText string, failed error, verified CookieVerdict, known bool) (none, sure bool) {
-	if none, decided := mainTxnByKind(sqlText, failed); decided {
+// (schemaIsValid, prepare.c). verified is what the statement checked, and
+// prepared false for one that failed to prepare (CookieTrace.Stop). known
+// says it was followed from before it ran. sure is false when what it checks
+// is not known.
+func (db *DB) StartsNoMainTransaction(sqlText string, failed error, verified CookieVerdict, prepared, known bool) (none, sure bool) {
+	switch {
+	case known && verified.Every:
+		return false, true
+	case known && !prepared:
+		return true, true
+	}
+	if none, decided := mainTxnByKind(sqlText); decided {
 		return none, true
 	}
 	if !known {
@@ -24,19 +29,11 @@ func (db *DB) StartsNoMainTransaction(sqlText string, failed error, verified Coo
 	return !main && !verified.All, main || !verified.All
 }
 
-// mainTxnByKind answers for the statements whose kind or error decides it.
-func mainTxnByKind(sqlText string, failed error) (none, decided bool) {
+// mainTxnByKind answers for the statements whose kind decides it.
+func mainTxnByKind(sqlText string) (none, decided bool) {
 	toks, err := lex(strings.TrimSpace(sqlText))
 	if err != nil || len(toks) == 0 {
 		return false, true
-	}
-	if failed != nil {
-		switch CookieCheckOfError(sqlText, failed) {
-		case CookieErrAll:
-			return false, true
-		case CookieErrPrepare:
-			return true, true
-		}
 	}
 	if IsExplainStatement(sqlText) {
 		return true, true

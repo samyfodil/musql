@@ -278,7 +278,7 @@ func resolveVtabInsertColumns(cols []columnInfo, displayName string, names []str
 				idx[i] = noColumnRowidTarget
 				continue
 			}
-			return nil, fmt.Errorf("engine: table %s has no column named %s", displayName, n)
+			return nil, checkSchema(fmt.Errorf("engine: table %s has no column named %s", displayName, n))
 		}
 		idx[i] = pos
 	}
@@ -1059,7 +1059,7 @@ func (db *DB) updateVtab(vm *vtabMeta, stmt *updateStmt, args []Value, outer *ev
 			}
 		}
 		if pos < 0 {
-			return 0, fmt.Errorf("engine: UPDATE %s: no such column: %s", stmt.table, a.col)
+			return 0, checkSchema(fmt.Errorf("engine: UPDATE %s: no such column: %s", stmt.table, a.col))
 		}
 		setIdx[i] = pos
 	}

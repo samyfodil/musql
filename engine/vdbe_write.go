@@ -460,7 +460,7 @@ func (db *DB) execReturningViaVM(sqlText string, args []Value) (cols []string, r
 	if ferr := db.fkCheckTargets(prog); ferr != nil {
 		return nil, nil, ferr
 	}
-	if t := db.cookieTrace; t != nil && t.on {
+	if t := db.trace(); t != nil {
 		t.started(prog, m.pager, db.cookieName())
 	}
 	db.fkBeginStatement()
@@ -571,7 +571,7 @@ func (db *DB) runWriteBody(prog *Program, args []Value, m *vdbe, wc *writeCtx) (
 	if ferr := db.fkCheckTargets(prog); ferr != nil {
 		return 0, ferr
 	}
-	if t := db.cookieTrace; t != nil && t.on {
+	if t := db.trace(); t != nil {
 		t.started(prog, m.pager, db.cookieName())
 	}
 	db.fkBeginStatement()
@@ -1093,7 +1093,7 @@ func (db *DB) compileInsertStmt(stmt *insertStmt, trig *trigCompileCtx) (*Progra
 		if trig != nil {
 			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
 		}
-		return nil, semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table))
+		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment: this compile-time target
 	// resolution is one of the choke points that must load tbl before the
@@ -1539,7 +1539,7 @@ func (c *compiler) emitUpsertArm(db *DB, tbl *tableMeta, stmt *insertStmt, up *u
 			// (upsert.c:325-326 hands it to sqlite3Update), so an unknown name
 			// is resolve.c:785's "no such column: x" -- a prepare-time
 			// rejection, not this engine declining to compile the statement.
-			return nil, semanticf("engine: no such column: %s", a.col)
+			return nil, checkSchema(semanticf("engine: no such column: %s", a.col))
 		}
 		if idx == tbl.ipkIndex {
 			// A DO UPDATE that reassigns the INTEGER PRIMARY KEY -- i.e. that
@@ -2557,7 +2557,8 @@ func (db *DB) compileDeleteWrite(sqlText string) (*Program, error) {
 	return db.compileDeleteStmt(stmt, nil)
 }
 
-func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Program, error) {
+func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (prog *Program, err error) {
+	defer keptFoldWrite(&prog, stmt.keptFold)
 	// See compileInsertStmt's identical prologue for the sqlite3SrcListLookup
 	// citations: the qualifier picks a catalog (delete.c:345 resolves DELETE's
 	// own target through it), so resolve scoped rather than decline.
@@ -2596,7 +2597,7 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (*Progra
 		if trig != nil {
 			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
 		}
-		return nil, semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table))
+		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment.
 	if err := db.ensureTableLoaded(tbl); err != nil {
@@ -2821,7 +2822,8 @@ func (db *DB) compileUpdateWrite(sqlText string) (*Program, error) {
 	return db.compileUpdateStmt(stmt, nil)
 }
 
-func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Program, error) {
+func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (prog *Program, err error) {
+	defer keptFoldWrite(&prog, stmt.keptFold)
 	// See compileInsertStmt's identical prologue (update.c:362 is UPDATE's own
 	// sqlite3SrcListLookup call).
 	if err := db.checkWriteSchemaQualifier(stmt.schema); err != nil {
@@ -2856,7 +2858,7 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 		if trig != nil {
 			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
 		}
-		return nil, semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table))
+		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment.
 	if err := db.ensureTableLoaded(tbl); err != nil {
@@ -2933,7 +2935,7 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (*Progra
 			// update.c:494's own error, so semanticf: as a DECLINE it reached
 			// the caller as "unsupported: no such column: nosuch", the real
 			// diagnosis wearing a wrapper C has no counterpart for.
-			return nil, semanticf("engine: no such column: %s", a.col)
+			return nil, checkSchema(semanticf("engine: no such column: %s", a.col))
 		}
 		// C SQLite: "cannot UPDATE generated column". A generated column's
 		// value is always derived from the row, never assigned.
@@ -4748,6 +4750,9 @@ func (m *vdbe) opDdl(op *Instruction) (err error) {
 				m.nWritten++
 			}
 		}()
+	}
+	if plan.kind != ddlVacuum && plan.kind != ddlAttach && plan.kind != ddlDetach {
+		defer m.wctx.db.trace().inDDL(true)()
 	}
 	switch plan.kind {
 	case ddlCreateTable:
