@@ -260,7 +260,7 @@ func (db *DB) compileTriggerGuard(when Expr, trig *trigCompileCtx) (*Program, er
 	} else {
 		// Its subqueries' tables are the trigger's own database's (sqlite3FixExpr,
 		// trigger.c:348).
-		when = triggerFixer{own}.expr(when, nil)
+		when = dbFixer{own}.expr(when, nil)
 	}
 	// ownSchema decides a schema-qualified reference ("WHEN main.t.b > 0") the way
 	// a write does: it names no pseudo-row, so it is "no such column", not a decline.
@@ -316,7 +316,7 @@ func (db *DB) compileTriggerBodyStmt(bs triggerBodyStmt, trig *trigCompileCtx) (
 	if !trig.isTemp {
 		// A TEMP table does not shadow the tables this trigger's own database
 		// holds (sqlite3FixTriggerStep, trigger.c:347).
-		bs = triggerFixer{localSchemaOr(db.localSchema)}.step(bs)
+		bs = dbFixer{localSchemaOr(db.localSchema)}.step(bs)
 	}
 	prog, err := db.compileTriggerBodyStmtInner(bs, trig)
 	if err != nil {

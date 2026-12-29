@@ -115,7 +115,7 @@ func r36dShadowOf(p *ReadOnlyPager, sel *SelectStmt, cteDefs map[string]*CTEDef,
 		}
 		// A stored VIEW's body arrives with every base-table item already
 		// qualified by the OWNING pager's own schema name (viewDefFromSchemaRow
-		// -> qualifyUnqualifiedFromItems), so that qualifier is not a
+		// -> dbFixer), so that qualifier is not a
 		// cross-database reference and must not decline the walk -- it means
 		// "main, not temp". Any OTHER qualifier does decline: names are
 		// file-local, and this resolves them against this pager only.
