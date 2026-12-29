@@ -1696,6 +1696,18 @@ func rewriteGroupExpr(e Expr, groupExprs []Expr, groupAffs []affinity, groupColl
 	case ExistsExpr:
 		// Same reasoning as SubqueryExpr above.
 		return x, nil
+	case RaiseExpr:
+		// Coded where it stands, like any operand (expr.c's TK_RAISE); its
+		// message is its one child.
+		if x.Ignore {
+			return x, nil
+		}
+		msg, err := rewriteGroupExpr(x.Msg, groupExprs, groupAffs, groupColls, scopes, aggs, allowBare, usesBare)
+		if err != nil {
+			return nil, err
+		}
+		x.Msg = msg
+		return x, nil
 	default:
 		return nil, fmt.Errorf("engine: unsupported expression %T", e)
 	}

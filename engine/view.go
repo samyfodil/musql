@@ -150,11 +150,18 @@ type parsedCreateView struct {
 // (viewDefFromSchemaRow) both use, so a view's in-session definition and its
 // materialized-then-reread definition can never disagree.
 func parseCreateViewStmt(sqlText string) (*parsedCreateView, error) {
+	return parseCreateViewSpans(sqlText, nil)
+}
+
+// parseCreateViewSpans is parseCreateViewStmt recording each column
+// reference's span in spans when it is not nil (parser.authSpans).
+func parseCreateViewSpans(sqlText string, spans *[]byteSpan) (*parsedCreateView, error) {
 	toks, err := lex(sqlText)
 	if err != nil {
 		return nil, err
 	}
 	p := newParser(sqlText, toks)
+	p.authSpans = spans
 	// A view's SELECT is SCHEMA text, never a statement the caller wrote:
 	// sqlite3EndTable re-parses the stored CREATE VIEW through OP_ParseSchema
 	// even on the connection that ran it, so db->init.busy is set every time

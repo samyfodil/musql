@@ -433,8 +433,10 @@ func TestEngineAttachDeclinedForms(t *testing.T) {
 	goAux, cgoAux := buildAuxPair(t, "aux")
 	p := newAttachPair(t, []string{goAux}, []string{cgoAux})
 	p.declineExec("ATTACH 'fo' || 'o.d' || t.c AS ex")   // path expression needing a ROW
-	p.declineExec("ATTACH '{0}' AS 'e' || 'x'")          // expression NAME (only the path is evaluated)
-	p.declineExec("ATTACH '{0}' AS k KEY 'secret'")      // KEY clause
+	p.agreeExec("ATTACH '{0}' AS 'e' || 'x'")            // expression NAME
+	p.agreeExec("DETACH ex")
+	p.agreeExec("ATTACH '{0}' AS k KEY 'secret'") // KEY is ignored without a codec
+	p.agreeExec("DETACH 'k' || ''")
 	p.declineExec("ATTACH 'file:uri.db?vfs=tvfs2' AS u") // URI parameter outside the bounded set
 	p.declineExec("ATTACH '{0}'")                        // no AS
 	p.declineExec("DETACH")                              // no name

@@ -1062,6 +1062,7 @@ func parseAlterTargetIdent(p *parser) (name string, quoted bool, err error) {
 // coldef, or DROP [COLUMN] name. See this file's package doc comment for
 // exactly what each form supports and declines.
 func (db *DB) AlterTable(sqlText string) error {
+	db.alterReloaded = false
 	err := db.alterTable(sqlText)
 	if err == nil {
 		// Every ALTER TABLE ends by reloading the whole schema
@@ -1071,6 +1072,16 @@ func (db *DB) AlterTable(sqlText string) error {
 		// OP_ParseSchema), and with it the temp trigger hash.
 		db.loadAnalysisFresh()
 		db.rebuildTempTrigHash()
+		db.schemaReloaded = db.alterSchema
+		db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
+	} else if db.alterReloaded {
+		// ADD COLUMN checks the existing rows after that reload, and outside a
+		// transaction the failure's sqlite3RollbackAll resets every schema
+		// over the cookie it changed.
+		db.schemaReloaded = db.alterSchema
+		if !db.inTransaction() {
+			db.resetSchemas()
+		}
 	}
 	return err
 }
@@ -1157,6 +1168,13 @@ func (db *DB) alterTable(sqlText string) error {
 	}
 	if canonical, reserved := canonicalReservedSchemaTable(bare); reserved {
 		return fmt.Errorf("engine: table %s may not be altered", canonical)
+	}
+	// RENAME and DROP COLUMN read the temp schema table (renameTestSchema,
+	// alter.c), which opens the temp database.
+	db.alterReadsTemp = p.peek().isKw("RENAME") || p.peek().isKw("DROP") && !p.toks[p.pos+1].isKw("CONSTRAINT")
+	db.alterSchema = localSchemaOr(db.localSchema)
+	if t, vm := db.findTableMetaIn(scope, bare), db.findVtabMetaIn(scope, bare); t != nil && t.isTemp || t == nil && vm != nil && vm.isTemp {
+		db.alterSchema = "temp"
 	}
 
 	switch {
@@ -1381,7 +1399,11 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	if err := db.checkReservedObjectName(newName); err != nil {
 		return err
 	}
-	if db.findTableMeta(newName) != nil || db.findViewMeta(newName) != nil || db.findIndexMeta(newName) != nil {
+	// Only the altered table's own database is searched (alter.c's zDb): the
+	// other one may hold the name.
+	scope := createScope(tbl.isTemp)
+	if db.findTableMetaIn(scope, newName) != nil || db.findVtabMetaIn(scope, newName) != nil ||
+		db.findViewMetaIn(scope, newName) != nil || db.findIndexMetaIn(scope, newName) != nil {
 		return fmt.Errorf("engine: there is already another table or index with this name: %s", newName)
 	}
 	// See checkViewRenameSafe's doc comment: unlike the old blanket "any view
@@ -1519,7 +1541,14 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	for _, tr := range db.triggers {
 		savedTriggers[tr] = *tr
 	}
+	savedViews := make(map[*viewMeta]viewMeta, len(affectedViews))
+	for _, v := range affectedViews {
+		savedViews[v] = *v
+	}
 	rollback := func() {
+		for v, snap := range savedViews {
+			*v = snap
+		}
 		for t, sqlText := range savedTableSQL {
 			t.sql = sqlText
 		}
@@ -1582,6 +1611,14 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 			return rerr
 		}
 	}
+	// A TEMP object holding the new name is what C's re-parse of the renamed
+	// schema now finds first, so what depended on the table can fail there.
+	if !tbl.isTemp && db.tempHolds(newName) {
+		if verr := db.schemaObjectsResolveCompiled(tbl, "after rename", true); verr != nil {
+			rollback()
+			return verr
+		}
+	}
 	// sqlite_sequence's rows -- last, for the same reason the index-expression
 	// refresh just above is last: nothing follows it, so a failure here never
 	// has to be unwound by anything else.
@@ -1592,6 +1629,13 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 
 	db.bumpSchema(tbl.isTemp)
 	return nil
+}
+
+// tempHolds reports whether a TEMP table, view or virtual table is named name.
+func (db *DB) tempHolds(name string) bool {
+	temp := createScope(true)
+	return db.findTableMetaIn(temp, name) != nil || db.findViewMetaIn(temp, name) != nil ||
+		db.findVtabMetaIn(temp, name) != nil
 }
 
 // renameSqliteSequenceRow renames oldName's row in sqlite_sequence, if the
@@ -1796,7 +1840,11 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 			// to some OTHER table than the one being altered -- see
 			// r45TriggerColumnRenameSkips. The caller proved these recoverable
 			// for every affected trigger, or declined.
-			if others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol); ok {
+			others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol)
+			if dr := triggerDerivedRename(tr, ownerTable, oldName, hasCol); dr.need && dr.ok {
+				others, ok = append(spansOutside(others, dr.refs), dr.skip...), true
+			}
+			if ok {
 				skips.spans = append(skips.spans, others...)
 			}
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)
@@ -1901,6 +1949,15 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 		}
 	}
 	for _, tr := range affected {
+		// Where a reference can bind to a derived table's column, every one is
+		// attributed by resolution (triggerDerivedRename), and the rewritten
+		// trigger's re-resolution reports what C's does.
+		if dr := triggerDerivedRename(tr, tbl.name, oldName, db.tableHasColumn); dr.need {
+			if !dr.ok {
+				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
+			}
+			continue
+		}
 		for _, sel := range r34vTriggerSelects(tr) {
 			if r34vDerivedRebindsColumn(sel, oldName) {
 				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
@@ -2645,6 +2702,17 @@ type byteSpan struct{ start, end int }
 
 func (s byteSpan) contains(pos int) bool { return pos >= s.start && pos < s.end }
 
+// spansOutside is spans less those starting inside one of within.
+func spansOutside(spans, within []byteSpan) []byteSpan {
+	var out []byteSpan
+	for _, s := range spans {
+		if !spansContain(within, s.start) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func spansContain(spans []byteSpan, pos int) bool {
 	for _, s := range spans {
 		if s.contains(pos) {
@@ -3009,12 +3077,12 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 	}
 	for _, v := range affected {
 		// A reference that binds to a derived table's own column is not rewritten
-		// (alter.c:1022) while the subquery's inner one is, so the view no longer
-		// resolves; r34vDerivedRebindsColumn is the trigger cascade's test for it.
-		// A column the derived table names with an alias keeps its name, so
-		// the reference still binds: the rename goes ahead, leaving it, once
-		// r45ViewColumnRenameSkips attributes every reference.
-		if r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
+		// (alter.c:1022) while the subquery's inner one is. Wherever a derived
+		// table may expose the name, every reference is attributed by resolution
+		// (see triggerDerivedRename), and the view's re-resolution after the
+		// rewrite reports what C's does.
+		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, db.tableHasColumn)
+		if dr.need && !dr.ok || !dr.need && r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
 			(r34vDerivedRebindsColumnBy(v.selectStmt, oldName, false) || !viewColumnRenameAttributable(v, tbl.name, oldName, db.tableHasColumn)) {
 			return nil, fmt.Errorf("engine: unsupported: %s: renaming %s.%s, which view %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the view-body rewrite could not tell the two apart)", verb, tbl.name, oldName, v.name)
 		}
@@ -3097,11 +3165,17 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			if strs, ok := r45FlatViewNameStrings(v.sql, oldName); ok {
 				extra = append(extra, strs...)
 			}
-		} else if tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol); ok {
+		} else {
 			// A COLUMN rename over a single-table view body -- see
 			// r45ViewColumnRenameSkips. The caller has already proved
 			// these are recoverable for every affected view, or declined.
-			skips.spans = append(skips.spans, tableRefs...)
+			tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol)
+			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, hasCol); dr.need && dr.ok {
+				tableRefs, ok = append(spansOutside(tableRefs, dr.refs), dr.skip...), true
+			}
+			if ok {
+				skips.spans = append(skips.spans, tableRefs...)
+			}
 		}
 		if !repl.isTable && ownerTable != "" && hasCol != nil {
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)
@@ -3445,7 +3519,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	// r33rTriggersResolveAfter.
 	verr = db.r33rTriggersResolveAfter(tbl, "after rename")
 	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after rename")
+		verr = db.schemaObjectsResolveCompiled(tbl, "after rename", false)
 	}
 	if verr != nil {
 		if rerr := rollback(); rerr != nil {
@@ -3686,6 +3760,16 @@ type addColumnDef struct {
 	rawText  string // verbatim source text of the coldef, filled in by AlterTable once parsing finishes (needs the position of the LAST consumed token, which parseAddColumnDef alone doesn't have easy access to)
 }
 
+// addColumnReloadErr words the errors of re-reading the altered schema.
+func addColumnReloadErr(tbl *tableMeta, err error) error {
+	if errors.Is(err, errCheckParams) || errors.Is(err, errGenParams) {
+		return fmt.Errorf("engine: error in table %s after add column: %s", tbl.name, strings.TrimPrefix(err.Error(), "engine: "))
+	}
+	return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", err)
+}
+
+var errDefaultParam = errors.New("engine: ADD COLUMN DEFAULT holds a parameter")
+
 // parseAddColumnDefaultValue parses the expression after DEFAULT in ADD COLUMN.
 // ok is true for a value computable once to back-fill rows and serve as
 // columnInfo.DefaultValue: NULL, TRUE, FALSE, a signed number, a string, a blob,
@@ -3712,6 +3796,8 @@ func parseAddColumnDefaultValue(p *parser) (val Value, ok bool, err error) {
 		p.next()
 		termTok := p.peek()
 		switch termTok.kind {
+		case tkParam:
+			return Value{}, false, paramSyntaxError([]token{termTok})
 		case tkNumber:
 			p.next()
 			v, nerr := signedLiteralNumber(sign, termTok.text)
@@ -3763,9 +3849,14 @@ func parseAddColumnDefaultValue(p *parser) (val Value, ok bool, err error) {
 		}
 		v, ok := constantDefaultValue(e, UTF8)
 		if !ok {
+			if exprHasParam(e) && !isFalseOperand(e) {
+				return Value{}, false, errDefaultParam
+			}
 			return Value{}, false, nil
 		}
 		return v, true, nil
+	case t.kind == tkParam:
+		return Value{}, false, paramSyntaxError([]token{t})
 	default:
 		return Value{}, false, fmt.Errorf("engine: ALTER TABLE ADD COLUMN: unexpected DEFAULT value near %q", p.tokenDesc(t))
 	}
@@ -3902,6 +3993,9 @@ func parseAddColumnDef(p *parser) (*addColumnDef, error) {
 			p.next()
 			def.hasDefault = true
 			val, isLit, derr := parseAddColumnDefaultValue(p)
+			if errors.Is(derr, errDefaultParam) {
+				return nil, fmt.Errorf("engine: default value of column [%s] is not constant", def.name)
+			}
 			if derr != nil {
 				return nil, derr
 			}
@@ -4209,7 +4303,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 				// directly against 3.53.3).
 				return fmt.Errorf("engine: error in table %s after add column: %s", tbl.name, strings.TrimPrefix(perr.Error(), "engine: "))
 			}
-			return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", perr)
+			return addColumnReloadErr(tbl, perr)
 		}
 		if len(reparsedCols) != len(tbl.cols)+1 {
 			return fmt.Errorf("engine: unsupported: ALTER TABLE ADD COLUMN: this write path cannot re-derive column %s from the altered schema text", def.name)
@@ -4223,6 +4317,9 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 			// isPK check above refuses that outright) and the table's
 			// existing constraints were validated when it was created.
 			if verr := validateGeneratedColumns(tbl.name, reparsedCols, nil, false); verr != nil {
+				if errors.Is(verr, errGenParams) {
+					return addColumnReloadErr(tbl, verr)
+				}
 				return verr
 			}
 			// The generated column is taken WHOLE from the re-parse, for the
@@ -4258,7 +4355,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 		if def.hasCheck {
 			finalized, cerr := finalizeCheckConstraints(tbl.name, reparsedCols, reparsedChecks, tbl.withoutRowid)
 			if cerr != nil {
-				return fmt.Errorf("engine: ALTER TABLE ADD COLUMN: %w", cerr)
+				return addColumnReloadErr(tbl, cerr)
 			}
 			checks = finalized
 		}
@@ -4286,6 +4383,7 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	// C runs the same quick_check over the altered table for three findings, each
 	// raised with a fixed message (alter.c): a CHECK, a NOT NULL, and a STRICT
 	// column whose DEFAULT does not fit its type.
+	db.alterReloaded = true // C runs it after renameReloadSchema
 	if tbl.rows.len() > 0 {
 		if tbl.strict && !def.hasGenerated {
 			if st, ok := strictColTypeOf(col.DeclType); ok && !strictValueFits(st, fillVal) {
@@ -4635,7 +4733,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 		verr = db.r33rTriggersResolveAfter(tbl, "after drop column")
 	}
 	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after drop column")
+		verr = db.schemaObjectsResolveCompiled(tbl, "after drop column", false)
 	}
 	if verr != nil {
 		tbl.sql, tbl.cols, tbl.ipkIndex = savedSQL, savedCols, savedIpk
@@ -4805,7 +4903,9 @@ func (db *DB) alterAddCheck(tbl *tableMeta, name, exprText, cons string) error {
 	probe := *tbl
 	probe.cols = slices.Clone(tbl.cols)
 	probe.sql = newSQL
-	if err := refreshTableChecks(&probe); err != nil {
+	if err := refreshTableChecks(&probe); errors.Is(err, errCheckParams) {
+		return errCheckParams
+	} else if err != nil {
 		return err
 	}
 	if name != "" && sqliteFindConstraint(tbl.sql, name) {
@@ -5252,7 +5352,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 			return fmt.Errorf("engine: error in view %s: no such table: %s.%s", v.name, schema, n)
 		}
 	}
-	return db.schemaObjectsResolveCompiled(tbl, "")
+	return db.schemaObjectsResolveCompiled(tbl, "", false)
 }
 
 // r33rTriggersResolveAfter is the post-cascade half of renameTestSchema
@@ -5340,9 +5440,17 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // checkSchemaObjectsResolve and r33rTriggersResolveAfter answer the shapes their
 // hand-written validators cover; this one asks the compiler, so a name buried in
 // a subquery, a table alias or an UPDATE ... FROM is found the same way. Only
-// "no such column" and a circular view are promoted: any other complaint is this
-// engine's own decline, not C's reason.
-func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
+// "no such column", a circular view and a pinned trigger's missing table are
+// promoted: any other complaint is this engine's own decline, not C's reason.
+//
+// shadowed is for a RENAME TO of a main table onto a name TEMP holds. C's
+// re-parse looks up the table of a main index or trigger TEMP-first (build.c,
+// trigger.c: the lookup precedes the schema fix), so those on the renamed table
+// are checked against the TEMP object; a main view stays bound to main. Such a
+// trigger is re-parsed as a TEMP one (sqlite3BeginTrigger moves it to iDb 1 when
+// its table resolves there), so sqlite3FixTriggerStep pins nothing and its body
+// resolves TEMP-first; every other main trigger's body stays pinned to main.
+func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
 	if db.writableSchema {
 		return nil
 	}
@@ -5384,17 +5492,55 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 			continue
 		}
 		trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
+		parsed := tr
+		if shadowed && !tr.tableIsTemp && equalFoldName(tr.table, tbl.name) {
+			temp := createScope(true)
+			var bad string
+			if db.findViewMetaIn(temp, tbl.name) != nil {
+				// An INSTEAD OF trigger never sits on a table, so this one is
+				// BEFORE or AFTER.
+				timing := "AFTER"
+				if tr.timing == triggerBefore {
+					timing = "BEFORE"
+				}
+				bad = fmt.Sprintf("cannot create %s trigger on view: %s", timing, tbl.name)
+			} else if db.findVtabMetaIn(temp, tbl.name) != nil {
+				bad = "cannot create triggers on virtual tables"
+			}
+			if bad != "" {
+				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, bad))
+				continue
+			}
+			// The legacy re-parse looks the table up but resolves no body.
+			if db.LegacyAlterTable() {
+				continue
+			}
+			trTbl = db.findTableMetaIn(temp, tbl.name)
+			cp := *tr
+			cp.isTemp = true
+			parsed = &cp
+		} else if shadowed && db.LegacyAlterTable() {
+			continue
+		}
 		if trTbl == nil {
 			continue
 		}
-		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
-		if msg, ok := promote(err); ok {
+		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(parsed)})
+		msg, ok := promote(err)
+		if !ok && err != nil && !parsed.isTemp {
+			// A pinned body naming a table its own database lacks, a TEMP one
+			// included: "error in trigger tr: no such table: main.x".
+			if m := err.Error(); strings.Contains(m, "no such table: ") {
+				msg, ok = strings.TrimSuffix(m[strings.LastIndex(m, "no such table: "):], " (no fallback)"), true
+			}
+		}
+		if ok {
 			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
 		}
 	}
 	var pager *ReadOnlyPager
 	for _, v := range db.views {
-		if alterSkipsCatalog(tbl.isTemp, v.isTemp) {
+		if alterSkipsCatalog(tbl.isTemp, v.isTemp) || shadowed && (!v.isTemp || db.LegacyAlterTable()) {
 			continue
 		}
 		if pager == nil {
@@ -5429,7 +5575,39 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string) error {
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
 	}
+	for _, ix := range db.indexes {
+		if !shadowed || ix.isTemp || ix.sql == "" || !equalFoldName(ix.table, tbl.name) {
+			continue
+		}
+		if msg := db.indexOnTempShadow(ix, tbl.name); msg != "" {
+			note(false, ix.schemaSeq, fmt.Errorf("engine: error in index %s%s: %s", ix.name, suffix, msg))
+		}
+	}
 	return first
+}
+
+// indexOnTempShadow is why ix's CREATE INDEX no longer parses when its table
+// name finds the TEMP object first, or "".
+func (db *DB) indexOnTempShadow(ix *indexMeta, name string) string {
+	temp := createScope(true)
+	if db.findViewMetaIn(temp, name) != nil {
+		return "views may not be indexed"
+	}
+	if db.findVtabMetaIn(temp, name) != nil {
+		return "virtual tables may not be indexed"
+	}
+	shadow := db.findTableMetaIn(temp, name)
+	stmt, err := parseCreateIndexStmt(ix.sql)
+	if shadow == nil || err != nil {
+		return ""
+	}
+	demoteDoubleQuotedIndexColumns(stmt, shadow)
+	if _, err := buildExprIndexMeta(ix.name, shadow, stmt, ix.sql); err != nil {
+		if msg := err.Error(); strings.HasPrefix(msg, "no such column: ") {
+			return msg
+		}
+	}
+	return ""
 }
 
 // viewBodyText is the SELECT of a stored CREATE VIEW text: everything after the
@@ -6266,7 +6444,7 @@ func r32nReparseTriggerDQ(tr *triggerMeta) (when Expr, body []triggerBodyStmt, o
 		}
 	}
 	p.pos = beginIdx + 1
-	body, err = parseTriggerBody(p, tr.event)
+	body, err = parseTriggerBody(p)
 	if err != nil {
 		return nil, nil, false
 	}
@@ -7906,7 +8084,11 @@ func (db *DB) withResolvableSetTargets(tr *triggerMeta) *triggerMeta {
 		if bs.update == nil {
 			continue
 		}
-		t := db.findTableMeta(bs.update.table)
+		scope := scopeAny
+		if !tr.isTemp {
+			scope = scopeMain // the table the pinned body updates
+		}
+		t := db.findTableMetaIn(scope, bs.update.table)
 		if t == nil || len(t.cols) == 0 {
 			continue
 		}

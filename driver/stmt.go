@@ -61,7 +61,12 @@ var (
 func (s *Stmt) Close() error { return nil }
 
 // NumInput implements driver.Stmt: the statement's bound-parameter count.
-func (s *Stmt) NumInput() int { return s.info.NumParams }
+func (s *Stmt) NumInput() int {
+	if s.info.Unchecked {
+		return -1 // bindArgsInto checks the count of a call that has arguments
+	}
+	return s.info.NumParams
+}
 
 // execScript runs a ";"-separated script statement by statement.
 // It stops at the first error, leaving prior statements applied.
@@ -130,6 +135,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 		// RowsAffected; see below.
 		prevChanges := s.conn.changes
 		rows, qerr := s.conn.queryArgs(text, eargs)
+		s.conn.afterStatement(text, qerr)
 		if qerr != nil {
 			return nil, qerr
 		}
@@ -146,6 +152,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 	}
 	s.conn.resultDiscarded = true
 	_, err = s.conn.execArgs(text, eargs)
+	s.conn.afterStatement(text, err)
 	s.conn.resultDiscarded = false
 	if reuse {
 		clear(eargs)
@@ -177,7 +184,9 @@ func (s *Stmt) queryContextImpl(ctx context.Context, args []driver.NamedValue) (
 	if err != nil {
 		return nil, err
 	}
-	return s.conn.queryArgs(text, eargs)
+	rows, err := s.conn.queryArgs(text, eargs)
+	s.conn.afterStatement(text, err)
+	return rows, err
 }
 
 // valuesToNamed converts positional driver.Value args to []driver.NamedValue.
@@ -199,6 +208,9 @@ func bindArgs(info engine.ParamInfo, args []driver.NamedValue) ([]engine.Value, 
 // bindArgsInto is bindArgs over buf's storage when it is large enough. buf
 // must be all zero: an unbound parameter is NULL.
 func bindArgsInto(buf []engine.Value, info engine.ParamInfo, args []driver.NamedValue, arena *[]byte) ([]engine.Value, error) {
+	if info.Unchecked && len(args) != 0 && len(args) != info.NumParams {
+		return nil, fmt.Errorf("sql: expected %d arguments, got %d", info.NumParams, len(args))
+	}
 	var out []engine.Value
 	if cap(buf) >= info.NumParams {
 		out = buf[:info.NumParams]

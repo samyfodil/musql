@@ -1840,7 +1840,9 @@ func tclUnquoteName(s string) string {
 }
 
 // tclStatementDatabaseName returns the DATABASE a statement names and cannot
-// run without, or "" when it names none.
+// run without, and false when it names none. The name can be empty: C SQLite
+// attaches a database under the empty name (an empty string or a NULL as the
+// AS name) and a DETACH of the empty string resolves to it.
 //
 // It exists for the six kinds tclExecProbeSafe refuses to probe -- PRAGMA,
 // VACUUM, ATTACH, DETACH, REINDEX, ANALYZE -- where a Go decline could never be
@@ -1859,7 +1861,7 @@ func tclUnquoteName(s string) string {
 // temp once the temp database has been opened, so consulting the list for those
 // two would answer a different question -- and would hide the real
 // "PRAGMA temp.default_cache_size" gap the corpus does have.
-func tclStatementDatabaseName(stmt string) string {
+func tclStatementDatabaseName(stmt string) (string, bool) {
 	var m []string
 	for _, re := range []*regexp.Regexp{tclDetachDBRe, tclPragmaDBRe, tclVacuumDBRe, tclAnalyzeDBRe} {
 		if m = re.FindStringSubmatch(stmt); m != nil {
@@ -1867,13 +1869,13 @@ func tclStatementDatabaseName(stmt string) string {
 		}
 	}
 	if m == nil {
-		return ""
+		return "", false
 	}
 	name := tclUnquoteName(m[1])
 	if strings.EqualFold(name, "main") || strings.EqualFold(name, "temp") {
-		return ""
+		return "", false
 	}
-	return name
+	return name, true
 }
 
 // tclOracleRefusesDetach reports whether stmt is a DETACH of "main" or "temp",
@@ -2235,9 +2237,6 @@ func tclOracleRefusesVacuumInTxn(cgodb *sql.DB, execErr error) bool {
 // error answers "yes", so a failure to consult the oracle leaves the statement
 // counted as the coverage gap it was before.
 func tclOracleHasDatabase(cgodb *sql.DB, name string) bool {
-	if name == "" {
-		return true
-	}
 	var n int
 	if err := cgodb.QueryRow(
 		"SELECT count(*) FROM pragma_database_list WHERE lower(name) = lower(?)", name,
@@ -2245,6 +2244,13 @@ func tclOracleHasDatabase(cgodb *sql.DB, name string) bool {
 		return true
 	}
 	return n > 0
+}
+
+// tclOracleLacksDatabase reports whether stmt names a database the oracle does
+// not have attached, which C SQLite rejects the whole statement for.
+func tclOracleLacksDatabase(cgodb *sql.DB, stmt string) bool {
+	name, ok := tclStatementDatabaseName(stmt)
+	return ok && !tclOracleHasDatabase(cgodb, name)
 }
 
 // tclAttachCannotPrepare answers, for a declined ATTACH or DETACH, whether the
@@ -2880,7 +2886,7 @@ func runTCLSegment(t *testing.T, label string, stmts []string, histogram map[str
 					// asked by running it -- reversibly, and only in the state
 					// that makes it so. See tclOracleRefusesLockProxySet.
 					tclOracleRefusesLockProxySet(cgodb, &lockProxy, stmt, execErr) ||
-					!tclOracleHasDatabase(cgodb, tclStatementDatabaseName(stmt))
+					tclOracleLacksDatabase(cgodb, stmt)
 			}
 			if probeRejects {
 				tally.mutualReject++

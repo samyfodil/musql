@@ -132,9 +132,10 @@ type parser struct {
 	// DEFAULT cannot contain a subquery or nested SELECT.
 	inColumnDefault bool
 
-	// authSpans, set only by an authorizer's parse (authorizer.go), collects
-	// the span of every column reference and function call, which each node
-	// numbers in its authRef.
+	// authSpans, set only by an authorizer's parse (authorizer.go) and by
+	// RENAME COLUMN's (alter_rename_derived.go), collects the span of every
+	// column reference and function call, which each node numbers in its
+	// authRef.
 	authSpans *[]byteSpan
 }
 
@@ -5431,9 +5432,23 @@ func parseCreateTableColumnsAndAutoIndexes(createSQL string, forceNoRowidAlias b
 	return parseCreateTableToks(createSQL, toks, forceNoRowidAlias)
 }
 
+// parseCreateTableDDL is the parse of a CREATE TABLE being executed, which
+// refuses what a stored schema is only read past (see checkKeyTerms).
+func parseCreateTableDDL(createSQL string, forceNoRowidAlias bool) ([]columnInfo, []checkConstraint, []autoIndexSpec, error) {
+	toks, err := lex(createSQL)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("engine: parsing CREATE TABLE: %w", err)
+	}
+	return parseCreateTable(createSQL, toks, forceNoRowidAlias, true)
+}
+
 // parseCreateTableToks is parseCreateTableColumnsAndAutoIndexes over createSQL's
 // tokens. What it returns holds none of them.
 func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool) ([]columnInfo, []checkConstraint, []autoIndexSpec, error) {
+	return parseCreateTable(createSQL, toks, forceNoRowidAlias, false)
+}
+
+func parseCreateTable(createSQL string, toks []token, forceNoRowidAlias, ddl bool) ([]columnInfo, []checkConstraint, []autoIndexSpec, error) {
 	i := 0
 	kw := func(s string) bool {
 		if toks[i].kind == tkIdent && toks[i].upper() == s {
@@ -5590,9 +5605,16 @@ func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool
 				// one exactly-INTEGER column is "AUTOINCREMENT is only allowed on an INTEGER
 				// PRIMARY KEY". DESC/COLLATE spellings stay declined.
 				rest, hasAutoinc := stripPKConstraintAutoincrement(rest)
-				names, colDesc, colColls := extractParenIdentListFull(rest)
+				names, colDesc, colColls, plain := keyConstraintColumns(createSQL, rest, true)
 				anyDesc := anyTrue(colDesc)
-				if len(names) == 0 {
+				var terms []keyTerm
+				if ddl {
+					var terr error
+					if terms, terr = parseKeyTerms(createSQL, rest); terr != nil {
+						return nil, nil, nil, terr
+					}
+				}
+				if len(names) == 0 && !ddl {
 					// A bare "PRIMARY" with no "(col, ...)" is not a
 					// constraint at all, and PRIMARY cannot be a column name
 					// either -- C SQLite says near ",": syntax error
@@ -5609,7 +5631,7 @@ func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool
 					return nil, nil, nil, fmt.Errorf("engine: unsupported: a DESC-ordered or COLLATE-carrying AUTOINCREMENT PRIMARY KEY constraint is not supported by this write path (its rowid-alias semantics are unpinned)")
 				}
 				collapsed, integerPK := false, false
-				if len(names) == 1 {
+				if len(names) == 1 && (plain || !ddl) {
 					for idx := range cols {
 						if equalFoldName(cols[idx].Name, names[0]) &&
 							equalFoldName(strings.TrimSpace(cols[idx].DeclType), "INTEGER") {
@@ -5624,6 +5646,9 @@ func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool
 					}
 				}
 				if collapsed {
+					if err := checkExplicitNulls(terms); err != nil {
+						return nil, nil, nil, err
+					}
 					// Single INTEGER-column PRIMARY KEY: the rowid alias
 					// itself, no autoindex (see doc comment above) -- its
 					// own declared ON CONFLICT action instead lives on
@@ -5640,23 +5665,40 @@ func parseCreateTableToks(createSQL string, toks []token, forceNoRowidAlias bool
 					// allowed on an INTEGER PRIMARY KEY"; "AUTOINCREMENT not
 					// allowed on WITHOUT ROWID tables"), and so does this
 					// path -- erroring, never quietly dropping the keyword.
-					if forceNoRowidAlias {
+					if forceNoRowidAlias && integerPK {
 						return nil, nil, nil, fmt.Errorf("engine: AUTOINCREMENT not allowed on WITHOUT ROWID tables")
 					}
 					return nil, nil, nil, fmt.Errorf("engine: AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+				}
+				// A second PRIMARY KEY is refused before its terms are read.
+				if ddl && primaryKeyCount == 1 {
+					if err := checkKeyTerms(terms, tblName, cols, true); err != nil {
+						return nil, nil, nil, err
+					}
 				}
 				if integerPK {
 					deferredPK = len(specs)
 				}
 				specs = append(specs, autoIndexSpec{cols: names, kind: "pk", inline: false, desc: colDesc, colls: colColls, anyDesc: anyDesc, onConflict: onConf, onConflictSet: onConfSet})
 			case "UNIQUE":
-				names, colDesc, colColls := extractParenIdentListFull(rest)
-				if len(names) == 0 {
+				names, colDesc, colColls, _ := keyConstraintColumns(createSQL, rest, false)
+				var terms []keyTerm
+				if ddl {
+					var terr error
+					if terms, terr = parseKeyTerms(createSQL, rest); terr != nil {
+						return nil, nil, nil, terr
+					}
+				} else if len(names) == 0 {
 					return nil, nil, nil, fmt.Errorf("engine: near \",\": syntax error") // see the PRIMARY case
 				}
 				onConf, onConfSet, cerr := extractTrailingOnConflict(rest)
 				if cerr != nil {
 					return nil, nil, nil, cerr
+				}
+				if ddl {
+					if err := checkKeyTerms(terms, tblName, cols, false); err != nil {
+						return nil, nil, nil, err
+					}
 				}
 				specs = append(specs, autoIndexSpec{cols: names, kind: "u", inline: false, desc: colDesc, colls: colColls, onConflict: onConf, onConflictSet: onConfSet})
 			case "CHECK":
