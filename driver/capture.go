@@ -331,6 +331,7 @@ func (c *Conn) discardSession(db *engine.DB) error {
 				return rerr
 			}
 		}
+		c.noteSchemaReset(db)
 		db.TakeRowChanges()
 		db.EndHeldTransaction()
 		nw.EndTxn() // a transaction's locks end with it
@@ -338,6 +339,7 @@ func (c *Conn) discardSession(db *engine.DB) error {
 		return nil
 	}
 	err := db.Discard()
+	c.noteSchemaReset(db)
 	c.notifyRollback()
 	return err
 }
@@ -379,7 +381,7 @@ func (c *Conn) ExecChanges(ctx context.Context, sqlText string, args ...any) (in
 	// read.
 	discarded := c.resultDiscarded
 	c.resultDiscarded = false
-	res, err := c.execArgs(sqlText, eargs)
+	res, err := c.execArgsFollowed(sqlText, eargs)
 	c.resultDiscarded = discarded
 	if err != nil {
 		return 0, err
@@ -406,7 +408,7 @@ func (c *Conn) Query(ctx context.Context, sqlText string, args ...any) ([][]any,
 		}
 		eargs[i] = v
 	}
-	rows, err := c.queryArgs(sqlText, eargs)
+	rows, err := c.queryArgsFollowed(sqlText, eargs)
 	if err != nil {
 		return nil, err
 	}

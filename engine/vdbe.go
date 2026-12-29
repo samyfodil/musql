@@ -597,8 +597,60 @@ func (m *vdbe) stmtRoot() *vdbe {
 // cteShared reports whether every reference to ds's CTE reads the one run of
 // its body the first made (runCTEOnce).
 func (ds *derivedSource) cteShared() bool {
-	b := ds.cte.binding
-	return b.sharedBody() || b.m10d == cteM10dNo && b.uses() >= 2 && ds.cte.placement == cteRefMaterialized
+	return ds.cte.shared()
+}
+
+func (r *cteRef) shared() bool {
+	b := r.binding
+	return b.sharedBody() || b.m10d == cteM10dNo && b.uses() >= 2 && r.placement == cteRefMaterialized
+}
+
+// unplaced is runCTEOnce's refusal: references to an AS NOT MATERIALIZED CTE
+// whose body is not deterministic, from a FROM clause whose coding is not known.
+func (r *cteRef) unplaced() error {
+	b := r.binding
+	if b.m10d == cteM10dNo && b.uses() >= 2 && r.placement == cteRefUnknown && selectCallsNondeterministicFunc(b.core) {
+		return fmt.Errorf("%w: CTE %s is AS NOT MATERIALIZED, not deterministic and referenced %d times from a FROM clause whose coding is not known", errVDBEUnsupported, r.name, b.uses())
+	}
+	return nil
+}
+
+// firingShared reports whether ds reads a CTE whose body reads the firing row
+// from the one run of it its references share (runFiringCTE).
+func (ds *derivedSource) firingShared() bool {
+	return ds.firingCTE != nil && ds.firingCTE.shared()
+}
+
+// runFiringCTE is runSubOnce for a CTE body that reads a trigger's firing row
+// (derivedSource.firingCTE). C materializes it under OP_Once in the trigger's
+// own frame, so the references it shares read one run per firing; here that
+// frame is the root of the firing's machines (runTriggerSub), where the rows
+// are kept as runCTEOnce keeps a statement's.
+func (m *vdbe) runFiringCTE(slot int, ds *derivedSource, pager *ReadOnlyPager) ([][]Value, error) {
+	if err := ds.firingCTE.unplaced(); err != nil {
+		return nil, err
+	}
+	if !ds.firingCTE.shared() {
+		return m.runSubOnce(slot, ds.prog, pager)
+	}
+	e := &m.subCache[slot]
+	if e.done {
+		return e.rows, nil
+	}
+	b, root := ds.firingCTE.binding, m.stmtRoot()
+	if rows, ok := root.cteRows[b]; ok {
+		e.rows, e.done = rows, true
+		return rows, nil
+	}
+	rows, err := m.runSubOnce(slot, ds.prog, pager)
+	if err != nil {
+		return nil, err
+	}
+	if root.cteRows == nil {
+		root.cteRows = map[*cteBinding][][]Value{}
+	}
+	root.cteRows[b] = rows
+	return rows, nil
 }
 
 // runCTEOnce is runSubOnce for an ordinary CTE row source (resolveCTESource):
@@ -624,8 +676,8 @@ func (m *vdbe) runCTEOnce(slot int, ds *derivedSource, pager *ReadOnlyPager) ([]
 	// that is not deterministic can tell the two apart, so only that one is
 	// declined when the placement is unknown.
 	shared := ds.cteShared()
-	if b.m10d == cteM10dNo && b.uses() >= 2 && ds.cte.placement == cteRefUnknown && selectCallsNondeterministicFunc(b.core) {
-		return nil, fmt.Errorf("%w: CTE %s is AS NOT MATERIALIZED, not deterministic and referenced %d times from a FROM clause whose coding is not known", errVDBEUnsupported, ds.cte.name, b.uses())
+	if err := ds.cte.unplaced(); err != nil {
+		return nil, err
 	}
 	root := m.stmtRoot()
 	if shared {
@@ -3156,7 +3208,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 				m.cursors[op.P1] = openStreamCursor(ds.tbl, m.newSubStream(ds, srcPager, insns))
 				break
 			}
-			if ds.rerun && ds.upfrom == nil && ds.viewUpfrom == nil && srcPager == m.pager {
+			if ds.rerun && ds.upfrom == nil && ds.viewUpfrom == nil && srcPager == m.pager && !ds.firingShared() {
 				// A co-routine in an inner loop: the body runs at every rewind,
 				// never from the run-once cache (derivedSource.rerun).
 				prog := ds.prog
@@ -3186,6 +3238,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 							rows, err := m.runStmtOnce(slot, prog, srcPager)
 							return rows, nil, err
 						}
+						if ds.firingCTE != nil && !prog.Correlated {
+							rows, err := m.runFiringCTE(slot, ds, srcPager)
+							return rows, nil, err
+						}
 						if !prog.Correlated {
 							rows, err := m.runSubOnce(slot, prog, srcPager)
 							return rows, nil, err
@@ -3200,6 +3256,10 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 							}
 						} else if prog.Correlated {
 							return nil, false
+						} else if ds.firingShared() {
+							if rows, ok := m.stmtRoot().cteRows[ds.firingCTE.binding]; ok {
+								return rows, true
+							}
 						}
 						return m.onceRows(slot)
 					}
@@ -3746,7 +3806,7 @@ func (m *vdbe) runLoop(insns []Instruction) (rows [][]Value, err error) {
 					continue
 				}
 			}
-			if preds, okBounds := m.segPlanPreds(plan); okBounds && (len(plan.semis) > 0 || len(plan.ins) > 0 || len(plan.likes) > 0) {
+			if preds, okBounds := m.segPlanPreds(plan, cur.tbl.cols); okBounds && (len(plan.semis) > 0 || len(plan.ins) > 0 || len(plan.likes) > 0) {
 				semis, okSemi := m.segSemis(plan.semis)
 				ins, okIn := m.segIns(plan.ins)
 				likes, okLike := m.segLikes(plan.likes)

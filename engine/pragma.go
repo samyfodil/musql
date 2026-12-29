@@ -533,6 +533,7 @@ func (db *DB) execPragma(sqlText string) error {
 				return db.setTempHeaderScalar("schema_version", uint32(n))
 			}
 			db.schemaCookie = n
+			db.txSchemaChanged = true // OP_SetCookie
 			// A schema_version write forces a full schema reload (altertab.test 22.0): C
 			// records a stale cookie (vdbe.c:4262) so the next statement reloads. This
 			// engine reloads here instead, and only while a direct sqlite_master edit is
@@ -791,7 +792,7 @@ func (db *DB) execPragma(sqlText string) error {
 		// table whose stored SQL was the word "nonsense".
 		db.schemaCorruptGen++
 		if _, isReset := writableSchemaValue(stmt.ValueText); isReset && stmt.HasValue {
-			db.rtreeConns.reset() // pragma.c:1182's sqlite3ResetAllSchemasOfConnection
+			db.resetSchemas() // pragma.c, PragTyp_FLAG
 		}
 		if next {
 			// Turning it ON is what LIFTS a failed schema load, because
@@ -1487,6 +1488,17 @@ func pragmaReadsSchema(name string) bool {
 	return pragmaObjectScoped[name]
 }
 
+// pragmaKeyedByQualifier are the settings the connection keeps per database
+// name; pragmaReadsAttachedFile the ones an attached database's own reader
+// answers.
+var pragmaKeyedByQualifier = map[string]bool{
+	"cache_size": true, "cache_spill": true, "journal_size_limit": true, "synchronous": true,
+}
+
+var pragmaReadsAttachedFile = map[string]bool{
+	"auto_vacuum": true, "journal_mode": true, "locking_mode": true, "page_size": true,
+}
+
 // ---- read side: schema introspection + header-backed scalars ----
 
 // boolToInt renders a Go bool as the 0/1 Value SQLite itself uses for a
@@ -1551,12 +1563,17 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			// became a reader of its own.
 			ok = true
 		}
-		// cache_size is connection state keyed by the qualifier, so an attached
-		// database's is answered here.
-		if !ok && stmt.Name == "cache_size" {
+		// Connection state keyed by the qualifier: an attached database's is
+		// answered here.
+		if !ok && pragmaKeyedByQualifier[stmt.Name] {
 			_, ok = p.attachedReaderNamed(stmt.Schema)
 		}
 		if !ok {
+			if owner, found := p.attachedReaderNamed(stmt.Schema); found {
+				if pragmaReadsAttachedFile[stmt.Name] {
+					return owner.queryPragmaStmt(stmt)
+				}
+			}
 			// An attached qualifier routes to that database's pager only for table_list and
 			// foreign_key_check (fkey5.test 13.2), which then resolves locally there. Other
 			// names answer from connection state an attached pager does not mirror, so they
@@ -1564,7 +1581,8 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			if pragmaRoutableToAttached[stmt.Name] {
 				// The integrity checks read a connection flag an attached
 				// pager may not mirror.
-				if owner, found := p.attachedReaderNamed(stmt.Schema); found && owner.IgnoreCheckConstraints() == p.IgnoreCheckConstraints() {
+				checks := stmt.Name == "integrity_check" || stmt.Name == "quick_check"
+				if owner, found := p.attachedReaderNamed(stmt.Schema); found && (!checks || owner.IgnoreCheckConstraints() == p.IgnoreCheckConstraints()) {
 					return owner.queryPragmaStmt(stmt)
 				}
 			}
@@ -1714,6 +1732,20 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: boolToInt64(p.IgnoreCheckConstraints())}}}, nil
 	case "foreign_keys":
 		return []string{"foreign_keys"}, [][]Value{{{Typ: Int, I: boolToInt64(p.foreignKeys)}}}, nil
+	case "query_only", "recursive_triggers":
+		if stmt.HasValue {
+			return nil, nil, fmt.Errorf("%w: PRAGMA %s=%s on the read side (the assignment is a write-path statement -- see execPragma)", errVDBEUnsupported, stmt.Name, stmt.ValueText)
+		}
+		on := p.queryOnly
+		if stmt.Name == "recursive_triggers" {
+			on = p.recursiveTriggers
+		}
+		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: boolToInt64(on)}}}, nil
+	case "analysis_limit":
+		if stmt.HasValue {
+			return nil, nil, fmt.Errorf("%w: PRAGMA analysis_limit=%s on the read side (the assignment is a write-path statement -- see execPragma)", errVDBEUnsupported, stmt.ValueText)
+		}
+		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: int64(p.pragmaState.AnalysisLimitValue())}}}, nil
 	case "automatic_index":
 		// Getter: one INTEGER row "automatic_index", 1 on a fresh connection. An
 		// assignment is routed to the write path.
@@ -1922,6 +1954,26 @@ func (db *DB) SetTextEncoding(enc TextEncoding) { db.textEncoding = enc }
 
 // TextEncoding reports this session's text encoding.
 func (db *DB) TextEncoding() TextEncoding { return db.encoding() }
+
+// SetQueryOnly, SetRecursiveTriggers, SetLegacyAlterTable and SetLockingModes
+// carry the connection's settings onto a read pager, for their getters.
+func (p *ReadOnlyPager) SetQueryOnly(on bool) { p.queryOnly = on }
+
+func (p *ReadOnlyPager) SetRecursiveTriggers(on bool) { p.recursiveTriggers = on }
+
+func (p *ReadOnlyPager) SetLegacyAlterTable(on bool) {
+	if p.pragmaState == nil {
+		if !on {
+			return
+		}
+		p.pragmaState = &PragmaConnState{}
+	}
+	p.pragmaState.LegacyAlterTable = on
+}
+
+func (p *ReadOnlyPager) SetLockingModes(dflt, main bool) {
+	p.lockingDefault, p.lockingMain = dflt, main
+}
 
 // SetForeignKeys carries the connection's "PRAGMA foreign_keys" setting onto a
 // read-only view, so its GETTER reports what the connection set (enforcement

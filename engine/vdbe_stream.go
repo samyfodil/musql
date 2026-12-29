@@ -96,7 +96,7 @@ func (m *vdbe) streamsDerived(ds *derivedSource, insns []Instruction) bool {
 			ds.prog.Compound.streamable()
 	}
 	if ds.stream == streamNever || ds.prog == nil || ds.prog.Correlated || ds.prog.Compound != nil ||
-		ds.prog.LiveSource != nil || ds.upfrom != nil || ds.viewUpfrom != nil {
+		ds.prog.LiveSource != nil || ds.upfrom != nil || ds.viewUpfrom != nil || ds.firingShared() {
 		return false
 	}
 	if ds.stream == streamAlways || ds.stream == streamCoroutine {
