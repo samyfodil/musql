@@ -468,7 +468,7 @@ func parsePragmaTableDefToks(createSQL string, toks []token) (*pragmaTableDef, e
 			case "PRIMARY":
 				// "PRIMARY KEY(x AUTOINCREMENT)" names the column x alone.
 				rest, _ = stripPKConstraintAutoincrement(rest)
-				names, pkDesc, pkColl := extractParenIdentListFull(rest)
+				names, pkDesc, pkColl, _ := keyConstraintColumns(createSQL, rest, true)
 				if len(names) == 0 {
 					continue
 				}
@@ -495,7 +495,7 @@ func parsePragmaTableDefToks(createSQL string, toks []token) (*pragmaTableDef, e
 				}
 				def.addAutoIndex(pragmaAutoIndexSpec{cols: names, desc: pkDesc, coll: pkColl, kind: "pk"})
 			case "UNIQUE":
-				names, uDesc, uColl := extractParenIdentListFull(rest)
+				names, uDesc, uColl, _ := keyConstraintColumns(createSQL, rest, false)
 				if len(names) == 0 {
 					continue
 				}
