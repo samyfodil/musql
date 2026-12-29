@@ -488,9 +488,8 @@ func (r *liveRowCtx) outer() *compiler {
 		return &compiler{regScopes: append([]regScope(nil), r.regScopes...), rowLive: true, ownSchema: r.ownSchema, trig: r.trig,
 			nQueryLoop: r.nQueryLoop, nQueryLoopKnown: r.nQueryLoopKnown}
 	}
-	c := newWriteScanCompilerAs(r.tbl, r.alias)
+	c := newWriteScanCompilerAs(r.tbl, r.alias, r.trig)
 	c.ownSchema = r.ownSchema
-	c.trig = r.trig
 	c.rowLive = true
 	c.nQueryLoop, c.nQueryLoopKnown = r.nQueryLoop, r.nQueryLoopKnown
 	return c

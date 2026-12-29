@@ -2108,7 +2108,7 @@ func wherePlanColumnRef(jts []joinedTable, scopes []tableScope, e Expr) (int, in
 	if found == 0 && isRowidName(lname) {
 		if ce.Qualifier != "" {
 			for i := range scopes {
-				if equalFoldName(scopes[i].name, ce.Qualifier) {
+				if equalFoldName(scopes[i].name, ce.Qualifier) && !scopes[i].namesFiringRowid(ce) {
 					return i, -1, true
 				}
 			}

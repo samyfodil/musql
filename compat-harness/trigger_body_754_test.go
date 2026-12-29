@@ -203,6 +203,7 @@ func TestTriggerFromItemBeforePseudoRow(t *testing.T) {
 		trigger754Case{[]string{`CREATE VIEW vw AS SELECT a, b FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vw BEGIN INSERT INTO log SELECT new.rowid FROM w AS new; END`}, []string{`INSERT INTO vw VALUES(5,5)`}},
 		trigger754Case{[]string{`CREATE VIEW vw AS SELECT a, b FROM t`, `CREATE TRIGGER tr INSTEAD OF DELETE ON vw BEGIN INSERT INTO log SELECT old.rowid FROM (SELECT 1 AS q) AS old; END`}, []string{`DELETE FROM vw`}},
 		trigger754Case{[]string{`CREATE TABLE wr(a PRIMARY KEY, b) WITHOUT ROWID`, `CREATE TRIGGER tr AFTER INSERT ON wr BEGIN INSERT INTO log SELECT new.rowid FROM w AS new; END`}, []string{`INSERT INTO wr VALUES(5,5)`}},
+		trigger754Case{[]string{`CREATE TABLE wr(a PRIMARY KEY, b) WITHOUT ROWID`, `CREATE TRIGGER tr AFTER INSERT ON wr BEGIN INSERT INTO log SELECT (SELECT new.rowid FROM w WHERE v=1) FROM w AS new; END`}, []string{`INSERT INTO wr VALUES(5,5)`}},
 	)
 	runTrigger754(t, cases)
 }

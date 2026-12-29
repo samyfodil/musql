@@ -134,6 +134,11 @@ type ReadOnlyPager struct {
 	// that reads the firing row.
 	trigRowReads int
 
+	// trig is the trigger that the SELECT being compiled is in, or nil: set by
+	// compileSubProgram for the passes that rewrite names before a compiler
+	// exists (nfBindSelect, r41Arm, r41ReducedJoins).
+	trig *trigCompileCtx
+
 	// lastThrowawayGroup is the source resolveNestedGroupConnectorCols last
 	// built, for checkGroupConnectorUsing to read its member scopes.
 	lastThrowawayGroup *joinSource

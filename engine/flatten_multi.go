@@ -70,7 +70,7 @@ func (p *ReadOnlyPager) r41FlattenMultiItem(stmt *SelectStmt, i int, expand bool
 	// rewrite can spell.
 	if len(body.Compound) != 0 || body.Distinct || len(body.GroupBy) != 0 || body.Having != nil ||
 		body.Limit != nil || body.LimitParam != nil || body.Offset != nil || body.OffsetParam != nil ||
-		len(body.Windows) != 0 || body.ValuesArms != 0 || body.FromNestedParenJoin || len(body.From) == 0 ||
+		len(body.Windows) != 0 || body.ValuesArms != 0 || body.FromNestedParenJoin || len(body.From) == 0 || p.namedAsFiringRow(it) ||
 		r37cMayReferenceRowid(body) {
 		return nil, false
 	}
