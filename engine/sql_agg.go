@@ -94,6 +94,8 @@ func containsAggregate(e Expr) bool {
 		return containsAggregate(x.X)
 	case CastExpr:
 		return containsAggregate(x.X)
+	case RaiseExpr:
+		return containsAggregate(x.Msg)
 	case CaseExpr:
 		if x.Base != nil && containsAggregate(x.Base) {
 			return true
@@ -1777,7 +1779,7 @@ func checkAggregateAssociation(aggs []*aggItem, scopes []tableScope, outer *eval
 		// argument walk associates an aggregate by matching TK_COLUMN cursor
 		// numbers (expr.c), and a NEW./OLD. reference is TK_TRIGGER, not
 		// TK_COLUMN, so it contributes to no SrcList and moves nothing.
-		if aggArgsAreAllPseudoRow(exprs) {
+		if aggArgsAreAllPseudoRow(exprs, enclosingTriggerCtx(outerCompiler)) {
 			continue
 		}
 		localErr := validateColumnRefsAll(&evalCtx{tables: scopes}, exprs...)
@@ -2440,15 +2442,21 @@ func exprHasAnyColumnRef(e Expr) bool {
 // Conservative in the safe direction: an expression carrying no column
 // reference at all answers false and takes the ordinary path, exactly as
 // before, and a MIX of a pseudo-row and a real column answers false too, so the
-// association question is still asked wherever it can have an answer.
-func aggArgsAreAllPseudoRow(exprs []Expr) bool {
+// association question is still asked wherever it can have an answer. Under a
+// known trigger context, a NEW./OLD. the event lacks is not one: it may name an
+// enclosing FROM item instead (pseudoRowSide).
+func aggArgsAreAllPseudoRow(exprs []Expr, trig *trigCompileCtx) bool {
 	any, ok := false, true
 	var walk func(Expr)
 	walk = func(e Expr) {
 		if c, isCol := e.(ColumnExpr); isCol {
 			any = true
 			switch r33sFoldIdent(c.Qualifier) {
-			case "new", "old", "excluded":
+			case "excluded":
+			case "new", "old":
+				if _, has := trig.pseudoRowSide(c.Qualifier); trig != nil && !has {
+					ok = false
+				}
 			default:
 				ok = false
 			}

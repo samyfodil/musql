@@ -203,7 +203,7 @@ func (db *DB) vacuumSchema(name string) (self bool, path string, ok bool) {
 // execVacuum parses and executes a single VACUUM statement. In place, it
 // renumbers the rowids of every eligible table exactly as C SQLite's VACUUM
 // does and rewrites the file.
-func (db *DB) execVacuum(sqlText string) error {
+func (db *DB) execVacuum(sqlText string, params []Value) error {
 	toks, err := lex(sqlText)
 	if err != nil {
 		return err
@@ -216,7 +216,7 @@ func (db *DB) execVacuum(sqlText string) error {
 	// "VACUUM [schema] INTO <expr>" writes a separate database copy -- see
 	// execVacuumInto, which owns every rule that form has of its own.
 	if into {
-		return db.execVacuumInto(p, schema, written)
+		return db.execVacuumInto(p, schema, written, params)
 	}
 	if err := expectDropTrailer(p, "engine: VACUUM"); err != nil {
 		return err
@@ -376,7 +376,7 @@ func (db *DB) execVacuumAttached(ad *attachedDB) error {
 //   - a deferred "PRAGMA auto_vacuum = MODE": C applies it to the copy only;
 //     this engine applies a pending mode at VACUUM only. (A pending page_size
 //     is honoured; see notePageSizeRequest.)
-func (db *DB) execVacuumInto(p *parser, schema, written string) error {
+func (db *DB) execVacuumInto(p *parser, schema, written string, params []Value) error {
 	if db.confined {
 		return ErrConfined
 	}
@@ -421,14 +421,14 @@ func (db *DB) execVacuumInto(p *parser, schema, written string) error {
 	if perr != nil {
 		return perr
 	}
-	tv, everr := pager.selectExprValue(target)
+	tv, everr := pager.selectExprValueIn(target, nil, params)
 	if everr != nil {
 		return everr
 	}
 	if tv.Typ != Text {
 		return fmt.Errorf("engine: non-text filename")
 	}
-	path := string(tv.S)
+	path := cString(string(tv.S))
 	if path == "" || path == ":memory:" {
 		// A private, discarded copy (see the function comment), so the other
 		// target rules do not apply. Case-sensitive on purpose: btree.c:2556

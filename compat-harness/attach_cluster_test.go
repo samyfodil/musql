@@ -147,36 +147,40 @@ func TestTCLSegmentAttachIsolationCommits(t *testing.T) {
 // TestTCLOracleHasDatabase tests that statements naming non-existent attached
 // databases are rejected identically by both engines.
 func TestTCLOracleHasDatabase(t *testing.T) {
-	for _, c := range []struct{ stmt, want string }{
-		{"DETACH DATABASE two", "two"},
-		{"DETACH two", "two"},
-		{"DETACH 'two'", "two"},
-		{"DETACH [two]", "two"},
-		{`DETACH "two"`, "two"},
-		{"detach database  aux ;", "aux"},
-		{"PRAGMA aux.integrity_check", "aux"},
-		{"pragma aux.locking_mode = normal", "aux"},
-		{"PRAGMA 'aux'.user_version", "aux"},
-		{"VACUUM aux", "aux"},
-		{"ANALYZE nosuch.t1", "nosuch"},
-		{"REINDEX nosuch.t1", "nosuch"},
+	for _, c := range []struct {
+		stmt, want string
+		ok         bool
+	}{
+		{"DETACH DATABASE two", "two", true},
+		{"DETACH two", "two", true},
+		{"DETACH 'two'", "two", true},
+		{"DETACH [two]", "two", true},
+		{"DETACH ''", "", true},
+		{`DETACH "two"`, "two", true},
+		{"detach database  aux ;", "aux", true},
+		{"PRAGMA aux.integrity_check", "aux", true},
+		{"pragma aux.locking_mode = normal", "aux", true},
+		{"PRAGMA 'aux'.user_version", "aux", true},
+		{"VACUUM aux", "aux", true},
+		{"ANALYZE nosuch.t1", "nosuch", true},
+		{"REINDEX nosuch.t1", "nosuch", true},
 		// main and temp never claimed; no database name to extract.
-		{"DETACH main", ""},
-		{"DETACH temp", ""},
-		{"PRAGMA main.journal_mode", ""},
-		{"PRAGMA temp.default_cache_size", ""},
-		{"PRAGMA journal_mode", ""},
-		{"VACUUM", ""},
-		{"VACUUM INTO 'x.db'", ""},
-		{"VACUUM aux INTO 'x.db'", ""},
-		{"ANALYZE t1", ""},
-		{"REINDEX", ""},
-		{"ATTACH 'x.db' AS aux", ""},
-		{"SELECT 1", ""},
-		{"INSERT INTO aux.t VALUES(1)", ""},
+		{"DETACH main", "", false},
+		{"DETACH temp", "", false},
+		{"PRAGMA main.journal_mode", "", false},
+		{"PRAGMA temp.default_cache_size", "", false},
+		{"PRAGMA journal_mode", "", false},
+		{"VACUUM", "", false},
+		{"VACUUM INTO 'x.db'", "", false},
+		{"VACUUM aux INTO 'x.db'", "", false},
+		{"ANALYZE t1", "", false},
+		{"REINDEX", "", false},
+		{"ATTACH 'x.db' AS aux", "", false},
+		{"SELECT 1", "", false},
+		{"INSERT INTO aux.t VALUES(1)", "", false},
 	} {
-		if got := tclStatementDatabaseName(c.stmt); got != c.want {
-			t.Errorf("tclStatementDatabaseName(%q) = %q, want %q", c.stmt, got, c.want)
+		if got, ok := tclStatementDatabaseName(c.stmt); got != c.want || ok != c.ok {
+			t.Errorf("tclStatementDatabaseName(%q) = %q, %v, want %q, %v", c.stmt, got, ok, c.want, c.ok)
 		}
 	}
 
@@ -188,6 +192,7 @@ func TestTCLOracleHasDatabase(t *testing.T) {
 	for _, q := range []string{
 		"DETACH DATABASE two",
 		"DETACH aux",
+		"DETACH ''",
 		"PRAGMA aux.integrity_check",
 		"PRAGMA aux.locking_mode = normal",
 		"PRAGMA aux.default_cache_size = 10",
@@ -197,7 +202,7 @@ func TestTCLOracleHasDatabase(t *testing.T) {
 		"ANALYZE nosuch.t1",
 		"REINDEX nosuch.t1",
 	} {
-		if tclOracleHasDatabase(p.cgo, tclStatementDatabaseName(q)) {
+		if !tclOracleLacksDatabase(p.cgo, q) {
 			t.Fatalf("%q: setup attached a database it must not have", q)
 		}
 		if _, err := p.cgo.Exec(q); err == nil {
@@ -210,7 +215,7 @@ func TestTCLOracleHasDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{"PRAGMA aux.integrity_check", "VACUUM aux", "DETACH aux"} {
-		if !tclOracleHasDatabase(p.cgo, tclStatementDatabaseName(q)) {
+		if tclOracleLacksDatabase(p.cgo, q) {
 			t.Errorf("%q: aux IS attached, but the rule would still claim the oracle rejects it", q)
 		}
 	}

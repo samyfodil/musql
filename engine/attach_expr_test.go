@@ -29,7 +29,7 @@ func TestParseAttachStmtLiteralForms(t *testing.T) {
 		{"ATTACH DATABASE '' AS ?", "", ""},    // path already '', name unbound
 	}
 	for _, tc := range cases {
-		path, name, ok, err := ParseAttachStmt(tc.sql)
+		path, name, ok, err := ParseAttachStmt(tc.sql, nil)
 		if !ok {
 			t.Errorf("%s: ParseAttachStmt reported ok=false, want a recognized ATTACH", tc.sql)
 			continue
@@ -47,7 +47,7 @@ func TestParseAttachStmtLiteralForms(t *testing.T) {
 // TestParseAttachStmtBareKeywordPathIsSyntaxError verifies unquoted reserved
 // keywords in path position cause syntax errors
 func TestParseAttachStmtBareKeywordPathIsSyntaxError(t *testing.T) {
-	_, _, ok, err := ParseAttachStmt("ATTACH ON AS x")
+	_, _, ok, err := ParseAttachStmt("ATTACH ON AS x", nil)
 	if !ok || err == nil || !strings.Contains(err.Error(), `near "ON": syntax error`) {
 		t.Errorf(`ATTACH ON AS x: want ok=true err containing near "ON": syntax error, got ok=%v err=%v`, ok, err)
 	}
@@ -76,7 +76,7 @@ func TestParseAttachStmtPathExpression(t *testing.T) {
 		{"ATTACH x AS y", "x"},
 		{"ATTACH 0123 AS y", "123"},
 	} {
-		path, _, ok, err := ParseAttachStmt(tc.sql)
+		path, _, ok, err := ParseAttachStmt(tc.sql, nil)
 		if !ok || err != nil {
 			t.Errorf("%s: want it accepted, got ok=%v err=%v", tc.sql, ok, err)
 			continue
@@ -103,7 +103,7 @@ func TestParseAttachStmtStillDeclinesNonConstantPaths(t *testing.T) {
 		"ATTACH nosuchfunc('x') AS y",
 	}
 	for _, sql := range cases {
-		_, _, ok, err := ParseAttachStmt(sql)
+		_, _, ok, err := ParseAttachStmt(sql, nil)
 		if !ok || err == nil {
 			t.Errorf("%s: want a declined ATTACH (ok=true, non-nil err), got ok=%v err=%v", sql, ok, err)
 		}
@@ -134,7 +134,7 @@ func TestParseAttachStmtNeverPanics(t *testing.T) {
 					t.Errorf("%s: PANIC %v", sql, r)
 				}
 			}()
-			ParseAttachStmt(sql)
+			ParseAttachStmt(sql, nil)
 		}()
 	}
 }

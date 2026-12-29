@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1701,9 +1702,6 @@ func wherePlanSortCtlFor(jts []joinedTable, scopes []tableScope, stmt *SelectStm
 // WHERE_DISTINCTBY (where.c:7045-7051); any other shape hands it nothing. In
 // the GROUP BY arm pOrderBy is the GROUP BY whatever the DISTINCT.
 func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *SelectStmt, aggDistinct bool) (*whereSortCtl, bool) {
-	if stmt.LimitParam != nil || stmt.OffsetParam != nil {
-		return nil, false
-	}
 	// A window's sub-select is ordered by the window's keys and computes no
 	// window function of its own (window.c:1002-1013).
 	if !stmt.winSubSelect && (selectHasWindow(stmt) || orderByHasWindow(stmt)) {
@@ -1866,14 +1864,6 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 			return ctl, true
 		}
 		ctl.wantDistinct = stmt.Distinct
-		if stmt.Limit != nil && *stmt.Limit > 0 && !stmt.limitUnfixed {
-			// computeLimitRegisters (select.c): an integer LIMIT n sets
-			// SF_FixedLimit and drops nSelectRow -- which sqlite3WhereBegin then
-			// stores as pWInfo->iLimit -- to sqlite3LogEst(n). n == 0 short-
-			// circuits the whole query instead, and a negative one does nothing.
-			ctl.useLimit = true
-			ctl.iLimit = logEstFromInt(uint64(*stmt.Limit))
-		}
 		for _, ot := range stmt.OrderBy {
 			t, ok := term(ot.Expr, ot.Desc, wherePlanSortBigNull(ot))
 			if !ok {
@@ -1904,6 +1894,37 @@ func wherePlanSortCtlForOpt(jts []joinedTable, scopes []tableScope, stmt *Select
 				rs = append(rs, t)
 			}
 			ctl.resultSet = rs
+		}
+		// computeLimitRegisters (select.c:2538): an integer LIMIT n sets
+		// SF_FixedLimit and drops nSelectRow -- which sqlite3WhereBegin then
+		// stores as pWInfo->iLimit -- to sqlite3LogEst(n). n == 0 short-
+		// circuits the whole query instead, and a negative one does nothing.
+		// Only whereSortingCost reads it, so a LIMIT known only when the
+		// statement runs changes no plan without a sort. Of those, C fixes a
+		// bare parameter bound to a 31-bit integer, read when the bind makes it
+		// re-prepare (sqlite3ExprIsInteger, expr.c:2926). That value is read
+		// for a DISTINCT, which without an ORDER BY cannot be answered
+		// otherwise; the plan then is not kept (noteRunFold).
+		var n int64
+		var fixed bool
+		switch pe, bare := stmt.LimitParam.(ParamExpr); {
+		case stmt.Limit != nil:
+			n, fixed = *stmt.Limit, !stmt.limitUnfixed
+		case bare && len(ctl.ob) > 0:
+			p, known := whereLikeArgs(scopes)
+			if !known || !ctl.distinctCandidate {
+				return nil, false
+			}
+			p.noteRunFold()
+			v := paramAt(p.planArgs, pe.Index)
+			if pe.shapeLit != nil {
+				v = *pe.shapeLit
+			}
+			n, fixed = v.I, v.Typ == Int && v.I <= math.MaxInt32
+		}
+		if fixed && n > 0 {
+			ctl.useLimit = true
+			ctl.iLimit = logEstFromInt(uint64(n))
 		}
 	}
 	return ctl, true
