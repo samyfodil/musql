@@ -1595,7 +1595,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	// than seeing the new name. affectedViews is nil whenever legacy is on
 	// (see above), so this is a no-op then regardless.
 	if !legacy {
-		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil); terr != nil {
+		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil, nil); terr != nil {
 			rollback()
 			return terr
 		}
@@ -1845,7 +1845,7 @@ func (db *DB) renameTriggerReferences(tbl *tableMeta, oldName, newName string) e
 			}
 		}
 	}
-	return applyTriggerRename(affected, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", nil)
+	return applyTriggerRename(affected, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", nil, nil)
 }
 
 // applyTriggerRename rewrites oldName to repl in each trigger's stored SQL and
@@ -1853,7 +1853,7 @@ func (db *DB) renameTriggerReferences(tbl *tableMeta, oldName, newName string) e
 // every trigger is rewritten and parsed. isTable marks a table rename, where a
 // string "nm" is reachable: C rewrites "... ON 't8'" (alter.c:1852), so the ON
 // clause is spliced directly and any other name-position string declines.
-func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl, isTable bool, verb string, ownerTable string, hasCol func(table, col string) bool) error {
+func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl, isTable bool, verb string, ownerTable string, hasCol func(table, col string) bool, views func(string) *viewMeta) error {
 	rewritten := make([]*triggerMeta, len(affected))
 	for i, tr := range affected {
 		// One splice pass over the ORIGINAL text, so every edit shares one
@@ -1920,8 +1920,9 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 			// r45TriggerColumnRenameSkips. The caller proved these recoverable
 			// for every affected trigger, or declined.
 			others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol)
-			if dr := triggerDerivedRename(tr, ownerTable, oldName, hasCol); dr.need && dr.ok {
+			if dr := triggerDerivedRename(tr, ownerTable, oldName, hasCol, views); dr.need && dr.ok {
 				others, ok = append(spansOutside(others, dr.refs), dr.skip...), true
+				skips.resolved = true
 			}
 			if ok {
 				skips.spans = append(skips.spans, others...)
@@ -1992,10 +1993,15 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 	// the body can see that CARRIES a column of that name. See
 	// r45TriggerColumnRenameSkips, which applyTriggerRename recomputes.
 	trigProvable := true
+	// A trigger whose references are all attributed by resolution
+	// (triggerDerivedRename) tells a same-named column of another table apart.
+	resolved := map[*triggerMeta]bool{}
 	for _, atr := range affected {
+		if dr := triggerDerivedRename(atr, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
+			resolved[atr] = true
+		}
 		if _, ok := r45TriggerColumnRenameSkips(atr, tbl.name, oldName, db.tableHasColumn); !ok {
 			trigProvable = false
-			break
 		}
 	}
 	for _, t := range db.tables {
@@ -2014,7 +2020,7 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 			// alter.c:1015), so check per affected trigger rather than schema-wide (func.test
 			// func-33.20).
 			for _, atr := range affected {
-				if trigProvable {
+				if trigProvable || resolved[atr] {
 					continue
 				}
 				if sqlMentionsIdent(atr.sql, t.name) {
@@ -2032,7 +2038,7 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 		// Where a reference can bind to a derived table's column, every one is
 		// attributed by resolution (triggerDerivedRename), and the rewritten
 		// trigger's re-resolution reports what C's does.
-		if dr := triggerDerivedRename(tr, tbl.name, oldName, db.tableHasColumn); dr.need {
+		if dr := triggerDerivedRename(tr, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need {
 			if !dr.ok {
 				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
 			}
@@ -2051,7 +2057,7 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 			}
 		}
 	}
-	return applyTriggerRename(affected, oldName, repl, false, "ALTER TABLE RENAME COLUMN", tbl.name, db.tableHasColumn)
+	return applyTriggerRename(affected, oldName, repl, false, "ALTER TABLE RENAME COLUMN", tbl.name, db.tableHasColumn, db.findViewMeta)
 }
 
 // r34vTriggerSelects returns the SELECT statements written directly in tr's
@@ -2353,6 +2359,10 @@ type r33rSkips struct {
 	// aliases, for a COLUMN rename, exempts every result-column and FROM-item
 	// alias, with AS or without (columnRenameAliasSpans).
 	aliases []byteSpan
+	// resolved: every reference was attributed by resolution and spans holds
+	// the ones left alone, so ORDER BY terms are not matched by their tokens
+	// (orderByAliasSpans).
+	resolved bool
 }
 
 // columnRenameAliasSpans is every result-column and FROM-item alias in a
@@ -2410,7 +2420,7 @@ func rewriteIdentInSQL(sqlText, oldName string, repl identRepl, skips r33rSkips,
 	// never rewritten -- see this file's "IN () wrinkle" section.
 	exempt, _ := emptyInSpans(sqlText)
 	var aliased []byteSpan
-	if !repl.isTable {
+	if !repl.isTable && !skips.resolved {
 		var unsure bool
 		var orphan bool
 		aliased, unsure, orphan = orderByAliasSpans(toks, oldName, skips.starHas, skips.aliases)
@@ -3239,7 +3249,7 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 		// table may expose the name, every reference is attributed by resolution
 		// (see triggerDerivedRename), and the view's re-resolution after the
 		// rewrite reports what C's does.
-		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, db.tableHasColumn)
+		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, db.tableHasColumn, db.findViewMeta)
 		if dr.need && !dr.ok || !dr.need && r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
 			(r34vDerivedRebindsColumnBy(v.selectStmt, oldName, false) || !viewColumnRenameAttributable(v, tbl.name, oldName, db.tableHasColumn)) {
 			return nil, fmt.Errorf("engine: unsupported: %s: renaming %s.%s, which view %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the view-body rewrite could not tell the two apart)", verb, tbl.name, oldName, v.name)
@@ -3255,10 +3265,13 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 	// reports false -- a bare reference two FROM tables could both answer --
 	// and the declines below stand. applyViewRename recomputes the same spans.
 	provable := len(affected) > 0
+	resolved := map[*viewMeta]bool{}
 	for _, av := range affected {
+		if dr := renameDerivedAttribution(av.sql, true, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
+			resolved[av] = true
+		}
 		if _, ok := r45ViewColumnRenameSkips(av.sql, tbl.name, oldName, db.tableHasColumn); !ok {
 			provable = false
-			break
 		}
 	}
 	for _, t := range db.tables {
@@ -3276,7 +3289,7 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 			// is reachable from the view (viewTransitivelyMentions), as C binds each
 			// reference by resolution (alter.c:1015).
 			for _, av := range affected {
-				if provable {
+				if provable || resolved[av] {
 					continue
 				}
 				if viewTransitivelyMentions(db, av, t.name, map[string]bool{}) {
@@ -3297,7 +3310,7 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 // re-parses it, committing nothing until all succeed (as applyTriggerRename).
 // nil affected is a no-op. ownerTable ("" for a table rename) and hasCol feed
 // r45ViewColumnRenameSkips.
-func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb string, ownerTable string, hasCol func(table, col string) bool) error {
+func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb string, ownerTable string, hasCol func(table, col string) bool, views func(string) *viewMeta) error {
 	rewritten := make([]*viewMeta, len(affected))
 	for i, v := range affected {
 		// A view's DECLARED column list is Table.pCheck, which the view branch
@@ -3328,8 +3341,9 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			// r45ViewColumnRenameSkips. The caller has already proved
 			// these are recoverable for every affected view, or declined.
 			tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol)
-			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, hasCol); dr.need && dr.ok {
+			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, hasCol, views); dr.need && dr.ok {
 				tableRefs, ok = append(spansOutside(tableRefs, dr.refs), dr.skip...), true
+				skips.resolved = true
 			}
 			if ok {
 				skips.spans = append(skips.spans, tableRefs...)
@@ -3645,7 +3659,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	for _, v := range affectedViews {
 		oldViewSQL[v] = v.sql
 	}
-	if terr := applyViewRename(affectedViews, oldName, repl, "ALTER TABLE RENAME COLUMN", tbl.name, db.tableHasColumn); terr != nil {
+	if terr := applyViewRename(affectedViews, oldName, repl, "ALTER TABLE RENAME COLUMN", tbl.name, db.tableHasColumn, db.findViewMeta); terr != nil {
 		if rerr := rollback(); rerr != nil {
 			return rerr
 		}
@@ -5676,14 +5690,33 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			}
 			continue
 		}
-		if tr.insteadOf || legacy {
+		if legacy {
 			continue
 		}
-		trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
-		if trTbl == nil {
-			continue
+		var err error
+		if tr.insteadOf {
+			// renameResolveTrigger binds NEW/OLD to the view's columns as they
+			// now stand and resolves the body like a table trigger's.
+			vm := db.findViewMetaIn(createScope(tr.tableIsTemp), tr.table)
+			if vm == nil {
+				continue
+			}
+			p, perr := snapshot()
+			if perr != nil {
+				return perr
+			}
+			cols, cerr := p.viewColumnInfos(vm.name, viewMetaToParsed(vm))
+			if cerr != nil {
+				continue
+			}
+			_, err = db.compileViewFirePlanFor(cols, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
+		} else {
+			trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
+			if trTbl == nil {
+				continue
+			}
+			_, err = db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		}
-		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		msg, ok := promote(err)
 		if !ok && err != nil && !tr.isTemp {
 			// A pinned body naming a table its own database lacks, a TEMP one

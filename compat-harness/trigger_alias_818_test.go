@@ -81,15 +81,15 @@ var trigger818Served = []rename798Case{
 	{"view-cte", []string{`CREATE VIEW vw AS WITH c AS (SELECT v+0 v FROM u) SELECT v FROM c`}, ""},
 	{"view-derived", []string{`CREATE VIEW vw AS SELECT v FROM (SELECT v+0 v FROM u)`}, ""},
 	{"view-derived-alias", []string{`CREATE VIEW vw AS SELECT v.v FROM (SELECT v+0 v FROM u) v`}, ""},
+	{"cte-compound-order-by", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT 10-v v FROM u UNION ALL SELECT 7 ORDER BY v) SELECT v FROM c;`)}, ""},
 }
 
-// trigger818Declined are compound ORDER BY terms this engine cannot match to an
-// arm: one whose earlier arm mentions the name in an expression, which C
-// compares with the term before reaching a later arm's alias, and one in a
-// derived table.
+// trigger818Declined is a compound ORDER BY term this engine cannot match to
+// an arm outside a derived table's reach: its earlier arm mentions the name in
+// an expression, which C compares with the term before reaching a later arm's
+// alias.
 var trigger818Declined = []rename798Case{
 	{"compound-order-by-expr", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v+0 FROM u UNION ALL SELECT 10-v v FROM u ORDER BY v;`)}, ""},
-	{"cte-compound-order-by", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT 10-v v FROM u UNION ALL SELECT 7 ORDER BY v) SELECT v FROM c;`)}, ""},
 }
 
 func TestTriggerAliasRename818(t *testing.T) {

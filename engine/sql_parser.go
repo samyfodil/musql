@@ -138,8 +138,8 @@ type parser struct {
 	// authRef.
 	authSpans *[]byteSpan
 	// aliasSpans, set only by RENAME COLUMN's parse, collects the span of
-	// every result-column and FROM-item alias, with AS or without: names a
-	// column rename never edits.
+	// every result-column and FROM-item alias, with AS or without, and of
+	// every USING name: names a column rename never edits.
 	aliasSpans *[]byteSpan
 }
 
@@ -2171,6 +2171,7 @@ func (p *parser) parseUsingList() ([]string, error) {
 			return nil, fmt.Errorf("engine: expected column name in USING(...), got %q", p.tokenDesc(id))
 		}
 		cols = append(cols, id.text)
+		p.noteAliasSpan(id)
 		if p.peekIsPunct(",") {
 			p.next()
 			continue

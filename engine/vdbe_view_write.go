@@ -86,7 +86,12 @@ func (db *DB) viewModifyRejection(vm *viewMeta, displayName string, event trigge
 // before looking at orconf (trigger.c:1552-1553). DELETE passes the literal
 // OE_Default (delete.c:650-651).
 func (db *DB) compileViewFirePlan(vm *viewMeta, viewCols []columnInfo, event triggerEventKind, memo *triggerPrgMemo, orconf conflictAction, orconfSet bool) (*triggerFirePlan, error) {
-	trs := db.matchingInsteadOfTriggers(vm.name, vm.isTemp, event)
+	return db.compileViewFirePlanFor(viewCols, event, memo, orconf, orconfSet, db.matchingInsteadOfTriggers(vm.name, vm.isTemp, event))
+}
+
+// compileViewFirePlanFor is compileViewFirePlan for an already-matched trigger
+// list.
+func (db *DB) compileViewFirePlanFor(viewCols []columnInfo, event triggerEventKind, memo *triggerPrgMemo, orconf conflictAction, orconfSet bool, trs []*triggerMeta) (*triggerFirePlan, error) {
 	if len(trs) == 0 {
 		return nil, nil
 	}
