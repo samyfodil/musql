@@ -35,6 +35,7 @@ var rename798Served = []rename798Case{
 	// The CTE keeps the name: C renames only inside it.
 	{"star-outside", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u) SELECT * FROM c;`)}, ""},
 	{"alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c;`)}, ""},
+	{"bare-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v+0 v FROM u) SELECT v FROM c;`)}, ""},
 	{"alias-quoted-new", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c;`)}, `ALTER TABLE u RENAME COLUMN v TO "w w"`},
 	{"qualified-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT u.v AS v FROM u) SELECT c.v FROM c;`)}, ""},
 	{"column-list", []string{trig798("INSERT", "t", `INSERT INTO log WITH c(v) AS (SELECT v FROM u) SELECT v FROM c;`)}, ""},
@@ -96,13 +97,11 @@ var rename798Served = []rename798Case{
 }
 
 // rename798Declined are shapes C answers that this engine still declines: a
-// derived table's column named by an alias written without AS, or a USING
-// list naming it, which the text rewrite would rename; a view beside the
-// derived table, whose columns are not resolved here; and an INSTEAD OF
-// trigger the rename breaks, whose re-resolution this engine does not run.
-// Declining must leave the schema as it was.
+// USING list naming the column, which the text rewrite would rename; a view
+// beside the derived table, whose columns are not resolved here; and an
+// INSTEAD OF trigger the rename breaks, whose re-resolution this engine does
+// not run. Declining must leave the schema as it was.
 var rename798Declined = []rename798Case{
-	{"bare-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v+0 v FROM u) SELECT v FROM c;`)}, ""},
 	{"using", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c JOIN d USING(v);`)}, ""},
 	{"view-in-scope", []string{`CREATE VIEW vv AS SELECT v AS q FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c, vv;`)}, ""},
 	{"instead-of", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`}, ""},
@@ -182,10 +181,16 @@ func rename798Pair(t *testing.T) (*sql.DB, *sql.DB) {
 // name gives C's result -- its error, or its rewritten text and what the
 // object then does -- where it used to be declined.
 func TestRenameColumnThroughCTE798(t *testing.T) {
-	for _, tc := range rename798Served {
+	runRename798(t, "rename798-", rename798Served)
+}
+
+// runRename798 compares each case with C: differ's result kinds, then every
+// statement's result and error text, JIT on and off.
+func runRename798(t *testing.T, prefix string, cases []rename798Case) {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stmts := rename798Stmts(tc)
-			differ(t, "rename798-"+tc.name, stmts)
+			differ(t, prefix+tc.name, stmts)
 			withAndWithoutJIT(t, func(t *testing.T) {
 				c, m := rename798Pair(t)
 				want, got := rename798Run(c, stmts), rename798Run(m, stmts)
@@ -203,7 +208,11 @@ func TestRenameColumnThroughCTE798(t *testing.T) {
 // ALTER is refused as unsupported and changes nothing, so the schema is the
 // one C had before its own ALTER, and never a different rewrite.
 func TestRenameColumnThroughCTE798Declined(t *testing.T) {
-	for _, tc := range rename798Declined {
+	runRename798Declined(t, rename798Declined)
+}
+
+func runRename798Declined(t *testing.T, cases []rename798Case) {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withAndWithoutJIT(t, func(t *testing.T) {
 				_, m := rename798Pair(t)
