@@ -859,6 +859,16 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	}
 	c.emit(Instruction{Op: OpHalt})
 
+	// C resolves the ORDER BY after the other clauses, so their errors come
+	// first. A term the probe cannot compile is left unchecked.
+	orderBy := stmt
+	if trig != nil {
+		orderBy = substituteResultAliases(stmt, nil, nil, pager)
+	}
+	if _, err := probeSingleRowOrderBy(pager, orderBy, outer, trig, rowOuter); err != nil {
+		return nil, err
+	}
+
 	cols := make([]string, len(outCols))
 	for i, oc := range outCols {
 		cols[i] = oc.name
@@ -938,6 +948,102 @@ func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 	out := *stmt
 	out.GroupBy = nil
 	return &out, nil
+}
+
+// probeSingleRowOrderBy proves a FROM-less SELECT's ORDER BY terms resolve. One
+// row needs no sort, so C never codes them: a FROM-less WHERE loop satisfies
+// every term (where.c), and an aggregate without GROUP BY drops the clause
+// (select.c). But it resolves each one first, so "SELECT 1 ORDER BY nosuch" is
+// "no such column: nosuch". An ordinal or a bare result alias resolves as it
+// stands; any other term is compiled as a select list and thrown away, an
+// aggregate call by its arguments. stmt's aliases must already be substituted
+// into its ORDER BY.
+//
+// checked is false when the probe cannot compile a term, which is then left
+// unchecked. An aggregate whose arguments may name an enclosing query's column
+// belongs to that query and makes it an aggregate (resolve.c), which nothing
+// here reproduces, so it declines.
+func probeSingleRowOrderBy(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler, trig *trigCompileCtx, rowOuter *evalCtx) (checked bool, err error) {
+	var probe []SelectColumn
+	escapes := false
+	var split func(Expr)
+	split = func(e Expr) {
+		if e == nil {
+			return
+		}
+		if !containsAggregate(e) {
+			probe = append(probe, SelectColumn{Expr: e})
+			return
+		}
+		if fc, ok := e.(FuncExpr); ok && isAggregateCall(fc) {
+			walkExprOperands(fc, func(a Expr) {
+				if a == nil {
+					return
+				}
+				if (outer != nil || rowOuter != nil || trig != nil) && exprMayNameOuterColumn(a) {
+					escapes = true
+				}
+				probe = append(probe, SelectColumn{Expr: a})
+			})
+			return
+		}
+		walkExprOperands(e, split)
+	}
+	for _, ot := range stmt.OrderBy {
+		e := stripOrderCollate(ot.Expr)
+		if _, ok := orderByOrdinal(e); ok {
+			continue
+		}
+		if c, ok := e.(ColumnExpr); ok && c.Qualifier == "" && c.Schema == "" && hasAliasNamed(stmt.Columns, c.Name) {
+			continue
+		}
+		split(ot.Expr)
+	}
+	if escapes {
+		return false, fmt.Errorf("%w: FROM-less ORDER BY aggregate of an enclosing query", errVDBEUnsupported)
+	}
+	if len(probe) == 0 {
+		return true, nil
+	}
+	check := *stmt
+	check.Columns = probe
+	check.Distinct = false
+	check.Where, check.GroupBy, check.Having, check.OrderBy = nil, nil, nil, nil
+	check.Limit, check.Offset = nil, nil
+	check.LimitParam, check.OffsetParam = nil, nil
+	check.ValuesArms, check.ValuesFold = 0, valuesFoldNone
+	if _, err := compileSelectNoFromTrig(pager, &check, outer, trig, rowOuter, nil); err != nil {
+		if errors.Is(err, errVDBEUnsupported) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// exprMayNameOuterColumn reports whether e names a column or holds a subquery,
+// either of which may reach an enclosing query's row.
+func exprMayNameOuterColumn(e Expr) bool {
+	found := false
+	var walk func(Expr)
+	walk = func(x Expr) {
+		if found || x == nil {
+			return
+		}
+		switch t := x.(type) {
+		case ColumnExpr, SubqueryExpr, ExistsExpr:
+			found = true
+			return
+		case InExpr:
+			if t.Sub != nil {
+				found = true
+				return
+			}
+		}
+		walkExprOperands(x, walk)
+	}
+	walk(e)
+	return found
 }
 
 // enclosingTriggerCtx returns the trigger context of the nearest enclosing
@@ -1182,11 +1288,17 @@ func resolveSubProgramLimitOffset(pager *ReadOnlyPager, stmt *SelectStmt) (resto
 		return fail(fmt.Errorf("%w: subquery with an unresolved LIMIT/OFFSET expression", errVDBEUnsupported))
 	}
 	// A bound parameter is left for the codegen to code into the counter register,
-	// as C does (select.c:2547); its value is unknown at compile time. The caller
-	// checks the program for the matching OpLimitCounter, so a body that ignored
-	// it declines.
+	// as C does (select.c:2547). The caller checks the program for the matching
+	// OpLimitCounter, so a body that ignored it declines. A compound has no
+	// instructions to code into, and an aggregate codes its counters from
+	// integers, so a read, whose bound values the compile has, folds their
+	// clauses with them.
+	var args []Value
 	if exprHasParam(stmt.LimitParam) || exprHasParam(stmt.OffsetParam) {
-		return restore, nil, nil
+		if len(stmt.Compound) == 0 && !selectIsAggregateQuery(stmt) || !pager.planArgsKnown {
+			return restore, nil, nil
+		}
+		args = pager.planArgs
 	}
 	// fold reports false when the clause must be left for the codegen. That is
 	// exactly errLimitNotInteger: C raises it from OP_MustBeInt when the SELECT runs
@@ -1194,7 +1306,7 @@ func resolveSubProgramLimitOffset(pager *ReadOnlyPager, stmt *SelectStmt) (resto
 	// 5.5). Other failures still fail the compile. A compound body is excluded: it
 	// has no instructions to code into.
 	fold := func(e Expr) (int64, bool, error) {
-		n, ferr := foldLimitOffsetExpr(pager, e, nil)
+		n, ferr := foldLimitOffsetExpr(pager, e, args)
 		switch {
 		case ferr == nil:
 			return n, true, nil
@@ -1249,8 +1361,7 @@ func (p *ReadOnlyPager) noteRunFold() {
 // foldLimitOffsetExpr evaluates one LIMIT/OFFSET expression to the integer the
 // *int64 Limit/Offset needs by compiling it as a one-column FROM-less SELECT and
 // running it once (subqueries compile as sub-Programs). args are the bound
-// parameters: nil from resolveSubProgramLimitOffset (which declines
-// parameters), real ones from resolveNoFromLimitOffset.
+// parameters, nil where the compile does not have them.
 //
 // The synthetic SELECT allows aggregates and window functions (resolve.c:1966)
 // where the clause does not (resolve.c:1903), so requireZeroedNameContext
@@ -1342,44 +1453,7 @@ func (c *compiler) emitLimitOffsetReg(e Expr, isOffset bool) (int, error) {
 // names a trigger pseudo-row -- the one value a compile-time fold can never
 // know, since it differs per firing row. See emitLimitOffsetReg.
 func limitOffsetNamesFiringRow(stmt *SelectStmt) bool {
-	if !exprNamesFiringRow(stmt.LimitParam) && !exprNamesFiringRow(stmt.OffsetParam) {
-		return false
-	}
-	// Withheld when this statement's FROM names an item "new" or "old", as
-	// exclCompileCtx.shadowed does for "excluded": compileColumn tries the
-	// trigger pseudo-row before the FROM items, where resolve.c consults it
-	// only when the FROM walk found nothing ("cnt==0", :521). So a body
-	// statement with a table or alias of that name already reads the firing
-	// row where C reads the table -- a known divergence:
-	//
-	//	INSERT INTO dst SELECT new.b FROM new LIMIT 1        C 70, this 20
-	//
-	// Coding "LIMIT new.a" there would add a second wrong answer, so it stays
-	// on the fold, which declines a firing-row reference.
-	return !fromNamesTriggerPseudoRow(stmt.From)
-}
-
-// fromNamesTriggerPseudoRow reports whether any FROM item at this statement's
-// own level is named -- by table name or by alias -- "new" or "old", the two
-// names resolve.c's pseudo-row block answers (:537, :540). See
-// limitOffsetNamesFiringRow, its only caller.
-func fromNamesTriggerPseudoRow(from []FromItem) bool {
-	for _, f := range from {
-		for _, n := range [2]string{f.Alias, f.Table} {
-			if n == "" {
-				continue
-			}
-			switch r33sFoldIdent(n) {
-			case "new", "old":
-				return true
-			}
-			// An ALIAS, when written, REPLACES the table name for every
-			// qualified reference, so a named alias ends the check for this
-			// item rather than falling through to its table name.
-			break
-		}
-	}
-	return false
+	return exprNamesFiringRow(stmt.LimitParam) || exprNamesFiringRow(stmt.OffsetParam)
 }
 
 // exprNamesFiringRow reports whether e holds a NEW./OLD. reference at its own
@@ -2155,10 +2229,27 @@ type trigCompileCtx struct {
 	keepOrderBy bool
 }
 
+// pseudoRowSide is the firing row qualifier names in this trigger, 1 for NEW
+// and 0 for OLD. lookupName offers only the rows the event has
+// (resolve.c:537-543): OLD in an INSERT trigger and NEW in a DELETE one bind
+// nowhere, like any other qualifier.
+func (t *trigCompileCtx) pseudoRowSide(qualifier string) (int, bool) {
+	if t == nil {
+		return 0, false
+	}
+	switch r33sFoldIdent(qualifier) {
+	case "new":
+		return 1, t.hasNew
+	case "old":
+		return 0, t.hasOld
+	}
+	return 0, false
+}
+
 // resolveTriggerParam resolves a NEW.col/OLD.col reference to an OpParam read.
-// It returns ok=false for a non-NEW/OLD reference (so the caller falls through
-// to the ordinary scopes) and an error for a reference to the wrong side for
-// this event (e.g. OLD in an INSERT trigger).
+// It returns ok=false for any other reference, including a firing row the
+// event lacks (pseudoRowSide), so the caller falls through to the ordinary
+// scopes and, finding nothing, to "no such column".
 func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 	if x.Schema != "" && !c.ignoreDbQualifier {
 		// A three-part reference never reaches the pseudo-row block (resolve.c:522,
@@ -2166,19 +2257,8 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		// partial index the qualifier was already dropped (ignoreDbQualifier).
 		return 0, false, nil
 	}
-	which := -1
-	switch r33sFoldIdent(x.Qualifier) {
-	case "new":
-		if !c.trig.hasNew {
-			return 0, false, fmt.Errorf("%w: no NEW row for this trigger event", errVDBEUnsupported)
-		}
-		which = 1
-	case "old":
-		if !c.trig.hasOld {
-			return 0, false, fmt.Errorf("%w: no OLD row for this trigger event", errVDBEUnsupported)
-		}
-		which = 0
-	default:
+	which, ok := c.trig.pseudoRowSide(x.Qualifier)
+	if !ok {
 		return 0, false, nil
 	}
 	dst := c.allocN(1)
@@ -2190,14 +2270,15 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 	if idx, ok := buildColIndex(c.trig.cols)[r33sFoldIdent(x.Name)]; ok {
 		col = idx
 	} else if !isRowidAliasName(x.Name) || c.trig.noRowid {
-		// noRowid: a VIEW's INSTEAD OF trigger. Its OLD/NEW row is the view's
-		// output, which has no rowid, so the pseudo-column names fall through
-		// to the same "no such column" viewOldNewScopes' noRowid reports
-		// (view_trigger.go). Declining rather than
-		// reading a rowid register that, for a view, holds nothing.
-		// resolve.c:785-796 -- see the qualified arm in compileColumn for the
-		// full rule; semanticf because C rejects this at prepare time.
-		return 0, false, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+		// Not a column of the pseudo-row (a view or WITHOUT ROWID table has
+		// no rowid either): lookupName goes on to the enclosing levels and
+		// reports "no such column" (resolve.c:563-568). The pseudo-row still
+		// counts as a candidate for a rowid, so a FROM item of this level
+		// with one makes it two: "ambiguous" (resolve.c:620-627).
+		if isRowidAliasName(x.Name) && c.ownLevelRowid(x.Qualifier) {
+			return 0, false, semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+		}
+		return 0, false, nil
 	}
 	c.poisonSubSinks()
 	if c.pager != nil {
@@ -2205,6 +2286,58 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 	}
 	c.emit(Instruction{Op: OpParam, P1: which, P2: col, P3: dst})
 	return dst, true, nil
+}
+
+// ownLevelColumn reports that a FROM item of this compile's own level, named
+// x.Qualifier, has a column x.Name. lookupName tries those before the trigger
+// pseudo-row (resolve.c:516), so a table or alias named "new" or "old" keeps
+// its columns; only its rowid comes after the pseudo-row's (resolve.c:620).
+func (c *compiler) ownLevelColumn(x ColumnExpr) bool {
+	if x.Qualifier == "" {
+		return false
+	}
+	lname := r33sFoldIdent(x.Name)
+	has := func(s *tableScope) bool {
+		if s == nil || !equalFoldName(s.name, x.Qualifier) || spanHidesName(s) {
+			return false
+		}
+		_, ok := s.colIndex[lname]
+		return ok
+	}
+	for i := range c.scopes {
+		if has(&c.scopes[i].tableScope) {
+			return true
+		}
+	}
+	for _, rs := range c.regScopes {
+		if has(rs.scope) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownLevelRowid reports that a FROM item of this compile's own level, named
+// qualifier, has a rowid (resolve.c:470's cntTab).
+func (c *compiler) ownLevelRowid(qualifier string) bool {
+	for i := range c.scopes {
+		s := &c.scopes[i].tableScope
+		if equalFoldName(s.name, qualifier) && !spanHidesName(s) && !s.noRowid {
+			return true
+		}
+	}
+	return false
+}
+
+// answers reports that x is a column or rowid of a pseudo-row the event has.
+func (t *trigCompileCtx) answers(x ColumnExpr) bool {
+	if _, ok := t.pseudoRowSide(x.Qualifier); !ok || x.Schema != "" {
+		return false
+	}
+	if _, ok := buildColIndex(t.cols)[r33sFoldIdent(x.Name)]; ok {
+		return true
+	}
+	return isRowidAliasName(x.Name) && !t.noRowid
 }
 
 // exclCompileCtx describes an upsert's "excluded" row to compiles nested in its
@@ -2579,7 +2712,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 			return 0, fmt.Errorf("%w: schema-qualified column reference outside a cursor-driven scope", errVDBEUnsupported)
 		}
 	}
-	if c.trig != nil {
+	if c.trig != nil && !c.ownLevelColumn(x) {
 		if reg, ok, terr := c.resolveTriggerParam(x); terr != nil {
 			return 0, terr
 		} else if ok {

@@ -811,6 +811,8 @@ func (c *Conn) wireAttachedReaders(primary attachedReaderTarget) (closeAll func(
 		rp.SetLocalSchema(a.name)
 		rp.SetInMemory(a.isMem) // see memdb.go's memBacked
 		c.stampConnState(rp)    // carries PRAGMA trusted_schema too; see Conn.untrustedSchema
+		rp.SetJournalMode(a.journalMode)
+		rp.SetLockingModes(c.lockingDefault, a.lockingExclusive)
 		opened = append(opened, rp)
 		dbs = append(dbs, engine.AttachedDatabase{
 			Name: a.name, Pager: rp,
