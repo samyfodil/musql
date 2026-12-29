@@ -240,15 +240,12 @@ func TestTriggerVolatileCTEMaterializedOnce(t *testing.T) {
 		{[]string{`CREATE TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random() AS r FROM w WHERE v<=old.a) SELECT count(*) FROM c; END`}, del754},
 		{[]string{`CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN INSERT INTO log WITH c(n) AS (SELECT v+(random()&0) FROM w WHERE v<=new.a LIMIT 2) SELECT n FROM c; END`}, upd754},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random()&0 AS r FROM w LIMIT new.a) SELECT v+r FROM c; END`}, ins754},
-	})
-	// A body with a FROM clause C flattens into each reference
-	// (flattenSubquery), every one with its own random() calls: refused
-	// rather than run once.
-	runTrigger754Declining(t, []trigger754Case{
+		// A body with a FROM clause C flattens into each reference
+		// (flattenSubquery): every copy makes its own random() calls (#797).
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random() AS r FROM w WHERE v<=new.a) SELECT count(*) FROM c a JOIN c b ON a.v=b.v AND a.r=b.r; END`}, ins754},
 		{[]string{`CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random() AS r FROM w WHERE v<=new.a) SELECT count(*) FROM c WHERE r=r; END`}, ins754},
 		{[]string{`CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log WITH c AS (SELECT v, random() AS r FROM w WHERE v<=old.a) SELECT (SELECT r FROM c WHERE v=1) = (SELECT r FROM c WHERE v=1); END`}, upd754},
-	}, true)
+	})
 }
 
 // TestTriggerRaiseInAggregate is #754's fourth item: RAISE in an aggregate
