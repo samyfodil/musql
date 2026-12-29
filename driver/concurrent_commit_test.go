@@ -150,14 +150,14 @@ func TestDeferredTxWriteLockRetry(t *testing.T) {
 }
 
 // TestDeferredTxReadThenWriteNoDeadlock: a deferred transaction that read
-// before it wrote keeps its snapshot and takes no lock at the write, so it
-// cannot deadlock against one holding the write lock: its COMMIT waits at
-// most busy_timeout, and fails busy rather than commit over a state it did not
-// read.
+// before it wrote holds SHARED, and its write asks for RESERVED without
+// waiting, as C's busy handler runs only for a connection with no
+// transaction: against one holding the write lock it fails busy at once, and
+// the holder commits once the reader has ended.
 func TestDeferredTxReadThenWriteNoDeadlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.musq")
 	open := func() *sql.DB {
-		db, err := sql.Open(DriverName, "file:"+path+"?_pragma=busy_timeout(300)")
+		db, err := sql.Open(DriverName, "file:"+path+"?_pragma=busy_timeout(2000)")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,15 +188,15 @@ func TestDeferredTxReadThenWriteNoDeadlock(t *testing.T) {
 	if _, err := tb.Exec(`INSERT INTO t VALUES(10)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ta.Exec(`INSERT INTO t VALUES(?)`, sum); err != nil {
-		t.Fatal(err)
-	}
 	t0 := time.Now()
-	if err := ta.Commit(); !errors.Is(err, engine.ErrBusy) {
-		t.Fatalf("COMMIT against a held write lock: %v, want busy", err)
+	if _, err := ta.Exec(`INSERT INTO t VALUES(?)`, sum); !errors.Is(err, engine.ErrBusy) {
+		t.Fatalf("INSERT against a held write lock: %v, want busy", err)
 	}
-	if el := time.Since(t0); el > 3*time.Second {
-		t.Errorf("COMMIT waited %v with busy_timeout 300ms", el)
+	if el := time.Since(t0); el > time.Second {
+		t.Errorf("INSERT waited %v after its transaction read", el)
+	}
+	if err := ta.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if err := tb.Commit(); err != nil {
 		t.Fatal(err)

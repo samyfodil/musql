@@ -219,10 +219,14 @@ type Conn struct {
 	// txLock is the DSN's _txlock ("immediate" or "exclusive"; "" is deferred):
 	// the BEGIN kind beginTxImpl issues.
 	txLock string
-	// txFresh: a deferred BEGIN with no statement run yet. Its first statement,
-	// when it writes, takes the write lock and re-reads (see lockFreshTx), as
-	// C SQLite's deferred transaction does at its first write.
+	// txFresh: a deferred transaction that has run nothing but savepoints. Its
+	// first statement on main takes that file's lock and re-reads (see
+	// lockTxStmt), as C SQLite's deferred transaction does at its first access.
 	txFresh bool
+	// inPreCommit: the PreCommit hook is running (runPreCommit). Its statements
+	// are the commit's own, which locks what the transaction wrote, so they
+	// take no lock of their own (lockTxStmt).
+	inPreCommit bool
 
 	// readPager is the pager queryArgs' last read ran on, which the next one
 	// rebuilds in place.
@@ -699,69 +703,185 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 	return &Tx{conn: c}, nil
 }
 
-// lockFreshTx runs at the first statement of a deferred transaction. A write
-// takes the write lock now, waiting up to busy_timeout, and re-reads the file:
-// the transaction has read nothing yet, so starting from the newest state
-// loses nothing, and without it a blind INSERT would fail at COMMIT with
-// SQLITE_BUSY whenever another connection committed since BEGIN. Anything else
-// (a read, a PRAGMA) pins the snapshot as it is.
+// lockTxStmt takes, before a statement of the open transaction runs, the lock
+// C's OP_Transaction takes on main for it (sqlite3BtreeBeginTrans): SHARED for
+// a read and RESERVED for a write, each held until the transaction ends. The
+// first waits up to busy_timeout; RESERVED after a read fails at once, as the
+// busy handler runs only for a Btree with no transaction.
 //
-// A busy lock leaves the transaction fresh, so a retried statement waits for
-// it again, as C's does: its transaction has not started either.
-func (c *Conn) lockFreshTx(sqlText string) error {
-	// A TEMP database is in play: the write may be to it, which locks nothing.
-	if c.tx == nil || c.txSavepoint != "" || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
-		c.txFresh = false
+// A transaction that has run nothing but savepoints starts again from the
+// newest state under its first lock, as its snapshot starts there in C:
+// without it a blind INSERT would fail at COMMIT with SQLITE_BUSY whenever
+// another connection committed since BEGIN. Past that, a write whose snapshot
+// has moved fails busy and leaves the transaction open, as WAL's
+// SQLITE_BUSY_SNAPSHOT does.
+//
+// A busy lock leaves the transaction as it was, so a retried statement waits
+// for it again, as C's does.
+func (c *Conn) lockTxStmt(sqlText string) error {
+	if c.inPreCommit {
 		return nil
 	}
-	s := strings.TrimLeft(sqlText, " \t\r\n")
-	end := 0
-	for end < len(s) && !isASCIISpace(s[end]) {
-		end++
-	}
-	switch strings.ToUpper(s[:end]) {
-	case "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER":
-	default:
-		c.txFresh = false
-		return nil
-	}
-	if len(c.attached) != 0 {
-		// A write to an attachment locks that file when it joins (auxTxnDB).
-		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
-			c.txFresh = false
-			return nil
+	nw := c.ndb
+	held := nw.ReadTxnHeld()
+	if held {
+		switch verb, _ := engine.LeadingStatementVerb(sqlText); verb {
+		case "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "VACUUM", "ANALYZE", "REINDEX":
+		default:
+			return nil // SHARED covers any read
 		}
 	}
-	nw, err := c.session()
+	read, write := c.mainTxnOf(c.tx, sqlText)
+	if !read && !write {
+		if _, _, ok := engine.SavepointStmt(sqlText); !ok {
+			c.txFresh = false
+		}
+		return nil
+	}
+	if held && !write {
+		return nil
+	}
+	var err error
+	if write {
+		wait := c.pragmaState.BusyTimeout()
+		if held {
+			wait = 0
+		}
+		err = nw.BeginWriteTxnWait(false, wait)
+	} else {
+		err = nw.BeginReadTxn()
+	}
 	if err != nil {
 		return err
 	}
-	if err := nw.BeginWriteTxn(false); err != nil {
-		return err
+	if c.txFresh {
+		c.txFresh = false
+		if nw.Unmoved() {
+			return nil
+		}
+		return c.rereadTx(nw)
 	}
-	c.txFresh = false
-	// The engine transaction is empty, so ending it undoes nothing; it has to end
-	// for the session to re-read. It is open again before this returns: a driver
-	// transaction with no engine one under it would commit each later statement
-	// on its own.
+	// A write after a read, or main's first access after TEMP work, which a
+	// re-read would undo: what the transaction holds stands only if main has
+	// not moved.
+	stale, err := nw.TxnStale()
+	if err == nil && stale {
+		err = fmt.Errorf("%w: another connection committed since this transaction began", engine.ErrBusy)
+	}
+	if err != nil {
+		if held {
+			nw.EndWriteTxn()
+		} else {
+			nw.EndTxn()
+		}
+	}
+	return err
+}
+
+// touchWriteLock takes and gives back the write lock for an autocommit
+// INSERT, UPDATE or DELETE that changed no row of main, whose commit takes
+// none: C takes RESERVED at the statement's OP_Transaction whatever it then
+// changes (engine's Session.TouchWriteLock). With TEMP open, a write that
+// changed only TEMP rows may still be one C locks main for: a TEMP trigger
+// it may fire writes main; changed says it did change rows.
+func (c *Conn) touchWriteLock(db *engine.DB, sqlText string, changed bool) error {
+	switch verb, _ := engine.LeadingStatementVerb(sqlText); verb {
+	case "INSERT", "REPLACE", "UPDATE", "DELETE":
+	default:
+		return nil
+	}
+	nw := c.sessionOwning(db)
+	if nw == nil {
+		return nil
+	}
+	if _, write := db.MainTxnOf(sqlText); !write {
+		return nil
+	}
+	err := nw.TouchWriteLock()
+	if err != nil && changed {
+		// Its TEMP rows are applied already: they go with the session, as a
+		// failed commit's do (commitHeldSession).
+		nw.Poison()
+	}
+	return err
+}
+
+// writesMain reports whether an autocommit statement routed to main writes
+// main's file, not TEMP alone, which locks nothing another connection sees.
+func (c *Conn) writesMain(sqlText string) bool {
+	if c.ndb == nil || c.ndb.DB == nil {
+		return true
+	}
+	_, write := c.ndb.DB.MainTxnOf(sqlText)
+	return write
+}
+
+// mainTxnOf is db's MainTxnOf for a statement routed to main: one routed to
+// an ATTACHed database locks only that file (auxTxnDB).
+func (c *Conn) mainTxnOf(db *engine.DB, sqlText string) (read, write bool) {
+	if len(c.attached) != 0 {
+		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+			return false, false
+		}
+	}
+	return db.MainTxnOf(sqlText)
+}
+
+// waitCommit is Session.WaitCommit for main and every attachment the
+// transaction wrote.
+func (c *Conn) waitCommit(db *engine.DB) error {
+	if nw := c.sessionOwning(db); nw != nil {
+		if err := nw.WaitCommit(); err != nil {
+			return err
+		}
+	}
+	for _, d := range c.txAux {
+		if nw := c.sessionOwning(d); nw != nil {
+			if err := nw.WaitCommit(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rereadTx starts the open transaction again from the newest state, which
+// loses nothing while it has run only savepoints. The engine transaction has
+// to end for the session to re-read; it is open again, savepoints and all,
+// before this returns: a driver transaction with no engine one under it
+// would commit each later statement on its own.
+func (c *Conn) rereadTx(nw *engine.Session) error {
+	names := c.tx.SavepointNames()
 	if err := c.tx.Exec(`ROLLBACK`); err != nil {
-		nw.EndWriteTxn()
+		nw.EndTxn()
 		return err
 	}
 	db, err := c.openWriteOrCreate()
 	if err != nil {
-		nw.EndWriteTxn()
+		nw.EndTxn()
 		c.txFresh = true
 		db = c.tx
 	}
-	if berr := db.Exec(`BEGIN`); berr != nil {
-		nw.EndWriteTxn()
-		c.tx = nil
+	var berr error
+	if c.txSavepoint == "" {
+		berr = db.Exec(`BEGIN`)
+		db.MarkDeferredFKCommitter()
+	}
+	db.MarkHeldTransaction()
+	for _, sp := range names {
+		if berr == nil {
+			berr = db.Exec(`SAVEPOINT "` + strings.ReplaceAll(sp, `"`, `""`) + `"`)
+		}
+	}
+	if berr != nil {
+		if db.HasActiveTransaction() {
+			db.Exec(`ROLLBACK`) // the half-replayed transaction goes with the rest
+		}
+		nw.EndTxn()
+		c.tx, c.txSavepoint = nil, ""
 		c.clearTouched()
 		return errors.Join(err, berr)
 	}
-	db.MarkHeldTransaction()
-	db.MarkDeferredFKCommitter()
 	c.tx = db
 	return err
 }
@@ -1222,8 +1342,8 @@ func (c *Conn) ensureFileExistsPath(path string) error {
 func (c *Conn) execArgs(sqlText string, args []engine.Value) (driver.Result, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
-	if c.txFresh {
-		if err := c.lockFreshTx(sqlText); err != nil {
+	if c.tx != nil && c.ndb != nil && !c.ndb.WriteTxnHeld() {
+		if err := c.lockTxStmt(sqlText); err != nil {
 			return nil, err
 		}
 	}
@@ -1509,7 +1629,8 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// leaves its rows in the session, which must then rebuild (Poison).
 	attempt := 0
 	locked := targetPath == c.path && c.plainDML(sqlText) &&
-		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended())
+		(time.Now().Before(c.contendedUntil) || c.hooks != nil && c.hooks.Contended != nil && c.hooks.Contended()) &&
+		c.writesMain(sqlText)
 	err = busyRetry(c.pragmaState.BusyTimeout(), func() error {
 		if attempt++; (attempt > 1 || locked) && targetPath == c.path {
 			nw, err := c.session()
@@ -1563,6 +1684,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 			defer release()
 		}
 		n, _, err = db.ExecArgsOwned(sqlText, args) // args are this call's copies (driverValueToEngine)
+		if err == nil && (n == 0 || c.tempOpened) {
+			err = c.touchWriteLock(db, sqlText, n != 0)
+		}
 		// A "PRAGMA auto_vacuum = MODE" the session accepted leaves its
 		// DEFERRED request there, and the session is about to be thrown away --
 		// see Conn.autoVacuumPendingPlus1 -- and, for the same reason, the
@@ -2668,8 +2792,8 @@ func (c *Conn) pragmaSchemaResolves(schema string) bool {
 func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, error) {
 	c.refreshedThisStmt = false // a new statement is a new freshness boundary
 	c.stmtText = sqlText
-	if c.txFresh {
-		if err := c.lockFreshTx(sqlText); err != nil {
+	if c.tx != nil && c.ndb != nil && !c.ndb.WriteTxnHeld() {
+		if err := c.lockTxStmt(sqlText); err != nil {
 			return nil, err
 		}
 	}
@@ -3135,6 +3259,9 @@ func (c *Conn) queryReturningArgs(sqlText string, args []engine.Value, targetPat
 		defer release()
 	}
 	cols, rows, err := db.ExecReturningArgs(sqlText, args)
+	if err == nil && (len(rows) == 0 || c.tempOpened) {
+		err = c.touchWriteLock(db, sqlText, len(rows) != 0)
+	}
 	// UNCONDITIONALLY, exactly as execArgs reads it back for a statement with
 	// no RETURNING clause: a FAILED write still publishes changes(). An
 	// aborted INSERT sets it to 0 (conn_state.go), and returning early here
@@ -3369,6 +3496,9 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		if err := c.checkAuxDeferredFKs(); err != nil {
 			return nil, err
 		}
+		if err := c.waitCommit(db); err != nil {
+			return nil, err // open still, as a busy COMMIT leaves C's
+		}
 		c.tx, c.txSavepoint = nil, ""
 		// The outermost COMMIT clears "PRAGMA defer_foreign_keys" -- see Tx's
 		// commitImpl, which does the same for the Go-level path. Only here, after
@@ -3456,6 +3586,7 @@ func (c *Conn) execSavepointStmt(kind engine.SavepointKind, name, sqlText string
 		c.watchTxn(db)
 		c.clearTouched()
 		c.txSavepoint = name
+		c.txFresh = true // a deferred transaction (lockTxStmt)
 	}
 	if err := c.tx.Exec(sqlText); err != nil {
 		return nil, err

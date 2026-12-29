@@ -77,10 +77,18 @@ type Session struct {
 	// lockExclusive its strength: SHARED after a read, EXCLUSIVE after a write
 	// or in WAL mode. txnLock is a BEGIN IMMEDIATE/EXCLUSIVE's write transaction
 	// (BeginWriteTxn), txnExclusive an EXCLUSIVE one's hold on the state byte.
-	// applyLocks turns the four into the lock file's two bytes.
+	// txnRead is a transaction that has read main (BeginReadTxn), and txnShared
+	// its SHARED lock, which a rollback-journal file alone takes. applyLocks
+	// turns them into the lock file's bytes; exclMarked says it stored the
+	// change word's EXCLUSIVE mark (markExclusive). mainAccess, when set, says
+	// whether the statement about to run reads main, which another
+	// connection's EXCLUSIVE then keeps it from (SetMainAccess).
 	lockFile                *os.File
 	modeHeld, lockExclusive bool
 	txnLock, txnExclusive   bool
+	txnRead, txnShared      bool
+	exclMarked              bool
+	mainAccess              func() bool
 
 	// appendAt is where this session's last batch ended, carried so a commit does
 	// not re-read the whole delta to find its own tail. See SegDeltaAppendState.
@@ -679,7 +687,7 @@ func (n *Session) Commit() (bool, error) {
 		err = n.commitUnderLock(commit)
 	}
 	if !n.InTransaction() {
-		n.EndWriteTxn() // the transaction a BEGIN IMMEDIATE opened is over
+		n.EndTxn() // the transaction is over, and its locks with it
 	}
 	return wrote, err
 }
@@ -692,6 +700,14 @@ var errPromotedToPub = errors.New("engine: segment file now under the publicatio
 // commitUnderLock runs commit under the lock this session's commit takes.
 func (n *Session) commitUnderLock(commit func() error) error {
 	var err error
+	if n.txnShared && !n.txnLock && !n.modeHeld && n.fileWorkPending() {
+		// The transaction's SHARED is on lockFile, which the commit's check of
+		// the publication, on another descriptor, would wait for: RESERVED
+		// first, as C's commit holds it before EXCLUSIVE, gives it back.
+		if err = n.BeginWriteTxn(false); err != nil {
+			return err
+		}
+	}
 	if n.modeHeld {
 		// A WRITE under the held lock escalates it to EXCLUSIVE and KEEPS it, which
 		// is what C's pager does in exclusive locking mode (pager.c:5228/5405 keep
@@ -708,7 +724,16 @@ func (n *Session) commitUnderLock(commit func() error) error {
 	} else if n.DB != nil && n.segLockFile != nil {
 		err = commit()
 	} else if !n.nothingToCommit() {
-		err = n.withCommitLock(commit)
+		if n.DB != nil && !n.fileWorkPending() {
+			// TEMP alone, the connection's own: C locks only the databases a
+			// statement writes (sqlite3BeginWriteOperation), so this waits for
+			// no other connection's lock on main. What main's log still holds
+			// is DDL records, which commitMainLocked would drop.
+			err = n.commitTemp(n.takeTempChanges())
+			n.DB.recycleChangeLog(n.takeChangeLog())
+		} else {
+			err = n.withCommitLock(commit)
+		}
 	}
 	n.commitF, n.commitPinned = nil, false
 	return err
@@ -898,15 +923,20 @@ func (n *Session) commitLocked() (bool, error) {
 	if wrote && CommitOrderHookForTest != nil {
 		CommitOrderHookForTest(n.lastExecSQL, n.lastExecArgs)
 	}
+	return wrote, n.commitTemp(tempChanges)
+}
+
+// commitTemp is commitLocked's TEMP half.
+func (n *Session) commitTemp(changes *changeLog) error {
 	if n.tempBorrowed {
-		return wrote, nil // the TEMP database is committed by the session it is borrowed from
+		return nil // the TEMP database is committed by the session it is borrowed from
 	}
-	if terr := n.commitTempFile(tempChanges); terr != nil {
-		return wrote, terr
+	if err := n.commitTempFile(changes); err != nil {
+		return err
 	}
 	// ...and this is the state a later failed commit returns temp to.
 	n.noteTempCommitted()
-	return wrote, nil
+	return nil
 }
 
 // commitMainLocked is commitLocked's main-database half.
@@ -1324,7 +1354,7 @@ func (n *Session) Close() error {
 		}
 	}
 	n.closeAttached()
-	n.EndWriteTxn()
+	n.EndTxn()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.holdDirSynced()
@@ -1397,8 +1427,16 @@ func (n *Session) ReleaseLockingMode() {
 // caller refreshes AFTER this, so the transaction starts from the newest
 // state. EndWriteTxn gives it back.
 func (n *Session) BeginWriteTxn(exclusive bool) error {
+	return n.BeginWriteTxnWait(exclusive, n.busyTimeout())
+}
+
+// BeginWriteTxnWait is BeginWriteTxn waiting at most wait for the lock: none
+// for a transaction that has read already, as btreeBeginTrans runs the busy
+// handler only for a Btree with no transaction. A failure leaves a read
+// transaction's SHARED held.
+func (n *Session) BeginWriteTxnWait(exclusive bool, wait time.Duration) error {
 	n.txnLock, n.txnExclusive = true, exclusive
-	if err := n.applyLocks(); err != nil {
+	if err := n.applyLocksWait(wait); err != nil {
 		n.txnLock, n.txnExclusive = false, false
 		n.applyLocks()
 		return segmentLockBusy(err, "write")
@@ -1406,17 +1444,148 @@ func (n *Session) BeginWriteTxn(exclusive bool) error {
 	return nil
 }
 
+// BeginReadTxn takes main's read lock at a transaction's first read, as
+// OP_Transaction does on a Btree with no transaction (sqlite3BtreeBeginTrans,
+// sqlite3PagerSharedLock): on a rollback-journal file, SHARED until the
+// transaction ends (EndTxn), so no other connection commits under it. A WAL
+// file's readers lock nothing, as they never block a commit.
+func (n *Session) BeginReadTxn() error {
+	if n.txnRead {
+		return nil
+	}
+	n.txnRead = true
+	if n.DB == nil || n.DB.inWALMode() {
+		return nil
+	}
+	n.txnShared = true
+	if err := n.applyLocks(); err != nil {
+		n.txnRead, n.txnShared = false, false
+		n.applyLocks()
+		return segmentLockBusy(err, "read")
+	}
+	return nil
+}
+
+// ReadTxnHeld and WriteTxnHeld report what a transaction holds on main: C's
+// TRANS_READ (BeginReadTxn) and TRANS_WRITE (BeginWriteTxn).
+func (n *Session) ReadTxnHeld() bool  { return n.txnRead }
+func (n *Session) WriteTxnHeld() bool { return n.txnLock }
+
+// EndTxn gives back every lock a transaction took, read and write. Idempotent;
+// every end of a transaction reaches it (Commit, Discard, Close, and the
+// driver's ROLLBACK).
+func (n *Session) EndTxn() {
+	if !n.txnLock && !n.txnRead {
+		return
+	}
+	n.txnLock, n.txnExclusive, n.txnRead, n.txnShared = false, false, false, false
+	n.applyLocks()
+}
+
+// TouchWriteLock is the RESERVED lock of an autocommit write that changed
+// nothing in main's file, which its commit skips: C takes it at the
+// statement's OP_Transaction whether or not a row then changes, so the
+// statement waits for, and fails busy past, another connection's write
+// transaction as one that wrote does.
+func (n *Session) TouchWriteLock() error {
+	if n.closed || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || n.fileWorkPending() {
+		return nil
+	}
+	err := n.withCommitLock(func() error { return nil })
+	n.commitF, n.commitPinned = nil, false
+	return err
+}
+
+// SetMainAccess gives the session the question RefreshIfStale asks when
+// another connection holds EXCLUSIVE: does the statement about to run read
+// main? One that does not, a BEGIN or a TEMP table's, runs, as C's takes no
+// lock on main for it.
+func (n *Session) SetMainAccess(f func() bool) { n.mainAccess = f }
+
+// Unmoved reports, without a system call, that no change to the files has
+// begun since this session last found its view current: the change word is
+// the even value it recorded then (segment_change.go). false is "maybe".
+func (n *Session) Unmoved() bool {
+	return n.change != nil && n.changeSeenOK && n.change.load() == n.changeSeen
+}
+
+// TxnStale reports whether another connection has committed since this
+// session's rows were read: what its COMMIT would refuse (PrepareCommit). C
+// refuses it at the write itself in WAL mode (SQLITE_BUSY_SNAPSHOT); in
+// rollback mode a read's SHARED keeps it from happening. It changes nothing
+// the open transaction reads through.
+func (n *Session) TxnStale() (bool, error) {
+	if n.Unmoved() {
+		return false, nil
+	}
+	moved, err := n.pubMoved(false)
+	if err != nil {
+		return false, err
+	}
+	if !moved && n.sameStamp(n.pairStamp()) {
+		return false, nil
+	}
+	baseCtr, basePages, err := SegmentFileBase(n.segPath)
+	if err != nil {
+		return false, err
+	}
+	var endCtr, endPages uint32
+	err = withPubLimit(n.segPath, func(lim deltaLimit) error {
+		var err error
+		endCtr, endPages, err = segmentFileStateUnlocked(n.segPath, lim)
+		return err
+	})
+	stale := baseCtr != n.baseCtr || basePages != n.basePages || endCtr != n.loadedCtr || endPages != n.loadedPages
+	return stale, err
+}
+
+// WaitCommit takes, ahead of a COMMIT, the locks its commit waits for, so
+// that one it cannot get fails the COMMIT with the transaction still open, as
+// C's does (OP_AutoCommit): RESERVED, then every other connection's SHARED
+// let go, new ones held off meanwhile as PENDING does
+// (sqlite3PagerExclusiveLock). It holds neither past the wait: a reader that
+// starts in between makes the commit itself wait.
+func (n *Session) WaitCommit() error {
+	if n.closed || n.poisoned || n.DB == nil || n.modeHeld || n.segLockFile != nil || !n.fileWorkPending() {
+		return nil
+	}
+	if !n.txnLock {
+		if err := n.BeginWriteTxn(false); err != nil {
+			return err
+		}
+	}
+	return n.waitReaders()
+}
+
+// waitReaders waits, under RESERVED, for every other connection's SHARED to
+// go, holding new ones off meanwhile.
+func (n *Session) waitReaders() error {
+	if !n.pubFile {
+		return nil
+	}
+	if err := acquireLock(n.lockFile, segCommitByte, 1, true, n.busyTimeout()); err != nil {
+		return segmentLockBusy(err, "write")
+	}
+	defer releaseLock(n.lockFile, segCommitByte, 1)
+	_, err := pubLoadAs(n.lockFile, true, n.busyTimeout())
+	return err
+}
+
 // PrepareCommit is phase one of a commit that spans several databases, as
 // vdbeCommit runs every Btree's sqlite3BtreeCommitPhaseOne before any phase two
 // (vdbeaux.c): when this session has its own file to write, it takes the
 // RESERVED byte a BEGIN IMMEDIATE takes, so no other connection commits to the
-// file before this session's Commit (or EndWriteTxn), and refuses with ErrBusy,
-// writing nothing, when another connection has committed since its rows were
-// read -- the refusal its Commit would otherwise make after the other databases
-// had already committed. took reports whether it took the lock.
+// file before this session's Commit (or EndWriteTxn), waits for every other
+// connection's SHARED to go, and refuses with ErrBusy, writing nothing, when
+// another connection has committed since its rows were read -- the refusals
+// its Commit would otherwise make after the other databases had already
+// committed. took reports whether it took the lock.
 func (n *Session) PrepareCommit() (took bool, err error) {
-	if n.closed || n.poisoned || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || !n.fileWorkPending() {
+	if n.closed || n.poisoned || n.DB == nil || n.modeHeld || n.segLockFile != nil || !n.fileWorkPending() {
 		return false, nil
+	}
+	if n.txnLock {
+		return false, n.waitReaders()
 	}
 	if err := n.BeginWriteTxn(false); err != nil {
 		return false, err
@@ -1443,7 +1612,20 @@ func (n *Session) PrepareCommit() (took bool, err error) {
 // file, not only its TEMP database.
 func (n *Session) fileWorkPending() bool {
 	db := n.DB
-	if n.segmentVacuumPending || len(db.txBulks) != 0 || n.catalogMoved() {
+	if n.segmentVacuumPending || len(db.txBulks) != 0 {
+		return true
+	}
+	// The change log first: a write to main ends the search at its first
+	// record, before the catalog's fingerprint is built. A DDL's own record
+	// (RowSchema, TEMP's too) writes nothing: its catalog change is what does.
+	found := false
+	for ch := range db.changeLog.all() {
+		if !ch.Temp && ch.Kind != RowSchema {
+			found = true
+			break
+		}
+	}
+	if found {
 		return true
 	}
 	for _, t := range db.tables {
@@ -1451,18 +1633,11 @@ func (n *Session) fileWorkPending() bool {
 			return true
 		}
 	}
-	found := false
-	for ch := range db.changeLog.all() {
-		if !ch.Temp {
-			found = true
-			break
-		}
-	}
-	return found
+	return n.catalogMoved()
 }
 
-// EndWriteTxn releases BeginWriteTxn's lock. Idempotent; every end of a
-// transaction reaches it (Commit, Discard, Close, and the driver's ROLLBACK).
+// EndWriteTxn releases BeginWriteTxn's lock, keeping a read transaction's
+// SHARED. Idempotent.
 func (n *Session) EndWriteTxn() {
 	if !n.txnLock {
 		return
@@ -1475,10 +1650,18 @@ func (n *Session) EndWriteTxn() {
 // the stronger lock first so a failure leaves nothing half-taken beyond what
 // the caller's rollback of its flags gives back. A lock on a range this
 // descriptor already holds is converted in place (fcntl's F_SETLK semantics).
-func (n *Session) applyLocks() error {
+func (n *Session) applyLocks() error { return n.applyLocksWait(n.busyTimeout()) }
+
+// applyLocksWait is applyLocks waiting at most wait for each byte. A read
+// transaction's SHARED is the locking mode's, given up under RESERVED, which
+// keeps every other commit out by itself.
+func (n *Session) applyLocksWait(wait time.Duration) error {
 	stateExcl := (n.modeHeld && n.lockExclusive) || n.txnExclusive
-	stateShared := n.modeHeld && !stateExcl
+	stateShared := (n.modeHeld || n.txnShared && !n.txnLock) && !stateExcl
 	reserved := (n.modeHeld && n.lockExclusive) || n.txnLock
+	if n.exclMarked && !stateExcl {
+		n.markExclusive(false)
+	}
 	if !stateExcl && !stateShared && !reserved {
 		if n.lockFile != nil {
 			releaseLock(n.lockFile, segStateByte, 2)
@@ -1495,7 +1678,6 @@ func (n *Session) applyLocks() error {
 		}
 		n.lockFile = f
 	}
-	wait := n.busyTimeout()
 	if reserved {
 		if err := acquireLock(n.lockFile, segReservedByte, 1, true, wait); err != nil {
 			return err
@@ -1507,6 +1689,9 @@ func (n *Session) applyLocks() error {
 	switch {
 	case stateExcl:
 		err = acquireLock(n.lockFile, segStateByte, 1, true, wait)
+		if err == nil && !n.exclMarked {
+			err = n.markExclusive(true)
+		}
 	case stateShared:
 		err = acquireLock(n.lockFile, segStateByte, 1, false, wait)
 	default:
@@ -1583,7 +1768,7 @@ func (n *Session) Discard() error {
 	// commitAttachedWrites above.
 	n.discardAttachedWrites()
 	n.closeAttached()
-	n.EndWriteTxn()
+	n.EndTxn()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.appendAt.release()
@@ -2442,6 +2627,13 @@ func (n *Session) RefreshIfStale() (bool, error) {
 		word, wordOK = n.change.load(), true
 		if n.changeSeenOK && word == n.changeSeen {
 			return false, nil
+		}
+	} else {
+		word = n.unmappedWord()
+	}
+	if word&changeExclusive == changeExclusive && (n.mainAccess == nil || n.mainAccess()) {
+		if err := n.waitExclusive(); err != nil {
+			return false, err
 		}
 	}
 	now := n.pairStamp()

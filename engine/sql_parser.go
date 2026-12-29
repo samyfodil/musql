@@ -140,6 +140,10 @@ type parser struct {
 	// column reference and function call, which each node numbers in its
 	// authRef.
 	authSpans *[]byteSpan
+	// aliasSpans, set only by RENAME COLUMN's parse, collects the span of
+	// every result-column and FROM-item alias, with AS or without: names a
+	// column rename never edits.
+	aliasSpans *[]byteSpan
 }
 
 func newParser(src string, toks []token) *parser {
@@ -1517,6 +1521,7 @@ func (p *parser) parseSelectList() ([]SelectColumn, error) {
 				if !ok {
 					return nil, fmt.Errorf("engine: expected alias after AS, got %q", p.tokenDesc(a))
 				}
+				p.noteAliasSpan(a)
 				alias, hasAlias = name, true
 			} else if name, ok := aliasTokenText(p.peek()); ok && !p.peekStopsAlias(false) {
 				// isClauseKeyword's upper-cased-keyword check is only ever
@@ -1525,7 +1530,7 @@ func (p *parser) parseSelectList() ([]SelectColumn, error) {
 				// value lives in .str -- see aliasTokenText), so upper()
 				// trivially returns "" there and isClauseKeyword("") is
 				// false, i.e. a string alias is never mistakenly excluded.
-				p.next()
+				p.noteAliasSpan(p.next())
 				alias, hasAlias = name, true
 			}
 			col := SelectColumn{Expr: e, Alias: alias, HasAlias: hasAlias, Text: text, RawText: text}
@@ -2146,10 +2151,11 @@ func (p *parser) tryParseFromAlias() (alias string, ok bool, err error) {
 		if !isName {
 			return "", false, fmt.Errorf("engine: expected alias after AS, got %q", p.tokenDesc(a))
 		}
+		p.noteAliasSpan(a)
 		return name, true, nil
 	}
 	if name, isName := aliasTokenText(p.peek()); isName && !p.peekStopsAlias(true) {
-		p.next()
+		p.noteAliasSpan(p.next())
 		return name, true, nil
 	}
 	return "", false, nil
@@ -2371,9 +2377,10 @@ func (p *parser) parseTableRef() (FromItem, error) {
 		if !ok {
 			return FromItem{}, fmt.Errorf("engine: expected alias after AS, got %q", p.tokenDesc(a))
 		}
+		p.noteAliasSpan(a)
 		item.Alias = name
 	} else if name, ok := aliasTokenText(p.peek()); ok && !p.peekStopsAlias(true) {
-		p.next()
+		p.noteAliasSpan(p.next())
 		item.Alias = name
 	}
 	if p.consumeKeyword("INDEXED") {
@@ -4731,6 +4738,12 @@ func (p *parser) parseQualifiedNameRef() (Expr, error) {
 		return ColumnExpr{Schema: name, Qualifier: secondName, Name: thirdName, authRef: p.authSpan(first.Start)}, nil
 	}
 	return ColumnExpr{Qualifier: name, Name: secondName, authRef: p.authSpan(first.Start)}, nil
+}
+
+func (p *parser) noteAliasSpan(t token) {
+	if p.aliasSpans != nil {
+		*p.aliasSpans = append(*p.aliasSpans, byteSpan{t.Start, t.End})
+	}
 }
 
 // authSpan records the span from start to the end of the last token consumed,

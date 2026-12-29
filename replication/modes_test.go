@@ -361,8 +361,8 @@ func TestQuorumCommitsThroughTheLog(t *testing.T) {
 		t.Fatalf("the writer's seqs are not contiguous")
 	}
 
-	// A transaction computed on what the database held when it began does not
-	// commit over a commit that landed since: no lost update.
+	// A transaction computed on what the database held when it began keeps
+	// every other writer out until it commits: no lost update.
 	if _, err := a.Exec(`INSERT INTO t(id, v, w) VALUES(1000, 'counter', '0')`); err != nil {
 		t.Fatal(err)
 	}
@@ -370,8 +370,6 @@ func TestQuorumCommitsThroughTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A read first pins the snapshot; a first write would take the write lock
-	// and keep the other commit out instead.
 	var w string
 	if err := slow.QueryRow(`SELECT w FROM t WHERE id = 1000`).Scan(&w); err != nil {
 		t.Fatal(err)
@@ -379,11 +377,11 @@ func TestQuorumCommitsThroughTheLog(t *testing.T) {
 	if _, err := slow.Exec(`UPDATE t SET w = w + 1 WHERE id = 1000`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Exec(`UPDATE t SET w = w + 1 WHERE id = 1000`); err != nil {
-		t.Fatal(err)
+	if _, err := a.Exec(`UPDATE t SET w = w + 1 WHERE id = 1000`); !errors.Is(err, engine.ErrBusy) {
+		t.Fatalf("an UPDATE under another transaction's write: %v, want ErrBusy", err)
 	}
-	if err := slow.Commit(); !errors.Is(err, engine.ErrBusy) {
-		t.Fatalf("a transaction begun before another commit landed: %v, want ErrBusy", err)
+	if err := slow.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if got := dump(t, b, `SELECT w FROM t WHERE id = 1000`); got != "1\n" {
 		t.Fatalf("counter on the follower: %q, want 1", got)
