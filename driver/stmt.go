@@ -134,6 +134,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 		// RETURNING statement that is exactly what the oracle reports as
 		// RowsAffected; see below.
 		prevChanges := s.conn.changes
+		s.conn.beforeStatement(text)
 		rows, qerr := s.conn.queryArgs(text, eargs)
 		s.conn.afterStatement(text, qerr)
 		if qerr != nil {
@@ -151,6 +152,7 @@ func (s *Stmt) execContextImpl(ctx context.Context, args []driver.NamedValue) (_
 		return &execResult{rowsAffected: ra, lastInsertID: s.conn.lastInsertRowid}, nil
 	}
 	s.conn.resultDiscarded = true
+	s.conn.beforeStatement(text)
 	_, err = s.conn.execArgs(text, eargs)
 	s.conn.afterStatement(text, err)
 	s.conn.resultDiscarded = false
@@ -184,6 +186,7 @@ func (s *Stmt) queryContextImpl(ctx context.Context, args []driver.NamedValue) (
 	if err != nil {
 		return nil, err
 	}
+	s.conn.beforeStatement(text)
 	rows, err := s.conn.queryArgs(text, eargs)
 	s.conn.afterStatement(text, err)
 	return rows, err

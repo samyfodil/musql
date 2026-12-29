@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -180,6 +181,14 @@ func (st *PragmaConnState) ForgetDatabase(schema string) {
 		}
 	}
 	name := r33sFoldIdent(schema)
+	delete(st.staleCookies, name)
+	for k, dbs := range st.unsureTracks {
+		if strings.HasPrefix(k, prefix) {
+			delete(st.unsureTracks, k)
+		} else {
+			st.unsureTracks[k] = slices.DeleteFunc(dbs, func(d string) bool { return d == name })
+		}
+	}
 	delete(st.SecureDelete, name)
 	delete(st.CacheSpillSize, name)
 	delete(st.CacheSpillMax, name)
@@ -193,8 +202,9 @@ type PragmaConnState struct {
 	Values map[string]int64
 
 	// See temp_schema_reload.go.
-	tempUnloaded, tempStaleCookie   bool
-	othersUnloaded, mainStaleCookie bool
+	tempUnloaded, tempStaleCookie, othersUnloaded bool
+	staleCookies                                  map[string]uint8
+	unsureTracks                                  map[string][]string
 
 	// TempStoreDirectory is "PRAGMA temp_store_directory". Empty means unset,
 	// which is what the getter reports as ZERO ROWS rather than as "".
@@ -468,6 +478,9 @@ func pragmaCacheSpill(stmt *PragmaStmt, db PragmaTuningDB, st *PragmaConnState) 
 	// a fresh connection's "PRAGMA temp.cache_size" is 0 while "PRAGMA
 	// temp.cache_spill" is still 483 at page_size 4096.
 	szCache := int64(-2000)
+	if st.cacheSizeIsUnsure(pragmaTuningKey(stmt.Schema, "cache_size")) {
+		return nil, nil, true, errCacheSizeUnsure(stmt.Schema)
+	}
 	if got, seen := st.Values[pragmaTuningKey(stmt.Schema, "cache_size")]; seen {
 		szCache = got
 	}
@@ -701,6 +714,9 @@ func PragmaTuningResult(stmt *PragmaStmt, db PragmaTuningDB, st *PragmaConnState
 	key := pragmaTuningKey(stmt.Schema, stmt.Name)
 
 	if !stmt.HasValue {
+		if stmt.Name == "cache_size" && st.cacheSizeIsUnsure(key) {
+			return nil, nil, true, errCacheSizeUnsure(stmt.Schema)
+		}
 		v := pragmaTuningDefault(stmt.Name, isTemp, db.Attached)
 		switch {
 		case tempSync:
@@ -732,6 +748,7 @@ func PragmaTuningResult(stmt *PragmaStmt, db PragmaTuningDB, st *PragmaConnState
 			st.Values = map[string]int64{}
 		}
 		st.Values[key] = v
+		st.forgetUnsure(key)
 	}
 	if pragmaTuningEchoesValue[stmt.Name] {
 		return []string{stmt.Name}, [][]Value{{{Typ: Int, I: v}}}, true, nil

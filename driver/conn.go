@@ -414,10 +414,16 @@ type Conn struct {
 	// FROM sqlite_temp_master" is an opener), and once open it stays open.
 	tempOpened bool
 
-	// cookieWatch is set while main's schema cookie may be stale, or the running
-	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
-	// does a statement pay for followMainCookie.
+	// cookieWatch is set while a schema cookie may be stale, or the running
+	// statement may make one so (a PRAGMA, a rebuild of main's session): only
+	// then does a statement pay for following them (beforeStatement).
 	cookieWatch bool
+	// cookieText is the statement beforeStatement classified, cookieVerdict
+	// what it verifies, and cookieEarly the state to put back when that was
+	// applied before it ran.
+	cookieText    string
+	cookieVerdict engine.CookieVerdict
+	cookieEarly   *engine.CookieMark
 
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
@@ -915,57 +921,121 @@ func mayLeadWith(sqlText string, lower byte) bool {
 // verifies it.
 func (c *Conn) noteRebuild(nw *engine.Session) {
 	if nw == c.ndb && nw.TakeSchemaMoved() {
-		c.ensurePragmaState().StaleMainCookie()
+		c.ensurePragmaState().StaleCookie("main")
 		c.cookieWatch = true
 	}
 }
 
-// afterStatement follows main's schema cookie after a statement the caller ran,
-// when cookieWatch asks for it. execArgs and queryArgs leave this to their
-// callers, so a statement they run for another is followed once, as that one.
+// beforeStatement and afterStatement follow the schema cookies across a
+// statement the caller runs, when cookieWatch asks for it. execArgs and
+// queryArgs leave this to their callers, so a statement they run for another
+// is followed once, as that one.
+func (c *Conn) beforeStatement(sqlText string) {
+	if c.cookieWatch {
+		c.classifyCookies(sqlText)
+	}
+}
+
 func (c *Conn) afterStatement(sqlText string, err error) {
 	if c.cookieWatch {
-		c.followMainCookie(sqlText, err)
+		c.followCookies(sqlText, err)
 	}
 }
 
 // execArgsFollowed and queryArgsFollowed are execArgs and queryArgs for a
-// statement of the caller's own (afterStatement).
+// statement of the caller's own.
 func (c *Conn) execArgsFollowed(sqlText string, args []engine.Value) (driver.Result, error) {
+	c.beforeStatement(sqlText)
 	res, err := c.execArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return res, err
 }
 
 func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Rows, error) {
+	c.beforeStatement(sqlText)
 	rows, err := c.queryArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return rows, err
 }
 
-// followMainCookie follows main's schema cookie across a statement that ran
-// under cookieWatch. A statement that verifies it while it is stale makes
-// OP_Transaction reset main's and temp's schemas, which its reprepare reads
-// again (vdbe.c).
-func (c *Conn) followMainCookie(sqlText string, err error) {
-	if c.pragmaState.MainCookieStale() {
-		db := c.tx
-		if db == nil && c.ndb != nil {
-			db = c.ndb.DB
-		}
-		checked, known := false, false
-		if db != nil {
-			checked, known = db.MainCookieChecked(sqlText, err)
-		}
-		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+// classifyCookies finds which databases' cookies sqlText verifies, against the
+// catalog it prepares with.
+func (c *Conn) classifyCookies(sqlText string) {
+	c.cookieText, c.cookieEarly = "", nil
+	if !c.pragmaState.CookiesStale() {
+		return
 	}
+	c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
+	c.cookieText = sqlText
+	// pragma_cache_size reads the value as the statement runs, after its
+	// OP_Transactions have reset what they found stale.
+	if !isPragmaStmt(sqlText) && strings.Contains(strings.ToLower(sqlText), "pragma_cache_s") {
+		m := c.pragmaState.MarkCookies()
+		c.cookieEarly = &m
+		c.pragmaState.CheckCookies(c.cookieVerdict, engine.CookieErrRan, c.tempOpened)
+	}
+}
+
+// followCookies applies a statement that ran under cookieWatch: one that
+// verifies a stale cookie makes OP_Transaction reset that database's schema
+// and temp's, which its reprepare reads again (vdbe.c).
+func (c *Conn) followCookies(sqlText string, err error) {
+	if c.pragmaState.CookiesStale() || c.cookieEarly != nil {
+		v := c.cookieVerdict
+		if c.cookieText != sqlText {
+			v = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, true)
+		}
+		e := engine.CookieErrRan
+		if err != nil {
+			e = engine.CookieCheckOfError(sqlText, err)
+		}
+		switch {
+		case c.cookieEarly == nil:
+			c.pragmaState.CheckCookies(v, e, c.tempOpened)
+		case e != engine.CookieErrRan:
+			c.pragmaState.RestoreCookies(*c.cookieEarly)
+			c.pragmaState.CheckCookies(v, e, c.tempOpened)
+		}
+	}
+	c.cookieText, c.cookieEarly = "", nil
 	if err == nil && isPragmaStmt(sqlText) {
-		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
-			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
-			c.ensurePragmaState().StaleMainCookie()
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue {
+			c.ensurePragmaState().StaleCookie(stmt.Schema)
 		}
 	}
-	c.cookieWatch = c.pragmaState.MainCookieStale()
+	c.cookieWatch = c.pragmaState.CookiesStale()
+}
+
+func (c *Conn) cookieDB() *engine.DB {
+	if c.tx != nil {
+		return c.tx
+	}
+	if c.ndb != nil {
+		return c.ndb.DB
+	}
+	return nil
+}
+
+// cookieCatalog is the connection's attached databases, for the classifier.
+type cookieCatalog struct{ c *Conn }
+
+func (k cookieCatalog) AttachedNames() []string {
+	names := make([]string, len(k.c.attached))
+	for i, a := range k.c.attached {
+		names[i] = a.name
+	}
+	return names
+}
+
+func (k cookieCatalog) TempOpen() bool { return k.c.tempOpened }
+
+func (k cookieCatalog) HasObject(schema, name string, types ...string) bool {
+	for _, a := range k.c.attached {
+		if r33sIdentEq(a.name, schema) {
+			return k.c.dbHasTable(a.path, name, types...)
+		}
+	}
+	return false
 }
 
 func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
