@@ -6,16 +6,16 @@ import (
 	"testing"
 )
 
-// A COMMIT that one database refuses -- another connection holds its lock, or
-// committed to it while the transaction was open -- commits none of them, and
-// the TEMP rows the transaction wrote do not come back.
+// A COMMIT that main refuses -- another connection holds its lock, or
+// committed to it while the transaction was open -- commits none of the
+// databases, and the TEMP rows the transaction wrote do not come back. An
+// attachment cannot refuse: the transaction holds its lock from its first write
+// (TestAttachWriteLock).
 func TestAttachTempCommitRefused(t *testing.T) {
-	for _, tc := range []struct{ name, other, table string }{
-		{"single-busy", "main", "t"},
-		{"main-busy", "main", "t"},
-		{"aux-busy", "aux", "z"},
-		{"main-stale", "main", "t"},
-		{"aux-stale", "aux", "z"},
+	for _, tc := range []struct{ name string }{
+		{"single-busy"},
+		{"main-busy"},
+		{"main-stale"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -30,12 +30,12 @@ func TestAttachTempCommitRefused(t *testing.T) {
 			if !single {
 				execAll(t, a, `INSERT INTO m2.z VALUES(1)`)
 			}
-			b := openOne(t, paths[tc.other])
+			b := openOne(t, paths["main"])
 			execAll(t, b, `PRAGMA busy_timeout = 50`)
 			if strings.HasSuffix(tc.name, "busy") {
-				execAll(t, b, `BEGIN IMMEDIATE`, `INSERT INTO `+tc.table+` VALUES(99)`)
+				execAll(t, b, `BEGIN IMMEDIATE`, `INSERT INTO t VALUES(99)`)
 			} else {
-				execAll(t, b, `INSERT INTO `+tc.table+` VALUES(99)`)
+				execAll(t, b, `INSERT INTO t VALUES(99)`)
 			}
 			if _, err := a.Exec(`COMMIT`); err == nil {
 				t.Fatal("COMMIT succeeded")
@@ -44,15 +44,9 @@ func TestAttachTempCommitRefused(t *testing.T) {
 				execAll(t, b, `COMMIT`)
 			}
 			execAll(t, a, `INSERT INTO t VALUES(7)`)
-			want := map[string]string{`SELECT group_concat(x) FROM q`: "", `SELECT group_concat(x) FROM t`: "7"}
-			if tc.other == "main" {
-				want[`SELECT group_concat(x) FROM t`] = "99,7"
-			}
+			want := map[string]string{`SELECT group_concat(x) FROM q`: "", `SELECT group_concat(x) FROM t`: "99,7"}
 			if !single {
 				want[`SELECT group_concat(a) FROM m2.z`] = ""
-				if tc.other == "aux" {
-					want[`SELECT group_concat(a) FROM m2.z`] = "99"
-				}
 			}
 			for q, w := range want {
 				if got := concat(t, a, q); got != w {

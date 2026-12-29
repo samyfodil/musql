@@ -975,7 +975,7 @@ type segJoinWalk struct {
 	// walked is set once a walk over the joined rows (each) has counted the
 	// rows the later levels' lookups found into vdbe.segJoinProbes.
 	walked bool
-	link []segJoinLink // per level after the first
+	link   []segJoinLink // per level after the first
 	// pass[i][r] is whether level i's row r satisfies the level's own WHERE
 	// terms; nil when it has none.
 	pass [][]bool
@@ -988,6 +988,10 @@ type segJoinWalk struct {
 
 	m     *vdbe
 	exprs map[*segJoinExpr][]Value // each expression's value per row
+	// fails is an expression exprValues could not compute on every row of
+	// its level: an error the loop raises only on a row it reaches. value
+	// reads it on the other rows, and fails the walk on one of those.
+	fails map[*segJoinExpr]segJoinFails
 	// sparse is an aggregate argument's value on the rows its level passes
 	// alone (passingValues).
 	sparse map[*segJoinExpr][]Value
@@ -1021,6 +1025,13 @@ type segJoinWalk struct {
 type segJoinRunOrder struct {
 	key *autoIndexKey
 	enc TextEncoding
+}
+
+// segJoinFails is an expression's value per row of its level, with bad
+// marking the rows it failed on.
+type segJoinFails struct {
+	vals []Value
+	bad  []bool
 }
 
 // orderRuns sorts each run of rows sharing a key of level i's link (sk) by
@@ -1320,9 +1331,9 @@ func (w *segJoinWalk) lv(a segJoinArg) int {
 
 // exprValues is expression a computed for every row of its level's table, by
 // running its instructions with the VDBE's own code on a private copy of the
-// registers, or false when one cannot be: an error, which the loop will
-// raise, or an opcode an expression may not hold. A constant is computed
-// once.
+// registers, or false when one cannot be: an error, which the loop raises
+// only on a row it reaches, or an opcode an expression may not hold. The
+// rows an error leaves are kept in fails. A constant is computed once.
 func (w *segJoinWalk) exprValues(a segJoinArg) ([]Value, bool) {
 	if a.level == segJoinMulti {
 		return nil, false // computed on a joined row, by value
@@ -1361,6 +1372,7 @@ func (w *segJoinWalk) exprValues(a segJoinArg) ([]Value, bool) {
 		memo, only = newSegJoinMemo[Value](), cols[read]
 	}
 	out := make([]Value, n)
+	var bad []bool
 	for r := range n {
 		if memo != nil {
 			if v, ok := memo.get(only[r]); ok {
@@ -1371,12 +1383,26 @@ func (w *segJoinWalk) exprValues(a segJoinArg) ([]Value, bool) {
 		row = int32(r)
 		v, ok := segJoinEvalRow(&vm, a.expr, column, func(*Instruction) Value { return t.value(row, -1) }, nil)
 		if !ok {
-			return nil, false
+			if a.level < 0 {
+				return nil, false
+			}
+			if bad == nil {
+				bad = make([]bool, n)
+			}
+			bad[r] = true
+			continue
 		}
 		out[r] = v
 		if memo != nil {
 			memo.put(only[r], v)
 		}
+	}
+	if bad != nil {
+		if w.fails == nil {
+			w.fails = map[*segJoinExpr]segJoinFails{}
+		}
+		w.fails[a.expr] = segJoinFails{out, bad}
+		return nil, false
 	}
 	if a.level < 0 {
 		one := out[0]
@@ -2042,10 +2068,11 @@ func (w *segJoinWalk) floats(a segJoinArg) ([]float64, bool) {
 	return out, true
 }
 
-// value is a's value in joined row at.
+// value is a's value in joined row at. One that cannot be computed, an error
+// the loop raises on this row, marks the walk failed.
 func (w *segJoinWalk) value(a segJoinArg, at []int32) Value {
 	if a.level == segJoinMulti {
-		v, _ := w.eval(a.expr, at) // a failure marks the walk failed
+		v, _ := w.eval(a.expr, at)
 		return v
 	}
 	lv := w.lv(a)
@@ -2053,17 +2080,23 @@ func (w *segJoinWalk) value(a segJoinArg, at []int32) Value {
 		return w.tabs[lv].value(at[lv], a.col)
 	}
 	if at[lv] < 0 {
-		v, _ := w.nullRowValue(a)
+		v, ok := w.nullRowValue(a)
+		if !ok {
+			w.failed = true
+		}
 		return v
 	}
 	if vals, pass, ok := w.passingValues(a); ok && pass[at[lv]] {
 		return vals[at[lv]]
 	}
-	vals, ok := w.exprValues(a)
-	if !ok {
-		return Value{}
+	if vals, ok := w.exprValues(a); ok {
+		return vals[at[lv]]
 	}
-	return vals[at[lv]]
+	if f, ok := w.fails[a.expr]; ok && !f.bad[at[lv]] {
+		return f.vals[at[lv]]
+	}
+	w.failed = true
+	return Value{}
 }
 
 // openSegJoin opens plan's join, or reports false.
@@ -2228,7 +2261,7 @@ func (m *vdbe) openSegJoin(plan *segJoinPlan) (*segJoinWalk, bool) {
 		if !ok {
 			return nil, false
 		}
-		resolved, ok := m.segPlanPreds(&segFilterPlan{preds: preds})
+		resolved, ok := m.segPlanPreds(&segFilterPlan{preds: preds}, w.tabs[i].tbl.cols)
 		if !ok {
 			return nil, false
 		}
@@ -2925,6 +2958,18 @@ func (m *vdbe) segJoinGroupsWith(plan *segJoinPlan, replayInts bool) (gs *segJoi
 	byBytes := map[string]int{}
 	var buf []byte
 	one := make([]Value, 1)
+	// The expressions computed on each joined row as the walk meets it: a
+	// volatile one in the loop's order -- unless the loop computes it in a
+	// GROUP BY's drain, in the drain's order: the group's first row there,
+	// its others in rest. Every other one too, which finds a row one fails
+	// on before the groups are handed on: an error the loop raises, so the
+	// walk fails and the loop runs.
+	var computed []segJoinArg
+	for _, a := range plan.argsInCallOrder() {
+		if a.expr != nil && (!plan.drainCalls || !a.expr.volatile) {
+			computed = append(computed, a)
+		}
+	}
 	var groups []segJoinGroup
 	k := len(plan.cursors)
 	at := make([]int32, k)
@@ -2985,13 +3030,8 @@ func (m *vdbe) segJoinGroupsWith(plan *segJoinPlan, replayInts bool) (gs *segJoi
 				}
 			}
 		}
-		// A volatile argument's value, computed now, in the loop's order --
-		// unless the loop computes it in a GROUP BY's drain, in the drain's
-		// order: the group's first row there, its others in rest.
-		if !plan.drainCalls {
-			for _, a := range plan.argsInCallOrder() {
-				w.value(a, at)
-			}
+		for _, a := range computed {
+			w.value(a, at)
 		}
 		if !g.sums.add(args, at) {
 			overflow = true

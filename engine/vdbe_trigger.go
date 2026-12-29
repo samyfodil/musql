@@ -274,7 +274,7 @@ func (db *DB) compileTriggerGuard(when Expr, trig *trigCompileCtx) (*Program, er
 	c.patch(init, 1)
 	r, err := c.compileExpr(when)
 	if err != nil {
-		if c.liveDB != nil && !errors.Is(err, errVDBEUnsupported) {
+		if c.liveDB != nil && !errors.Is(err, errVDBEUnsupported) && !errors.Is(err, errVDBESemantic) {
 			// Every WHEN-with-a-subquery declined outright before this slice,
 			// and this wrap kept the whole firing statement on the route that
 			// answered them. That route is gone, so the decline IS the

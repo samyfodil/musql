@@ -458,6 +458,9 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	pager.SetMainPath(path)
 	pager.SetTempOpen(c.tempOpened)
 	c.stampConnState(pager)
+	if path == c.path {
+		pager.SetLockingModes(c.lockingDefault, c.lockingMain)
+	}
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
 	}
@@ -686,7 +689,7 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 // it again, as C's does: its transaction has not started either.
 func (c *Conn) lockFreshTx(sqlText string) error {
 	// A TEMP database is in play: the write may be to it, which locks nothing.
-	if c.tx == nil || c.txSavepoint != "" || len(c.attached) != 0 || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
+	if c.tx == nil || c.txSavepoint != "" || c.temp != nil || c.tempOpened || containsFold(sqlText, "TEMP") {
 		c.txFresh = false
 		return nil
 	}
@@ -700,6 +703,13 @@ func (c *Conn) lockFreshTx(sqlText string) error {
 	default:
 		c.txFresh = false
 		return nil
+	}
+	if len(c.attached) != 0 {
+		// A write to an attachment locks that file when it joins (auxTxnDB).
+		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+			c.txFresh = false
+			return nil
+		}
 	}
 	nw, err := c.session()
 	if err != nil {
@@ -997,9 +1007,12 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	p.SetAutomaticIndex(!c.noAutomaticIndex)
 	p.SetFullColumnNames(c.fullColumnNames)
 	p.SetShortColumnNames(!c.shortColumnNamesOff)
+	p.SetQueryOnly(c.queryOnly)
+	p.SetRecursiveTriggers(c.recursiveTriggers)
+	p.SetLegacyAlterTable(c.legacyAlterTable)
 	// The per-database tuning values ride along because one of them is now
 	// READABLE from a SELECT: "SELECT * FROM pragma_cache_size" (engine's
-	// pragmaVtabSchemaOnlyHidden). The setter is answered from Conn state
+	// pragmaVtabShape). The setter is answered from Conn state
 	// (tuningPragma) and never reaches a session, so a pager that never heard
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
@@ -1167,7 +1180,7 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 		}
 		// ATTACH/DETACH DATABASE manage the connection's attached-database set
 		// (attach.go); they never reach the engine's own Exec.
-		if res, handled, err := c.handleAttachDetach(sqlText); handled {
+		if res, handled, err := c.handleAttachDetach(sqlText, args); handled {
 			return res, err
 		}
 		if kind, ok := engine.TxnStmtKind(sqlText); ok {
@@ -3091,9 +3104,15 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		if write {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
 			// database attached at that moment (sqlite3BeginTransaction), so
-			// none of them can be detached until it ends.
+			// none of them can be detached until it ends, and one that is busy
+			// fails the BEGIN. EXCLUSIVE takes only the write lock on an
+			// attachment, so it does not lock out the attachment's readers.
 			for _, a := range c.attached {
 				a.touchedInTxn = true
+				if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+					c.abandonTxn()
+					return nil, err
+				}
 			}
 		}
 		return &execResult{lastInsertID: c.lastInsertRowid}, nil
@@ -3529,7 +3548,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	return st.QueryContext(ctx, args)
@@ -3542,7 +3561,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err := c.prepareInto(query, &st); err != nil {
 		return nil, parityErr(err)
 	}
-	if want := st.NumInput(); len(args) != want {
+	if want := st.NumInput(); want >= 0 && len(args) != want {
 		return nil, fmt.Errorf("sql: expected %d arguments, got %d", want, len(args))
 	}
 	// A statement made for one call has no arena to reuse: size it to the

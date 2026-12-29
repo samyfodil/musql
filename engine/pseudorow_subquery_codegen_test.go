@@ -793,35 +793,35 @@ func TestLimitPromotionWithheldFromASchemaQualifiedReference(t *testing.T) {
 	}
 }
 
-// TestLimitPromotionWithheldWhenTheFromShadowsIt pins the shadowing bound on the
-// coded LIMIT. See limitOffsetNamesFiringRow (vdbe_codegen.go) for the C and for
-// the PRE-EXISTING wrong answer this deliberately does not fix.
-func TestLimitPromotionWithheldWhenTheFromShadowsIt(t *testing.T) {
+// TestLimitNamesFiringRowBesideAShadowingFrom: LIMIT and OFFSET resolve in an
+// empty NameContext (resolve.c:1900-1908), where no FROM item is in scope, so
+// "LIMIT new.a" reads the firing row even where a FROM item is named "new" or
+// "old" -- which, for the select list, wins the name (compileColumn's
+// ownLevelColumn).
+func TestLimitNamesFiringRowBesideAShadowingFrom(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		body     string
-		wantCode bool
+		name string
+		body string
 	}{
-		{"nothing shadows it", `INSERT INTO dst SELECT b FROM u LIMIT new.a`, true},
-		{"a table named new", `INSERT INTO dst SELECT b FROM new LIMIT new.a`, false},
-		{"a table named old", `INSERT INTO dst SELECT b FROM old LIMIT new.a`, false},
-		{"an item ALIASED new", `INSERT INTO dst SELECT x.b FROM u AS new, u AS x LIMIT new.a`, false},
-		// An alias REPLACES the table name for a qualified reference, so a
-		// table named "new" under another alias no longer answers "new." and
-		// the promotion holds.
-		{"the table named new is aliased away", `INSERT INTO dst SELECT z.b FROM new AS z LIMIT new.a`, true},
+		{"nothing shadows it", `INSERT INTO dst SELECT b FROM u LIMIT new.a`},
+		{"a table named new", `INSERT INTO dst SELECT b FROM new LIMIT new.a`},
+		{"a table named old", `INSERT INTO dst SELECT b FROM old LIMIT new.a`},
+		{"an item aliased new", `INSERT INTO dst SELECT new.b FROM u AS new LIMIT new.a`},
+		{"the table named new is aliased away", `INSERT INTO dst SELECT z.b FROM new AS z LIMIT new.a`},
 	} {
 		db, err := Create(t.TempDir() + "/x.musq")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { db.Discard() })
 		for _, s := range []string{
 			`CREATE TABLE t(a INTEGER, c INTEGER)`,
 			`CREATE TABLE u(a INTEGER, b INTEGER)`,
 			`CREATE TABLE new(a INTEGER, b INTEGER)`,
 			`CREATE TABLE old(a INTEGER, b INTEGER)`,
 			`CREATE TABLE dst(v INTEGER)`,
+			`INSERT INTO u VALUES(7,1),(7,2),(7,3)`,
+			`INSERT INTO new VALUES(7,1),(7,2),(7,3)`,
+			`INSERT INTO old VALUES(7,1),(7,2),(7,3)`,
 			`CREATE TRIGGER tg AFTER INSERT ON t BEGIN ` + tc.body + `; END`,
 		} {
 			if err := db.Exec(s); err != nil {
@@ -829,19 +829,25 @@ func TestLimitPromotionWithheldWhenTheFromShadowsIt(t *testing.T) {
 			}
 		}
 		prog, cerr := db.compileWrite(`INSERT INTO t VALUES(2,0)`)
-		switch {
-		case tc.wantCode && cerr != nil:
-			t.Errorf("[%s] %s: declined: %v", tc.name, tc.body, cerr)
-		case tc.wantCode:
-			if !progHas(prog, func(in Instruction) bool { return in.Op == OpLimitCounter }) {
-				t.Errorf("[%s] %s: no OpLimitCounter", tc.name, tc.body)
-			}
-		case cerr == nil:
-			t.Errorf("[%s] %s: COMPILED. A FROM item named new/old WINS the name in 3.53.3 (resolve.c:521's\n"+
-				"  cnt==0 gate), which compileColumn's arm order inverts, so serving the clause answers the\n"+
-				"  FIRING row where the oracle answers the table. Fix compileColumn's order before promoting.", tc.name, tc.body)
-		case !errors.Is(cerr, errVDBEUnsupported) && !errors.Is(cerr, errVDBESemantic):
-			t.Errorf("[%s] %s: refusal is neither a decline nor a semantic error: %v", tc.name, tc.body, cerr)
+		if cerr != nil {
+			t.Errorf("[%s] %s: %v", tc.name, tc.body, cerr)
+			db.Discard()
+			continue
+		}
+		if !progHas(prog, func(in Instruction) bool { return in.Op == OpLimitCounter }) {
+			t.Errorf("[%s] %s: no OpLimitCounter", tc.name, tc.body)
+		}
+		if err := db.Exec(`INSERT INTO t VALUES(2,0)`); err != nil {
+			t.Fatalf("[%s] fire: %v", tc.name, err)
+		}
+		p, err := db.SnapshotPager()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rows, qerr := p.Query(`SELECT count(*) FROM dst`)
+		p.Close()
+		if qerr != nil || len(rows) != 1 || rows[0][0].I != 2 {
+			t.Errorf("[%s] %s: dst holds %v (%v), want 2 rows: LIMIT new.a is the firing row's a", tc.name, tc.body, rows, qerr)
 		}
 		db.Discard()
 	}
