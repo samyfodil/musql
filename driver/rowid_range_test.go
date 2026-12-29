@@ -301,8 +301,8 @@ func openFresh(t *testing.T, p string) *sql.DB {
 	return db
 }
 
-// TestFailedCommitLeavesNoTemp: a COMMIT that fails -- another connection
-// committed while the transaction was open -- leaves NONE of the transaction
+// TestFailedCommitLeavesNoTemp: a Tx.Commit that fails -- another
+// connection's read transaction holds SHARED -- leaves NONE of the transaction
 // behind, its temp half included. Temp was made durable before main's commit
 // could fail, so the temp rows and tables survived a transaction whose main
 // rows were gone.
@@ -316,17 +316,34 @@ func TestFailedCommitLeavesNoTemp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ca.Close()
-	for _, s := range []string{`CREATE TABLE t(v)`, `CREATE TEMP TABLE tl(v)`, `BEGIN`,
-		`INSERT INTO tl VALUES('temp')`, `CREATE TEMP TABLE tx(v)`, `INSERT INTO t VALUES('main')`} {
+	for _, s := range []string{`PRAGMA busy_timeout = 50`, `CREATE TABLE t(v)`, `CREATE TEMP TABLE tl(v)`} {
 		if _, err := ca.ExecContext(ctx, s); err != nil {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
-	if _, err := b.Exec(`INSERT INTO t VALUES('other')`); err != nil {
+	tx, err := ca.BeginTx(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ca.ExecContext(ctx, `COMMIT`); err == nil {
-		t.Fatal("the COMMIT succeeded over another connection's commit")
+	for _, s := range []string{`INSERT INTO tl VALUES('temp')`, `CREATE TEMP TABLE tx(v)`, `INSERT INTO t VALUES('main')`} {
+		if _, err := tx.ExecContext(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	// Another connection's read transaction holds SHARED past busy_timeout.
+	rb, err := b.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen int
+	if err := rb.QueryRow(`SELECT count(*) FROM t`).Scan(&seen); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatal("the COMMIT succeeded under another connection's read transaction")
+	}
+	if err := rb.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	var n int
 	if err := ca.QueryRowContext(ctx, `SELECT count(*) FROM tl`).Scan(&n); err != nil {
