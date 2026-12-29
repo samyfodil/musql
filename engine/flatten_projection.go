@@ -1548,7 +1548,7 @@ func (p *ReadOnlyPager) r41ParentOKOpt(stmt *SelectStmt, win bool) bool {
 		if len(it.Using) != 0 || it.Natural ||
 			it.GroupLen != 0 || it.GroupAlias != "" || it.HasGroupAlias || it.GroupRebuildID != 0 ||
 			it.NestFromWrapDepth != 0 || len(it.NestedGroupSpan) != 0 || it.NestedNonLeading ||
-			it.NestedGroupID != 0 || it.UpdateTarget {
+			it.NestedGroupID != 0 || it.UpdateTarget && !stmt.upfromTable {
 			return false
 		}
 	}
@@ -1783,7 +1783,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 	// unless a LIMIT needs it or the parent aggregates with something other
 	// than count()/min()/max() (SF_OrderByReqd, resolve.c:1366-1371 and 1982).
 	if len(body.OrderBy) != 0 && (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
-		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+		body.Limit == nil && body.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect && !stmt.hasUpdateTarget() {
 		if _, left := p.r41ParentOKLeft(stmt); left && !orderByResolves(body) {
 			// C resolves the ORDER BY before deleting it: a body that does
 			// not compile with it is left to raise what its terms raise
@@ -1820,8 +1820,8 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 		// being flattened at all when the parent's result set is "complex"
 		// (select.c:7869-7876: SF_ComplexResult, a function or subquery anywhere
 		// in the result list, select.c:6342).
-		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 && !(p.r41PlanOnly && stmt.winSubSelect) ||
-			!stmt.winSubSelect && r41ComplexResult(stmt) {
+		if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 && !(p.r41PlanOnly && stmt.winSubSelect) && !stmt.hasUpdateTarget() ||
+			!stmt.winSubSelect && !stmt.hasUpdateTarget() && r41ComplexResult(stmt) {
 			return nil, false
 		}
 	}
@@ -1846,7 +1846,7 @@ func (p *ReadOnlyPager) r41FlattenItem(stmt *SelectStmt, i int, expand bool) (*S
 			// flattened, and loses its ORDER BY there (tag-select-0230).
 			if vb := ex.Subquery; vb != nil && len(vb.OrderBy) != 0 && len(vb.Compound) == 0 && !cSelectIsAggregate(vb) &&
 				(len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) &&
-				vb.Limit == nil && vb.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+				vb.Limit == nil && vb.LimitParam == nil && !r41OrderAgg(stmt) && !stmt.winSubSelect && !stmt.hasUpdateTarget() {
 				vcp := *vb
 				vcp.OrderBy = nil
 				ex.Subquery = &vcp
@@ -1959,11 +1959,11 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			// The ORDER BY came up from that subquery, which C meets as an
 			// item of stmt: deleted there (tag-select-0230), or keeping the
 			// subquery out of stmt as r41FlattenItem keeps a body.
-			if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) && !r41OrderAgg(stmt) && !stmt.winSubSelect {
+			if (len(stmt.OrderBy) != 0 || len(stmt.From) > 1 || stmt.flatOrderless) && !r41OrderAgg(stmt) && !stmt.winSubSelect && !stmt.hasUpdateTarget() {
 				cp := *body
 				cp.OrderBy = nil
 				body = &cp
-			} else if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt) {
+			} else if len(stmt.OrderBy) != 0 || selectIsAggregateQuery(stmt) || !stmt.hasUpdateTarget() && (i != 0 || !stmt.winSubSelect && r41ComplexResult(stmt)) {
 				return nil, false
 			}
 		}

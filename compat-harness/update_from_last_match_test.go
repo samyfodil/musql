@@ -4,10 +4,8 @@ package compat
 // writes the join's rows into an ephemeral table keyed by the target's rowid
 // with OP_Insert, which overwrites, so the last row in its plan order wins.
 // Where the ported planner decides that order the engine keeps the same last
-// row; elsewhere it still declines (a FROM whose joins carry ON or USING puts
-// the target after them here, which is not C's order, so "FROM s JOIN u ON
-// ..." is not among these). Each case runs the UPDATE and reads the target
-// back.
+// row; elsewhere it still declines. Each case runs the UPDATE and reads the
+// target back.
 
 import (
 	"fmt"
@@ -46,6 +44,8 @@ func TestUpdateFromLastMatch(t *testing.T) {
 		"UPDATE t SET v = s.w FROM s WHERE t.id IN (1, 2) AND s.id = t.id",
 		"UPDATE t SET v = s.w FROM s WHERE s.id = t.id AND (s.x = 5 OR s.x = 2 OR s.w = 'a')",
 		"UPDATE t SET v = s.w FROM s WHERE s.id >= t.id",
+		"UPDATE t SET v = s.w || u.y FROM s JOIN u ON u.id = s.id WHERE t.id = s.id",
+		"UPDATE t SET v = s.w || u.y FROM s LEFT JOIN u ON u.id = s.id AND s.x > 2 WHERE t.id = s.id",
 	}
 	for tn, tsql := range targets {
 		for sn, ssql := range sources {

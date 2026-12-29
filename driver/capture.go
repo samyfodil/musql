@@ -381,7 +381,7 @@ func (c *Conn) ExecChanges(ctx context.Context, sqlText string, args ...any) (in
 	// read.
 	discarded := c.resultDiscarded
 	c.resultDiscarded = false
-	res, err := c.execArgs(sqlText, eargs)
+	res, err := c.execArgsFollowed(sqlText, eargs)
 	c.resultDiscarded = discarded
 	if err != nil {
 		return 0, err
@@ -408,7 +408,7 @@ func (c *Conn) Query(ctx context.Context, sqlText string, args ...any) ([][]any,
 		}
 		eargs[i] = v
 	}
-	rows, err := c.queryArgs(sqlText, eargs)
+	rows, err := c.queryArgsFollowed(sqlText, eargs)
 	if err != nil {
 		return nil, err
 	}

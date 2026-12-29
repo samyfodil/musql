@@ -1362,6 +1362,9 @@ type SelectStmt struct {
 	// (distinctDuplicatesAlike): where the planner cannot say which is kept,
 	// the statement runs as written.
 	distinctNearAlike bool
+	// upfromTable marks pass one of an UPDATE ... FROM of a table, whose FROM
+	// subqueries are flattened as C flattens them.
+	upfromTable bool
 }
 
 // valuesFold is how sqlite3MultiValues folded a multi-row VALUES clause, which

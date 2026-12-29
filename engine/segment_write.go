@@ -63,6 +63,10 @@ type Session struct {
 	tableIndex map[string]int
 	ipkOf      map[string]int
 
+	// schemaMoved is a rebuild finding the schema cookie another connection
+	// moved (TakeSchemaMoved).
+	schemaMoved bool
+
 	// lockFile is the descriptor this session's HELD locks live on, on the
 	// SESSION rather than its *DB because a refresh replaces the *DB and the
 	// locks belong to the connection. ONE descriptor for both holders below:
@@ -2385,6 +2389,14 @@ func (h *heldStamp) release() {
 	}
 }
 
+// TakeSchemaMoved reports, once, that a rebuild found the schema cookie moved by
+// another connection, which C finds when a statement next verifies it.
+func (n *Session) TakeSchemaMoved() bool {
+	moved := n.schemaMoved
+	n.schemaMoved = false
+	return moved
+}
+
 // RefreshIfStale rebuilds this session when the file it is reading has moved
 // under it. It reports whether a rebuild happened.
 //
@@ -2599,6 +2611,7 @@ func (n *Session) reopen(afterFailedCommit bool) error {
 	if fresh.schemaCookie == n.schemaCookie && n.stat1Loaded {
 		fresh.stat1 = n.stat1
 	}
+	n.schemaMoved = n.schemaMoved || !afterFailedCommit && fresh.schemaCookie != n.schemaCookie
 	fresh.carryIn(carried)
 	// ...and the compiled reads, which bind no rows; the write programs hold
 	// the old session's *tableMeta and stay behind.
