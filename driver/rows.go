@@ -106,46 +106,54 @@ type Rows struct {
 	// asked for them (Conn.ReportDeclTypes); "" for a column with none.
 	declTypes []string
 
-	// lockMain and lockAux are the sessions an autocommit read holds SHARED
-	// on while its rows are open (Conn.holdReadLocks), from the first Next
-	// that leaves rows to deliver until the last is read or Close.
-	lockMain *engine.Session
-	lockAux  []*engine.Session
-	lockWait bool
+	// locks, for an autocommit read, are the sessions it holds SHARED on
+	// while its rows are open (Conn.holdReadLocks).
+	locks *rowLocks
+}
+
+// rowLocks are a Rows' SHARED locks, held from the first Next that leaves
+// rows to deliver until the last is read or Close; wait says they are not
+// taken yet.
+type rowLocks struct {
+	main *engine.Session
+	aux  []*engine.Session
+	wait bool
 }
 
 // lock takes the SHARED locks the rows hold, keeping only those taken. One
 // that cannot be had leaves the rows, a snapshot already, as they are.
-func (r *Rows) lock() {
-	r.lockWait = false
-	if r.lockMain != nil {
-		if took, err := r.lockMain.BeginStmtRead(); err != nil || !took {
-			r.lockMain = nil
+func (l *rowLocks) lock() {
+	l.wait = false
+	if l.main != nil {
+		if took, err := l.main.BeginStmtRead(); err != nil || !took {
+			l.main = nil
 		}
 	}
-	held := r.lockAux[:0]
-	for _, nw := range r.lockAux {
+	held := l.aux[:0]
+	for _, nw := range l.aux {
 		if took, err := nw.BeginStmtRead(); err == nil && took {
 			held = append(held, nw)
 		}
 	}
-	r.lockAux = held
+	l.aux = held
 }
 
 // unlock gives back what lock took.
 func (r *Rows) unlock() {
-	if r.lockWait {
-		r.lockWait, r.lockMain, r.lockAux = false, nil, nil
+	l := r.locks
+	if l == nil {
 		return
 	}
-	if r.lockMain != nil {
-		r.lockMain.EndStmtRead()
-		r.lockMain = nil
+	r.locks = nil
+	if l.wait {
+		return
 	}
-	for _, nw := range r.lockAux {
+	if l.main != nil {
+		l.main.EndStmtRead()
+	}
+	for _, nw := range l.aux {
 		nw.EndStmtRead()
 	}
-	r.lockAux = nil
 }
 
 var _ driver.Rows = (*Rows)(nil)
@@ -182,8 +190,8 @@ func (r *Rows) Next(dest []driver.Value) error {
 	r.slab.left--
 	row := r.rows[r.pos]
 	r.pos++
-	if r.lockWait {
-		r.lock()
+	if r.locks != nil && r.locks.wait {
+		r.locks.lock()
 	}
 	for i, v := range row {
 		if i < len(r.timeCols) && r.timeCols[i] {

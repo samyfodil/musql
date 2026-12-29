@@ -837,21 +837,25 @@ func (c *Conn) holdReadLocks(r *Rows, sqlText string) {
 	if c.tx != nil || len(r.rows) < 2 || c.ndb == nil {
 		return
 	}
+	var l rowLocks
 	if len(c.attached) == 0 || c.routeMain {
 		read := true
 		if c.temp != nil || c.tempOpened {
 			read, _ = c.ndb.DB.MainTxnOf(sqlText)
 		}
 		if read {
-			r.lockMain = c.ndb
+			l.main = c.ndb
 		}
 	}
 	for _, a := range c.routeAux {
 		if nw := c.ndbs[a.path]; nw != nil {
-			r.lockAux = append(r.lockAux, nw)
+			l.aux = append(l.aux, nw)
 		}
 	}
-	r.lockWait = r.lockMain != nil || len(r.lockAux) != 0
+	if l.main != nil || len(l.aux) != 0 {
+		l.wait = true
+		r.locks = &l
+	}
 }
 
 // waitCommit is Session.WaitCommit for main and every attachment the
