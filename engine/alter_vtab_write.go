@@ -294,7 +294,14 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 	for _, tr := range db.triggers {
 		savedTriggers[tr] = *tr
 	}
+	savedViews := make(map[*viewMeta]viewMeta, len(affectedViews))
+	for _, v := range affectedViews {
+		savedViews[v] = *v
+	}
 	rollback := func() {
+		for v, snap := range savedViews {
+			*v = snap
+		}
 		vm.name, vm.sql = savedVtabName, savedVtabSQL
 		for i, t := range shadows {
 			t.name, t.sql = savedShadowName[i], savedShadowSQL[i]
@@ -332,6 +339,16 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil); terr != nil {
 			rollback()
 			return terr
+		}
+	}
+
+	// renameTableTo's recheck: temp objects naming the vtab now find the TEMP
+	// object holding the new name.
+	if !vm.isTemp && db.tempHolds(newName) {
+		standIn.name = newName
+		if verr := db.checkRenameUnderTemp(standIn, newName); verr != nil {
+			rollback()
+			return verr
 		}
 	}
 

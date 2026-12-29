@@ -256,6 +256,8 @@ func aggItemLowerable(e Expr) (nKey int, ok bool) {
 		return 0, true
 	case UnaryExpr:
 		return aggItemLowerable(x.X)
+	case RaiseExpr:
+		return aggItemLowerable(x.Msg)
 	case IsNullExpr:
 		return aggItemLowerable(x.X)
 	case CollateExpr:

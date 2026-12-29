@@ -101,7 +101,7 @@ func checkGeneratedColumnExpr(e Expr, idx map[string]int, seen map[int]bool) err
 		case nil, LiteralExpr:
 			return nil
 		case ParamExpr:
-			return fmt.Errorf("engine: parameters prohibited in generated columns")
+			return errGenParams
 		case SubqueryExpr, ExistsExpr:
 			return fmt.Errorf("engine: subqueries prohibited in generated columns")
 		case ColumnExpr:
@@ -153,6 +153,9 @@ func checkGeneratedColumnExpr(e Expr, idx map[string]int, seen map[int]bool) err
 		case UnaryExpr:
 			return walk(x.X)
 		case BinaryExpr:
+			if foldsParamsAway(x) {
+				return nil
+			}
 			return walkAll(x.L, x.R)
 		case IsNullExpr:
 			return walk(x.X)

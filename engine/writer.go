@@ -236,6 +236,17 @@ type DB struct {
 	// successful temp_store change (r35aTempStoreSetter, pragma.go).
 	tempDatabaseHeldObject bool
 
+	// tempSchemaReset and tempResetCookie carry a temp_store change that closed
+	// the temp database to the connection (TakeTempSchemaReset).
+	tempSchemaReset, tempResetCookie bool
+
+	// schemasReset and tempSchemaReloaded carry the other schema resets to the
+	// connection (TakeSchemaReset).
+	schemasReset, tempSchemaReloaded bool
+
+	// alterReadsTemp is the running ALTER TABLE's: it opens the temp database.
+	alterReadsTemp bool
+
 	// tempStore is C SQLite's db->temp_store, the value "PRAGMA temp_store"
 	// last set (0 = compile-time default, 1 = file, 2 = memory), parsed by
 	// r35aTempStoreValue exactly as pragma.c's getTempStore() does. It matters
@@ -823,8 +834,8 @@ type DB struct {
 	dirtiedText, dirtiedTarget string
 
 	//	// txSchemaChanged mirrors C's DBFLAG_SchemaChange (sqliteInt.h:1893):
-	//	// set once a schema-changing DDL succeeds in the open transaction
-	//	// (noteSchemaChange, from opDdl), reset at BEGIN and by clearTxnState.
+	//	// set once the schema cookie moves (bumpSchema), reset when a
+	//	// transaction begins and by clearTxnState.
 	//	//
 	//	// Consulted only by rollbackTxn/rollbackToSavepoint, mirroring
 	//	// sqlite3RollbackAll's gate (main.c:1509) and OP_Savepoint's
@@ -926,7 +937,7 @@ func (db *DB) Discard() error {
 	// A driver's ROLLBACK: over a schema change it resets the schema, which
 	// disconnects every r-tree (sqlite3RollbackAll, main.c:1525).
 	if db.txSchemaChanged {
-		db.rtreeConns.reset()
+		db.resetSchemas()
 	}
 	// An ATTACHed database this session wrote into is discarded too: its own
 	// session never touched its file (a session writes only at Close), so
@@ -1056,6 +1067,7 @@ func (db *DB) stampPager(p *ReadOnlyPager) {
 	p.tempOpen = db.TempDatabaseOpened()
 	p.journalModeName = db.journalModeName
 	p.tempJournalMode = db.tempJournalMode // the TEMP database's own, see tempJournalModeResult
+	p.queryOnly, p.recursiveTriggers = db.queryOnly, db.recursiveTriggers
 	// Carry any cross-database attached readers onto the snapshot so a source
 	// SELECT / subquery this write session runs (via pager.execSelect) can
 	// resolve a foreign table against the database that owns it -- the write-path

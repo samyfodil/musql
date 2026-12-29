@@ -23,10 +23,9 @@
 //   - A trigger's name shares no namespace with tables, views or indexes.
 //   - DROP TABLE removes the table's triggers (drop_write.go).
 //
-// A bare SELECT body statement, or INSERT ... SELECT, is accepted for an INSERT
-// trigger (which always fires at least once); for UPDATE/DELETE only shapes
-// this file can validate eagerly are accepted, since C compiles the body at
-// prepare time and rejects a bad reference even for a zero-row firing.
+// A body statement of any shape is accepted for every event: C compiles the
+// body when the firing statement is prepared and rejects a bad reference there,
+// even for a zero-row firing, and compileTriggerFirePlan does the same.
 //
 // Eager validation covers only the directly-fired triggers; an error two or
 // more trigger levels deep surfaces only once a row reaches that cascade,
@@ -760,7 +759,7 @@ func parseCreateTriggerStmt(sqlText string) (*parsedCreateTrigger, error) {
 	if !p.consumeKeyword("BEGIN") {
 		return nil, fmt.Errorf("engine: CREATE TRIGGER: expected BEGIN, got %q", p.tokenDesc(p.peek()))
 	}
-	body, err := parseTriggerBody(p, stmt.event)
+	body, err := parseTriggerBody(p)
 	if err != nil {
 		return nil, err
 	}
@@ -779,20 +778,13 @@ func parseCreateTriggerStmt(sqlText string) (*parsedCreateTrigger, error) {
 
 // parseTriggerBody parses the "<stmt>; [<stmt>;]... END" tail of a trigger body
 // (BEGIN already consumed), reusing the top-level statement parsers on the same
-// token stream; each stops at its own statement end.
-//
-// A bare SELECT/WITH body and an INSERT ... SELECT body are gated by event
-// (see the package doc); outside the gate they decline as unsupported.
+// token stream; each stops at its own statement end. Names are not resolved
+// here: C resolves the body when a firing statement is prepared
+// (codeRowTrigger), and so does compileTriggerFirePlan.
 // errTriggerReturning is C's parse-time rejection of RETURNING in a trigger.
 var errTriggerReturning = fmt.Errorf("engine: CREATE TRIGGER: RETURNING is not allowed in a trigger body")
 
-func parseTriggerBody(p *parser, event triggerEventKind) ([]triggerBodyStmt, error) {
-	eventGate := func(what string) error {
-		if event != triggerInsert {
-			return fmt.Errorf("engine: CREATE TRIGGER: %s in a non-INSERT trigger body is not supported by this write path", what)
-		}
-		return nil
-	}
+func parseTriggerBody(p *parser) ([]triggerBodyStmt, error) {
 	var body []triggerBodyStmt
 	for {
 		if p.consumeKeyword("END") {
@@ -809,22 +801,6 @@ func parseTriggerBody(p *parser, event triggerEventKind) ([]triggerBodyStmt, err
 			p.raiseIgnoreDeclined = false
 			if err != nil {
 				return nil, err
-			}
-			if st.selectStmt != nil {
-				// An INSERT's SOURCE select is held to the same rule a BARE
-				// body SELECT is (below): outside an INSERT trigger it must be
-				// a shape the eager pass can fully validate, so a body
-				// reference C SQLite rejects at prepare time cannot slip
-				// through a firing that never happens. It used to be declined
-				// outright for every non-INSERT trigger, which also refused the
-				// simple shapes the bare form already accepted.
-				if event != triggerInsert &&
-					!isTrivialBodySelect(st.selectStmt) &&
-					!isSimpleValidatableInsertSource(st.selectStmt) {
-					if err := eventGate("INSERT ... SELECT of this shape"); err != nil {
-						return nil, err
-					}
-				}
 			}
 			if st.returning != nil {
 				return nil, errTriggerReturning
@@ -861,13 +837,7 @@ func parseTriggerBody(p *parser, event triggerEventKind) ([]triggerBodyStmt, err
 			if err != nil {
 				return nil, err
 			}
-			// A bare SELECT body runs and discards its result at fire time. Any
-			// shape is accepted for an INSERT trigger. For UPDATE/DELETE (which may
-			// fire zero times) only shapes validated eagerly at firing time are
-			// accepted: a FROM-less SELECT, or a simple FROM-bearing one
-			// (isSimpleValidatableBodySelect / validateSimpleBodySelectEager /
-			// isSchemaSafeDerivedSubquery). Anything more complex could accept a
-			// reference C rejects at prepare time, so it stays declined.
+			// A bare SELECT body runs and discards its result at fire time.
 			bs.sel = sel
 		default:
 			return nil, fmt.Errorf("engine: CREATE TRIGGER: expected INSERT, UPDATE, DELETE, or END, got %q", p.tokenDesc(p.peek()))
@@ -1923,8 +1893,7 @@ func (db *DB) beginStatementSnapshot(errp *error) func() {
 				// ABORT (this single statement IS the transaction), handled by
 				// the whole-statement restore below.
 				if db.txActive {
-					db.restoreSnapshot(db.txSnapshot)
-					db.clearTxnState() // savepoints inside it go with it -- see txn.go
+					db.rollbackAll() // savepoints inside it go with it -- see txn.go
 					return
 				}
 			}
