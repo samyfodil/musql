@@ -135,7 +135,11 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	// Write beside the target and rename, so an interruption leaves the previous
 	// file intact rather than a half-written directory.
 	dir := filepath.Dir(n.segPath)
-	w, werr := newSegFileWriter(dir)
+	if n.commitF != nil && !db.inMemory && !n.swept {
+		n.swept = true // once a session: a small rewrite must not list a large directory each time
+		removeLeftovers(n.segPath)
+	}
+	w, werr := newSegFileWriterFor(n.segPath)
 	if werr != nil {
 		return werr
 	}
@@ -144,7 +148,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 	if berr != nil {
 		return berr
 	}
-	tmp, terr := os.CreateTemp(dir, filepath.Base(n.segPath)+".ddl-*")
+	tmp, terr := os.CreateTemp(dir, filepath.Base(n.segPath)+rewriteDDL)
 	if terr != nil {
 		return terr
 	}
@@ -307,6 +311,7 @@ func (n *Session) rewriteFileKeeping(keepIndexes bool) error {
 // a rewrite that moves bytes and no row.
 func (n *Session) rebase(open func(string) (*ReadOnlyPager, error), keepIndexes bool) {
 	db := n.DB
+	n.srcBehind = true // until the end: the file moved, and src is of the one before
 	if db.txActive || len(db.vtabs) > 0 {
 		return
 	}
@@ -358,7 +363,9 @@ func (n *Session) rebase(open func(string) (*ReadOnlyPager, error), keepIndexes 
 		n.appendAt.release()
 		n.appendAt = SegDeltaAppendState{offset: st.bytes, cksum: st.cksum, version: st.version, known: true}
 	}
+	db.releaseCommittedColumns() // of the file before, if a commit had left src behind
 	n.noteCommittedColumnsStale()
+	n.srcBehind = false
 }
 
 // segmentFileContents is this session's whole database as a segment file's

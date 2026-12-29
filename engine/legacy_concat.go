@@ -243,9 +243,10 @@ func (f *SegmentFile) fixLegacyConcatDelta(st *segDeltaState) error {
 		return nil
 	}
 	for ti, lt := range f.legacyConcat {
-		for rowid, vals := range st.live[ti] {
-			if fixed, ok := lt.fixRow(rowid, vals); ok {
-				st.live[ti][rowid] = fixed
+		live := st.live[ti]
+		for _, rowid := range live.rowids() {
+			if fixed, ok := lt.fixRow(rowid, live.row(rowid)); ok {
+				live.putVals(rowid, fixed) // an error is kept as NULL, which a columnar read computes again (virtualNullHolds)
 			}
 		}
 		for k, sg := range st.segs[ti] {

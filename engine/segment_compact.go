@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/samyfodil/musql/internal/fsio"
@@ -23,7 +24,7 @@ import (
 //
 //   - before the rename: the old segments plus the whole delta, which is the
 //     state that was already being read. The temp file is garbage and is
-//     overwritten by the next attempt.
+//     removed by the next attempt (removeLeftovers).
 //   - after the rename, before the delta is gone: the NEW segments plus a delta
 //     whose header names the OLD file's identity, so replaySegDelta rejects the
 //     pairing (errDeltaNotForThisFile) rather than applying the log twice, and
@@ -105,7 +106,8 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		}
 	}
 
-	w, werr := newSegFileWriter(filepath.Dir(segPath))
+	removeLeftovers(segPath)
+	w, werr := newSegFileWriterFor(segPath)
 	if werr != nil {
 		f.Close()
 		return false, werr
@@ -124,7 +126,7 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		return false, berr
 	}
 
-	tmp, terr := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+".compact-*")
+	tmp, terr := os.CreateTemp(filepath.Dir(segPath), filepath.Base(segPath)+rewriteCompact)
 	if terr != nil {
 		f.Close()
 		return false, terr
@@ -170,6 +172,46 @@ func compactSegmentFile(segPath string, tail bool, lf *os.File, replace func(ins
 		}
 	}
 	return true, nil
+}
+
+// The names of the files a rewrite of a database makes beside it, after the
+// database's own (os.CreateTemp puts digits for the star). The .tmp at their end
+// is what lets removeLeftovers remove them: a copy someone made by hand and
+// dated, "shop.musq.delta-20261227", has none.
+const (
+	rewriteScratch = ".segments-*.tmp"
+	rewriteCompact = ".compact-*.tmp"
+	rewriteDDL     = ".ddl-*.tmp"
+	rewriteDelta   = ".delta-*.tmp"
+)
+
+// removeLeftovers removes what a crash left of an earlier rewrite of segPath,
+// up to a whole database a file. Every such file is made under the writer byte,
+// which the caller holds, so none is in use. What a build before this one left
+// has other names and stays: ".segments-N" does not say whose it is.
+func removeLeftovers(segPath string) {
+	dir, base := filepath.Split(segPath)
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), base)
+		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		for _, name := range []string{rewriteScratch, rewriteCompact, rewriteDDL, rewriteDelta} {
+			kind, end, _ := strings.Cut(name, "*")
+			digits, ok := strings.CutPrefix(rest, kind)
+			digits, ended := strings.CutSuffix(digits, end)
+			if ok && ended && digits != "" && strings.Trim(digits, "0123456789") == "" {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
 }
 
 // segsCarried counts segments compaction carried over as their bytes. A test
@@ -222,14 +264,14 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 				emitErr = cut.add(rowid, vals)
 			}
 		}
-		dRows := st.rowsFor(ti)
+		dRows, dVals := st.rowsFor(ti), st.live[ti]
 		di := 0
 		for k, sg := range segs {
 			nCols := len(sg.cols)
 			if sg.nRows > 0 {
 				lo, hi := int64(sg.Rowid(0)), int64(sg.Rowid(sg.nRows-1))
 				for di < len(dRows) && dRows[di].rowid < lo {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				// A SEGMENT NO LOG RECORD TOUCHES IS CARRIED OVER AS ITS BYTES.
@@ -269,11 +311,11 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			for i := 0; i < sg.nRows; i++ {
 				rowid := int64(sg.Rowid(i))
 				for di < len(dRows) && dRows[di].rowid < rowid {
-					emit(uint64(dRows[di].rowid), dRows[di].vals)
+					emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 				}
 				if di < len(dRows) && dRows[di].rowid == rowid {
-					emit(uint64(rowid), dRows[di].vals)
+					emit(uint64(rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 					di++
 					continue
 				}
@@ -292,7 +334,7 @@ func mergeSegmentsWithDelta(f *SegmentFile, st *segDeltaState, w *segFileWriter)
 			}
 		}
 		for ; di < len(dRows); di++ {
-			emit(uint64(dRows[di].rowid), dRows[di].vals)
+			emit(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, allColumns))
 		}
 		if emitErr != nil {
 			return nil, emitErr

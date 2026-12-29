@@ -149,6 +149,14 @@ func (src *segSource) overlayFor(rootPage uint32) (rows []segOverlayRow, dead ma
 	return src.delta.rowsFor(ti), src.delta.dead[ti], false
 }
 
+// overlayRows is the live rows overlayFor's references are into.
+func (src *segSource) overlayRows(rootPage uint32) *deltaRows {
+	if src.delta == nil {
+		return nil
+	}
+	return src.delta.live[src.tableOf[rootPage]]
+}
+
 // ScannedFromSegments reports whether the table at rootPage would have its ROWS
 // scanned columnar. Exported because a benchmark or a gate that means to
 // measure the columnar path has to be able to assert it got one -- silently
@@ -221,6 +229,7 @@ func (src *segSource) scanSegmentsCols(rootPage uint32, cols columnMask) (iter.S
 	// log rows spliced in at their rowid (preserving rowid order).
 	dRows, dead, clean := src.overlayFor(rootPage)
 	if !clean {
+		dVals := src.overlayRows(rootPage)
 		return func(yield func(uint64, []Value) bool) {
 			di := 0
 			for _, sg := range segs {
@@ -230,7 +239,7 @@ func (src *segSource) scanSegmentsCols(rootPage uint32, cols columnMask) (iter.S
 					// Every overlay row strictly before this segment row comes
 					// first, which is what keeps the output in rowid order.
 					for di < len(dRows) && dRows[di].rowid < rowid {
-						if !yield(uint64(dRows[di].rowid), dRows[di].vals) {
+						if !yield(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, cols)) {
 							return
 						}
 						di++
@@ -240,7 +249,7 @@ func (src *segSource) scanSegmentsCols(rootPage uint32, cols columnMask) (iter.S
 					// -- both sides are rowid-ordered, so a scan of the overlay
 					// per segment row would be the same answer for O(rows x log).
 					if di < len(dRows) && dRows[di].rowid == rowid {
-						if !yield(uint64(rowid), dRows[di].vals) {
+						if !yield(uint64(rowid), dVals.decode(dRows[di].ref, nil, cols)) {
 							return
 						}
 						di++
@@ -264,7 +273,7 @@ func (src *segSource) scanSegmentsCols(rootPage uint32, cols columnMask) (iter.S
 			}
 			// Rows the log added past the end of every segment.
 			for ; di < len(dRows); di++ {
-				if !yield(uint64(dRows[di].rowid), dRows[di].vals) {
+				if !yield(uint64(dRows[di].rowid), dVals.decode(dRows[di].ref, nil, cols)) {
 					return
 				}
 			}

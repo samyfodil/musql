@@ -72,7 +72,7 @@ func (db *DB) rowidFloorForAppend(tbl *tableMeta) (uint64, bool) {
 		}
 		if src.delta != nil {
 			if ti, known := src.tableOf[s.seg.root]; known {
-				for r := range src.delta.live[ti] {
+				for _, r := range src.delta.live[ti].rowids() {
 					note(uint64(r))
 				}
 				for r := range src.delta.dead[ti] {
@@ -120,16 +120,11 @@ func (n *Session) appendLoadRecords() ([]SegDeltaRecord, []*tableMeta, error) {
 // left exactly as it was, for anything still holding it. The row store's
 // count, largest rowid and upper bound move by the segment; every cache built
 // from the old rows (sorted rowids, equality indexes) is dropped.
-func (n *Session) publishAppendLoads(tables []*tableMeta, recs []SegDeltaRecord) error {
-	db := n.DB
-	segs := make([]*segment, len(tables))
-	for i := range tables {
-		sg, err := openSegment(recs[i].Seg)
-		if err != nil {
-			return err
-		}
-		segs[i] = sg
+func (n *Session) publishAppendLoads(tables []*tableMeta, segs []*segment) {
+	if len(tables) == 0 {
+		return
 	}
+	db := n.DB
 	if rp := db.segments; rp != nil && rp.segs != nil {
 		rp.segs = withAppendedSegments(rp.segs, tables, segs, func(t *tableMeta) (uint32, bool) {
 			if t.rows == nil || t.rows.seg == nil || t.rows.seg.rp != rp {
@@ -139,9 +134,6 @@ func (n *Session) publishAppendLoads(tables []*tableMeta, recs []SegDeltaRecord)
 		})
 	}
 	if cols := db.segColumns; cols != nil && !db.segColumnsStale && cols.segs != nil {
-		if cols.segs.delta != nil {
-			db.flushColsPending(cols.segs.delta) // in commit order, before the new segments
-		}
 		ti := n.effectiveTableIndex()
 		cols.segs = withAppendedSegments(cols.segs, tables, segs, func(t *tableMeta) (uint32, bool) {
 			want, ok := ti[t.name]
@@ -174,7 +166,19 @@ func (n *Session) publishAppendLoads(tables []*tableMeta, recs []SegDeltaRecord)
 		t.bulk = nil
 	}
 	db.txBulks = slices.DeleteFunc(db.txBulks, func(t *tableMeta) bool { return t.bulk == nil })
-	return nil
+}
+
+// openSegments is the segment each of recs, appendLoadRecords' own, carries.
+func openSegments(recs []SegDeltaRecord) ([]*segment, error) {
+	segs := make([]*segment, len(recs))
+	for i := range recs {
+		sg, err := openSegment(recs[i].Seg)
+		if err != nil {
+			return nil, err
+		}
+		segs[i] = sg
+	}
+	return segs, nil
 }
 
 // withAppendedSegments is a copy of src whose tables gain segs, each after the

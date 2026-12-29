@@ -100,6 +100,14 @@ type columnMask uint64
 // the streaming scan passes, and what decodeRecordInto is defined as.
 const allColumns columnMask = ^columnMask(0)
 
+// with is m and column i.
+func (m columnMask) with(i int) columnMask {
+	if i < 0 {
+		return m
+	}
+	return m | 1<<uint(min(i, 63))
+}
+
 // has reports whether column i is wanted. Column 63 and above all answer from
 // bit 63, per the convention above.
 func (m columnMask) has(i int) bool {

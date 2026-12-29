@@ -134,6 +134,11 @@ type tableMeta struct {
 	// commit after the first write; this one only on the commits that need it.
 	rowsWrittenSinceCommit bool
 
+	// rowsOutsideLog: since the last commit the engine wrote rows of this table
+	// itself and noted no RowChange, so what the change log says of the table,
+	// from a statement's own writes, is not all of it.
+	rowsOutsideLog bool
+
 	// bulk is a direct-path load into this table in progress
 	// (insert_bulk_direct.go): its rows are segments, not row-store rows,
 	// until the commit's rewrite writes them out.
