@@ -729,7 +729,10 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 	resultBase := c.allocN(len(outCols))
 
 	var distinctNum, distinctRecReg, distinctPrev, distinctHaveReg int
-	distinctOrdered := distinct && len(srcs) == 1 && srcs[0].distinctOrdered
+	// A loop that delivers the rows distinct through a pinned term that
+	// converts the column delivers duplicates together that still differ as
+	// stored: C's WHERE_DISTINCT_ORDERED tests each row against the one before.
+	distinctOrdered := distinct && (len(srcs) == 1 && srcs[0].distinctOrdered || srcs[0].pinDistinct)
 	if distinctOrdered {
 		distinctPrev, distinctHaveReg = c.allocN(len(outCols)), c.alloc()
 		c.emit(literalIntInstr(0, distinctHaveReg))
@@ -798,21 +801,7 @@ func compileScanPlain(c *compiler, stmt *SelectStmt, srcs []joinSource, outCols 
 				c.emit(Instruction{Op: OpSCopy, P1: reg, P2: resultBase + i})
 			}
 			if distinctOrdered {
-				// where.c's WHERE_DISTINCT_ORDERED: a row equal to the one
-				// before, column by column under its collation, is a duplicate.
-				differs := []int{c.emit(Instruction{Op: OpIfNot, P1: distinctHaveReg})}
-				colls := distinctCollations(c, outCols)
-				for i := range outCols {
-					differs = append(differs, c.emit(Instruction{Op: OpNe, P1: distinctPrev + i, P3: resultBase + i, P4: atOrEmpty(colls, i), P5: p5NullEq}))
-				}
-				distinctJump = c.emit(Instruction{Op: OpGoto})
-				for _, j := range differs {
-					c.patch(j, c.here())
-				}
-				for i := range outCols {
-					c.emit(Instruction{Op: OpCopy, P1: resultBase + i, P2: distinctPrev + i})
-				}
-				c.emit(literalIntInstr(1, distinctHaveReg))
+				distinctJump = emitDistinctRun(c, outCols, resultBase, distinctPrev, distinctHaveReg)
 			} else {
 				c.emit(Instruction{Op: OpMakeRecord, P1: resultBase, P2: len(outCols), P3: distinctRecReg})
 				distinctJump = c.emit(Instruction{Op: OpDistinct, P1: distinctNum, P3: distinctRecReg})
@@ -1857,3 +1846,24 @@ func firstRowDependsOnOrder(rows [][]Value) bool {
 // keeps what it compiled, so a test sets this before opening the session it
 // wants the reference from.
 var segPeepholesOffForTest bool
+
+// emitDistinctRun codes where.c's WHERE_DISTINCT_ORDERED test of the row in
+// resultBase: a row equal to the one before, column by column under its
+// collation, is a duplicate, and the jump it returns leaves for it. prev holds
+// the row before, and have whether there is one.
+func emitDistinctRun(c *compiler, outCols []outputColumn, resultBase, prev, have int) int {
+	differs := []int{c.emit(Instruction{Op: OpIfNot, P1: have})}
+	colls := distinctCollations(c, outCols)
+	for i := range outCols {
+		differs = append(differs, c.emit(Instruction{Op: OpNe, P1: prev + i, P3: resultBase + i, P4: atOrEmpty(colls, i), P5: p5NullEq}))
+	}
+	dup := c.emit(Instruction{Op: OpGoto})
+	for _, j := range differs {
+		c.patch(j, c.here())
+	}
+	for i := range outCols {
+		c.emit(Instruction{Op: OpCopy, P1: resultBase + i, P2: prev + i})
+	}
+	c.emit(literalIntInstr(1, have))
+	return dup
+}

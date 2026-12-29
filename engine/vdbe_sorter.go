@@ -31,6 +31,11 @@ type sorterKeyInfo struct {
 	// order (select.c's nOBSat): each run of rows equal on them is sorted on
 	// its own.
 	nOBSat int
+	// cut ends a run wherever those columns change, either way: a term the
+	// loop delivers through a pinned term that converts the column admits
+	// values that compare unequal as stored in any order, and C's
+	// pushOntoSorter flushes its batch at each change.
+	cut bool
 
 	// results: the drain hands each sorted row out as a result row, so the
 	// machine makes room for all of them at once.
@@ -365,7 +370,7 @@ func (s *vdbeSorter) sortRuns(n int, stop *sortStop) {
 		switch {
 		case tie:
 			continue
-		case !less:
+		case !less && !s.keyInfo.cut:
 			for j := range ord {
 				ord[j] = int32(j)
 			}

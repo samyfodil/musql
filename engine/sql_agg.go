@@ -242,6 +242,10 @@ type aggItemPlan struct {
 	sepExpr  Expr // aggGroupConcat's optional separator expression; nil => default ","
 	distinct bool // DISTINCT was written inside the aggregate's argument list
 	jsonb    bool // the jsonb_group_array/jsonb_group_object spelling of a JSON kind
+	// distinctRuns is a DISTINCT whose values the loop delivers in order
+	// through a pinned term that converts the column (joinSource.pinConverts):
+	// C's WHERE_DISTINCT_ORDERED drops only a value equal to the one before.
+	distinctRuns bool
 	// udaf is aggUDF's definition; its second argument is sepExpr.
 	udaf *sqleanAggregate
 	// srcCall is the FuncExpr this template was planned from (planAggregateCall),
@@ -656,8 +660,12 @@ func (it *aggItem) obBuffer(ctx *evalCtx, regs []Value) error {
 	}
 	if it.distinct {
 		coll := it.argCollation(ctx)
-		for i := range it.orderBuf().rows {
-			prev := &it.orderBuf().rows[i]
+		rows := it.orderBuf().rows
+		if it.distinctRuns && len(rows) > 0 {
+			rows = rows[len(rows)-1:]
+		}
+		for i := range rows {
+			prev := &rows[i]
 			if compareValuesCollatedEnc(arg, prev.arg, coll, ctx.encoding()) != 0 {
 				continue
 			}
@@ -1001,7 +1009,7 @@ func planAggregateCallKind(fc FuncExpr) (*aggItem, error) {
 // Two NULLs are equal, as compareValuesCollatedEnc has them.
 func (it *aggItem) distinctSeen(v Value, coll string, enc TextEncoding) (Value, bool) {
 	d := it.distState()
-	if d.sorted && enc == UTF8 && (coll == "" || strings.EqualFold(coll, "BINARY")) {
+	if it.distinctRuns || d.sorted && enc == UTF8 && (coll == "" || strings.EqualFold(coll, "BINARY")) {
 		if len(d.seen) == 1 && compareValuesCollatedEnc(v, d.seen[0], coll, enc) == 0 {
 			return d.seen[0], true
 		}
