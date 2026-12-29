@@ -210,7 +210,7 @@ func segParseSemiGroup(in []Instruction, pc, limit, cursor, nextAt int) (segPlan
 func (m *vdbe) segSemis(plan []segPlanSemi) ([]segSemi, bool) {
 	out := make([]segSemi, len(plan))
 	for i, sj := range plan {
-		preds, ok := m.segPlanPreds(&segFilterPlan{preds: sj.bPreds})
+		preds, ok := m.segPlanPreds(&segFilterPlan{preds: sj.bPreds}, sj.bTbl.cols)
 		if !ok {
 			return nil, false
 		}
