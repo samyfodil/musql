@@ -150,6 +150,13 @@ type Conn struct {
 	routeAux  []*attachedDB
 	routeMain bool
 
+	// heldRows are the SHARED locks of the open autocommit rows holding them,
+	// and pendingRows those of the newest rows until their first Next
+	// (holdReadLocks). Kept here and reused, so a read allocates nothing for
+	// them.
+	heldRows    []rowLocks
+	pendingRows rowLocks
+
 	// ndbs is the held write session for each ATTACHed database file, keyed by
 	// path; main's own is c.ndb. See sessionFor.
 	ndbs map[string]*engine.Session
@@ -834,27 +841,63 @@ func (c *Conn) mainTxnOf(db *engine.DB, sqlText string) (read, write bool) {
 // holds it until it ends, so no other connection commits under rows still
 // open. A result whose one row the first Next delivers takes none.
 func (c *Conn) holdReadLocks(r *Rows, sqlText string) {
+	p := &c.pendingRows
+	p.rows, p.main, p.aux = nil, nil, p.aux[:0]
 	if c.tx != nil || len(r.rows) < 2 || c.ndb == nil {
 		return
 	}
-	var l rowLocks
 	if len(c.attached) == 0 || c.routeMain {
 		read := true
 		if c.temp != nil || c.tempOpened {
 			read, _ = c.ndb.DB.MainTxnOf(sqlText)
 		}
 		if read {
-			l.main = c.ndb
+			p.main = c.ndb
 		}
 	}
-	for _, a := range c.routeAux {
-		if nw := c.ndbs[a.path]; nw != nil {
-			l.aux = append(l.aux, nw)
+	if len(c.attached) != 0 {
+		for _, a := range c.routeAux {
+			if nw := c.ndbs[a.path]; nw != nil {
+				p.aux = append(p.aux, nw)
+			}
 		}
 	}
-	if l.main != nil || len(l.aux) != 0 {
-		l.wait = true
-		r.locks = &l
+	if p.main != nil || len(p.aux) != 0 {
+		p.rows, r.conn = r, c
+	}
+}
+
+// lockRows takes the SHARED locks pendingRows prepared for r.
+func (c *Conn) lockRows(r *Rows) {
+	if c.pendingRows.rows != r {
+		return
+	}
+	if len(c.heldRows) < cap(c.heldRows) {
+		c.heldRows = c.heldRows[:len(c.heldRows)+1]
+	} else {
+		c.heldRows = append(c.heldRows, rowLocks{})
+	}
+	h := &c.heldRows[len(c.heldRows)-1]
+	*h, c.pendingRows = c.pendingRows, rowLocks{aux: h.aux[:0]}
+	h.lock()
+}
+
+// unlockRows gives back the locks r holds.
+func (c *Conn) unlockRows(r *Rows) {
+	if c.pendingRows.rows == r {
+		c.pendingRows.rows = nil
+	}
+	for i := range c.heldRows {
+		h := &c.heldRows[i]
+		if h.rows != r {
+			continue
+		}
+		h.unlock()
+		last := len(c.heldRows) - 1
+		*h, c.heldRows[last] = c.heldRows[last], *h
+		c.heldRows[last].rows = nil
+		c.heldRows = c.heldRows[:last]
+		return
 	}
 }
 
@@ -3262,7 +3305,7 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 	}
 	r := &Rows{cols: cols, rows: rows, declTypes: declTypes}
 	if timeCols != nil {
-		r.timeCols, r.loc = timeCols, c.loc
+		r.timeCols, r.conn = timeCols, c
 	}
 	return r, nil
 }

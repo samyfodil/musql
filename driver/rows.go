@@ -97,33 +97,29 @@ type Rows struct {
 	// boostText is the current chunk package boost's strings are cut from.
 	boostText []byte
 
-	// timeCols and loc are set for connections whose DSN asks for time coercion.
-	// timeCols[i] true means column i's DECLARED type should convert to time.Time.
+	// timeCols is set for connections whose DSN asks for time coercion, into
+	// conn's location. timeCols[i] true means column i's DECLARED type should
+	// convert to time.Time.
 	timeCols []bool
-	loc      *time.Location
+	// conn is set for rows that coerce time or hold locks (Conn.holdReadLocks).
+	conn *Conn
 
 	// declTypes are the result columns' declared types, when the connection
 	// asked for them (Conn.ReportDeclTypes); "" for a column with none.
 	declTypes []string
-
-	// locks, for an autocommit read, are the sessions it holds SHARED on
-	// while its rows are open (Conn.holdReadLocks).
-	locks *rowLocks
 }
 
-// rowLocks are a Rows' SHARED locks, held from the first Next that leaves
-// rows to deliver until the last is read or Close; wait says they are not
-// taken yet.
+// rowLocks are the SHARED locks rows hold, from the first Next that leaves
+// rows to deliver until the last is read or Close.
 type rowLocks struct {
+	rows *Rows
 	main *engine.Session
 	aux  []*engine.Session
-	wait bool
 }
 
-// lock takes the SHARED locks the rows hold, keeping only those taken. One
-// that cannot be had leaves the rows, a snapshot already, as they are.
+// lock takes the SHARED locks, keeping only those taken. One that cannot be
+// had leaves the rows, a snapshot already, as they are.
 func (l *rowLocks) lock() {
-	l.wait = false
 	if l.main != nil {
 		if took, err := l.main.BeginStmtRead(); err != nil || !took {
 			l.main = nil
@@ -139,15 +135,7 @@ func (l *rowLocks) lock() {
 }
 
 // unlock gives back what lock took.
-func (r *Rows) unlock() {
-	l := r.locks
-	if l == nil {
-		return
-	}
-	r.locks = nil
-	if l.wait {
-		return
-	}
+func (l *rowLocks) unlock() {
 	if l.main != nil {
 		l.main.EndStmtRead()
 	}
@@ -174,14 +162,18 @@ func (r *Rows) ColumnTypeDatabaseTypeName(i int) string {
 // Close implements driver.Rows: the rows are materialized, so it gives back
 // only the locks they hold.
 func (r *Rows) Close() error {
-	r.unlock()
+	if r.conn != nil {
+		r.conn.unlockRows(r)
+	}
 	return nil
 }
 
 // Next implements driver.Rows: io.EOF once every row has been delivered.
 func (r *Rows) Next(dest []driver.Value) error {
 	if r.pos >= len(r.rows) {
-		r.unlock()
+		if r.conn != nil {
+			r.conn.unlockRows(r)
+		}
 		return io.EOF
 	}
 	if r.slab.left == 0 {
@@ -190,12 +182,12 @@ func (r *Rows) Next(dest []driver.Value) error {
 	r.slab.left--
 	row := r.rows[r.pos]
 	r.pos++
-	if r.locks != nil && r.locks.wait {
-		r.locks.lock()
+	if r.pos == 1 && r.conn != nil {
+		r.conn.lockRows(r)
 	}
 	for i, v := range row {
 		if i < len(r.timeCols) && r.timeCols[i] {
-			if tv, ok := declTypeTimeValue(v, r.loc); ok {
+			if tv, ok := declTypeTimeValue(v, r.conn.loc); ok {
 				dest[i] = tv
 				continue
 			}

@@ -92,6 +92,9 @@ type Session struct {
 	// stmtReads counts the autocommit statements whose rows are open on a
 	// rollback-journal file, each holding SHARED (BeginStmtRead).
 	stmtReads int
+	// idleLock is lockFile with its locks given back, kept open for the next
+	// lock (takeIdleLock).
+	idleLock *os.File
 
 	// appendAt is where this session's last batch ended, carried so a commit does
 	// not re-read the whole delta to find its own tail. See SegDeltaAppendState.
@@ -1372,6 +1375,7 @@ func (n *Session) Close() error {
 	n.holdDirSynced()
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseIdleLock()
 	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()
@@ -1722,10 +1726,17 @@ func (n *Session) applyLocksWait(wait time.Duration) error {
 		if n.lockFile != nil {
 			releaseLock(n.lockFile, segStateByte, 2)
 			releaseLock(n.lockFile, segPubByte, 1)
-			n.lockFile.Close()
+			if fsstamp.FileStamps && n.idleLock == nil {
+				n.idleLock = n.lockFile
+			} else {
+				n.lockFile.Close()
+			}
 			n.lockFile, n.pubShared = nil, false
 		}
 		return nil
+	}
+	if n.lockFile == nil {
+		n.lockFile = n.takeIdleLock()
 	}
 	if n.lockFile == nil {
 		f, err := openSegmentLockFile(n.segPath)
@@ -1772,6 +1783,28 @@ func (n *Session) applyLocksWait(wait time.Duration) error {
 	}
 	n.pubShared = false
 	return releaseLock(n.lockFile, segPubByte, 1)
+}
+
+// takeIdleLock is idleLock while its file is still linked, so the path still
+// names it: an open per lock costs the descriptor's allocations.
+func (n *Session) takeIdleLock() *os.File {
+	f := n.idleLock
+	if f == nil {
+		return nil
+	}
+	n.idleLock = nil
+	if _, _, linked, ok := fsstamp.OfFile(f.Fd()); ok && linked {
+		return f
+	}
+	f.Close()
+	return nil
+}
+
+func (n *Session) releaseIdleLock() {
+	if n.idleLock != nil {
+		n.idleLock.Close()
+		n.idleLock = nil
+	}
 }
 
 // AccessesMainFile reports whether C would open main's file for sqlText -- a read
@@ -1824,11 +1857,14 @@ func (n *Session) Discard() error {
 	// commitAttachedWrites above.
 	n.discardAttachedWrites()
 	n.closeAttached()
+	n.stmtReads = 0
 	n.EndTxn()
+	n.applyLocks()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseIdleLock()
 	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()
