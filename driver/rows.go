@@ -105,6 +105,47 @@ type Rows struct {
 	// declTypes are the result columns' declared types, when the connection
 	// asked for them (Conn.ReportDeclTypes); "" for a column with none.
 	declTypes []string
+
+	// lockMain and lockAux are the sessions an autocommit read holds SHARED
+	// on while its rows are open (Conn.holdReadLocks), from the first Next
+	// that leaves rows to deliver until the last is read or Close.
+	lockMain *engine.Session
+	lockAux  []*engine.Session
+	lockWait bool
+}
+
+// lock takes the SHARED locks the rows hold, keeping only those taken. One
+// that cannot be had leaves the rows, a snapshot already, as they are.
+func (r *Rows) lock() {
+	r.lockWait = false
+	if r.lockMain != nil {
+		if took, err := r.lockMain.BeginStmtRead(); err != nil || !took {
+			r.lockMain = nil
+		}
+	}
+	held := r.lockAux[:0]
+	for _, nw := range r.lockAux {
+		if took, err := nw.BeginStmtRead(); err == nil && took {
+			held = append(held, nw)
+		}
+	}
+	r.lockAux = held
+}
+
+// unlock gives back what lock took.
+func (r *Rows) unlock() {
+	if r.lockWait {
+		r.lockWait, r.lockMain, r.lockAux = false, nil, nil
+		return
+	}
+	if r.lockMain != nil {
+		r.lockMain.EndStmtRead()
+		r.lockMain = nil
+	}
+	for _, nw := range r.lockAux {
+		nw.EndStmtRead()
+	}
+	r.lockAux = nil
 }
 
 var _ driver.Rows = (*Rows)(nil)
@@ -122,12 +163,17 @@ func (r *Rows) ColumnTypeDatabaseTypeName(i int) string {
 	return ""
 }
 
-// Close implements driver.Rows. This is a no-op since the pager is already closed.
-func (r *Rows) Close() error { return nil }
+// Close implements driver.Rows: the rows are materialized, so it gives back
+// only the locks they hold.
+func (r *Rows) Close() error {
+	r.unlock()
+	return nil
+}
 
 // Next implements driver.Rows: io.EOF once every row has been delivered.
 func (r *Rows) Next(dest []driver.Value) error {
 	if r.pos >= len(r.rows) {
+		r.unlock()
 		return io.EOF
 	}
 	if r.slab.left == 0 {
@@ -136,6 +182,9 @@ func (r *Rows) Next(dest []driver.Value) error {
 	r.slab.left--
 	row := r.rows[r.pos]
 	r.pos++
+	if r.lockWait {
+		r.lock()
+	}
 	for i, v := range row {
 		if i < len(r.timeCols) && r.timeCols[i] {
 			if tv, ok := declTypeTimeValue(v, r.loc); ok {
