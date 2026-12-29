@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"strings"
@@ -979,15 +980,19 @@ func (p *ReadOnlyPager) queryTuningPragma(stmt *PragmaStmt) ([]string, [][]Value
 		return nil, nil, false, nil
 	}
 	schema := r33sFoldIdent(strings.TrimSpace(stmt.Schema))
-	// cache_size is keyed by the qualifier alone, so an attached database's is
+	// These are keyed by the qualifier alone, so an attached database's is
 	// answerable here; queryPragmaStmt has checked that it exists.
-	if schema != "" && schema != "main" && schema != "temp" && stmt.Name != "cache_size" {
+	attached := schema != "" && schema != "main" && schema != "temp"
+	if attached && !pragmaKeyedByQualifier[stmt.Name] {
 		return nil, nil, false, nil
 	}
 	if stmt.HasValue {
 		return nil, nil, true, fmt.Errorf("%w: PRAGMA %s=%s on the read side (a read snapshot cannot record connection state; run it through the write path)", errVDBEUnsupported, stmt.Name, stmt.ValueText)
 	}
-	tdb := PragmaTuningDB{MemoryBacked: schema == "temp" || p.inMemory}
+	tdb := PragmaTuningDB{MemoryBacked: schema == "temp" || p.inMemory, Attached: attached}
+	if owner, found := p.attachedReaderNamed(schema); attached && found {
+		tdb.PageSize = owner.meta.pageSize
+	}
 	if schema == "" || schema == "main" {
 		// p IS main's own pager here (an attached qualifier already returned
 		// above), so its header is exactly this database's page size -- see
@@ -1014,6 +1019,7 @@ func (p *ReadOnlyPager) SetPragmaTuningValues(st *PragmaConnState) {
 	// drop the cache, as for SetAutomaticIndex: the driver reuses one warm
 	// pager across autocommit reads, and two identical SELECTs around the
 	// setter would share a plan (TestR33QReverseUnorderedPlanCache).
+	p.setPragmaTuningSettings(st)
 	was := p.pragmaState.ReverseUnorderedSelects()
 	defer func() {
 		if p.pragmaState.ReverseUnorderedSelects() != was {
@@ -1043,6 +1049,36 @@ func (p *ReadOnlyPager) SetPragmaTuningValues(st *PragmaConnState) {
 		vals[k] = v
 	}
 	p.pragmaState.Values = vals
+}
+
+// setPragmaTuningSettings copies the settings st keeps outside Values.
+// LegacyAlterTable and IgnoreCheckConstraints have setters of their own.
+func (p *ReadOnlyPager) setPragmaTuningSettings(st *PragmaConnState) {
+	if st == nil {
+		st = &PragmaConnState{}
+	}
+	dst := p.pragmaState
+	if dst == nil {
+		if st.WorkerThreads == 0 && st.AnalysisLimit == 0 && !st.CacheSpillOff && !st.LockProxyOn &&
+			st.SecureDeleteDefault == 0 && len(st.SecureDelete)+len(st.CacheSpillSize)+len(st.CacheSpillMax) == 0 {
+			return
+		}
+		dst = &PragmaConnState{}
+		p.pragmaState = dst
+	}
+	dst.WorkerThreads, dst.AnalysisLimit = st.WorkerThreads, st.AnalysisLimit
+	dst.CacheSpillOff = st.CacheSpillOff
+	dst.LockProxyOn, dst.LockProxyPath = st.LockProxyOn, st.LockProxyPath
+	dst.SecureDeleteDefault = st.SecureDeleteDefault
+	if !maps.Equal(dst.SecureDelete, st.SecureDelete) {
+		dst.SecureDelete = maps.Clone(st.SecureDelete)
+	}
+	if !maps.Equal(dst.CacheSpillSize, st.CacheSpillSize) {
+		dst.CacheSpillSize = maps.Clone(st.CacheSpillSize)
+	}
+	if !maps.Equal(dst.CacheSpillMax, st.CacheSpillMax) {
+		dst.CacheSpillMax = maps.Clone(st.CacheSpillMax)
+	}
 }
 
 // SetPragmaTuningValues is ReadOnlyPager.SetPragmaTuningValues for a write

@@ -331,6 +331,7 @@ func (c *Conn) discardSession(db *engine.DB) error {
 				return rerr
 			}
 		}
+		c.noteSchemaReset(db)
 		db.TakeRowChanges()
 		db.EndHeldTransaction()
 		nw.EndWriteTxn() // a BEGIN IMMEDIATE's lock ends with its transaction
@@ -338,6 +339,7 @@ func (c *Conn) discardSession(db *engine.DB) error {
 		return nil
 	}
 	err := db.Discard()
+	c.noteSchemaReset(db)
 	c.notifyRollback()
 	return err
 }

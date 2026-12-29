@@ -182,20 +182,9 @@ func TestPragmaVtabCorrelatedArgument(t *testing.T) {
 // TestPragmaVtabDeclinesStayDeclined verifies certain pragmas remain unimplemented.
 func TestPragmaVtabDeclinesStayDeclined(t *testing.T) {
 	for _, q := range []string{
-		// table_info/table_xinfo ARE wrapped (see TestPragmaTableInfoVtab), and
-		// both table_xinfo of a VIRTUAL TABLE and index_xinfo -- which used to
-		// sit in this list -- are SERVED now, gated against the oracle in
-		// TestVirtualTableInfoMatchesCSQLite and TestPragmaVtabMatchesCSQLite
-		// respectively. What stays here is the correlated-argument family below.
-		// Not implemented as bare pragmas either, so not wrappable yet.
-		`SELECT * FROM pragma_page_count`,
-		`SELECT * FROM pragma_freelist_count`,
-		// pragma_collation_list is served now, gated against the oracle in
-		// TestPragmaVtabMatchesCSQLite.
-		// pragma_function_list is served now, row for row in both oracle
-		// builds -- see pragma_function_list_test.go, and pragma_database_list
-		// likewise -- see pragma_database_list_test.go, which gates its rows
-		// against the oracle including the seq numbering and the file column.
+		`SELECT * FROM pragma_max_page_count`,
+		`SELECT * FROM pragma_compile_options`,
+		`SELECT * FROM pragma_optimize`,
 	} {
 		stmts := append(append([]string(nil), pragmaVtabFixture...),
 			`CREATE VIRTUAL TABLE vrt USING rtree(id, x0, x1)`,

@@ -11,11 +11,21 @@ import "strings"
 // statement that later verifies the new database's cookie finds a mismatch and
 // reads the schema once more, with temp open.
 
-// ResetTempSchema records a temp_store change that closed the temp database.
-// hadCookie says its schema cookie was not 0.
+// The other resets of every schema (VACUUM, a rollback over a schema change,
+// writable_schema=RESET) leave temp open and lead to the same read.
+
+// ResetTempSchema records a reset of the temp schema. hadCookie says it closed
+// the temp database and its schema cookie was not 0.
 func (st *PragmaConnState) ResetTempSchema(hadCookie bool) {
 	st.tempUnloaded = true
 	st.tempStaleCookie = st.tempStaleCookie || hadCookie
+}
+
+// ReloadTempSchema is ALTER TABLE's OP_ParseSchema of the temp database, which
+// reads its schema at once.
+func (st *PragmaConnState) ReloadTempSchema(tempOpen bool) {
+	st.tempUnloaded = true
+	st.loadTempSchema(tempOpen)
 }
 
 // PrepareTempSchema applies what preparing sqlText does to a reset temp schema.

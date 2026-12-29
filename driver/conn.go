@@ -453,6 +453,9 @@ func (c *Conn) stampReadPager(pager *engine.ReadOnlyPager, path string) {
 	pager.SetMainPath(path)
 	pager.SetTempOpen(c.tempOpened)
 	c.stampConnState(pager)
+	if path == c.path {
+		pager.SetLockingModes(c.lockingDefault, c.lockingMain)
+	}
 	if c.walAutoCheckpointPlus1 > 0 {
 		pager.SetWalAutoCheckpoint(c.walAutoCheckpointPlus1 - 1) // see Conn.walAutoCheckpointPlus1
 	}
@@ -868,17 +871,33 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	}
 	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
 		c.tempOpened = false
-		if c.pragmaState == nil {
-			c.pragmaState = &engine.PragmaConnState{}
-		}
-		c.pragmaState.ResetTempSchema(hadCookie)
+		c.ensurePragmaState().ResetTempSchema(hadCookie)
 	}
+	c.noteSchemaReset(db)
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
 	// may have set it, and a statement that reached a reader/writer Vdbe with
 	// autocommit on may have CLEARED it (deferFKAutocommitApply). Reading it
 	// back rather than deciding here is what keeps that rule in one place.
 	// See Conn.deferFKs.
 	c.deferFKs = db.DeferForeignKeys()
+}
+
+// noteSchemaReset applies the schema resets db's last statement made.
+func (c *Conn) noteSchemaReset(db *engine.DB) {
+	reset, reloaded := db.TakeSchemaReset()
+	if reset {
+		c.ensurePragmaState().ResetTempSchema(false)
+	}
+	if reloaded {
+		c.ensurePragmaState().ReloadTempSchema(c.tempOpened)
+	}
+}
+
+func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
+	if c.pragmaState == nil {
+		c.pragmaState = &engine.PragmaConnState{}
+	}
+	return c.pragmaState
 }
 
 // stampConnState is noteConnState's read-side mirror: it puts this Conn's
@@ -913,9 +932,12 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	p.SetAutomaticIndex(!c.noAutomaticIndex)
 	p.SetFullColumnNames(c.fullColumnNames)
 	p.SetShortColumnNames(!c.shortColumnNamesOff)
+	p.SetQueryOnly(c.queryOnly)
+	p.SetRecursiveTriggers(c.recursiveTriggers)
+	p.SetLegacyAlterTable(c.legacyAlterTable)
 	// The per-database tuning values ride along because one of them is now
 	// READABLE from a SELECT: "SELECT * FROM pragma_cache_size" (engine's
-	// pragmaVtabSchemaOnlyHidden). The setter is answered from Conn state
+	// pragmaVtabShape). The setter is answered from Conn state
 	// (tuningPragma) and never reaches a session, so a pager that never heard
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
@@ -1944,6 +1966,9 @@ func (c *Conn) writableSchemaPragma(sqlText string) (driver.Rows, bool, error) {
 		return nil, false, nil // let the engine reload it, or decline in its own wording
 	}
 	c.writableSchema = on
+	if isReset {
+		c.ensurePragmaState().ResetTempSchema(false)
+	}
 	if on {
 		// Turning it ON lifts corruptSchema's latch: the reload C retries at the
 		// next prepare takes the silent arm (prepare.c:45-46), as the engine's own
@@ -3106,12 +3131,14 @@ func (c *Conn) execSavepointStmt(kind engine.SavepointKind, name, sqlText string
 	if err := c.tx.Exec(sqlText); err != nil {
 		return nil, err
 	}
+	c.noteSchemaReset(c.tx) // ROLLBACK TO
 	// Every joined attachment keeps the same savepoint stack as main, so a
 	// ROLLBACK TO undoes its writes too (auxTxnDB).
 	for _, db := range c.txAux {
 		if err := db.Exec(sqlText); err != nil {
 			return nil, err
 		}
+		c.noteSchemaReset(db)
 	}
 	// Did that statement end the transaction the savepoint started? Ask the
 	// ENGINE rather than compare names: RELEASE frees the INNERMOST savepoint

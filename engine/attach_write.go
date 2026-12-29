@@ -1695,7 +1695,7 @@ func (db *DB) execRoutedToAttachedSlow(sqlText string, args []Value) (rowsAffect
 // pragmaObjectScoped is the pragmas whose ARGUMENT names a schema object (a
 // table or an index) rather than a value -- the ones queryPragmaStmt resolves
 // across the attached databases via pragmaObjectOwner below. It is
-// pragmaVtabTakesArg's set (vtab_pragma.go, the pragmas with a "pragma_*()"
+// pragmaVtabShapes' arg set (vtab_pragma.go, the pragmas with a "pragma_*()"
 // table-valued wrapper) plus index_xinfo, which has no wrapper but shares
 // index_info's implementation and its argument rule.
 var pragmaObjectScoped = map[string]bool{
