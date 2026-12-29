@@ -2051,7 +2051,7 @@ func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 	schema := localSchemaOr(db.localSchema)
 	for _, tr := range trs {
 		for _, name := range triggerBodyTableNames(tr) {
-			if name == "" {
+			if name == "" || triggerReadsSchemaTable(tr, name) {
 				continue
 			}
 			if db.findTableMeta(name) == nil && db.findViewMeta(name) == nil && db.findVtabMeta(name) == nil {
@@ -2071,6 +2071,25 @@ func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 		}
 	}
 	return nil
+}
+
+// triggerReadsSchemaTable reports whether name is a schema table tr's body
+// reads, which its compile resolves: no catalog lists one. With the body pinned,
+// sqlite3FindTable finds sqlite_master/sqlite_schema in any database but
+// sqlite_temp_master/sqlite_temp_schema only in TEMP (build.c:355-370), so a
+// trigger outside TEMP naming those is missing. A body writing one is still
+// refused here.
+func triggerReadsSchemaTable(tr *triggerMeta, name string) bool {
+	if !isMainSchemaCatalogName(name) && !(tr.isTemp && isTempSchemaCatalogName(name)) {
+		return false
+	}
+	for _, bs := range tr.body {
+		if bs.insert != nil && bs.insert.table == name || bs.update != nil && bs.update.table == name ||
+			bs.delete != nil && bs.delete.table == name {
+			return false
+		}
+	}
+	return true
 }
 
 // triggerTargetScope is the catalog a CREATE TRIGGER's ON-clause table
