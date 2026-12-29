@@ -3,18 +3,15 @@ package engine
 import (
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 )
 
-// Which schema cookies a statement verifies. C codes one OP_Transaction with
-// P5 set for each database in Parse.cookieMask (sqlite3FinishCoding), and a
-// database joins the mask through sqlite3CodeVerifySchema or
-// sqlite3BeginWriteOperation (build.c): sqlite3WhereBegin for every table,
-// view or virtual table a loop opens, sqlite3FindInIndex for "x IN tbl", the
-// count(*) shortcut, the write and DDL entry points, and pragma.c case by
-// case. A mismatch there resets that database's schema and temp's
-// (sqlite3ResetOneSchema) before the statement runs.
+// Which schema cookies a statement verifies, for the statements whose
+// programs do not say (CookieTrace does for SELECT, VALUES, WITH and the
+// writes): C codes the check in sqlite3BeginWriteOperation and
+// sqlite3CodeVerifySchema, which the DDL entry points (build.c), ANALYZE,
+// REINDEX and pragma.c call case by case. A mismatch resets that database's
+// schema and temp's (sqlite3ResetOneSchema) before the statement runs.
 
 // CookieCatalog is the connection's attached databases, which names resolve
 // to after temp and main.
@@ -77,44 +74,45 @@ const (
 	CookieErrPerhapsRan
 )
 
-type cookieNest uint8
-
-const (
-	nestTop    cookieNest = iota // the statement's own SELECT: every part is coded
-	nestValue                    // scalar or IN subquery: its result is coded
-	nestFrom                     // FROM subquery, view or CTE: unused result columns are not
-	nestExists                   // EXISTS: its result columns are never coded (selectInnerLoop)
-)
-
-type cookieCTEScope struct {
-	defs   []CTEDef
-	walked []uint8 // 1: walked as maybe, 2: as sure
-	active []bool
-}
-
-type cookieSimplify uint8
-
-const (
-	simplifyOn     cookieSimplify = iota
-	simplifyOff                   // a LEFT JOIN's ON: EP_OuterON keeps its constants from simplifying
-	simplifyUnsure                // HAVING, whose terms C may move into the WHERE
-)
-
 type cookieWalker struct {
-	db       *DB
-	cat      CookieCatalog
-	v        CookieVerdict
-	ctes     []*cookieCTEScope
-	fixed    string // a non-temp view or trigger body resolves its names in its own database (sqlite3FixSrcList)
-	depth    int
-	post     bool // classifying after the statement ran, against the catalog it left
-	simplify cookieSimplify
-	firing   []*triggerMeta
-	derived  bool // a FROM subquery or CTE was met, whose columns may be named anything
+	db   *DB
+	cat  CookieCatalog
+	v    CookieVerdict
+	post bool // classifying after the statement ran, against the catalog it left
 }
 
-// CookiesVerified classifies sqlText, as if it prepares, against this
-// catalog and cat's. after says the statement has already run.
+// CookieProgramVerb reports whether the programs sqlText compiles to say what
+// it verifies (CookieTrace): a query, a write, or the SELECT of a CREATE
+// TABLE ... AS.
+func CookieProgramVerb(sqlText string) bool {
+	switch verb, _ := LeadingStatementVerb(strings.TrimSpace(sqlText)); verb {
+	case "SELECT", "VALUES", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE":
+		return true
+	case "CREATE":
+		return cookieCreatesTableAs(sqlText)
+	}
+	return false
+}
+
+// cookieCreatesTableAs reports a CREATE TABLE ... AS SELECT.
+func cookieCreatesTableAs(text string) bool {
+	toks, err := cookieLex(strings.TrimSpace(text))
+	if err != nil || !slices.ContainsFunc(toks[1:min(len(toks), 3)], func(t token) bool { return cookieKw(t, "TABLE") }) {
+		return false
+	}
+	for j := 2; j+1 < len(toks); j++ {
+		if toks[j].kind == tkPunct && toks[j].text == "(" {
+			return false
+		}
+		if cookieKw(toks[j], "AS") {
+			return cookieKw(toks[j+1], "SELECT") || cookieKw(toks[j+1], "VALUES") || cookieKw(toks[j+1], "WITH")
+		}
+	}
+	return false
+}
+
+// CookiesVerified classifies sqlText, a statement CookieProgramVerb leaves
+// out, against this catalog and cat's. after says it has already run.
 func (db *DB) CookiesVerified(sqlText string, cat CookieCatalog, after bool) CookieVerdict {
 	w := &cookieWalker{db: db, cat: cat, post: after}
 	w.statement(strings.TrimSpace(sqlText))
@@ -128,34 +126,7 @@ func (w *cookieWalker) statement(text string) {
 		return
 	}
 	switch verb {
-	case "SELECT", "VALUES", "WITH":
-		stmt, err := ParseSelect(text)
-		if err != nil {
-			w.v.All = true
-			return
-		}
-		w.sel(stmt, true, nestTop)
-	case "INSERT", "REPLACE":
-		stmt, err := parseInsertStmt(text)
-		if err != nil {
-			w.v.All = true
-			return
-		}
-		w.insert(stmt, true)
-	case "UPDATE":
-		stmt, err := parseUpdateStmt(text)
-		if err != nil {
-			w.v.All = true
-			return
-		}
-		w.update(stmt, true)
-	case "DELETE":
-		stmt, err := parseDeleteStmt(text)
-		if err != nil {
-			w.v.All = true
-			return
-		}
-		w.delete(stmt, true)
+	case "SELECT", "VALUES", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE":
 	case "CREATE":
 		w.create(text)
 	case "DROP":
@@ -182,7 +153,7 @@ func (w *cookieWalker) statement(text string) {
 			w.v.All = true
 			return
 		}
-		w.pragma(stmt, true)
+		w.pragma(stmt)
 	case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "VACUUM", "EXPLAIN":
 		// No OP_Transaction with P5, or no program run (EXPLAIN).
 	default:
@@ -238,9 +209,6 @@ func (w *cookieWalker) database(schema string) (string, bool) {
 // tables, searching temp, main, then the attached databases (sqlite3FindTable).
 // kind is "table" (a table or virtual table), "view", "eponymous", or "".
 func (w *cookieWalker) resolve(schema, name string) (db, kind string) {
-	if schema == "" && w.fixed != "" {
-		schema = w.fixed
-	}
 	if schema != "" {
 		d, ok := w.database(schema)
 		switch {
@@ -316,602 +284,6 @@ func cookieEponymous(name string) bool {
 	return n == "json_each" || n == "json_tree" || strings.HasPrefix(n, "pragma_")
 }
 
-func (w *cookieWalker) pushCTEs(defs []CTEDef) bool {
-	if len(defs) == 0 {
-		return false
-	}
-	w.ctes = append(w.ctes, &cookieCTEScope{defs: defs, walked: make([]uint8, len(defs)), active: make([]bool, len(defs))})
-	return true
-}
-
-func (w *cookieWalker) popCTEs(pushed bool) {
-	if pushed {
-		w.ctes = w.ctes[:len(w.ctes)-1]
-	}
-}
-
-// cte walks the body of the CTE name names, if one is in scope: C codes a CTE
-// only where it is used.
-func (w *cookieWalker) cte(name string, sure bool) bool {
-	for s := len(w.ctes) - 1; s >= 0; s-- {
-		sc := w.ctes[s]
-		for i := range sc.defs {
-			if !equalFoldName(sc.defs[i].Name, name) {
-				continue
-			}
-			level := uint8(1)
-			if sure {
-				level = 2
-			}
-			if sc.active[i] || sc.walked[i] >= level {
-				return true
-			}
-			sc.walked[i], sc.active[i] = level, true
-			saved := w.ctes
-			w.ctes = w.ctes[:s+1]
-			w.sel(sc.defs[i].Select, sure, nestValue)
-			w.ctes = saved
-			sc.active[i] = false
-			return true
-		}
-	}
-	return false
-}
-
-func (w *cookieWalker) deeper() bool {
-	w.depth++
-	if w.depth > 64 {
-		w.v.All = true
-		return false
-	}
-	return true
-}
-
-func (w *cookieWalker) sel(s *SelectStmt, sure bool, nest cookieNest) {
-	if s == nil {
-		return
-	}
-	if !w.deeper() {
-		w.depth--
-		return
-	}
-	saved := w.simplify
-	w.simplify = simplifyOn
-	defer func() { w.depth--; w.simplify = saved }()
-	pushed := w.pushCTEs(s.CTEs)
-	defer w.popCTEs(pushed)
-	w.core(s, sure, nest, len(s.Compound) == 0)
-	for _, arm := range s.Compound {
-		w.core(arm.Stmt, sure, nest, false)
-	}
-	// An ORDER BY term C finds constant is not coded.
-	for _, ot := range s.OrderBy {
-		w.expr(ot.Expr, false)
-	}
-	w.expr(s.LimitParam, sure)
-	w.expr(s.OffsetParam, sure)
-}
-
-func (w *cookieWalker) core(s *SelectStmt, sure bool, nest cookieNest, single bool) {
-	if s == nil {
-		return
-	}
-	star := false
-	for _, c := range s.Columns {
-		star = star || c.Star && c.StarQualifier == ""
-	}
-	for i := range s.From {
-		it := &s.From[i]
-		// A LEFT JOIN's table can be dropped when nothing reads it
-		// (whereOmitNoopJoin).
-		itSure := sure && (i == 0 || it.Join != JoinLeft || star)
-		w.fromItem(it, itSure, s, single && len(s.From) == 1 && nest == nestTop, star)
-		if it.Join == JoinLeft || it.Join == JoinRight || it.Join == JoinFull {
-			saved := w.simplify
-			w.simplify = simplifyOff
-			w.cond(it.On, itSure)
-			w.simplify = saved
-		} else {
-			w.cond(it.On, itSure)
-		}
-	}
-	w.cond(s.Where, sure)
-	for _, g := range s.GroupBy {
-		w.expr(g, sure)
-	}
-	saved := w.simplify
-	w.simplify = simplifyUnsure
-	w.expr(s.Having, sure)
-	w.simplify = saved
-	resultSure := sure && (nest == nestTop || nest == nestValue)
-	for _, c := range s.Columns {
-		if nest != nestExists {
-			w.expr(c.Expr, resultSure)
-		}
-	}
-	for _, nw := range s.Windows {
-		w.window(nw.Spec, resultSure)
-	}
-}
-
-func (w *cookieWalker) fromItem(it *FromItem, sure bool, core *SelectStmt, alone, star bool) {
-	for _, a := range it.TableFuncArgs {
-		w.expr(a, sure)
-	}
-	nest := nestFrom
-	if star {
-		nest = nestValue
-	}
-	switch {
-	case it.Subquery != nil:
-		w.derived = true
-		w.sel(it.Subquery, sure, nest)
-		return
-	case it.Table == "":
-		return
-	case it.Schema == "" && w.cte(it.Table, sure):
-		w.derived = true
-		return
-	}
-	db, kind := w.resolve(it.Schema, it.Table)
-	switch kind {
-	case "table":
-		w.v.add(db, sure)
-	case "view":
-		w.view(db, it.Table, sure, nest)
-	case "eponymous":
-		w.v.add("main", sure)
-		if n := r33sFoldIdent(it.Table); strings.HasPrefix(n, "pragma_") {
-			w.pragmaTable(strings.TrimPrefix(n, "pragma_"), it.TableFuncArgs, sure && alone &&
-				core.Where == nil && core.LimitParam == nil && core.Limit == nil)
-		}
-	default:
-		w.v.All = true
-	}
-}
-
-// pragmaTable is a pragma virtual table's xFilter, which prepares and runs
-// "PRAGMA [schema.]name[=arg]" (pragmaVtabFilter) when the scan reaches it.
-func (w *cookieWalker) pragmaTable(name string, args []Expr, sure bool) {
-	stmt := &PragmaStmt{Name: name}
-	for i, a := range args {
-		text, ok := cookieLiteralText(a)
-		if !ok || i > 1 {
-			for _, d := range w.databases(true) {
-				w.v.add(d, false)
-			}
-			return
-		}
-		if i == 0 {
-			stmt.HasValue, stmt.ValueText = true, text
-		} else {
-			stmt.Schema = text
-		}
-	}
-	w.pragma(stmt, sure)
-}
-
-func cookieLiteralText(e Expr) (string, bool) {
-	lit, ok := e.(LiteralExpr)
-	if !ok {
-		return "", false
-	}
-	switch lit.Val.Typ {
-	case Text:
-		return string(lit.Val.S), true
-	case Int:
-		return strconv.FormatInt(lit.Val.I, 10), true
-	}
-	return "", false
-}
-
-// view is a view in database d. Flattened into its user it verifies the
-// tables it reads, not itself; a body with a FROM-less core is never
-// flattened (sqlite3FlattenSubquery), so it is coded as a view of d. A view
-// outside temp reads only its own database's tables.
-func (w *cookieWalker) view(d, name string, sure bool, nest cookieNest) {
-	var vm *viewMeta
-	switch {
-	case w.db == nil:
-	case d == "main":
-		vm = w.db.findViewMetaIn(scopeMain, name)
-	case d == "temp":
-		vm = w.db.findViewMetaIn(scopeTemp, name)
-	}
-	if vm == nil || vm.selectStmt == nil {
-		w.v.add(d, false)
-		return
-	}
-	body := vm.selectStmt
-	fromless := len(body.From) == 0
-	for _, arm := range body.Compound {
-		fromless = fromless || arm.Stmt != nil && len(arm.Stmt.From) == 0
-	}
-	w.v.add(d, sure && fromless)
-	if !w.deeper() {
-		w.depth--
-		return
-	}
-	saved, savedCTEs := w.fixed, w.ctes
-	if d != "temp" {
-		w.fixed = d
-	}
-	w.ctes = nil
-	w.sel(body, sure, nest)
-	w.fixed, w.ctes = saved, savedCTEs
-	w.depth--
-}
-
-func (w *cookieWalker) window(spec *WindowSpec, sure bool) {
-	if spec == nil {
-		return
-	}
-	for _, p := range spec.PartitionBy {
-		w.expr(p, sure)
-	}
-	for _, ot := range spec.OrderBy {
-		w.expr(ot.Expr, sure)
-	}
-	if spec.Frame != nil {
-		w.expr(spec.Frame.Start.Offset, sure)
-		w.expr(spec.Frame.End.Offset, sure)
-	}
-}
-
-// cookieFolds is sqlite3ExprAnd replacing "0 AND x" by 0 as it parses.
-func cookieFolds(x BinaryExpr) bool {
-	return x.Op == "AND" && (isFalseOperand(x.L) || isFalseOperand(x.R)) && !exprHasFuncCall(x.L) && !exprHasFuncCall(x.R)
-}
-
-// cookieConst is 1 for an operand C finds always true (EP_IsTrue), 0 always
-// false, 2 when that cannot be told, -1 otherwise.
-func (w *cookieWalker) cookieConst(e Expr) int {
-	switch x := e.(type) {
-	case LiteralExpr:
-		switch {
-		case x.Val.Typ != Int:
-		case x.Val.I == 0:
-			return 0
-		case x.Val.I > 0:
-			return 1
-		default:
-			return 2
-		}
-	case ColumnExpr:
-		if x.FallbackLiteral == nil {
-			break
-		}
-		// TRUE and FALSE are the keywords unless a column takes the name.
-		if !w.boolColumns() {
-			if x.FallbackLiteral.I != 0 {
-				return 1
-			}
-			return 0
-		}
-		return 2
-	}
-	return -1
-}
-
-// boolColumns reports whether some table may have a column named true or
-// false.
-func (w *cookieWalker) boolColumns() bool {
-	if w.db == nil || w.cat != nil && len(w.cat.AttachedNames()) > 0 {
-		return true
-	}
-	for _, t := range w.db.tables {
-		for _, c := range t.cols {
-			if equalFoldName(c.Name, "true") || equalFoldName(c.Name, "false") {
-				return true
-			}
-		}
-	}
-	return w.derived || len(w.db.views) > 0
-}
-
-// simplified is sqlite3ExprSimplifiedAndOr: the operand of an AND or OR that
-// C codes in its place, if any. unsure says that cannot be told.
-func (w *cookieWalker) simplified(e Expr) (kept Expr, simplified, unsure bool) {
-	x, ok := e.(BinaryExpr)
-	if !ok || x.Op != "AND" && x.Op != "OR" {
-		return e, false, false
-	}
-	l, _, lu := w.simplified(x.L)
-	r, _, ru := w.simplified(x.R)
-	lt, rt := w.cookieConst(l), w.cookieConst(r)
-	if lu || ru || lt == 2 || rt == 2 {
-		return e, false, true
-	}
-	and := x.Op == "AND"
-	switch {
-	case lt == 1 || rt == 0:
-		if and {
-			return r, true, false
-		}
-		return l, true, false
-	case rt == 1 || lt == 0:
-		if and {
-			return l, true, false
-		}
-		return r, true, false
-	}
-	return e, false, false
-}
-
-// cond is a WHERE or ON clause, which sqlite3WhereSplit codes term by term.
-func (w *cookieWalker) cond(e Expr, sure bool) {
-	if x, ok := e.(BinaryExpr); ok && x.Op == "AND" {
-		if !cookieFolds(x) {
-			w.cond(x.L, sure)
-			w.cond(x.R, sure)
-		}
-		return
-	}
-	w.expr(e, sure)
-}
-
-func (w *cookieWalker) expr(e Expr, sure bool) {
-	switch x := e.(type) {
-	case nil, LiteralExpr, ParamExpr, ColumnExpr:
-	case BinaryExpr:
-		if x.Op == "AND" || x.Op == "OR" {
-			if cookieFolds(x) {
-				return
-			}
-			if w.simplify != simplifyOff {
-				kept, simplified, unsure := w.simplified(x)
-				switch {
-				case unsure, simplified && w.simplify == simplifyUnsure:
-					sure = false
-				case simplified:
-					w.expr(kept, sure)
-					return
-				}
-			}
-		}
-		w.expr(x.L, sure)
-		w.expr(x.R, sure)
-	case UnaryExpr:
-		w.expr(x.X, sure)
-	case IsNullExpr:
-		w.expr(x.X, sure)
-	case CollateExpr:
-		w.expr(x.X, sure)
-	case CastExpr:
-		w.expr(x.X, sure)
-	case InExpr:
-		w.expr(x.X, sure)
-		for _, it := range x.List {
-			w.expr(it, sure)
-		}
-		w.sel(x.Sub, sure, nestValue)
-	case BetweenExpr:
-		w.expr(x.X, sure)
-		w.expr(x.Lo, sure)
-		w.expr(x.Hi, sure)
-	case LikeExpr:
-		w.expr(x.X, sure)
-		w.expr(x.Pattern, sure)
-		w.expr(x.Escape, sure)
-	case GlobExpr:
-		w.expr(x.X, sure)
-		w.expr(x.Pattern, sure)
-	case MatchExpr:
-		w.expr(x.X, sure)
-		w.expr(x.Pattern, sure)
-	case FuncExpr:
-		for _, a := range x.Args {
-			w.expr(a, sure)
-		}
-		w.expr(x.Filter, sure)
-		for _, ot := range x.OrderBy {
-			w.expr(ot.Expr, sure)
-		}
-		w.window(x.Over, sure)
-	case CaseExpr:
-		w.expr(x.Base, sure)
-		for _, wh := range x.Whens {
-			w.expr(wh.When, sure)
-			w.expr(wh.Then, sure)
-		}
-		w.expr(x.Else, sure)
-	case RowExpr:
-		for _, el := range x.Elems {
-			w.expr(el, sure)
-		}
-	case SubqueryExpr:
-		w.sel(x.Stmt, sure, nestValue)
-	case ExistsExpr:
-		w.sel(x.Stmt, sure, nestExists)
-	case RaiseExpr:
-		w.expr(x.Msg, sure)
-	default:
-		w.v.All = true
-	}
-}
-
-func (w *cookieWalker) returning(cols []SelectColumn, sure bool) {
-	for _, c := range cols {
-		w.expr(c.Expr, sure)
-	}
-}
-
-// target resolves a write's target: sqlite3BeginWriteOperation verifies its
-// database, and the triggers it fires are coded at the top level.
-func (w *cookieWalker) target(schema, name string, event triggerEventKind, cols []string, sure bool) {
-	d, kind := w.resolve(schema, name)
-	if kind != "table" && kind != "view" {
-		w.v.All = true
-		return
-	}
-	w.v.add(d, sure)
-	w.triggers(d, name, event, cols, sure)
-}
-
-func (w *cookieWalker) triggers(d, table string, event triggerEventKind, cols []string, sure bool) {
-	if w.db == nil {
-		return
-	}
-	// An attachment's own triggers read only that database, which is
-	// verified already; temp's may be on its tables too.
-	for _, tr := range w.db.triggers {
-		if tr.event != event || !equalFoldName(tr.table, table) {
-			continue
-		}
-		switch d {
-		case "temp":
-			if !tr.tableIsTemp {
-				continue
-			}
-		case "main":
-			if tr.tableIsTemp || tr.tableAttachName != "" {
-				continue
-			}
-		default:
-			if !equalFoldName(tr.tableAttachName, d) {
-				continue
-			}
-		}
-		if event == triggerUpdate && len(tr.updateCols) > 0 && !cookieColumnsOverlap(tr.updateCols, cols) {
-			continue
-		}
-		if slices.Contains(w.firing, tr) {
-			continue
-		}
-		if !w.deeper() {
-			w.depth--
-			return
-		}
-		w.firing = append(w.firing, tr)
-		saved, savedCTEs := w.fixed, w.ctes
-		w.fixed, w.ctes = "", nil
-		if !tr.isTemp {
-			w.fixed = d
-		}
-		w.expr(tr.when, sure)
-		for _, b := range tr.body {
-			switch {
-			case b.insert != nil:
-				w.insert(b.insert, sure)
-			case b.update != nil:
-				w.update(b.update, sure)
-			case b.delete != nil:
-				w.delete(b.delete, sure)
-			case b.sel != nil:
-				w.sel(b.sel, sure, nestValue)
-			}
-		}
-		w.firing = w.firing[:len(w.firing)-1]
-		w.fixed, w.ctes = saved, savedCTEs
-		w.depth--
-	}
-}
-
-func cookieColumnsOverlap(a, b []string) bool {
-	for _, x := range a {
-		for _, y := range b {
-			if equalFoldName(x, y) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (w *cookieWalker) insert(s *insertStmt, sure bool) {
-	pushed := w.pushCTEs(s.ctes)
-	defer w.popCTEs(pushed)
-	if s.leadingWith && s.selectStmt != nil {
-		lead := w.pushCTEs(s.selectStmt.CTEs)
-		defer w.popCTEs(lead)
-	}
-	w.target(s.schema, s.table, triggerInsert, nil, sure)
-	for _, row := range s.rows {
-		for _, e := range row {
-			w.expr(e, sure)
-		}
-	}
-	w.sel(s.selectStmt, sure, nestValue)
-	for u := s.upsert; u != nil; u = u.next {
-		w.expr(u.targetWhere, sure)
-		cols := make([]string, len(u.sets))
-		for i, a := range u.sets {
-			cols[i] = a.col
-			w.expr(a.expr, sure)
-		}
-		w.expr(u.where, sure)
-		if !u.doNothing {
-			d, _ := w.resolve(s.schema, s.table)
-			w.triggers(d, s.table, triggerUpdate, cols, sure)
-		}
-	}
-	if s.orAction == conflictReplace {
-		// REPLACE fires the delete triggers only under recursive_triggers.
-		if d, _ := w.resolve(s.schema, s.table); d != "" {
-			w.maybeTriggers(d, s.table, triggerDelete)
-		}
-	}
-	w.returning(s.returning, sure)
-}
-
-func (w *cookieWalker) maybeTriggers(d, table string, event triggerEventKind) {
-	saved := w.v.Sure
-	w.v.Sure = nil
-	w.triggers(d, table, event, nil, false)
-	for _, n := range w.v.Sure {
-		w.v.add(n, false)
-	}
-	w.v.Sure = saved
-}
-
-func (w *cookieWalker) update(s *updateStmt, sure bool) {
-	pushed := w.pushCTEs(s.ctes)
-	defer w.popCTEs(pushed)
-	cols := make([]string, len(s.sets))
-	for i, a := range s.sets {
-		cols[i] = a.col
-	}
-	w.target(s.schema, s.table, triggerUpdate, cols, sure)
-	if s.orAction == conflictReplace {
-		if d, _ := w.resolve(s.schema, s.table); d != "" {
-			w.maybeTriggers(d, s.table, triggerDelete)
-		}
-	}
-	for i := range s.from {
-		w.fromItem(&s.from[i], sure, nil, false, false)
-		w.cond(s.from[i].On, sure)
-	}
-	for _, a := range s.sets {
-		w.expr(a.expr, sure)
-	}
-	w.cond(s.where, sure)
-	w.returning(s.returning, sure)
-	w.fkActions()
-}
-
-func (w *cookieWalker) delete(s *deleteStmt, sure bool) {
-	pushed := w.pushCTEs(s.ctes)
-	defer w.popCTEs(pushed)
-	w.target(s.schema, s.table, triggerDelete, nil, sure)
-	w.cond(s.where, sure)
-	w.returning(s.returning, sure)
-	w.fkActions()
-}
-
-// fkActions: an UPDATE or DELETE can cascade into other tables of its
-// database, and fire a temp trigger there.
-func (w *cookieWalker) fkActions() {
-	if w.db == nil || !w.db.fkEnforce {
-		return
-	}
-	for _, tr := range w.db.triggers {
-		if tr.isTemp {
-			w.v.add("temp", false)
-			return
-		}
-	}
-}
-
 // cookieLex is lex without the end token and a closing semicolon.
 func cookieLex(text string) ([]token, error) {
 	toks, err := lex(text)
@@ -978,23 +350,8 @@ func (w *cookieWalker) create(text string) {
 	}
 	switch kind {
 	case "TABLE":
+		// Its SELECT, if any, is a program (CookieProgramVerb).
 		w.v.add(d, true)
-		// CREATE TABLE ... AS SELECT codes its SELECT unless the table exists.
-		if !ifNotExists || w.kindIn(d, name) == "" {
-			for j := next; j < len(toks); j++ {
-				if cookieKw(toks[j], "AS") && j+1 < len(toks) && (cookieKw(toks[j+1], "SELECT") || cookieKw(toks[j+1], "VALUES") || cookieKw(toks[j+1], "WITH")) {
-					if sel, err := ParseSelect(cookieTail(text, toks[j+1])); err == nil {
-						w.sel(sel, true, nestValue)
-					} else {
-						w.v.All = true
-					}
-					break
-				}
-				if toks[j].kind == tkPunct && toks[j].text == "(" {
-					break
-				}
-			}
-		}
 	case "VIEW":
 		w.v.add(d, true)
 	case "INDEX", "TRIGGER":
@@ -1189,7 +546,7 @@ func (w *cookieWalker) reindex(text string) {
 
 // pragma is pragma.c's sqlite3CodeVerifySchema and
 // sqlite3CodeVerifyNamedSchema calls, per pragma.
-func (w *cookieWalker) pragma(stmt *PragmaStmt, sure bool) {
+func (w *cookieWalker) pragma(stmt *PragmaStmt) {
 	d := "main"
 	if stmt.Schema != "" {
 		var ok bool
@@ -1201,27 +558,27 @@ func (w *cookieWalker) pragma(stmt *PragmaStmt, sure bool) {
 	arg := strings.TrimSpace(stmt.ValueText)
 	switch stmt.Name {
 	case "page_count", "max_page_count", "incremental_vacuum":
-		w.v.add(d, sure)
+		w.v.add(d, true)
 	case "table_info", "table_xinfo":
 		if stmt.HasValue {
-			w.verifyNamed(stmt.Schema, sure)
+			w.verifyNamed(stmt.Schema, true)
 		}
 	case "table_list":
-		w.verifyNamed(stmt.Schema, sure)
+		w.verifyNamed(stmt.Schema, true)
 	case "integrity_check", "quick_check":
 		if stmt.Schema != "" {
-			w.v.add(d, sure)
+			w.v.add(d, true)
 		} else {
-			w.verifyNamed("", sure)
+			w.verifyNamed("", true)
 		}
 	case "optimize":
 		if stmt.Schema != "" {
 			if d != "temp" {
-				w.v.add(d, sure)
+				w.v.add(d, true)
 			}
 		} else {
 			for _, x := range w.databases(false) {
-				w.v.add(x, sure)
+				w.v.add(x, true)
 			}
 		}
 	case "index_info", "index_xinfo":
@@ -1229,32 +586,32 @@ func (w *cookieWalker) pragma(stmt *PragmaStmt, sure bool) {
 			return
 		}
 		if x := w.findNamed(stmt.Schema, arg, "index"); x != "" {
-			w.v.add(x, sure)
+			w.v.add(x, true)
 		} else if x, k := w.resolve(stmt.Schema, arg); k == "table" && w.withoutRowid(x, arg) {
-			w.v.add(x, sure)
+			w.v.add(x, true)
 		}
 	case "index_list":
 		if !stmt.HasValue {
 			return
 		}
 		if x, k := w.resolve(stmt.Schema, arg); k == "table" || k == "view" {
-			w.v.add(x, sure)
+			w.v.add(x, true)
 		}
 	case "foreign_key_list":
 		if !stmt.HasValue {
 			return
 		}
 		if x, k := w.resolve(stmt.Schema, arg); k == "table" {
-			w.foreignKeysOf(x, arg, sure)
+			w.foreignKeysOf(x, arg, true)
 		}
 	case "foreign_key_check":
 		if stmt.HasValue {
 			if x, k := w.resolve(stmt.Schema, arg); k == "table" {
-				w.foreignKeysOf(x, arg, sure)
+				w.foreignKeysOf(x, arg, true)
 			}
 			return
 		}
-		w.foreignKeysOf(d, "", sure)
+		w.foreignKeysOf(d, "", true)
 	}
 }
 

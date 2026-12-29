@@ -776,6 +776,7 @@ type DB struct {
 	// observable behavior -- see pragma_tuning.go. SnapshotPager copies it onto
 	// the reader so a getter answers what the writer set.
 	pragmaState *PragmaConnState
+	cookieTrace *CookieTrace
 
 	//	// attachedReaders are the other attached databases a cross-database DML
 	//	// statement's source SELECT or subquery may read ("INSERT INTO main.t
@@ -977,6 +978,7 @@ func (db *DB) stampPager(p *ReadOnlyPager) {
 		}
 	}
 	p.sharedPlans = db.plans
+	p.cookieTrace = db.cookieTrace
 	// ...and the statistics the connection last loaded, which is what C's
 	// planner prices with -- not whatever sqlite_stat1 holds now.
 	p.setPlanStats(db.planStats())

@@ -250,6 +250,8 @@ type joinSource struct {
 	// cursor (vdbe_cursor.go). tbl is synthetic, with the output columns only.
 	derived     *Program
 	derivedSlot int
+	// view: derived is a view's body (resolveViewSource).
+	view bool
 	// firingCTE, on a derived source, is the CTE it reads when that CTE's
 	// body reads a trigger's firing row (derivedSource.firingCTE).
 	firingCTE *cteRef
@@ -2132,6 +2134,7 @@ func (p *ReadOnlyPager) resolveViewSource(c *compiler, state *joinDesugarState, 
 		on:                           onExpr,
 		cross:                        it.CrossKeyword,
 		derived:                      prog,
+		view:                         true,
 		derivedSlot:                  slot,
 		derivedNoFrom:                pcv != nil && selectHasFromlessArm(pcv.selectStmt),
 		steady:                       pcv != nil && !p.cVolatile(pcv.selectStmt),
@@ -3696,7 +3699,7 @@ func emitJoinLoops(c *compiler, srcs []joinSource, plan joinPlan, body func() er
 	}
 	for i, s := range srcs {
 		if s.derived != nil {
-			ds := &derivedSource{prog: s.derived, tbl: s.rowsTable(), dbIdx: s.dbIdx, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun, firingCTE: s.firingCTE}
+			ds := &derivedSource{prog: s.derived, tbl: s.rowsTable(), dbIdx: s.dbIdx, view: s.view, keepSubtype: s.keepSubtype, record: s.sortedRecord(), lazy: true, rerun: s.coroutineRerun, firingCTE: s.firingCTE}
 			for j := 0; j < i && s.firingCTE != nil; j++ {
 				if o := srcs[j].firingCTE; o != nil && o.binding == s.firingCTE.binding {
 					// As for a second use of an ordinary CTE below.

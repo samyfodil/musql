@@ -1196,6 +1196,8 @@ type derivedSource struct {
 	cte   *cteRef
 	tbl   *resolvedTable
 	dbIdx int
+	// view: prog is the body of a view in FROM that was not flattened.
+	view bool
 
 	// recSelf, when non-nil, is the recursive CTE whose CURRENT queue row this
 	// source opens (vdbe.recCur) -- SQLite's OP_OpenPseudo iCurrent over
@@ -1513,6 +1515,12 @@ type Program struct {
 	// top-level program (nothing outer to reference). See compileColumn and
 	// compileScalarSubquery (vdbe_codegen.go).
 	Correlated bool
+	// verifies is what the compile built only to check clauses C codes and
+	// this program drops, such as a FROM-less GROUP BY: never run, but the
+	// schema cookies they read are checked (cookie_trace.go).
+	verifies []*Program
+	// cookieMaybe: C may simplify away the expression this subquery is in.
+	cookieMaybe bool
 
 	// SelID is the SelectStmt.selID this sub-Program was compiled from.
 	SelID int

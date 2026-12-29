@@ -155,27 +155,6 @@ func (st *PragmaConnState) CheckCookies(v CookieVerdict, e CookieErrCheck, tempO
 	}
 }
 
-// CookieMark is the state CheckCookies changes, to put back.
-type CookieMark struct {
-	values                                        map[string]int64
-	stale                                         map[string]uint8
-	tracks                                        map[string][]string
-	tempUnloaded, tempStaleCookie, othersUnloaded bool
-}
-
-func (st *PragmaConnState) MarkCookies() CookieMark {
-	tracks := maps.Clone(st.unsureTracks)
-	for k, v := range tracks {
-		tracks[k] = slices.Clone(v)
-	}
-	return CookieMark{maps.Clone(st.Values), maps.Clone(st.staleCookies), tracks, st.tempUnloaded, st.tempStaleCookie, st.othersUnloaded}
-}
-
-func (st *PragmaConnState) RestoreCookies(m CookieMark) {
-	st.Values, st.staleCookies, st.unsureTracks = m.values, m.stale, m.tracks
-	st.tempUnloaded, st.tempStaleCookie, st.othersUnloaded = m.tempUnloaded, m.tempStaleCookie, m.othersUnloaded
-}
-
 // unsureCacheSize marks key's 0 as perhaps given the default, reporting
 // whether it is 0.
 func (st *PragmaConnState) unsureCacheSize(key string, tempOpen bool) bool {
@@ -191,6 +170,23 @@ func (st *PragmaConnState) unsureCacheSize(key string, tempOpen bool) bool {
 	}
 	st.Values[key+cacheSizeUnsure] = 1
 	return true
+}
+
+// takeCacheSizes makes st's cache_size values, and what is known of them,
+// from's: st is a copy a pager reads (pragma_cache_size).
+func (st *PragmaConnState) takeCacheSizes(from *PragmaConnState) {
+	isCacheSize := func(k string) bool {
+		return strings.HasSuffix(k, ".cache_size") || strings.HasSuffix(k, ".cache_size"+cacheSizeUnsure)
+	}
+	maps.DeleteFunc(st.Values, func(k string, _ int64) bool { return isCacheSize(k) })
+	for k, v := range from.Values {
+		if isCacheSize(k) {
+			if st.Values == nil {
+				st.Values = map[string]int64{}
+			}
+			st.Values[k] = v
+		}
+	}
 }
 
 // forgetUnsure drops key's mark: its value is known again.

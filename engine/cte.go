@@ -405,6 +405,9 @@ func (p *ReadOnlyPager) resolveCTERows(name string, b *cteBinding, params []Valu
 			return nil, nil, fmt.Errorf("engine: circular reference: %s", name)
 		}
 	}
+	if t := p.cookieTrace; t != nil && t.on {
+		t.ranCTE(b)
+	}
 	p.cteExpansion = append(p.cteExpansion, cteExpansionFrame{name: name, b: b})
 	// Resolve the body in the scope where it was DEFINED (see
 	// cteBinding.scopeDepth): frames pushed since then are invisible to it.

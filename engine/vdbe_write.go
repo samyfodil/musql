@@ -460,6 +460,9 @@ func (db *DB) execReturningViaVM(sqlText string, args []Value) (cols []string, r
 	if ferr := db.fkCheckTargets(prog); ferr != nil {
 		return nil, nil, ferr
 	}
+	if t := db.cookieTrace; t != nil && t.on {
+		t.started(prog, m.pager, db.cookieName())
+	}
 	db.fkBeginStatement()
 	db.activeWC = wc
 	defer func() { db.activeWC = nil }()
@@ -567,6 +570,9 @@ func (db *DB) runWriteBody(prog *Program, args []Value, m *vdbe, wc *writeCtx) (
 	}
 	if ferr := db.fkCheckTargets(prog); ferr != nil {
 		return 0, ferr
+	}
+	if t := db.cookieTrace; t != nil && t.on {
+		t.started(prog, m.pager, db.cookieName())
 	}
 	db.fkBeginStatement()
 	db.activeWC = wc

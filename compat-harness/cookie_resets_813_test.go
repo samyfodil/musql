@@ -226,6 +226,10 @@ func TestCookieResets813(t *testing.T) {
 		"SELECT 1 WHERE 0 AND abs(1) AND (SELECT x FROM m)",
 		"SELECT * FROM m JOIN (SELECT 1) ON 0 AND (SELECT 1 FROM m)",
 		"DELETE FROM m WHERE 0 AND x IN (SELECT 1)",
+		"SELECT 1 GROUP BY (SELECT x FROM m)",
+		"SELECT * FROM m WHERE 0 AND (SELECT x FROM m)",
+		"SELECT 1 WHERE FALSE AND (SELECT x FROM m)",
+		"SELECT (SELECT 1 FROM pragma_table_info('m'))",
 	)
 	add(tempStale, tempLong,
 		"SELECT * FROM tt",
@@ -263,6 +267,13 @@ func TestCookieResets813(t *testing.T) {
 		"SELECT * FROM pragma_cache_size",
 		"SELECT * FROM tt, pragma_cache_size",
 		"CREATE TABLE q AS SELECT * FROM tt",
+		"SELECT * FROM pragma_table_info('m') WHERE abs(0)",
+		"SELECT * FROM pragma_table_info('m') LIMIT 0",
+		"SELECT * FROM pragma_table_info('m') WHERE name = 'x'",
+		"SELECT (SELECT 1 FROM pragma_table_info('m'))",
+		"SELECT * FROM tt, pragma_table_info('m')",
+		"SELECT * FROM pragma_table_info('m') WHERE (SELECT 0)",
+		"SELECT * FROM pragma_table_info('m') WHERE random() IS NULL",
 	)
 	add(auxStale, auxLong,
 		"SELECT * FROM aux.n",
@@ -428,6 +439,26 @@ func TestCookieResets813(t *testing.T) {
 		"CREATE TABLE m(x); CREATE TABLE m2(y); PRAGMA cache_size=0; PRAGMA main.schema_version=9; SELECT * FROM m LEFT JOIN m2 ON 1 OR (SELECT 1); PRAGMA cache_size",
 		"CREATE TABLE m(x); CREATE TEMP TABLE m(y); PRAGMA temp.cache_size=0; PRAGMA temp.schema_version=9; DROP TABLE m; PRAGMA temp.cache_size; PRAGMA cache_size",
 		"CREATE TABLE m(x COLLATE nocase); CREATE INDEX i ON m(x); PRAGMA cache_size=0; PRAGMA main.schema_version=9; REINDEX nocase; PRAGMA cache_size",
+		"CREATE TABLE m(x); PRAGMA cache_size=0; B: CREATE TABLE q(a); SELECT * FROM pragma_table_info('m'); PRAGMA cache_size",
+		"CREATE TABLE m(x); PRAGMA cache_size=0; B: CREATE TABLE q(a); WITH c AS (SELECT * FROM m) SELECT * FROM c; PRAGMA cache_size",
 	)
-	withAndWithoutJIT(t, func(t *testing.T) { diffStatements(t, cases) })
+	// Where C's parse or simplifier drops a subquery this compile codes, or C
+	// fails as it runs a program this compile never builds, the cache_size
+	// getter declines.
+	declines := []string{
+		"SELECT TRUE OR (SELECT x FROM m)",
+		"SELECT 1 WHERE TRUE OR (SELECT x FROM m)",
+		"SELECT 1 FROM (SELECT 1) WHERE 0 AND (SELECT x FROM m)",
+		"SELECT * FROM m WHERE 0 AND (SELECT x FROM m)",
+		"SELECT * FROM m LIMIT 'a'",
+		// A pragma table's PRAGMA runs only if the scan reaches it, which is
+		// known only of a scan of that table alone that ran.
+		"SELECT * FROM pragma_table_info('m') LIMIT 0",
+		"SELECT * FROM pragma_table_info('m') WHERE abs(0)",
+		"SELECT * FROM pragma_table_info('m') WHERE (SELECT 0)",
+		"SELECT * FROM pragma_table_info('m') WHERE random() IS NULL",
+		"SELECT * FROM tt, pragma_table_info('m')",
+		"SELECT (SELECT 1 FROM pragma_table_info('m'))",
+	}
+	withAndWithoutJIT(t, func(t *testing.T) { diffStatements(t, cases, declines...) })
 }

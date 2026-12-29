@@ -419,11 +419,13 @@ type Conn struct {
 	// then does a statement pay for following them (beforeStatement).
 	cookieWatch bool
 	// cookieText is the statement beforeStatement classified, cookieVerdict
-	// what it verifies, and cookieEarly the state to put back when that was
-	// applied before it ran.
+	// what it verifies by rule, and cookieTraced that its programs say the rest.
 	cookieText    string
 	cookieVerdict engine.CookieVerdict
-	cookieEarly   *engine.CookieMark
+	cookieTraced  bool
+	// cookieTrace is set on the connection's sessions and pagers once a
+	// cookie has gone stale.
+	cookieTrace *engine.CookieTrace
 
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
@@ -799,6 +801,7 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 	// ...and the tuning values, one of which the WRITE compiler reads
 	// (reverse_unordered_selects). See engine's DB.SetPragmaTuningValues.
 	db.SetPragmaTuningValues(c.pragmaState)
+	db.SetCookieTrace(c.cookieTrace)
 	// The TEMP database is per CONNECTION, not per statement: this session
 	// writes its temp objects into the file the previous statement's session
 	// created, and reads them back from it. See engine/temp_store.go.
@@ -922,7 +925,11 @@ func mayLeadWith(sqlText string, lower byte) bool {
 func (c *Conn) noteRebuild(nw *engine.Session) {
 	if nw == c.ndb && nw.TakeSchemaMoved() {
 		c.ensurePragmaState().StaleCookie("main")
-		c.cookieWatch = true
+		if !c.cookieWatch {
+			// The statement being run was not followed: it is now.
+			c.cookieWatch = true
+			c.classifyCookies(c.stmtText)
+		}
 	}
 }
 
@@ -958,46 +965,63 @@ func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Ro
 	return rows, err
 }
 
-// classifyCookies finds which databases' cookies sqlText verifies, against the
-// catalog it prepares with.
+// classifyCookies readies sqlText's cookie checks: its programs report them
+// as they start (engine.CookieTrace), and the other statements are classified
+// against the catalog they prepare with.
 func (c *Conn) classifyCookies(sqlText string) {
-	c.cookieText, c.cookieEarly = "", nil
+	c.cookieText, c.cookieTraced = "", false
 	if !c.pragmaState.CookiesStale() {
 		return
 	}
-	c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
 	c.cookieText = sqlText
-	// pragma_cache_size reads the value as the statement runs, after its
-	// OP_Transactions have reset what they found stale.
-	if !isPragmaStmt(sqlText) && strings.Contains(strings.ToLower(sqlText), "pragma_cache_s") {
-		m := c.pragmaState.MarkCookies()
-		c.cookieEarly = &m
-		c.pragmaState.CheckCookies(c.cookieVerdict, engine.CookieErrRan, c.tempOpened)
+	if !engine.CookieProgramVerb(sqlText) {
+		c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
+		return
 	}
+	if c.cookieTrace == nil {
+		c.cookieTrace = &engine.CookieTrace{}
+		if c.ndb != nil {
+			c.ndb.SetCookieTrace(c.cookieTrace)
+		}
+	}
+	if c.tx != nil {
+		c.tx.SetCookieTrace(c.cookieTrace)
+	}
+	c.cookieTrace.Start(c.pragmaState, c.cookieDB(), cookieCatalog{c}, c.tempOpened)
+	c.cookieTraced = true
+	// CREATE TABLE ... AS writes its own database as well.
+	c.cookieVerdict = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, false)
 }
 
 // followCookies applies a statement that ran under cookieWatch: one that
 // verifies a stale cookie makes OP_Transaction reset that database's schema
 // and temp's, which its reprepare reads again (vdbe.c).
 func (c *Conn) followCookies(sqlText string, err error) {
-	if c.pragmaState.CookiesStale() || c.cookieEarly != nil {
-		v := c.cookieVerdict
-		if c.cookieText != sqlText {
-			v = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, true)
-		}
+	if c.cookieTraced || c.pragmaState.CookiesStale() {
 		e := engine.CookieErrRan
 		if err != nil {
 			e = engine.CookieCheckOfError(sqlText, err)
 		}
 		switch {
-		case c.cookieEarly == nil:
+		case !c.cookieTraced:
+			v := c.cookieVerdict
+			if c.cookieText != sqlText {
+				v = c.cookieDB().CookiesVerified(sqlText, cookieCatalog{c}, true)
+			}
 			c.pragmaState.CheckCookies(v, e, c.tempOpened)
-		case e != engine.CookieErrRan:
-			c.pragmaState.RestoreCookies(*c.cookieEarly)
+		default:
+			// The programs that started applied their own checks.
+			began, unsure := c.cookieTrace.Stop()
+			v := c.cookieVerdict
+			if verb, _ := engine.LeadingStatementVerb(strings.TrimSpace(sqlText)); unsure || !began && e == engine.CookieErrRan && verb != "CREATE" {
+				// Checks that never ran (a CTE body's, a pragma table's), or a
+				// statement that ran no program this saw.
+				v.All = true
+			}
 			c.pragmaState.CheckCookies(v, e, c.tempOpened)
 		}
 	}
-	c.cookieText, c.cookieEarly = "", nil
+	c.cookieText, c.cookieTraced = "", false
 	if err == nil && isPragmaStmt(sqlText) {
 		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue {
 			c.ensurePragmaState().StaleCookie(stmt.Schema)
@@ -1087,6 +1111,7 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
 	p.SetPragmaTuningValues(c.pragmaState)
+	p.SetCookieTrace(c.cookieTrace)
 }
 
 // openSessionOrCreateFile is the *DB of the session this connection holds for
