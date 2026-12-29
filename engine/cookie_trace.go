@@ -29,6 +29,10 @@ type CookieTrace struct {
 	pragmaRan        bool
 	db               *DB
 	cat              CookieCatalog
+	// opened is every database the started programs check, and openedAll
+	// that one may check any.
+	opened    []string
+	openedAll bool
 }
 
 // Start follows the next statement, applying its checks to st. db and cat
@@ -37,6 +41,7 @@ func (t *CookieTrace) Start(st *PragmaConnState, db *DB, cat CookieCatalog, temp
 	t.on, t.state, t.tempOpen, t.began = true, st, tempOpen, false
 	t.db, t.cat = db, cat
 	t.pragmas, t.sources, t.pragmaRan = 0, 0, false
+	t.opened, t.openedAll = t.opened[:0], false
 	clear(t.noted)
 	clear(t.pending)
 }
@@ -48,6 +53,10 @@ func (t *CookieTrace) Stop() (began, unsure bool) {
 	t.on = false
 	return t.began, len(t.pending) > 0 || t.pragmas > 1 || t.pragmas == 1 && !t.pragmaRan
 }
+
+// Opened reports, after Stop, the databases the statement's programs check:
+// all is set when they may check any.
+func (t *CookieTrace) Opened() (names []string, all bool) { return t.opened, t.openedAll }
 
 func (db *DB) SetCookieTrace(t *CookieTrace) { db.cookieTrace = t }
 
@@ -74,6 +83,15 @@ func (t *CookieTrace) started(prog *Program, p *ReadOnlyPager, write string) {
 }
 
 func (t *CookieTrace) check(p *ReadOnlyPager, v CookieVerdict) {
+	for _, d := range slices.Concat(v.Sure, v.Maybe) {
+		if !slices.Contains(t.opened, d) {
+			t.opened = append(t.opened, d)
+		}
+	}
+	t.openedAll = t.openedAll || v.All
+	if t.state == nil {
+		return
+	}
 	t.state.CheckCookies(v, CookieErrRan, t.tempOpen)
 	if p != nil && p.pragmaState != nil && p.pragmaState != t.state {
 		p.pragmaState.takeCacheSizes(t.state)
@@ -223,7 +241,9 @@ func (w *cookieWalk) prog(q *ReadOnlyPager, prog *Program) {
 		case nil, string, int64, float64, int, uint32, []byte, []int, []string, affinity, *ScalarFunction,
 			*recQueueSpec, *sorterKeyInfo, *indexSeekHint, *autoIndexKey, *sortedSeekHint, *indexUnionHint,
 			*inListPlan, *matchCompileInfo, *multiOrOrder, *distinctBestPlan, *groupBatchPlan, *groupCut, groupCap,
-			recView, recBorrow, *recUnpack, *recResult, *windowAppendShape, *hashAggDrain, *txnPlan, *ddlPlan:
+			recView, recBorrow, *recUnpack, *recResult, *windowAppendShape, *hashAggDrain, *txnPlan, *ddlPlan,
+			// The segment peepholes keep the loop they guard, and its opens.
+			*segFilterPlan, *segRowFilter:
 		case *resolvedTable:
 			if in.Op == OpOpenRead {
 				w.open(q, in.P3)
@@ -249,7 +269,6 @@ func (w *cookieWalk) prog(q *ReadOnlyPager, prog *Program) {
 		case *vtabWritePlan:
 			w.target(p4.vm != nil && p4.vm.isTemp)
 		case *triggerFirePlan:
-			w.target(false)
 			w.fire(q, p4)
 		case *Program:
 			w.prog(q, p4)
@@ -283,6 +302,10 @@ func (w *cookieWalk) fire(q *ReadOnlyPager, plan *triggerFirePlan) {
 		return
 	}
 	for _, ct := range plan.triggers {
+		// An INSTEAD OF trigger's view is written where it is.
+		if ct.tr != nil {
+			w.target(ct.tr.tableIsTemp)
+		}
 		w.prog(q, ct.when)
 		for _, body := range ct.body {
 			w.prog(q, body)

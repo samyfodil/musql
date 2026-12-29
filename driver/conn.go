@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"database/sql/driver"
 	"errors"
@@ -424,8 +425,19 @@ type Conn struct {
 	cookieVerdict engine.CookieVerdict
 	cookieTraced  bool
 	// cookieTrace is set on the connection's sessions and pagers once a
-	// cookie has gone stale.
+	// statement is followed: for a stale cookie, or for main's transaction.
 	cookieTrace *engine.CookieTrace
+
+	// shownAutoVacuum is the mode an EXPLAIN's auto_vacuum left C reporting for
+	// database shownAutoVacuumSchema, or 0: it holds until that database's next
+	// transaction reads the file again (requestAutoVacuum). -1 is either, after
+	// a statement whose programs left that unknown.
+	shownAutoVacuum       int
+	shownAutoVacuumSchema string
+
+	// While watchMain, set for a transaction on an auto-vacuum database,
+	// mainHeld says one of its statements has started main's transaction.
+	watchMain, mainHeld bool
 
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
@@ -681,6 +693,7 @@ func (c *Conn) beginTxImpl(ctx context.Context, opts driver.TxOptions) (driver.T
 	db.MarkHeldTransaction()
 	db.MarkDeferredFKCommitter() // commitHeldSession runs the COMMIT check
 	c.tx = db
+	c.watchTxn(db)
 	c.txFresh = true
 	c.clearTouched()
 	return &Tx{conn: c}, nil
@@ -970,7 +983,7 @@ func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Ro
 // against the catalog they prepare with.
 func (c *Conn) classifyCookies(sqlText string) {
 	c.cookieText, c.cookieTraced = "", false
-	if !c.pragmaState.CookiesStale() {
+	if !c.pragmaState.CookiesStale() && !c.followsMain() {
 		return
 	}
 	c.cookieText = sqlText
@@ -997,6 +1010,7 @@ func (c *Conn) classifyCookies(sqlText string) {
 // verifies a stale cookie makes OP_Transaction reset that database's schema
 // and temp's, which its reprepare reads again (vdbe.c).
 func (c *Conn) followCookies(sqlText string, err error) {
+	mainV, known := c.cookieVerdict, c.cookieText != "" && c.cookieText == sqlText
 	if c.cookieTraced || c.pragmaState.CookiesStale() {
 		e := engine.CookieErrRan
 		if err != nil {
@@ -1019,6 +1033,10 @@ func (c *Conn) followCookies(sqlText string, err error) {
 				v.All = true
 			}
 			c.pragmaState.CheckCookies(v, e, c.tempOpened)
+			opened, all := c.cookieTrace.Opened()
+			mainV = v
+			mainV.Sure = slices.Concat(v.Sure, opened)
+			mainV.All = v.All || all
 		}
 	}
 	c.cookieText, c.cookieTraced = "", false
@@ -1027,7 +1045,14 @@ func (c *Conn) followCookies(sqlText string, err error) {
 			c.ensurePragmaState().StaleCookie(stmt.Schema)
 		}
 	}
-	c.cookieWatch = c.pragmaState.CookiesStale()
+	c.followMainTxn(sqlText, err, mainV, known)
+	c.cookieWatch = c.pragmaState.CookiesStale() || c.followsMain()
+}
+
+// followsMain says the next statement must be followed for whether it starts
+// main's transaction (followMainTxn).
+func (c *Conn) followsMain() bool {
+	return c.shownAutoVacuum != 0 || c.tx != nil && c.watchMain && !c.mainHeld
 }
 
 func (c *Conn) cookieDB() *engine.DB {
@@ -1060,6 +1085,44 @@ func (k cookieCatalog) HasObject(schema, name string, types ...string) bool {
 		}
 	}
 	return false
+}
+
+// followMainTxn drops shownAutoVacuum when a statement starts main's
+// transaction, which reads the file's mode again (lockBtree); one already held
+// reads nothing.
+func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.CookieVerdict, known bool) {
+	held := c.tx != nil && c.mainHeld
+	if held || c.shownAutoVacuum == 0 && !(c.tx != nil && c.watchMain) {
+		return
+	}
+	db := c.tx
+	if db == nil && c.ndb != nil {
+		db = c.ndb.DB
+	}
+	starts, sure := true, true
+	if db != nil {
+		var none bool
+		none, sure = db.StartsNoMainTransaction(sqlText, failed, verified, known)
+		starts = !none
+	}
+	// ATTACH and DETACH may change what another name means.
+	switch {
+	case !sure && c.shownAutoVacuum != 0:
+		c.shownAutoVacuum = -1
+	case starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')):
+		c.shownAutoVacuum = 0
+	}
+	// A statement that failed to prepare holds nothing.
+	c.mainHeld = starts && sure && failed == nil
+}
+
+// watchTxn starts following whether the transaction just opened on db holds
+// main, which only an auto-vacuum database needs.
+func (c *Conn) watchTxn(db *engine.DB) {
+	c.mainHeld = false
+	if c.watchMain = db.AutoVacuum() != 0; c.watchMain {
+		c.cookieWatch = true
+	}
 }
 
 func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
@@ -1242,11 +1305,6 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	if serr := c.schemaCorruptRefuses(sqlText); serr != nil {
 		return nil, serr
 	}
-	// A statement can OPEN the temp database without writing anything into it,
-	// and database/sql routes a row-less caller here whatever the SQL is -- so
-	// this path notices it too. See queryArgs' identical note and
-	// Conn.tempOpened.
-	c.noteTempUse(sqlText)
 	// "EXPLAIN <stmt>" describes a statement's program and runs nothing, so it
 	// belongs on the query path whichever database/sql method the caller used
 	// -- C SQLite's own sqlite3_exec("EXPLAIN ...") steps the description
@@ -1264,6 +1322,11 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 		rows.Close()
 		return &execResult{lastInsertID: c.lastInsertRowid}, nil
 	}
+	// A statement can OPEN the temp database without writing anything into it,
+	// and database/sql routes a row-less caller here whatever the SQL is -- so
+	// this path notices it too. See queryArgs' identical note and
+	// Conn.tempOpened.
+	c.noteTempUse(sqlText)
 	// Four of the checks below each LEX the statement to answer a yes/no
 	// question about it, and every one of them answered "no" for ordinary DML
 	// -- so a bulk INSERT paid four full parses per row before the engine even
@@ -2107,6 +2170,74 @@ func (c *Conn) foreignKeysPragmaRows(sqlText string) (driver.Rows, bool) {
 	return &Rows{cols: []string{"foreign_keys"}, rows: [][]engine.Value{{v}}}, true
 }
 
+// preparePragma does what C does while it prepares an EXPLAIN of a pragma:
+// sqlite3Pragma (pragma.c) looks up the database and, for these names, applies
+// the value there and not in the program it generates.
+func (c *Conn) preparePragma(sqlText string, args []engine.Value) error {
+	stmt, err := engine.ParsePragma(sqlText)
+	if err != nil {
+		return nil // the EXPLAIN reports it
+	}
+	if !c.pragmaSchemaResolves(stmt.Schema) {
+		return fmt.Errorf("driver: unknown database %s", stmt.Schema)
+	}
+	// The file control sqlite3Pragma sends first fails on a temp database that
+	// is not open.
+	if !c.tempOpened && r33sIdentEq(stmt.Schema, "temp") {
+		return errors.New("SQL logic error")
+	}
+	if !stmt.HasValue {
+		return nil
+	}
+	switch stmt.Name {
+	case "analysis_limit", "auto_vacuum", "automatic_index", "busy_timeout", "cache_size", "cache_spill",
+		"case_sensitive_like", "cell_size_check", "checkpoint_fullfsync", "count_changes", "default_cache_size",
+		"defer_foreign_keys", "empty_result_callbacks", "encoding", "foreign_keys", "full_column_names",
+		"fullfsync", "hard_heap_limit", "ignore_check_constraints", "journal_size_limit", "legacy_alter_table",
+		"locking_mode", "mmap_size", "page_size", "query_only", "read_uncommitted", "recursive_triggers",
+		"reverse_unordered_selects", "secure_delete", "short_column_names", "soft_heap_limit", "synchronous",
+		"temp_store", "temp_store_directory", "threads", "trusted_schema", "wal_autocheckpoint", "writable_schema":
+		if stmt.Name == "auto_vacuum" {
+			if done, err := c.requestAutoVacuum(stmt); done || err != nil {
+				return err
+			}
+		}
+		_, err := c.queryArgs(sqlText, args)
+		return err
+	}
+	return nil
+}
+
+// requestAutoVacuum is an EXPLAIN's auto_vacuum on a database that has
+// auto-vacuum already, asked to keep it: the mode reaches the file only when
+// the program is stepped, so preparing it records the request for the next
+// VACUUM and sets what C reports until it reads the file again
+// (sqlite3BtreeSetAutoVacuum, then lockBtree).
+func (c *Conn) requestAutoVacuum(stmt *engine.PragmaStmt) (bool, error) {
+	mode := engine.AutoVacuumModeOf(stmt.ValueText)
+	if mode == 0 {
+		return false, nil
+	}
+	get := "PRAGMA auto_vacuum"
+	if stmt.Schema != "" {
+		get = `PRAGMA "` + strings.ReplaceAll(stmt.Schema, `"`, `""`) + `".auto_vacuum`
+	}
+	rows, err := c.queryArgs(get, nil)
+	if err != nil {
+		return false, err
+	}
+	if r, ok := rows.(*Rows); !ok || len(r.rows) != 1 || r.rows[0][0].I == 0 {
+		return false, nil
+	}
+	c.autoVacuumPendingPlus1 = mode + 1
+	c.shownAutoVacuum, c.shownAutoVacuumSchema = mode, strings.ToLower(cmp.Or(stmt.Schema, "main"))
+	c.cookieWatch = true
+	if c.tx != nil {
+		c.tx.SetAutoVacuumPending(mode + 1)
+	}
+	return true, nil
+}
+
 // writableSchemaPragma answers "PRAGMA [schema.]writable_schema [= <value>]"
 // at the connection level, like foreignKeysPragma: the setter returns no rows
 // and the getter one, and the flag lives on the Conn (Conn.writableSchema).
@@ -2570,13 +2701,18 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// where the connection notices that the statement OPENED its temp database
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
-	c.noteTempUse(sqlText)
-	// C sets writable_schema, and resets the schemas for RESET, while it
-	// prepares the pragma (PragTyp_FLAG, pragma.c), so an EXPLAIN of it does too.
+	explainsPragma := false
 	if mayLeadWith(sqlText, 'e') {
-		if inner, ok := engine.ExplainedStatement(sqlText); ok {
-			c.writableSchemaPragma(inner)
+		if inner, ok := engine.ExplainedStatement(sqlText); ok && isPragmaStmt(inner) {
+			explainsPragma = true
+			if err := c.preparePragma(inner, args); err != nil {
+				return nil, err
+			}
 		}
+	}
+	// C's EXPLAIN of a pragma opens no temp database (sqlite3OpenTempDatabase).
+	if !explainsPragma {
+		c.noteTempUse(sqlText)
 	}
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
@@ -2595,6 +2731,16 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		// answer, not a courtesy. See pragmaDeclines.
 		if derr := c.pragmaDeclines(sqlText); derr != nil {
 			return nil, derr
+		}
+		if c.shownAutoVacuum != 0 {
+			if stmt, err := engine.ParsePragma(sqlText); err == nil && stmt.Name == "auto_vacuum" && !stmt.HasValue &&
+				r33sIdentEq(cmp.Or(stmt.Schema, "main"), c.shownAutoVacuumSchema) {
+				if c.shownAutoVacuum < 0 {
+					return nil, fmt.Errorf("driver: unsupported PRAGMA auto_vacuum after a statement that C may not have run on %s", c.shownAutoVacuumSchema)
+				}
+				v := engine.Value{Typ: engine.Int, I: int64(c.shownAutoVacuum)}
+				return &Rows{cols: []string{"auto_vacuum"}, rows: [][]engine.Value{{v}}}, nil
+			}
 		}
 		// The same reserved-word check the Exec path runs (see its own
 		// comment): a QUERY of "PRAGMA automatic_index=NULL" reaches the
@@ -3194,6 +3340,7 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 		db.MarkHeldTransaction()     // see BeginTx's identical call
 		db.MarkDeferredFKCommitter() // ...and its identical promise
 		c.tx = db
+		c.watchTxn(db)
 		c.txFresh = !write
 		c.clearTouched()
 		if write {
@@ -3306,6 +3453,7 @@ func (c *Conn) execSavepointStmt(kind engine.SavepointKind, name, sqlText string
 		}
 		db.MarkHeldTransaction() // see execTxnStmt's identical call
 		c.tx = db
+		c.watchTxn(db)
 		c.clearTouched()
 		c.txSavepoint = name
 	}
