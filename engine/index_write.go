@@ -658,7 +658,16 @@ func (db *DB) createExprIndex(sqlText string, stmt *parsedCreateIndex, tbl *tabl
 // catalog recovery, so a reopened index is identical to the created one.
 func buildExprIndexMeta(name string, tbl *tableMeta, stmt *parsedCreateIndex, storedSQL string) (*indexMeta, error) {
 	ref := make(map[int]bool)
-	for _, e := range stmt.exprs {
+	// C resolves the WHERE ahead of the keys, and after an error there stops
+	// at the first key, whose own error replaces it (build.c).
+	var whereErr error
+	if stmt.where != nil {
+		whereErr = checkAndCollectIndexExprCols(stmt.where, tbl, ref, true)
+	}
+	for i, e := range stmt.exprs {
+		if whereErr != nil && i > 0 {
+			break
+		}
 		if e == nil {
 			continue // a plain-column entry in a mixed index -- validated below
 		}
@@ -669,7 +678,10 @@ func buildExprIndexMeta(name string, tbl *tableMeta, stmt *parsedCreateIndex, st
 	// A plain-column entry appearing alongside an expression entry (e.g.
 	// "CREATE INDEX i ON t(a, b+1)") still has its bare name in stmt.cols; its
 	// column must exist exactly as for a fully-supported plain index.
-	for _, cname := range stmt.cols {
+	for i, cname := range stmt.cols {
+		if whereErr != nil && i > 0 {
+			return nil, whereErr
+		}
 		if cname == "" {
 			continue // an expression entry -- already handled above
 		}
@@ -679,10 +691,8 @@ func buildExprIndexMeta(name string, tbl *tableMeta, stmt *parsedCreateIndex, st
 		}
 		ref[idx] = true
 	}
-	if stmt.where != nil {
-		if err := checkAndCollectIndexExprCols(stmt.where, tbl, ref, true); err != nil {
-			return nil, err
-		}
+	if whereErr != nil {
+		return nil, whereErr
 	}
 
 	cols := make([]string, 0, len(ref))
@@ -951,7 +961,10 @@ func checkAndCollectIndexExprCols(e Expr, tbl *tableMeta, ref map[int]bool, inWh
 	case nil, LiteralExpr:
 		return nil
 	case ParamExpr:
-		return fmt.Errorf("bound parameters are not supported in index expressions by this write path")
+		if inWhere {
+			return fmt.Errorf("engine: parameters prohibited in partial index WHERE clauses")
+		}
+		return fmt.Errorf("engine: parameters prohibited in index expressions")
 	case SubqueryExpr, ExistsExpr:
 		return fmt.Errorf("subqueries are not supported in index expressions by this write path")
 	case ColumnExpr:
@@ -1021,6 +1034,9 @@ func checkAndCollectIndexExprCols(e Expr, tbl *tableMeta, ref map[int]bool, inWh
 	case UnaryExpr:
 		return checkAndCollectIndexExprCols(x.X, tbl, ref, inWhere)
 	case BinaryExpr:
+		if foldsParamsAway(x) {
+			return nil
+		}
 		if err := checkAndCollectIndexExprCols(x.L, tbl, ref, inWhere); err != nil {
 			return err
 		}

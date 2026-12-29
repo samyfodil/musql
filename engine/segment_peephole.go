@@ -597,9 +597,12 @@ func segPlanIsPlainCountStar(plan *aggPlan) bool {
 // segPlanPreds resolves each predicate's bound: a literal directly, a parameter
 // from m.params. Reports false when a bound is of a class no kernel models,
 // which sends the whole statement back to the loop the peephole left in place.
-func (m *vdbe) segPlanPreds(plan *segFilterPlan) ([]segPred, bool) {
+func (m *vdbe) segPlanPreds(plan *segFilterPlan, cols []columnInfo) ([]segPred, bool) {
 	preds := make([]segPred, 0, len(plan.preds))
 	for _, p := range plan.preds {
+		if p.Col >= 0 && p.Col < len(cols) && segAffinityConvertsColumn(p.Aff, cols[p.Col].Aff) {
+			return nil, false
+		}
 		v := p.Lit
 		if p.Reg != 0 {
 			if p.Reg-1 >= len(m.regs) {
@@ -642,17 +645,35 @@ func (m *vdbe) segPlanPreds(plan *segFilterPlan) ([]segPred, bool) {
 		// THE COMPARISON'S AFFINITY APPLIES TO THE BOUND, exactly as the loop this
 		// replaces applies it (the affinity block of the comparison opcode,
 		// vdbe.go, porting OP_Lt's at vdbe.c:2349-2380): "x = '1'" over an INTEGER
-		// column compares 1, not '1'. Only the COLUMN side is a no-op here -- a
-		// filterable column carries no exception, so every value already has the
-		// affinity's type (segPeepholeCompareOK) -- and treating the bound the
-		// same way was a wrong answer: count(*) WHERE x = '1' reported 0 rows
-		// where C reports 8, and WHERE x < '1' reported every row.
+		// column compares 1, not '1'. Only the COLUMN side is a no-op here --
+		// every value already has the affinity's type, where the affinity is the
+		// column's own (segAffinityConvertsColumn declines the rest) -- and
+		// treating the bound the same way was a wrong answer: count(*) WHERE
+		// x = '1' reported 0 rows where C reports 8, and WHERE x < '1' reported
+		// every row.
 		if p.Aff != affNone && !affinityIsIdentity(v.Typ, p.Aff) {
 			v = applyAffinityToValue(v, p.Aff)
 		}
 		preds = append(preds, segPred{Col: p.Col, Op: p.Op, Val: v})
 	}
 	return preds, true
+}
+
+// segAffinityConvertsColumn reports whether a comparison of affinity aff
+// converts the values of a column of affinity col, which the kernels never
+// do. The comparison's affinity block applies to both operands, so a numeric
+// one reads a TEXT column's '05' as 5, and a TEXT one a typeless column's 5 as
+// '5'. A literal or parameter bound has no affinity and leaves the column's
+// own; a scalar subquery's can differ: over k TEXT holding '5' and '05',
+// "k = (SELECT n FROM i)" with n INTEGER matches both.
+func segAffinityConvertsColumn(aff, col affinity) bool {
+	switch {
+	case aff >= affNumeric:
+		return col < affNumeric
+	case aff == affText:
+		return col != affText
+	}
+	return false
 }
 
 // ProgramUsesSegFilterForTest reports whether stmt compiles to a program the

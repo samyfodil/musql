@@ -496,6 +496,10 @@ type ReadOnlyPager struct {
 	// connection can supply it (SetTempStore).
 	tempStore uint8
 
+	// queryOnly and recursiveTriggers are the connection's flags of those
+	// names, for their getters.
+	queryOnly, recursiveTriggers bool
+
 	// tuning is the read-side counterpart of DB.tuning: the per-database
 	// "PRAGMA synchronous / cache_size / journal_size_limit / mmap_size" values
 	// the connection has set, so a getter over this snapshot answers them

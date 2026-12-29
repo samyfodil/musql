@@ -61,7 +61,12 @@ var (
 func (s *Stmt) Close() error { return nil }
 
 // NumInput implements driver.Stmt: the statement's bound-parameter count.
-func (s *Stmt) NumInput() int { return s.info.NumParams }
+func (s *Stmt) NumInput() int {
+	if s.info.Unchecked {
+		return -1 // bindArgsInto checks the count of a call that has arguments
+	}
+	return s.info.NumParams
+}
 
 // execScript runs a ";"-separated script statement by statement.
 // It stops at the first error, leaving prior statements applied.
@@ -203,6 +208,9 @@ func bindArgs(info engine.ParamInfo, args []driver.NamedValue) ([]engine.Value, 
 // bindArgsInto is bindArgs over buf's storage when it is large enough. buf
 // must be all zero: an unbound parameter is NULL.
 func bindArgsInto(buf []engine.Value, info engine.ParamInfo, args []driver.NamedValue, arena *[]byte) ([]engine.Value, error) {
+	if info.Unchecked && len(args) != 0 && len(args) != info.NumParams {
+		return nil, fmt.Errorf("sql: expected %d arguments, got %d", info.NumParams, len(args))
+	}
 	var out []engine.Value
 	if cap(buf) >= info.NumParams {
 		out = buf[:info.NumParams]
