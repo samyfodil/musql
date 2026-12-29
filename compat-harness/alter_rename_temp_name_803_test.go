@@ -1,13 +1,11 @@
 package compat
 
-import (
-	"reflect"
-	"testing"
-)
+import "testing"
 
 // ALTER TABLE RENAME TO searches only the renamed table's own database for
 // the new name (issue #803).
 func TestAlterRenameTempName803(t *testing.T) {
+	t.Setenv("COMPAT_ERRTEXT", "1")
 	schemas := []string{
 		"SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name",
 		"SELECT type, name, tbl_name, sql FROM temp.sqlite_schema ORDER BY name",
@@ -201,60 +199,106 @@ func TestAlterRenameTempName803(t *testing.T) {
 			"SELECT * FROM main.x",
 		)},
 	}...)
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { differ(t, c.name, c.stmts) })
+	// A main trigger naming the renamed table, fired afterwards. Its body is
+	// pinned to main, except in the re-check of one on the renamed table, which C
+	// re-parses as a TEMP trigger on the TEMP table (sqlite3BeginTrigger).
+	trig := func(stmts ...string) []string {
+		return with(append(append([]string{"CREATE TABLE n(y)"}, stmts...),
+			"ALTER TABLE m RENAME TO x",
+			"INSERT INTO n VALUES(1)", "INSERT INTO main.x(a) VALUES(2)",
+			"UPDATE n SET y=y+10", "UPDATE main.x SET a=a+100",
+			"INSERT INTO temp.x(a) VALUES(3)",
+			"SELECT * FROM main.x", "SELECT * FROM temp.x", "SELECT * FROM n",
+		)...)
 	}
-}
-
-// C binds a main trigger's body to main. This engine resolves it TEMP-first, so
-// it declines a rename that would leave such a body naming a TEMP object, and
-// changes nothing. The fix for the trigger-body resolution removes the decline:
-// these cases then belong in TestAlterRenameTempName803.
-func TestAlterRenameTempName803TriggerBodyDecline(t *testing.T) {
-	cases := []struct {
+	shadow := "CREATE TEMP TABLE x(a)"
+	cases = append(cases, []struct {
 		name  string
-		setup []string
+		stmts []string
 	}{
-		{"insert from a trigger elsewhere", []string{
-			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+		{"trigger: insert from a trigger elsewhere", trig(
+			"CREATE TABLE m(a)", shadow,
 			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m VALUES(new.y); END",
-		}},
-		{"read from a trigger on the table", []string{
-			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
-			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT count(*) FROM m WHERE new.x=1; END",
-		}},
-		{"subquery in an UPDATE", []string{
-			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
+		)},
+		{"trigger: read from a trigger on the table", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT count(*) FROM m WHERE new.a=2; END",
+		)},
+		{"trigger: subquery in an UPDATE", trig(
+			"CREATE TABLE m(a)", shadow,
 			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN UPDATE n SET y=y+(SELECT count(*) FROM m); END",
-		}},
-		{"subquery in WHEN", []string{
-			"CREATE TABLE m(x)", "CREATE TEMP TABLE x(x)",
-			"CREATE TRIGGER tr AFTER INSERT ON n WHEN EXISTS(SELECT 1 FROM m) BEGIN SELECT 1; END",
-		}},
-		{"virtual table", []string{
-			"CREATE VIRTUAL TABLE m USING fts4(a)", "CREATE TEMP TABLE x(a)",
+		)},
+		{"trigger: subquery in WHEN", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n WHEN EXISTS(SELECT 1 FROM m) BEGIN INSERT INTO m VALUES(new.y); END",
+		)},
+		{"trigger: WHEN subquery naming the new name", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n WHEN (SELECT count(*) FROM x)=0 BEGIN SELECT 1; END",
+		)},
+		{"trigger: body naming the new name", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO x VALUES(new.y); END",
+		)},
+		{"trigger: update trigger", trig(
+			"CREATE TABLE m(a, z)", "CREATE TEMP TABLE x(q, a)", "INSERT INTO m VALUES(7, 0)",
+			"CREATE TRIGGER tr AFTER UPDATE ON n BEGIN UPDATE m SET z=z+new.y WHERE a IN (SELECT a FROM m); END",
+		)},
+		{"trigger: update trigger on the table", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER UPDATE ON m BEGIN INSERT INTO n SELECT sum(a) FROM m; END",
+		)},
+		{"trigger: before trigger on the table", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr BEFORE INSERT ON m BEGIN INSERT INTO n SELECT count(*) FROM m; END",
+		)},
+		{"trigger: before trigger elsewhere", trig(
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr BEFORE INSERT ON n BEGIN DELETE FROM m WHERE a=2; END",
+		)},
+		{"trigger: elsewhere reads a column the shadow lacks", trig(
+			"CREATE TABLE m(a, z)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO n SELECT z FROM m WHERE z>0; END",
+		)},
+		{"trigger: on the table reads a column the shadow lacks", trig(
+			"CREATE TABLE m(a, z)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT z FROM m; END",
+		)},
+		{"trigger: on the table, a wider shadow", trig(
+			"CREATE TABLE m(a)", "CREATE TEMP TABLE x(a, z)",
+			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT a FROM m; END",
+		)},
+		{"trigger: virtual table", trig(
+			"CREATE VIRTUAL TABLE m USING fts4(a)", shadow,
 			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m(a) VALUES(new.y); END",
-		}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			stmts := append([]string{"CREATE TABLE n(y)"}, c.setup...)
-			alter := len(stmts)
-			stmts = append(stmts,
-				"ALTER TABLE m RENAME TO x",
-				"SELECT name, sql FROM sqlite_schema ORDER BY name",
-				"INSERT INTO n VALUES(1)", "INSERT INTO main.m(x) VALUES(1)",
-				"SELECT * FROM main.m", "SELECT * FROM n",
-			)
-			before := run(t, "musql", append(stmts[:alter:alter], stmts[alter+1]))
-			want := run(t, "cgo", stmts)
-			got := run(t, "musql", stmts)
-			if want[alter]["kind"] != "rows" || got[alter]["kind"] != "error" {
-				t.Fatalf("ALTER: cgo %v, musql %v; want C to rename and musql to decline", want[alter], got[alter])
-			}
-			if !reflect.DeepEqual(got[alter+1], before[alter]) {
-				t.Errorf("declined ALTER changed the schema:\n  before: %v\n  after:  %v", before[alter], got[alter+1])
-			}
-		})
-	}
+		)},
+		{"trigger: virtual table read", trig(
+			"CREATE VIRTUAL TABLE m USING fts4(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN UPDATE n SET y=y+(SELECT count(*) FROM m); END",
+		)},
+		{"trigger: virtual table read, temp view shadow", trig(
+			"CREATE VIRTUAL TABLE m USING fts4(a)", "CREATE TEMP VIEW x AS SELECT 5 AS a",
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN UPDATE n SET y=y+(SELECT count(*) FROM m); END",
+		)},
+		{"trigger: legacy body naming the old name", trig(
+			"PRAGMA legacy_alter_table=ON",
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO m VALUES(new.y); END",
+		)},
+		{"trigger: legacy body naming the new name", trig(
+			"PRAGMA legacy_alter_table=ON",
+			"CREATE TABLE m(a)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON n BEGIN INSERT INTO x VALUES(new.y); END",
+		)},
+		{"trigger: legacy trigger on the table", trig(
+			"PRAGMA legacy_alter_table=ON",
+			"CREATE TABLE m(a, z)", shadow,
+			"CREATE TRIGGER tr AFTER INSERT ON m BEGIN INSERT INTO n SELECT count(*) FROM x; END",
+		)},
+	}...)
+	withAndWithoutJIT(t, func(t *testing.T) {
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) { differ(t, c.name, c.stmts) })
+		}
+	})
 }
