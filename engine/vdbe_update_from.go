@@ -79,6 +79,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -211,14 +212,26 @@ func (db *DB) compileUpdateFromSource(stmt *updateStmt, tbl *tableMeta, trig *tr
 	// pager stays the compile-time pager: derivedColumnInfos asks it for
 	// per-column affinity and collation, which are schema facts, and liveLower
 	// replaces both program and pager at run time.
-	var prog *Program
-	var cerr error
 	progPager := pager
 	if trig != nil {
-		prog, cerr = db.compileLiveSubProgram(sel, trig, nil, 0, false)
 		progPager = nil
-	} else {
-		prog, cerr = compileSubProgram(pager, sel, nil)
+	}
+	compile := func(s *SelectStmt) (*Program, error) {
+		if trig != nil {
+			return db.compileLiveSubProgram(s, trig, nil, 0, false)
+		}
+		return compileSubProgram(pager, s, nil)
+	}
+	prog, cerr := compile(sel)
+	// The first compile resolves every name as C does, the FROM clause unable
+	// to see the target; this one only finds C's row order.
+	if cerr == nil && !upfromLastWins(sel, prog, tbl) {
+		if alt := pager.upfromFlattenedJoin(sel, tbl); alt != nil {
+			p, err := compile(alt)
+			if err == nil && upfromLastWins(alt, p, tbl) {
+				sel, prog = alt, p
+			}
+		}
 	}
 	if cerr != nil {
 		return nil, nil, cerr // already wrapped errVDBEUnsupported
@@ -256,9 +269,62 @@ func (db *DB) compileUpdateFromSource(stmt *updateStmt, tbl *tableMeta, trig *tr
 // the target, then the FROM clause (wrapped in an SF_NestedFrom subquery when
 // it has two or more items, which the flattener splices back): the engine's
 // list is the same only where it puts the target first (updateFromItems), and
-// then only a plan the ported planner decided (Program.orderDecided) is C's. A
+// then only a plan the ported planner decided (Program.orderDecided) is C's.
+// Where updateFromItems puts it last, upfromFlattenedJoin is that list. A
 // WITHOUT ROWID target's ephemeral table is an index keeping every distinct
 // row, which is not modelled.
 func upfromLastWins(sel *SelectStmt, prog *Program, tbl *tableMeta) bool {
 	return prog.orderDecided && !tbl.withoutRowid && len(sel.From) > 0 && sel.From[0].UpdateTarget
+}
+
+// upfromFlattenedJoin is pass one as C's flattener leaves it when the FROM
+// clause has a join constraint: the target first, then the FROM clause's own
+// items, with the inner joins' ON terms ahead of the WHERE. nil where the
+// rewrite is not that one, or could bind an ON name to the target.
+func (p *ReadOnlyPager) upfromFlattenedJoin(sel *SelectStmt, tbl *tableMeta) *SelectStmt {
+	n := len(sel.From) - 1
+	if n < 1 || !sel.From[n].UpdateTarget {
+		return nil
+	}
+	join := *sel
+	join.From = sel.From[:n]
+	u := p.r41UsingAsOn(&join)
+	targetName := func(c ColumnExpr) bool {
+		return c.Qualifier == "" && (isRowidAliasName(c.Name) || slices.ContainsFunc(tbl.cols, func(tc columnInfo) bool { return equalFoldName(tc.Name, c.Name) }))
+	}
+	from := append([]FromItem{sel.From[n]}, u.From...)
+	var where Expr
+	and := func(e Expr) {
+		if where == nil {
+			where = e
+		} else if e != nil {
+			where = BinaryExpr{Op: "AND", L: where, R: e}
+		}
+	}
+	for i := 1; i < len(from); i++ {
+		it := &from[i]
+		if it.Join == JoinRight || it.Join == JoinFull || len(it.Using) != 0 || it.Natural ||
+			it.GroupLen != 0 || it.NestedGroupID != 0 {
+			return nil
+		}
+		if it.On == nil {
+			continue
+		}
+		rebinds := exprContainsSubquery(it.On)
+		if !r41Walk(it.On, func(e Expr) {
+			if c, ok := e.(ColumnExpr); ok && targetName(c) {
+				rebinds = true
+			}
+		}) || rebinds {
+			return nil
+		}
+		if it.Join != JoinLeft {
+			and(it.On)
+			it.On = nil
+		}
+	}
+	and(u.Where)
+	out := *u
+	out.From, out.Where = from, where
+	return &out
 }

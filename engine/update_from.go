@@ -150,7 +150,7 @@ func buildUpdateFromSelect(stmt *updateStmt, tbl *tableMeta, lookup func(FromIte
 	if cerr != nil {
 		return nil, 0, cerr
 	}
-	return &SelectStmt{CTEs: joinCTEs, Columns: cols, From: from, Where: stmt.where}, len(keyCols), nil
+	return &SelectStmt{CTEs: joinCTEs, Columns: cols, From: from, Where: stmt.where, upfromTable: true}, len(keyCols), nil
 }
 
 // updateFromItems is the FROM clause of pass one: the target and the

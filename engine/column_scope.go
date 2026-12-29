@@ -793,9 +793,20 @@ func resolveColumnScopeName(ctx *evalCtx, ce ColumnExpr) (string, bool) {
 // needs a pager to resolve the subquery's FROM, so it reports false whenever
 // one is not reachable -- leaving the caller with the previous, affinity-less
 // answer rather than a guess.
+//
+// A compound is not typed as a derived table is. sqlite3ExprAffinity's
+// TK_SELECT case (expr.c) reads x.pSelect's first column, and for a compound
+// x.pSelect is the RIGHTMOST arm, the pPrior chain linking leftward: over
+// i(k INTEGER), "(SELECT k FROM i UNION ALL SELECT 9)" has the literal's
+// affinity, none.
 func scalarSubqueryColumn(ctx *evalCtx, sub *SelectStmt) (columnInfo, bool) {
 	if ctx == nil || ctx.pager == nil || sub == nil {
 		return columnInfo{}, false
+	}
+	if len(sub.Compound) > 0 {
+		if sig, ok := ctx.pager.rightmostArmSignal(sub); ok {
+			return columnInfo{Aff: sig.aff, NoAffinity: !sig.stop}, true
+		}
 	}
 	cols := ctx.pager.derivedColumnInfos(sub, []string{""})
 	if len(cols) != 1 {

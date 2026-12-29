@@ -65,7 +65,7 @@ func (m *vdbe) segHashAggTable(p *ReadOnlyPager, tbl *resolvedTable, plan *segGr
 	var w segWhere
 	if len(plan.preds) > 0 {
 		var ok bool
-		if w.preds, ok = m.segPlanPreds(&segFilterPlan{preds: plan.preds}); !ok {
+		if w.preds, ok = m.segPlanPreds(&segFilterPlan{preds: plan.preds}, tbl.cols); !ok {
 			return false
 		}
 		// The rowid alias is stored as NULL and substituted on read, so neither
