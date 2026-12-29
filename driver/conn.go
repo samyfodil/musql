@@ -414,6 +414,11 @@ type Conn struct {
 	// FROM sqlite_temp_master" is an opener), and once open it stays open.
 	tempOpened bool
 
+	// cookieWatch is set while main's schema cookie may be stale, or the running
+	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
+	// does a statement pay for followMainCookie.
+	cookieWatch bool
+
 	// temp is this connection's TEMP database (engine/temp_store.go), in
 	// memory and on the engine's own format, handed out by the first statement
 	// that makes a temp object and dropped by Close; C's temp database belongs
@@ -871,7 +876,7 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	}
 	if reset, hadCookie := db.TakeTempSchemaReset(); reset {
 		c.tempOpened = false
-		c.ensurePragmaState().ResetTempSchema(hadCookie)
+		c.ensurePragmaState().ResetSchemas(hadCookie)
 	}
 	c.noteSchemaReset(db)
 	// ...and "PRAGMA defer_foreign_keys" as the ENGINE left it: this statement
@@ -882,15 +887,85 @@ func (c *Conn) noteConnState(db *engine.DB) {
 	c.deferFKs = db.DeferForeignKeys()
 }
 
-// noteSchemaReset applies the schema resets db's last statement made.
+// noteSchemaReset applies the schema resets db's last statement made, in C's
+// order: an ALTER's reload, then the rollback of its failure.
 func (c *Conn) noteSchemaReset(db *engine.DB) {
 	reset, reloaded := db.TakeSchemaReset()
+	if reloaded != "" {
+		c.ensurePragmaState().ReloadSchema(reloaded, c.tempOpened)
+	}
 	if reset {
-		c.ensurePragmaState().ResetTempSchema(false)
+		c.ensurePragmaState().ResetSchemas(false)
 	}
-	if reloaded {
-		c.ensurePragmaState().ReloadTempSchema(c.tempOpened)
+}
+
+// mayLeadWith reports whether sqlText can begin with a word whose first letter
+// is lower: one that begins with any other letter cannot, and anything else
+// (space, a comment) is left to the full test.
+func mayLeadWith(sqlText string, lower byte) bool {
+	if sqlText == "" {
+		return false
 	}
+	b := sqlText[0] | 0x20
+	return b == lower || b < 'a' || b > 'z'
+}
+
+// noteRebuild marks main's schema cookie stale when rebuilding main's session
+// found it moved by another connection, which C finds when a statement next
+// verifies it.
+func (c *Conn) noteRebuild(nw *engine.Session) {
+	if nw == c.ndb && nw.TakeSchemaMoved() {
+		c.ensurePragmaState().StaleMainCookie()
+		c.cookieWatch = true
+	}
+}
+
+// afterStatement follows main's schema cookie after a statement the caller ran,
+// when cookieWatch asks for it. execArgs and queryArgs leave this to their
+// callers, so a statement they run for another is followed once, as that one.
+func (c *Conn) afterStatement(sqlText string, err error) {
+	if c.cookieWatch {
+		c.followMainCookie(sqlText, err)
+	}
+}
+
+// execArgsFollowed and queryArgsFollowed are execArgs and queryArgs for a
+// statement of the caller's own (afterStatement).
+func (c *Conn) execArgsFollowed(sqlText string, args []engine.Value) (driver.Result, error) {
+	res, err := c.execArgs(sqlText, args)
+	c.afterStatement(sqlText, err)
+	return res, err
+}
+
+func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Rows, error) {
+	rows, err := c.queryArgs(sqlText, args)
+	c.afterStatement(sqlText, err)
+	return rows, err
+}
+
+// followMainCookie follows main's schema cookie across a statement that ran
+// under cookieWatch. A statement that verifies it while it is stale makes
+// OP_Transaction reset main's and temp's schemas, which its reprepare reads
+// again (vdbe.c).
+func (c *Conn) followMainCookie(sqlText string, err error) {
+	if c.pragmaState.MainCookieStale() {
+		db := c.tx
+		if db == nil && c.ndb != nil {
+			db = c.ndb.DB
+		}
+		checked, known := false, false
+		if db != nil {
+			checked, known = db.MainCookieChecked(sqlText, err)
+		}
+		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+	}
+	if err == nil && isPragmaStmt(sqlText) {
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
+			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
+			c.ensurePragmaState().StaleMainCookie()
+		}
+	}
+	c.cookieWatch = c.pragmaState.MainCookieStale()
 }
 
 func (c *Conn) ensurePragmaState() *engine.PragmaConnState {
@@ -1100,6 +1175,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 	// saw the statement. plainDML caches that verdict per statement text (see
 	// Conn.plainStmts) and skips them outright once it is known.
 	if !c.plainDML(sqlText) {
+		if mayLeadWith(sqlText, 'p') {
+			c.cookieWatch = true // it may set schema_version
+		}
 		// ATTACH/DETACH DATABASE manage the connection's attached-database set
 		// (attach.go); they never reach the engine's own Exec.
 		if res, handled, err := c.handleAttachDetach(sqlText, args); handled {
@@ -1967,7 +2045,7 @@ func (c *Conn) writableSchemaPragma(sqlText string) (driver.Rows, bool, error) {
 	}
 	c.writableSchema = on
 	if isReset {
-		c.ensurePragmaState().ResetTempSchema(false)
+		c.ensurePragmaState().ResetSchemas(false)
 	}
 	if on {
 		// Turning it ON lifts corruptSchema's latch: the reload C retries at the
@@ -2398,6 +2476,13 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// -- "SELECT * FROM sqlite_temp_master" does, with nothing in it. The write
 	// half rides on the session (noteConnState). See Conn.tempOpened.
 	c.noteTempUse(sqlText)
+	// C sets writable_schema, and resets the schemas for RESET, while it
+	// prepares the pragma (PragTyp_FLAG, pragma.c), so an EXPLAIN of it does too.
+	if mayLeadWith(sqlText, 'e') {
+		if inner, ok := engine.ExplainedStatement(sqlText); ok {
+			c.writableSchemaPragma(inner)
+		}
+	}
 	// Every check from here through lockingModePragma is PRAGMA-only: each
 	// one's own first action is engine.ParsePragma(sqlText) (directly, or via
 	// one of the is*Pragma helpers above), which fails outright unless
@@ -2409,6 +2494,7 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	// each one returns) instead of paying for every single one on every
 	// non-pragma query.
 	if isPragmaStmt(sqlText) {
+		c.cookieWatch = true // it may set schema_version
 		// The same decline the Exec path applies, for the same reason: a getter
 		// answering a value for a mechanism the format does not have is a wrong
 		// answer, not a courtesy. See pragmaDeclines.
