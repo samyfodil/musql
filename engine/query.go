@@ -598,7 +598,7 @@ func (p *ReadOnlyPager) planCacheFor() map[string]*Program {
 // cachedPlan returns the compiled Program memoized for sqlText, or nil if none
 // is cached (the caller then compiles it and offers it back via cachePlan).
 func (p *ReadOnlyPager) cachedPlan(sqlText string) *Program {
-	if p.sharedPlans == nil && p.planCache == nil {
+	if p.sharedPlans == nil && p.planCache == nil || p.renameParse != nil {
 		return nil
 	}
 	return p.planCacheFor()[sqlText]
@@ -609,7 +609,7 @@ func (p *ReadOnlyPager) cachedPlan(sqlText string) *Program {
 // (cacheKey != ""); a zero cacheKey -- every reentrant subquery / write-path
 // execSelect call -- never caches.
 func (p *ReadOnlyPager) cachePlan(sqlText string, prog *Program) {
-	if sqlText == "" || prog == nil || p.runFold {
+	if sqlText == "" || prog == nil || p.runFold || p.renameParse != nil {
 		return
 	}
 	if sqlText == cteBodyKey {

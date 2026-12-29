@@ -110,8 +110,8 @@ var rename798Declined = []rename798Case{
 // engine does not produce, so it declines: a USING list the rename leaves
 // naming a column one side no longer has ("cannot join using column v -
 // column not present in both tables"), and a reference into a parenthesized
-// join, which C's renaming parse cannot resolve at all ("error in trigger tr:
-// no such column: v", before the rename).
+// join inside a CTE body, whose enclosing names the nested-FROM port does not
+// know.
 var rename798Refused = []rename798Case{
 	{"using-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u), d AS (SELECT v AS v FROM u) SELECT d.v FROM c JOIN d USING(v);`)}, ""},
 	{"using-renamed", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM c JOIN u USING(v);`)}, ""},
@@ -120,10 +120,6 @@ var rename798Refused = []rename798Case{
 	{"using-view-bare", []string{`CREATE VIEW vv AS SELECT v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c JOIN vv USING(v);`)}, ""},
 	{"using-plain", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log SELECT v FROM u JOIN u2 USING(v);`)}, ""},
 	{"using-plain-view", []string{`CREATE TABLE u2(v)`, `CREATE VIEW vw AS SELECT v FROM u2 JOIN u USING(v)`}, ""},
-	{"nested-bare", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v FROM t JOIN (u JOIN log);`)}, ""},
-	{"nested-qualified", []string{trig798("INSERT", "t", `INSERT INTO log SELECT u.v FROM t JOIN (u JOIN log);`)}, ""},
-	{"nested-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM t JOIN (c JOIN log);`)}, ""},
-	{"nested-cte-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM t JOIN (c JOIN log);`)}, ""},
 	{"nested-in-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT u.v AS v FROM t JOIN (u JOIN log)) SELECT v FROM c;`)}, ""},
 }
 
@@ -205,6 +201,11 @@ var rename819Served = []rename798Case{
 	{"order-by-view-derived", []string{`CREATE VIEW vw AS SELECT v FROM (SELECT v AS v FROM u UNION SELECT 2 ORDER BY v)`}, ""},
 	// A parenthesized join: one leading the FROM is spliced flat; any other is
 	// a nested subquery only its own alias reaches.
+	// A reference into one fails C's renaming parse before the rename (#842).
+	{"nested-bare", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v FROM t JOIN (u JOIN log);`)}, ""},
+	{"nested-qualified", []string{trig798("INSERT", "t", `INSERT INTO log SELECT u.v FROM t JOIN (u JOIN log);`)}, ""},
+	{"nested-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM t JOIN (c JOIN log);`)}, ""},
+	{"nested-cte-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM t JOIN (c JOIN log);`)}, ""},
 	{"paren-leading", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM (c JOIN t);`)}, ""},
 	{"paren-leading-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM (c JOIN t);`)}, ""},
 	{"paren-leading-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM (c JOIN t);`)}, ""},

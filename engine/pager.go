@@ -367,6 +367,9 @@ type ReadOnlyPager struct {
 	// trusted_schema.go, which owns the rule.
 	untrustedSchema bool
 
+	// renameParse is DB.renameParse at the moment this pager was materialized.
+	renameParse *renameParseState
+
 	// rtreeConns is the connection's r-tree registry (rtree_conn.go).
 	rtreeConns *RtreeConnections
 	// vec1Conns is the connection's vec1 state (vec1_table.go).

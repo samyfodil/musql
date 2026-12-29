@@ -111,6 +111,9 @@ type compiler struct {
 	// compileTriggerBodyStmt). It is consulted before regScopes and the cursor
 	// scopes.
 	trig *trigCompileCtx
+	// trigOnly: this compiler is trigOnlyOuter's, offering nothing but trig
+	// (and retRow).
+	trigOnly bool
 
 	// excl, when non-nil, is the upsert "excluded" pseudo-row in force for the
 	// code being compiled -- an ON CONFLICT DO UPDATE's SET list. It is read
@@ -1080,7 +1083,11 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	if armOrdered {
 		pager.armOrderArmed = false
 	}
-	bound, berr := pager.nfBindSelect(stmt, false)
+	var trigOnly *trigCompileCtx
+	if outer != nil && outer.trigOnly && outer.retRow == nil {
+		trigOnly = outer.trig
+	}
+	bound, berr := pager.nfBindSelectIn(stmt, false, outer == nil, trigOnly)
 	if berr != nil {
 		return nil, berr
 	}
