@@ -342,7 +342,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	}
 	markRecordRows(p, srcs, stmt)
 	if len(stmt.GroupBy) == 0 && !stmt.Distinct && (len(stmt.OrderBy) == 0 || stmt.hasUpdateTarget()) && stmt.Having == nil &&
-		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && wherePlanIndexOrderDecided(p, c, srcs, stmt) {
+		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && (upfromPlanOrdered(p, srcs, stmt) || wherePlanIndexOrderDecided(p, c, srcs, stmt)) {
 		defer func() {
 			if err == nil && prog != nil {
 				prog.orderDecided = true
