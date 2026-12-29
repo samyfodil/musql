@@ -1940,6 +1940,20 @@ type r41ArmFlat struct {
 	multi []FromItem
 }
 
+// r41FiringRowRef reports that ce reads the row firing the trigger whose body
+// is flattened: a NEW or OLD column or rowid, which binds there wherever the
+// flattener moves it, as no FROM item of the parent takes its qualifier.
+func (p *ReadOnlyPager) r41FiringRowRef(ce ColumnExpr) bool {
+	t := p.r41Trig
+	if _, ok := t.pseudoRowSide(ce.Qualifier); !ok || ce.Schema != "" {
+		return false
+	}
+	if _, ok := buildColIndex(t.cols)[r33sFoldIdent(ce.Name)]; ok {
+		return true
+	}
+	return isRowidAliasName(ce.Name) && !t.noRowid
+}
+
 // r41Arm analyses body, the subquery of stmt's FROM item i (it), as a
 // projection of one ordinary table. names, when non-nil, are the derived
 // column names -- a compound's come from its leftmost arm alone.
@@ -2076,7 +2090,7 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			// binding outward where nothing of stmt takes its qualifier,
 			// and the window's sub-select is planned as C plans it, under
 			// the nQueryLoop its query started with.
-			if !outerOK || f.scopes[r33sFoldIdent(ce.Qualifier)] || equalFoldName(ce.Qualifier, f.alias) {
+			if f.scopes[r33sFoldIdent(ce.Qualifier)] || equalFoldName(ce.Qualifier, f.alias) || !outerOK && !p.r41FiringRowRef(ce) {
 				return nil, false
 			}
 			return ce, true
@@ -2106,6 +2120,10 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 			continue
 		}
 		ce, isCol := c.Expr.(ColumnExpr)
+		if isCol && ce.Qualifier != "" && !equalFoldName(ce.Qualifier, bName) {
+			// Not a base column: a firing-row read, copied like an expression.
+			isCol = false
+		}
 		if !isCol {
 			if names != nil && !p.mayHoldIntReal() || containsAggregate(c.Expr) || exprHasWindow(c.Expr) ||
 				!nondet && r41MaySubtype(c.Expr) {

@@ -1696,7 +1696,7 @@ func fromlessArmOrderProvable(arm *SelectStmt) bool {
 // decides for that table, letting anchorNoIndexInPlay trust it. Must be called
 // with the CTE scope that resolved stmt's FROM active.
 //
-// A locally resolving schema qualifier is allowed: qualifyUnqualifiedFromItems
+// A locally resolving schema qualifier is allowed: dbFixer
 // stamps one on every persisted view body, as C's fixSelectCb does
 // (attach.c:507). A foreign qualifier declines.
 //
