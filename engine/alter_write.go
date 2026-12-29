@@ -1601,7 +1601,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	// A TEMP object holding the new name is what C's re-parse of the renamed
 	// schema now finds first, so what depended on the table can fail there.
 	if !tbl.isTemp && db.tempHolds(newName) {
-		if verr := db.checkRenameUnderTemp(tbl, newName); verr != nil {
+		if verr := db.schemaObjectsResolveCompiled(tbl, "after rename", true); verr != nil {
 			rollback()
 			return verr
 		}
@@ -1623,69 +1623,6 @@ func (db *DB) tempHolds(name string) bool {
 	temp := createScope(true)
 	return db.findTableMetaIn(temp, name) != nil || db.findViewMetaIn(temp, name) != nil ||
 		db.findVtabMetaIn(temp, name) != nil
-}
-
-// checkRenameUnderTemp runs after a main table or virtual table tbl took a name
-// TEMP holds, with tbl.name already new: C's own errors first, then a decline.
-func (db *DB) checkRenameUnderTemp(tbl *tableMeta, newName string) error {
-	if err := db.schemaObjectsResolveCompiled(tbl, "after rename", true); err != nil {
-		return err
-	}
-	// A main trigger's body names resolve TEMP-first here, where C binds them
-	// to main (sqlite3FixTriggerStep), so firing one would use the TEMP object.
-	// This goes when that resolution does.
-	for _, tr := range db.triggers {
-		if tr.isTemp {
-			continue
-		}
-		for _, r := range triggerTableRefs(tr) {
-			if r.Schema == "" && equalFoldName(r.Table, newName) {
-				return fmt.Errorf("%w: ALTER TABLE RENAME TO %s: trigger %s names %s, which TEMP also holds", errVDBEUnsupported, newName, tr.name, newName)
-			}
-		}
-	}
-	return nil
-}
-
-// triggerTableRefs is every table tr's WHEN clause and body read or write,
-// subqueries included.
-func triggerTableRefs(tr *triggerMeta) []TableRef {
-	var out []TableRef
-	collectExprSubqueryRefs(tr.when, &out)
-	for _, bs := range tr.body {
-		switch {
-		case bs.insert != nil:
-			out = append(out, TableRef{Schema: bs.insert.schema, Table: bs.insert.table})
-			collectSelectRefs(bs.insert.selectStmt, map[string]bool{}, &out)
-			for _, row := range bs.insert.rows {
-				for _, e := range row {
-					collectExprSubqueryRefs(e, &out)
-				}
-			}
-			for u := bs.insert.upsert; u != nil; u = u.next {
-				for _, a := range u.sets {
-					collectExprSubqueryRefs(a.expr, &out)
-				}
-				collectExprSubqueryRefs(u.where, &out)
-				collectExprSubqueryRefs(u.targetWhere, &out)
-			}
-		case bs.update != nil:
-			out = append(out, TableRef{Schema: bs.update.schema, Table: bs.update.table})
-			for i := range bs.update.from {
-				collectFromItemRefs(&bs.update.from[i], map[string]bool{}, &out)
-			}
-			for _, a := range bs.update.sets {
-				collectExprSubqueryRefs(a.expr, &out)
-			}
-			collectExprSubqueryRefs(bs.update.where, &out)
-		case bs.delete != nil:
-			out = append(out, TableRef{Schema: bs.delete.schema, Table: bs.delete.table})
-			collectExprSubqueryRefs(bs.delete.where, &out)
-		case bs.sel != nil:
-			collectSelectRefs(bs.sel, map[string]bool{}, &out)
-		}
-	}
-	return out
 }
 
 // renameSqliteSequenceRow renames oldName's row in sqlite_sequence, if the
@@ -5459,13 +5396,16 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // checkSchemaObjectsResolve and r33rTriggersResolveAfter answer the shapes their
 // hand-written validators cover; this one asks the compiler, so a name buried in
 // a subquery, a table alias or an UPDATE ... FROM is found the same way. Only
-// "no such column" and a circular view are promoted: any other complaint is this
-// engine's own decline, not C's reason.
+// "no such column", a circular view and a pinned trigger's missing table are
+// promoted: any other complaint is this engine's own decline, not C's reason.
 //
 // shadowed is for a RENAME TO of a main table onto a name TEMP holds. C's
 // re-parse looks up the table of a main index or trigger TEMP-first (build.c,
 // trigger.c: the lookup precedes the schema fix), so those on the renamed table
-// are checked against the TEMP object; a main view stays bound to main.
+// are checked against the TEMP object; a main view stays bound to main. Such a
+// trigger is re-parsed as a TEMP one (sqlite3BeginTrigger moves it to iDb 1 when
+// its table resolves there), so sqlite3FixTriggerStep pins nothing and its body
+// resolves TEMP-first; every other main trigger's body stays pinned to main.
 func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
 	if db.writableSchema {
 		return nil
@@ -5508,6 +5448,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			continue
 		}
 		trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
+		parsed := tr
 		if shadowed && !tr.tableIsTemp && equalFoldName(tr.table, tbl.name) {
 			temp := createScope(true)
 			var bad string
@@ -5531,14 +5472,25 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 				continue
 			}
 			trTbl = db.findTableMetaIn(temp, tbl.name)
+			cp := *tr
+			cp.isTemp = true
+			parsed = &cp
 		} else if shadowed && db.LegacyAlterTable() {
 			continue
 		}
 		if trTbl == nil {
 			continue
 		}
-		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
-		if msg, ok := promote(err); ok {
+		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(parsed)})
+		msg, ok := promote(err)
+		if !ok && err != nil && !parsed.isTemp {
+			// A pinned body naming a table its own database lacks, a TEMP one
+			// included: "error in trigger tr: no such table: main.x".
+			if m := err.Error(); strings.Contains(m, "no such table: ") {
+				msg, ok = strings.TrimSuffix(m[strings.LastIndex(m, "no such table: "):], " (no fallback)"), true
+			}
+		}
+		if ok {
 			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
 		}
 	}
@@ -8088,7 +8040,11 @@ func (db *DB) withResolvableSetTargets(tr *triggerMeta) *triggerMeta {
 		if bs.update == nil {
 			continue
 		}
-		t := db.findTableMeta(bs.update.table)
+		scope := scopeAny
+		if !tr.isTemp {
+			scope = scopeMain // the table the pinned body updates
+		}
+		t := db.findTableMetaIn(scope, bs.update.table)
 		if t == nil || len(t.cols) == 0 {
 			continue
 		}

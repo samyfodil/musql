@@ -346,7 +346,7 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 	// object holding the new name.
 	if !vm.isTemp && db.tempHolds(newName) {
 		standIn.name = newName
-		if verr := db.checkRenameUnderTemp(standIn, newName); verr != nil {
+		if verr := db.schemaObjectsResolveCompiled(standIn, "after rename", true); verr != nil {
 			rollback()
 			return verr
 		}
