@@ -657,6 +657,10 @@ func exprContainsSubquery(e Expr) bool {
 type ParamInfo struct {
 	NumParams  int
 	ParamNames map[string]int
+	// Unchecked marks a CREATE or ALTER holding parameters: C refuses most at
+	// prepare, so a call with no arguments runs and reports that error, and the
+	// rest fold their parameters away.
+	Unchecked bool
 }
 
 // BindByName builds a positional args slice (sized to info.NumParams, one

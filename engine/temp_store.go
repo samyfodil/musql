@@ -83,9 +83,33 @@ func (db *DB) TempDatabaseOpened() bool { return db != nil && db.tempDatabaseOpe
 
 // SetTempDatabaseOpened seeds that bit from the connection.
 func (db *DB) SetTempDatabaseOpened(v bool) {
-	if db != nil && v {
-		db.tempDatabaseOpened = true
+	if db != nil {
+		db.tempDatabaseOpened = v
 	}
+}
+
+// TakeTempSchemaReset reports, once, that a temp_store change closed the temp
+// database, and whether its schema cookie was not 0.
+func (db *DB) TakeTempSchemaReset() (reset, hadCookie bool) {
+	reset, hadCookie = db.tempSchemaReset, db.tempResetCookie
+	db.tempSchemaReset, db.tempResetCookie = false, false
+	return reset, hadCookie
+}
+
+// resetSchemas is sqlite3ResetAllSchemasOfConnection's effect on what this
+// engine keeps of a loaded schema.
+func (db *DB) resetSchemas() {
+	db.rtreeConns.reset()
+	db.schemasReset = true
+}
+
+// TakeSchemaReset reports, once, that the schemas were reset, to be read again
+// by a later statement, and that ALTER TABLE already read the temp schema again
+// (renameReloadSchema, alter.c).
+func (db *DB) TakeSchemaReset() (reset, tempReloaded bool) {
+	reset, tempReloaded = db.schemasReset, db.tempSchemaReloaded
+	db.schemasReset, db.tempSchemaReloaded = false, false
+	return reset, tempReloaded
 }
 
 // rawCatalogRows reads rp's catalog as VALUES, in the order Schema() reports
