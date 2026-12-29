@@ -140,7 +140,6 @@ func parseDropTableOrViewStmt(sqlText, keyword string) (*parsedDropTableOrView, 
 // file's own package doc comment), so that scenario cannot actually arise
 // against a *DB this package built or opened.
 func (db *DB) DropTable(sqlText string) error {
-	db.droppedTemp = false
 	stmt, err := parseDropTableOrViewStmt(sqlText, "TABLE")
 	if err != nil {
 		return err
@@ -197,7 +196,6 @@ func (db *DB) DropTable(sqlText string) error {
 				}
 			}
 			db.removeTableAndIndexes(tbl)
-			db.droppedTemp = tbl.isTemp
 			if !tbl.isTemp {
 				db.stat1 = db.stat1.forgetTable(tbl.name)
 			}

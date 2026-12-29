@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -166,4 +167,102 @@ func TestExplainAutoVacuumReopen(t *testing.T) {
 	if got[0] != got[1] {
 		t.Errorf("C %s, musql %s", got[0], got[1])
 	}
+}
+
+// Only a statement that starts main's transaction, or fails in a way that has C
+// check its cookie, puts the file's auto_vacuum mode back.
+func TestExplainAutoVacuumTempStatements(t *testing.T) {
+	const base = "PRAGMA auto_vacuum=1; CREATE TABLE t(a); CREATE TEMP TABLE tt(a)"
+	const ex = "EXPLAIN PRAGMA auto_vacuum=2"
+	const tv = "CREATE TEMP VIEW tv AS SELECT 1; "
+	const ttr = "CREATE TEMP TRIGGER ttr AFTER INSERT ON tt BEGIN SELECT 1; END; "
+	const ti = "CREATE INDEX temp.ti ON tt(a); "
+	xs := [][2]string{}
+	add := func(setup string, x ...string) {
+		for _, s := range x {
+			xs = append(xs, [2]string{setup, s})
+		}
+	}
+	add("", "CREATE TEMP VIEW tv AS SELECT 1", "CREATE TEMP VIEW v2 AS SELECT * FROM t", "CREATE VIEW temp.v3 AS SELECT * FROM main.t", "CREATE TEMP VIEW v4 AS SELECT * FROM nosuch", "CREATE TEMPORARY VIEW IF NOT EXISTS v5 AS SELECT 1",
+		"CREATE INDEX temp.ti ON tt(a)", "CREATE INDEX ti ON tt(a)", "CREATE UNIQUE INDEX IF NOT EXISTS ti ON tt(a)", "CREATE TEMP TRIGGER r AFTER INSERT ON tt BEGIN SELECT 1; END",
+		"CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END", "CREATE TEMP TRIGGER r AFTER INSERT ON main.t BEGIN SELECT 1; END", "CREATE TRIGGER temp.r AFTER INSERT ON tt BEGIN SELECT 1; END", "CREATE TRIGGER r AFTER INSERT ON tt BEGIN SELECT 1; END",
+		"CREATE TEMP TRIGGER r AFTER INSERT ON tt BEGIN INSERT INTO t VALUES(1); END", "CREATE TEMP TABLE u(a REFERENCES t)", "CREATE TEMP TABLE u AS SELECT 1", "CREATE TEMP TABLE IF NOT EXISTS tt(a)",
+		"CREATE TEMP TABLE tt(a)", "CREATE TEMP VIEW tt AS SELECT 1", "CREATE INDEX temp.ti ON nosuch(a)", "CREATE INDEX temp.ti ON tt(nosuch)", "CREATE TEMP TABLE u(a, a)", "CREATE TEMP TRIGGER r AFTER INSERT ON nosuch BEGIN SELECT 1; END", "CREATE INDEX temp.ti ON t(a)",
+		"DROP TABLE tt", "DROP TABLE temp.tt", "DROP TABLE IF EXISTS temp.nosuch", "DROP TABLE IF EXISTS nosuch", "DROP TABLE nosuch", "DROP TABLE temp.nosuch", "DROP VIEW IF EXISTS temp.nosuch", "DROP VIEW IF EXISTS nosuch", "DROP INDEX IF EXISTS temp.nosuch", "DROP TRIGGER IF EXISTS temp.nosuch", "DROP INDEX IF EXISTS nosuch", "DROP TRIGGER IF EXISTS nosuch",
+		"ALTER TABLE tt RENAME TO u", "ALTER TABLE temp.tt ADD COLUMN b", "ALTER TABLE tt RENAME a TO b", "ANALYZE temp", "ANALYZE tt", "REINDEX tt", "REINDEX", "ALTER TABLE nosuch RENAME TO u",
+		"INSERT INTO tt SELECT 1", "INSERT INTO temp.nosuch VALUES(1)", "SELECT * FROM temp.nosuch", "SELECT nosuch FROM tt", "SELECT * FROM tt WHERE a IN (SELECT a FROM t)", "SELECT (SELECT count(*) FROM t) FROM tt", "UPDATE tt SET a=(SELECT a FROM t)",
+		"CREATE VIRTUAL TABLE temp.f USING fts4(x)", "CREATE VIRTUAL TABLE temp.f USING rtree(i,a,b)",
+		"WITH c AS (SELECT 1) SELECT * FROM c", "SELECT * FROM (SELECT 1)", "SELECT * FROM json_each('[1]')", "SELECT * FROM pragma_table_info('tt')", "SELECT 1 FROM tt UNION SELECT 1 FROM t", "PRAGMA table_info(tt)", "PRAGMA temp.table_info(tt)", "PRAGMA temp.index_list(tt)",
+		"SELECT 'x from t'", "ROLLBACK", "COMMIT", "DETACH nosuch", "SAVEPOINT q")
+	add(tv, "SELECT * FROM tv", "DROP VIEW tv", "DROP VIEW temp.tv", "CREATE TEMP VIEW tv AS SELECT 2", "CREATE TEMP TRIGGER r INSTEAD OF INSERT ON tv BEGIN SELECT 1; END")
+	add("CREATE TEMP VIEW mv AS SELECT * FROM t; ", "SELECT * FROM mv", "DROP VIEW mv")
+	add(ttr, "DROP TRIGGER ttr", "DROP TRIGGER temp.ttr", "INSERT INTO tt VALUES(1)", "DROP TABLE tt", "CREATE TEMP TRIGGER ttr AFTER INSERT ON tt BEGIN SELECT 1; END")
+	add(ti, "DROP INDEX ti", "DROP INDEX temp.ti", "DROP TABLE tt", "SELECT * FROM tt WHERE a=1", "CREATE INDEX temp.ti ON tt(a)", "REINDEX temp.ti")
+	add("CREATE TEMP TRIGGER mt AFTER INSERT ON t BEGIN SELECT 1; END; ", "DROP TRIGGER mt", "DROP TRIGGER temp.mt")
+	add("CREATE TEMP TRIGGER w AFTER INSERT ON tt BEGIN INSERT INTO t VALUES(1); END; ", "INSERT INTO tt VALUES(1)", "UPDATE tt SET a=1")
+	add("CREATE TEMP TRIGGER w2 AFTER DELETE ON tt BEGIN SELECT * FROM t; END; ", "DELETE FROM tt", "INSERT INTO tt VALUES(1)")
+	add("CREATE TEMP TABLE c(a REFERENCES tt); PRAGMA foreign_keys=1; ", "INSERT INTO c VALUES(NULL)", "DROP TABLE c")
+	add("CREATE TEMP TABLE same(a); CREATE TABLE same(a); ", "DROP TABLE same", "SELECT * FROM same", "CREATE INDEX i ON same(a)")
+
+	add("", "CREATE TEMP TABLE u AS SELECT * FROM t", "CREATE TEMP TABLE u AS SELECT * FROM tt", "CREATE TEMP TABLE u(a, b AS (a+1))", "CREATE TABLE temp.u AS SELECT count(*) FROM main.t", "ANALYZE", "ANALYZE main", "ANALYZE t", "SELECT 1 WHERE 1 IN t", "SELECT 1 WHERE 1 IN tt", "SELECT 1 WHERE EXISTS(SELECT 1 FROM t)",
+		"INSERT INTO tt SELECT * FROM t", "INSERT INTO tt VALUES((SELECT count(*) FROM t))", "DELETE FROM tt WHERE 0", "SELECT * FROM sqlite_temp_schema", "SELECT * FROM temp.sqlite_master", "EXPLAIN SELECT * FROM t", "PRAGMA temp.integrity_check", "VACUUM temp")
+	add("CREATE INDEX i ON t(a); ", "REINDEX", "REINDEX tt", "REINDEX i", "REINDEX t", "DROP INDEX i", "DROP INDEX IF EXISTS main.i")
+	add("CREATE TEMP VIEW mv AS SELECT * FROM t; CREATE TEMP TRIGGER io INSTEAD OF INSERT ON mv BEGIN SELECT 1; END; ", "INSERT INTO mv VALUES(1)", "DROP TRIGGER io")
+	add("CREATE TEMP VIEW tv AS SELECT 1 AS a; CREATE TEMP TRIGGER io INSTEAD OF INSERT ON tv BEGIN SELECT 1; END; ", "INSERT INTO tv VALUES(1)", "DELETE FROM tv")
+	add("CREATE TEMP VIEW v1 AS SELECT * FROM tt; CREATE TEMP VIEW v2 AS SELECT * FROM v1; ", "SELECT * FROM v2")
+	add("CREATE TEMP TRIGGER a1 AFTER INSERT ON tt BEGIN UPDATE tt SET a=1; END; CREATE TEMP TRIGGER a2 AFTER UPDATE ON tt BEGIN SELECT count(*) FROM t; END; ", "INSERT INTO tt VALUES(1)")
+	add("CREATE TEMP TRIGGER wn AFTER INSERT ON tt WHEN (SELECT count(*) FROM t)=0 BEGIN SELECT 1; END; ", "INSERT INTO tt VALUES(1)")
+
+	for _, inTx := range []bool{false, true} {
+		for _, x := range xs {
+			if inTx && x[1] == "VACUUM temp" {
+				continue // C runs it inside a transaction, musql refuses
+			}
+			c := base + "; " + x[0] + ex + "; " + x[1] + "; PRAGMA auto_vacuum"
+			if inTx {
+				c = base + "; " + x[0] + "BEGIN; " + ex + "; " + x[1] + "; PRAGMA auto_vacuum"
+			}
+			var got [2]string
+			for j, drv := range []string{"sqlite3", "sqlite"} {
+				db, _ := sql.Open(drv, filepath.Join(t.TempDir(), "t.db"))
+				db.SetMaxOpenConns(1)
+				parts := splitStmts(c)
+				for k, s := range parts {
+					_, rows, err := queryAll(db, s)
+					if k == len(parts)-2 {
+						got[j] = fmt.Sprint(err != nil, " ")
+					}
+					if k == len(parts)-1 {
+						got[j] += fmt.Sprint(rows)
+					}
+				}
+				db.Close()
+			}
+			if got[0] != got[1] {
+				t.Errorf("tx=%v %s%s: C %s, musql %s", inTx, x[0], x[1], got[0], got[1])
+			}
+		}
+	}
+}
+
+// splitStmts splits on "; ", keeping a trigger's body whole.
+func splitStmts(c string) []string {
+	var out []string
+	cur := ""
+	for _, p := range strings.Split(c, "; ") {
+		if cur != "" {
+			cur += "; " + p
+			if p == "END" {
+				out = append(out, cur)
+				cur = ""
+			}
+			continue
+		}
+		if strings.Contains(p, " BEGIN ") {
+			cur = p
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
