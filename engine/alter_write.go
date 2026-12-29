@@ -1848,6 +1848,7 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 				skips.spans = append(skips.spans, others...)
 			}
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)
+			skips.aliases = columnRenameAliasSpans(tr.sql, false)
 		}
 		newSQL, rerr := rewriteIdentInSQL(tr.sql, oldName, repl, skips, extra...)
 		if errors.Is(rerr, errRenameStarOrphan) {
@@ -2270,6 +2271,23 @@ type r33rSkips struct {
 	// stood BEFORE the rename; ok is false when it cannot tell. nil leaves an
 	// ORDER BY term beside a "*" undecided (orderByAliasSpans).
 	starHas func(tables []string) (has, ownerOnly, ok bool)
+	// aliases, for a COLUMN rename, exempts every result-column and FROM-item
+	// alias, with AS or without (columnRenameAliasSpans).
+	aliases []byteSpan
+}
+
+// columnRenameAliasSpans is every result-column and FROM-item alias in a
+// stored trigger or view. renameColumnFunc (alter.c) edits only TK_COLUMN
+// references, and an alias is a name: "SELECT v+0 v FROM u" renaming u.v
+// becomes "SELECT w+0 v FROM u", and "FROM u v" keeps its v.
+func columnRenameAliasSpans(sqlText string, view bool) []byteSpan {
+	var spans []byteSpan
+	if view {
+		parseCreateViewSpans(sqlText, nil, &spans)
+	} else {
+		parseCreateTriggerSpans(sqlText, nil, &spans)
+	}
+	return spans
 }
 
 // errRenameStarOrphan is rewriteIdentInSQL's report that an ORDER BY term it
@@ -2316,18 +2334,19 @@ func rewriteIdentInSQL(sqlText, oldName string, repl identRepl, skips r33rSkips,
 	if !repl.isTable {
 		var unsure bool
 		var orphan bool
-		aliased, unsure, orphan = orderByAliasSpans(toks, oldName, skips.starHas)
+		aliased, unsure, orphan = orderByAliasSpans(toks, oldName, skips.starHas, skips.aliases)
 		if orphan {
 			return "", errRenameStarOrphan
 		}
 		if unsure {
-			return "", fmt.Errorf("%w: ALTER TABLE RENAME COLUMN: an ORDER BY term %q beside a * in the select list may name an expanded result column, which C binds before any table column and so leaves alone; the rewrite cannot tell without expanding the star", errVDBEUnsupported, oldName)
+			return "", fmt.Errorf("%w: ALTER TABLE RENAME COLUMN: an ORDER BY term %q beside a * in the select list, or of a compound whose earlier arm mentions it, may name a result column, which C binds before any table column and so leaves alone; the rewrite cannot tell without resolving it", errVDBEUnsupported, oldName)
 		}
 	}
 	var edits []textEdit
 	for i, t := range toks {
 		if t.kind == tkIdent && equalFoldName(t.text, oldName) &&
 			!spansContain(exempt, t.Start) && !spansContain(skips.spans, t.Start) && !spansContain(aliased, t.Start) &&
+			!(!repl.isTable && spansContain(skips.aliases, t.Start)) &&
 			!isCallNameToken(toks, i, repl.isTable) && !r33rAfterAS(toks, i) &&
 			!(!repl.isTable && r33rQualifierToken(toks, i)) &&
 			!(!repl.isTable && r34vBoundNameToken(toks, i)) &&
@@ -2361,7 +2380,13 @@ func rewriteIdentInSQL(sqlText, oldName string, repl identRepl, skips r33rSkips,
 //
 // leaves "ORDER BY b" bound to the expanded column, and the renamed trigger
 // then fails its re-parse: "no such column: b".
-func orderByAliasSpans(toks []token, name string, starHas func(tables []string) (has, ownerOnly, ok bool)) (out []byteSpan, unsure, orphan bool) {
+//
+// aliases spans the result-column aliases written without AS too
+// (columnRenameAliasSpans). A compound's ORDER BY is matched arm by arm from
+// the leftmost (resolveCompoundOrderBy): an arm's alias binds the term, an
+// arm's bare result column of the name matches it as that column, and an arm
+// that otherwise mentions the name or has a "*" is reported unsure.
+func orderByAliasSpans(toks []token, name string, starHas func(tables []string) (has, ownerOnly, ok bool), aliases []byteSpan) (out []byteSpan, unsure, orphan bool) {
 	isKw := func(t token, kw string) bool { return t.kind == tkIdent && !t.quoted && t.upper() == kw }
 	depthAt := make([]int, len(toks)+1)
 	d := 0
@@ -2390,32 +2415,71 @@ func orderByAliasSpans(toks []token, name string, starHas func(tables []string) 
 		if sel < 0 {
 			continue
 		}
-		aliased, star, qualStar, from, starOrphan := false, false, false, -1, false
-		for j := sel + 1; j < i && !aliased; j++ {
-			if depthAt[j] < dep {
+		// itemEnd reports whether t ends a result column's expression.
+		itemEnd := func(t token) bool {
+			if t.kind == tkPunct {
+				return t.text == ","
+			}
+			switch t.upper() {
+			case "AS", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT":
+				return !t.quoted
+			}
+			return spansContain(aliases, t.Start)
+		}
+		// arm scans the result list of the SELECT (or VALUES) at s.
+		arm := func(s int) (aliased, star, qualStar bool, from int, mentions, bare bool) {
+			from = -1
+			for j := s + 1; j < i && !aliased; j++ {
+				if depthAt[j] < dep {
+					break
+				}
+				if toks[j].kind == tkIdent && equalFoldName(toks[j].text, name) && !spansContain(aliases, toks[j].Start) {
+					mentions = true
+					p := toks[j-1]
+					if depthAt[j] == dep && (j == s+1 || isKw(p, "DISTINCT") || isKw(p, "ALL") || p.kind == tkPunct && p.text == ",") && itemEnd(toks[j+1]) {
+						bare = true
+					}
+				}
+				if depthAt[j] == dep && toks[j].kind == tkIdent && !toks[j].quoted {
+					switch toks[j].upper() {
+					case "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT":
+						if toks[j].isKw("FROM") {
+							from = j
+						}
+						return
+					}
+				}
+				if depthAt[j] == dep && toks[j].kind == tkPunct && toks[j].text == "*" &&
+					(j == s+1 || isKw(toks[j-1], "DISTINCT") || isKw(toks[j-1], "ALL") ||
+						(toks[j-1].kind == tkPunct && (toks[j-1].text == "," || toks[j-1].text == "."))) {
+					star = true
+					if toks[j-1].kind == tkPunct && toks[j-1].text == "." {
+						qualStar = true
+					}
+				}
+				if depthAt[j] == dep && isKw(toks[j], "AS") && j+1 < i &&
+					toks[j+1].kind == tkIdent && equalFoldName(toks[j+1].text, name) {
+					aliased = true
+				}
+				if a, ok := aliasTokenText(toks[j]); ok && depthAt[j] == dep && spansContain(aliases, toks[j].Start) && equalFoldName(a, name) {
+					aliased = true
+				}
+			}
+			return
+		}
+		aliased, star, qualStar, from, _, _ := arm(sel)
+		starOrphan := false
+		// The earlier arms of a compound, leftmost first.
+		var arms []int
+		for j := sel - 1; j >= 0 && depthAt[j] >= dep; j-- {
+			if depthAt[j] != dep {
+				continue
+			}
+			if toks[j].kind == tkPunct && toks[j].text == ";" || isKw(toks[j], "BEGIN") {
 				break
 			}
-			if depthAt[j] == dep && toks[j].kind == tkIdent && !toks[j].quoted {
-				switch toks[j].upper() {
-				case "FROM", "WHERE", "GROUP", "HAVING", "WINDOW":
-					if toks[j].isKw("FROM") {
-						from = j
-					}
-					j = i
-					continue
-				}
-			}
-			if depthAt[j] == dep && toks[j].kind == tkPunct && toks[j].text == "*" &&
-				(j == sel+1 || isKw(toks[j-1], "DISTINCT") || isKw(toks[j-1], "ALL") ||
-					(toks[j-1].kind == tkPunct && (toks[j-1].text == "," || toks[j-1].text == "."))) {
-				star = true
-				if toks[j-1].kind == tkPunct && toks[j-1].text == "." {
-					qualStar = true
-				}
-			}
-			if depthAt[j] == dep && isKw(toks[j], "AS") && j+1 < i &&
-				toks[j+1].kind == tkIdent && equalFoldName(toks[j+1].text, name) {
-				aliased = true
+			if isKw(toks[j], "SELECT") || isKw(toks[j], "VALUES") {
+				arms = append([]int{j}, arms...)
 			}
 		}
 		// A bare "*" whose expansion the schema can name decides the term as an
@@ -2426,6 +2490,21 @@ func orderByAliasSpans(toks []token, name string, starHas func(tables []string) 
 					star, aliased = false, has
 					starOrphan = ownerOnly
 				}
+			}
+		}
+		for _, a := range arms {
+			al, st, _, _, mentions, bare := arm(a)
+			if al {
+				aliased, star, starOrphan = true, false, false
+				break
+			}
+			if bare && !st {
+				aliased, star = false, false
+				break
+			}
+			if st || mentions {
+				aliased, star = false, true // undecided: reported unsure
+				break
 			}
 		}
 		if !aliased && !star {
@@ -3176,6 +3255,7 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			if ok {
 				skips.spans = append(skips.spans, tableRefs...)
 			}
+			skips.aliases = columnRenameAliasSpans(v.sql, true)
 		}
 		if !repl.isTable && ownerTable != "" && hasCol != nil {
 			skips.starHas = columnRenameStarHas(ownerTable, oldName, hasCol)
@@ -7260,9 +7340,10 @@ func r45FlatViewColumnRenameSkips(sqlText, tblName, oldName string, hasCol func(
 	// An ORDER BY term bound to a result column -- an alias, or a "*"
 	// expansion -- names no table column, so who carries the name does not
 	// matter; rewriteIdentInSQL leaves it, or reports the expansion orphaned.
-	resultBound, _, _ := orderByAliasSpans(toks, oldName, columnRenameStarHas(tblName, oldName, hasCol))
+	aliases := columnRenameAliasSpans(sqlText, true)
+	resultBound, _, _ := orderByAliasSpans(toks, oldName, columnRenameStarHas(tblName, oldName, hasCol), aliases)
 	for i, t := range toks {
-		if t.kind != tkIdent || !equalFoldName(t.text, oldName) {
+		if t.kind != tkIdent || !equalFoldName(t.text, oldName) || spansContain(aliases, t.Start) {
 			continue
 		}
 		if isRef[i] {
@@ -7821,9 +7902,10 @@ func r45TriggerColumnRenameSkips(tr *triggerMeta, tblName, oldName string, hasCo
 	ofLo, ofHi := r45TriggerUpdateOfRange(toks)
 	// See r45FlatViewColumnRenameSkips: an ORDER BY term bound to a result
 	// column names no table column.
-	resultBound, _, _ := orderByAliasSpans(toks, oldName, columnRenameStarHas(tblName, oldName, hasCol))
+	aliases := columnRenameAliasSpans(tr.sql, false)
+	resultBound, _, _ := orderByAliasSpans(toks, oldName, columnRenameStarHas(tblName, oldName, hasCol), aliases)
 	for i, t := range toks {
-		if t.kind != tkIdent || !equalFoldName(t.text, oldName) {
+		if t.kind != tkIdent || !equalFoldName(t.text, oldName) || spansContain(aliases, t.Start) {
 			continue
 		}
 		if hasOwn && t.Start == ownName.start {

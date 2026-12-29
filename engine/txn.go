@@ -1271,6 +1271,171 @@ func BeginTxnLock(sqlText string) (write, exclusive bool) {
 	return false, false
 }
 
+// MainTxnOf reports whether sqlText opens a read or a write transaction on
+// main's file, C's OP_Transaction on database 0, as far as its text and this
+// session's TEMP objects tell: what a transaction locks before the statement
+// runs. A statement on TEMP objects alone opens none, nor one with no table
+// at all. A write to TEMP that may fire a trigger writing main writes main.
+func (db *DB) MainTxnOf(sqlText string) (read, write bool) {
+	verb, ok := LeadingStatementVerb(sqlText)
+	if !ok {
+		return false, false
+	}
+	trimmed := strings.TrimSpace(sqlText)
+	switch verb {
+	case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "EXPLAIN":
+		return false, false
+	case "INSERT", "REPLACE", "UPDATE", "DELETE":
+		if db.dmlWritesMain(trimmed, verb) {
+			return true, true
+		}
+		return db.readsMain(trimmed), false
+	case "CREATE", "DROP", "ALTER":
+		temp := db.ddlTargetIsTemp(trimmed, verb)
+		return !temp, !temp
+	case "PRAGMA":
+		stmt, err := ParsePragma(trimmed)
+		if err != nil || unknownPragmaIsNoop(stmt.Name) || mainReadTxnPragmaNo[stmt.Name] {
+			return false, false
+		}
+		if scope, ok := scopeOfQualifier(stmt.Schema); ok && scope == scopeTemp {
+			return false, false
+		}
+		return true, false
+	case "SELECT", "VALUES", "WITH":
+		return db.readsMain(trimmed), false
+	}
+	return true, true // VACUUM, ANALYZE, REINDEX
+}
+
+// readsMain reports whether a statement names a table that is not TEMP.
+func (db *DB) readsMain(trimmed string) bool {
+	refs, _, err := ReferencedTables(trimmed)
+	if err != nil {
+		return true
+	}
+	for _, r := range refs {
+		if !db.refIsTemp(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// dmlWritesMain reports whether an INSERT, UPDATE or DELETE writes a table
+// that is not TEMP: its target, or one a trigger it may fire writes.
+func (db *DB) dmlWritesMain(trimmed, verb string) bool {
+	if !db.holdsAnyTempObject() && !r35aContainsFold(trimmed, "temp") {
+		return true
+	}
+	var st triggerBodyStmt
+	var err error
+	switch verb {
+	case "UPDATE":
+		st.update, err = parseUpdateStmt(trimmed)
+	case "DELETE":
+		st.delete, err = parseDeleteStmt(trimmed)
+	default:
+		st.insert, err = parseInsertStmt(trimmed)
+	}
+	return err != nil || db.stepWritesMain(st, nil)
+}
+
+// stepWritesMain is dmlWritesMain for a parsed write. C codes every trigger
+// a statement may fire into its program, WHEN or no WHEN, and each write
+// there locks its database when the statement starts
+// (sqlite3BeginWriteOperation on the top-level Parse). An UPDATE OF list is
+// not checked, nor whether a conflict can resolve REPLACE, so this may say
+// main where C does not, never the reverse.
+func (db *DB) stepWritesMain(st triggerBodyStmt, seen map[*triggerMeta]bool) bool {
+	var ref TableRef
+	var events int
+	switch {
+	case st.insert != nil:
+		ref, events = TableRef{Schema: st.insert.schema, Table: st.insert.table}, 1<<triggerInsert
+		if st.insert.upsert != nil {
+			events |= 1 << triggerUpdate
+		}
+	case st.update != nil:
+		ref, events = TableRef{Schema: st.update.schema, Table: st.update.table}, 1<<triggerUpdate
+	case st.delete != nil:
+		ref, events = TableRef{Schema: st.delete.schema, Table: st.delete.table}, 1<<triggerDelete
+	default:
+		return false
+	}
+	if db.recursiveTriggers {
+		events |= 1 << triggerDelete // a REPLACE's deletes fire them
+	}
+	if !db.refIsTemp(ref) {
+		return true
+	}
+	for _, tr := range db.triggers {
+		if tr.insteadOf || !tr.tableIsTemp || tr.tableAttachName != "" || events&(1<<tr.event) == 0 || seen[tr] || !equalFoldName(tr.table, ref.Table) {
+			continue
+		}
+		if seen == nil {
+			seen = map[*triggerMeta]bool{}
+		}
+		seen[tr] = true
+		for _, b := range tr.body {
+			if db.stepWritesMain(b, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refIsTemp reports whether r names a TEMP table or virtual table, as an
+// unqualified name resolves TEMP first. A view counts as main: its body may
+// read it.
+func (db *DB) refIsTemp(r TableRef) bool {
+	scope, ok := scopeOfQualifier(r.Schema)
+	if !ok || scope == scopeMain {
+		return false
+	}
+	if scope == scopeTemp {
+		return true
+	}
+	if t := db.findTableMeta(r.Table); t != nil {
+		return t.isTemp
+	}
+	if v := db.findVtabMetaIn(scopeAny, r.Table); v != nil {
+		return v.isTemp
+	}
+	return false
+}
+
+// ddlTargetIsTemp reports whether a CREATE, DROP or ALTER names a TEMP object.
+func (db *DB) ddlTargetIsTemp(trimmed, verb string) bool {
+	if verb == "CREATE" && isTempCreateSQL(trimmed) {
+		return true
+	}
+	sch, _ := StatementTargetSchema(trimmed)
+	if sch != "" {
+		scope, ok := scopeOfQualifier(sch)
+		return ok && scope == scopeTemp
+	}
+	kind, name, ok := UnqualifiedDropOrAlterTarget(trimmed)
+	if !ok {
+		return false
+	}
+	switch kind {
+	case "TABLE":
+		return db.refIsTemp(TableRef{Table: name})
+	case "VIEW":
+		v := db.findViewMeta(name)
+		return v != nil && v.isTemp
+	case "INDEX":
+		ix := db.findIndexMeta(name)
+		return ix != nil && ix.isTemp
+	case "TRIGGER":
+		tr := db.findTriggerMetaIn(scopeAny, name)
+		return tr != nil && tr.isTemp
+	}
+	return false
+}
+
 // SavepointKind names which of the three savepoint statements a text is, the
 // exported form of txnVerb (as TxnKind is).
 type SavepointKind int

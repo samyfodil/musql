@@ -325,10 +325,9 @@ func TestOpenSyncsMainOnly(t *testing.T) {
 }
 
 // TestOpenFailedCommitLeavesNoSeqHole: a commit that fails after capture wrote
-// its ops (here: another connection committed while the transaction was open)
-// leaves no gap in the site's seqs, which peers could never get past. The
-// transaction reads first, so its snapshot is pinned and its write does not
-// take the write lock before COMMIT.
+// its ops (here: another connection's read transaction holds SHARED, which a
+// commit waits for) leaves no gap in the site's seqs, which peers could never
+// get past.
 func TestOpenFailedCommitLeavesNoSeqHole(t *testing.T) {
 	ctx := context.Background()
 	p := filepath.Join(t.TempDir(), "h.db")
@@ -352,9 +351,23 @@ func TestOpenFailedCommitLeavesNoSeqHole(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO notes VALUES('n2', 'x')`); err != nil {
 		t.Fatal(err)
 	}
-	createSchema(t, p, `INSERT INTO other VALUES(1)`) // commits in between
+	r, err := openApplyDB(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rtx, err := r.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rtx.QueryRow(`SELECT count(*) FROM other`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err == nil {
-		t.Fatal("a transaction committed over another connection's commit")
+		t.Fatal("a transaction committed under another connection's read transaction")
+	}
+	if err := rtx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO notes VALUES('n3', 'x')`); err != nil {
 		t.Fatal(err)
