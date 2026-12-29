@@ -533,6 +533,7 @@ func (db *DB) execPragma(sqlText string) error {
 				return db.setTempHeaderScalar("schema_version", uint32(n))
 			}
 			db.schemaCookie = n
+			db.txSchemaChanged = true // OP_SetCookie
 			// A schema_version write forces a full schema reload (altertab.test 22.0): C
 			// records a stale cookie (vdbe.c:4262) so the next statement reloads. This
 			// engine reloads here instead, and only while a direct sqlite_master edit is
@@ -791,7 +792,7 @@ func (db *DB) execPragma(sqlText string) error {
 		// table whose stored SQL was the word "nonsense".
 		db.schemaCorruptGen++
 		if _, isReset := writableSchemaValue(stmt.ValueText); isReset && stmt.HasValue {
-			db.rtreeConns.reset() // pragma.c:1182's sqlite3ResetAllSchemasOfConnection
+			db.resetSchemas() // pragma.c, PragTyp_FLAG
 		}
 		if next {
 			// Turning it ON is what LIFTS a failed schema load, because

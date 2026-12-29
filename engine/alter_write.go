@@ -1071,6 +1071,8 @@ func (db *DB) AlterTable(sqlText string) error {
 		// OP_ParseSchema), and with it the temp trigger hash.
 		db.loadAnalysisFresh()
 		db.rebuildTempTrigHash()
+		db.tempSchemaReloaded = true
+		db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
 	}
 	return err
 }
@@ -1158,6 +1160,9 @@ func (db *DB) alterTable(sqlText string) error {
 	if canonical, reserved := canonicalReservedSchemaTable(bare); reserved {
 		return fmt.Errorf("engine: table %s may not be altered", canonical)
 	}
+	// RENAME and DROP COLUMN read the temp schema table (renameTestSchema,
+	// alter.c), which opens the temp database.
+	db.alterReadsTemp = p.peek().isKw("RENAME") || p.peek().isKw("DROP") && !p.toks[p.pos+1].isKw("CONSTRAINT")
 
 	switch {
 	case p.consumeKeyword("RENAME"):

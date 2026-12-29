@@ -243,10 +243,12 @@ func (c *Conn) attach(name, path string) error {
 		// /nonexistent/dir/x.db: no such file or directory" -- accepting where
 		// C rejects, which is worse than any message difference.
 		if err := attachPathOpenable(path); err != nil {
+			c.ensurePragmaState().ResetTempSchema(false) // attachFunc's failure path
 			return err
 		}
 	}
 	if err := c.checkAttachEncoding(ad); err != nil {
+		c.ensurePragmaState().ResetTempSchema(false)
 		return err
 	}
 	ad.lockingExclusive = c.lockingDefault

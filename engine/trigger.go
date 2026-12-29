@@ -1893,8 +1893,7 @@ func (db *DB) beginStatementSnapshot(errp *error) func() {
 				// ABORT (this single statement IS the transaction), handled by
 				// the whole-statement restore below.
 				if db.txActive {
-					db.restoreSnapshot(db.txSnapshot)
-					db.clearTxnState() // savepoints inside it go with it -- see txn.go
+					db.rollbackAll() // savepoints inside it go with it -- see txn.go
 					return
 				}
 			}

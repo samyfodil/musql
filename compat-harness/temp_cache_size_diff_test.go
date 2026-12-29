@@ -80,11 +80,19 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 		reset + "SELECT name FROM pragma_database_list",
 		reset + "PRAGMA database_list; " + size,
 	}
+	diffStatements(t, cases)
+}
+
+// diffStatements runs each case's "; "-separated statements on both engines and
+// compares every statement's answer. DIR names a directory of the engine's own.
+func diffStatements(t *testing.T, cases []string) {
 	for _, c := range cases {
 		t.Run("", func(t *testing.T) {
 			var dbs [2]*sql.DB
+			var dirs [2]string
 			for i, drv := range []string{"sqlite3", "sqlite"} {
-				db, err := sql.Open(drv, filepath.Join(t.TempDir(), "t.db"))
+				dirs[i] = t.TempDir()
+				db, err := sql.Open(drv, filepath.Join(dirs[i], "t.db"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -95,7 +103,7 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 			for _, stmt := range strings.Split(c, "; ") {
 				var got [2]string
 				for i, db := range dbs {
-					_, rows, err := queryAll(db, stmt)
+					_, rows, err := queryAll(db, strings.ReplaceAll(stmt, "DIR", dirs[i]))
 					// Each engine has its own file.
 					if stmt == "PRAGMA database_list" {
 						for _, r := range rows {
