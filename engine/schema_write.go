@@ -467,6 +467,7 @@ func (db *DB) nextSchemaSeq(isTemp bool) uint64 {
 
 func (db *DB) bumpSchema(isTemp bool) {
 	db.schemaGen++
+	db.txSchemaChanged = true // DBFLAG_SchemaChange, set by OP_SetCookie
 	if isTemp {
 		// The TEMP database has its own header, so its own cookie moves --
 		// C SQLite bumps the schema cookie of the database the DDL touched

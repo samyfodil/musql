@@ -233,6 +233,7 @@ func (db *DB) execVacuum(sqlText string, params []Value) error {
 	}
 	if !self {
 		if ad := db.attachedNamed(schema); ad != nil {
+			db.resetSchemas()
 			return db.execVacuumAttached(ad)
 		}
 		// An attachment the driver wired on as a reader: the driver runs this
@@ -243,6 +244,7 @@ func (db *DB) execVacuum(sqlText string, params []Value) error {
 	if equalFoldName(schema, "temp") {
 		return nil
 	}
+	db.resetSchemas() // sqlite3RunVacuum's end, however it went
 	// VACUUM is where C applies a "PRAGMA auto_vacuum = MODE" it had silently
 	// ignored, in both directions:
 	//
@@ -398,6 +400,7 @@ func (db *DB) execVacuumInto(p *parser, schema, written string, params []Value) 
 	if equalFoldName(schema, "temp") {
 		return fmt.Errorf("%w: VACUUM temp INTO (C SQLite reports success and writes no file at all, even with a populated temp table present)", errVDBEUnsupported)
 	}
+	db.resetSchemas() // VACUUM INTO ends the same way
 	// Resolve the target before evaluating it, under the zeroed NameContext
 	// sqlite3Vacuum gives it (vacuum.c:128, "    if( pInto &&
 	// sqlite3ResolveSelfReference(pParse,0,0,pInto,0)==0 ){"), so an aggregate

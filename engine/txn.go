@@ -747,6 +747,13 @@ func (db *DB) rollbackTxn() error {
 	if !db.txActive {
 		return fmt.Errorf("engine: %s", ErrMsgNoActiveRollback)
 	}
+	db.rollbackAll()
+	return nil
+}
+
+// rollbackAll is sqlite3RollbackAll, which "OR ROLLBACK" and RAISE(ROLLBACK)
+// reach too.
+func (db *DB) rollbackAll() {
 	db.restoreSnapshot(db.txSnapshot)
 	// A schema-changing DDL that ran inside this transaction makes real
 	// SQLite RELOAD the schema on rollback (sqlite3RollbackAll, main.c:1509 --
@@ -761,10 +768,9 @@ func (db *DB) rollbackTxn() error {
 		db.reloadSchemaFromEdits()
 	}
 	if db.txSchemaChanged {
-		db.rtreeConns.reset() // sqlite3ResetAllSchemasOfConnection disconnects every vtab
+		db.resetSchemas() // sqlite3RollbackAll, main.c
 	}
 	db.clearTxnState()
-	return nil
 }
 
 // ErrMsgNoSuchSavepoint is C SQLite's wording for a RELEASE or ROLLBACK TO
@@ -843,6 +849,7 @@ func (db *DB) openSavepoint(name string) error {
 		// breath, and rollbackToSavepoint never hands a stored snapshot out
 		// without cloning it first (see cloneSnapshot).
 		db.txActive = true
+		db.txSchemaChanged = false
 		db.txSnapshot = sp.snap
 		sp.startedTxn = true
 	}
@@ -970,7 +977,7 @@ func (db *DB) rollbackToSavepoint(name string) error {
 		db.reloadSchemaFromEdits()
 	}
 	if db.txSchemaChanged {
-		db.rtreeConns.reset() // vdbe.c:3958's reset disconnects every vtab
+		db.resetSchemas() // OP_Savepoint's SAVEPOINT_ROLLBACK, vdbe.c
 	}
 	clear(db.savepoints[i+1:])
 	db.savepoints = db.savepoints[:i+1]
