@@ -37,6 +37,7 @@ func init() {
 func withAndWithoutJIT(t *testing.T, f func(t *testing.T)) {
 	t.Run("jit", f)
 	t.Run("nojit", func(t *testing.T) {
+		t.Setenv("MUSQL_JIT", "0") // for a worker process (differ)
 		musqlengine.Configure(append(slices.Clone(envEngineOpts), musqlengine.WithoutJIT())...)
 		defer musqlengine.Configure(envEngineOpts...)
 		f(t)

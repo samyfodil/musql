@@ -2106,7 +2106,9 @@ func (db *DB) checkTriggerTempScope(trs []*triggerMeta) error {
 			continue
 		}
 		for _, name := range triggerBodyTableNames(tr) {
-			if tempTables[r33sFoldIdent(name)] && db.findTableMetaIn(scopeMain, name) == nil {
+			// sqlite3LocateTable finds a view or virtual table as well.
+			if tempTables[r33sFoldIdent(name)] && db.findTableMetaIn(scopeMain, name) == nil &&
+				db.findViewMetaIn(scopeMain, name) == nil && db.findVtabMetaIn(scopeMain, name) == nil {
 				return fmt.Errorf("engine: no such table: main.%s", name)
 			}
 		}

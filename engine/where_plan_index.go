@@ -2291,6 +2291,37 @@ func (b *wherePlanIdxBuild) wherePathSatisfiesOrderBy(
 	return -1, revMask
 }
 
+// wherePathPinConverts is the mask of the terms of ob that are columns of
+// path's loops the first block of wherePathSatisfiesOrderBy pins by an
+// "X = expr" or "X IS expr" over outer loops whose comparison converts X's
+// values. C takes such a term as satisfied all the same: sqlite3WhereFindTerm
+// is passed no index, so whereScanNext makes no affinity check. Yet the rows
+// it admits can differ as stored ('05', '5' and '5.0' in a TEXT column all
+// equal an INTEGER bound), and C compares adjacent rows as stored to group
+// them, to make them distinct or to cut a partial sort, so a new group or run
+// starts wherever the stored value changes.
+func (b *wherePlanIdxBuild) wherePathPinConverts(ob []whereSortTerm, path []int) uint64 {
+	var ready whereMask
+	var m uint64
+	for _, li := range path {
+		l := &b.loops[li]
+		cols := b.items[l.iTab].cols
+		for i := range min(len(ob), 64) {
+			t := &ob[i]
+			if t.col < 0 || t.col >= len(cols) || t.tab != l.iTab {
+				continue
+			}
+			term := b.whereIdxFindTerm(l.iTab, t.col, woEq|woIs|woIsNull, ^ready)
+			if term != nil && term.op&(woEq|woIs) != 0 && equalFoldName(t.coll, term.coll) &&
+				!indexAffinityOk(term.aff, cols[t.col].Aff) {
+				m |= 1 << i
+			}
+		}
+		ready |= l.maskSelf
+	}
+	return m
+}
+
 // wherePathMatchSubqueryOB ports where.c:5078: how many ORDER BY terms, from
 // the first unsatisfied one on, the subquery loop l delivers by its own ORDER
 // BY, each a bare column of it naming the same result column, in the same
@@ -2554,6 +2585,12 @@ type wherePlanResult struct {
 	// distinctUnique is isDistinctRedundant's WHERE_DISTINCT_UNIQUE: no two
 	// rows can repeat, so C codes no DISTINCT test at all.
 	distinctUnique bool
+	// pinConverts is whether wherePathPinConverts finds a term of the path's
+	// ordering or of a DISTINCT's result set: rows the path delivers grouped,
+	// distinct or in order can still differ as stored. pinConvOB is its mask
+	// of the ordering's terms.
+	pinConverts bool
+	pinConvOB   uint64
 	// nRow is pWInfo->nRowOut as sqlite3WhereBegin leaves it once planning is
 	// done: the winning path's own row-count accumulator (wherePath.nRow),
 	// reduced by the DISTINCT-without-ORDER-BY heuristic where.c applies on
@@ -3077,6 +3114,10 @@ func (b *wherePlanIdxBuild) plan() (*wherePlanResult, bool) {
 	for i := range res.rev {
 		res.rev[i] = revMask&(whereMask(1)<<uint(i)) != 0
 	}
+	if b.sort != nil && nLoop > 0 && (best.isOrdered > 0 || res.distinctSat) {
+		res.pinConvOB = b.wherePathPinConverts(b.sort.ob, best.loops)
+		res.pinConverts = res.pinConvOB != 0 || b.wherePathPinConverts(b.sort.resultSet, best.loops) != 0
+	}
 	return res, true
 }
 
@@ -3239,6 +3280,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 		in.winner.groupsKnown, in.winner.groupsSorted = true, res.groupsSorted(in.sort)
 		in.winner.groupOrderSat, in.winner.groupSorter = res.groupOrderSat(in.sort), res.groupSorter(in.sort)
 		in.winner.distinctSat, in.winner.distinctUnique = res.distinctSat, res.distinctUnique
+		in.winner.pinConverts, in.winner.pinConvOB = res.pinConverts, res.pinConvOB
 		if !in.winner.flagsOnly {
 			in.winner.explain = b.explainLoop(w)
 			in.winner.access = b.accessOf(w)
@@ -3285,6 +3327,7 @@ func wherePlanSingleIndexKey(in wherePlanInput, reverseOrder bool) (key *autoInd
 			k.scanOrder = k.scanOrder || whereKeyTailIsPKOrder(k, in.items[0].idxs)
 		}
 		k.groupsSorted = res.groupsSorted(in.sort)
+		k.pinConverts, k.pinConvOB = res.pinConverts, res.pinConvOB
 		if res.orderBySatisfied(in.sort) {
 			if k, ok = wherePlanBigNullKey(k, w, in); !ok {
 				return nil, 0, false

@@ -183,6 +183,12 @@ type windowPlan struct {
 	// MEM_IntReal: nothing else makes a key compute differently one
 	// sub-select down, and sorting by it again is then the same order.
 	levelRuns []bool
+	// pinRuns: C's innermost sub-select takes its ORDER BY as delivered
+	// through a pinned term that converts the column (wherePathPinConverts),
+	// so that window's partitions and peers are runs of the rows as they
+	// arrive, which is backward where pinRev. pinSorts: it takes only the
+	// PARTITION BY so, and its sorter sorts each run by the ORDER BY.
+	pinRuns, pinRev, pinSorts bool
 	// levelHeads, levelOf, levelAlso and levelsKnown are windowBatchLevels.
 	levelHeads, levelOf, levelAlso []int
 	levelsKnown                    bool
@@ -505,7 +511,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	// leaves tied are the ones whose order is the scan's.
 	sortAmbiguous := false
 	if plan.subSort != nil {
-		parts, peers, err := m.partitionAndOrder(plan, *plan.subSort, batch, vals, order, false)
+		parts, peers, err := m.partitionAndOrder(plan, *plan.subSort, batch, vals, order, false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -524,7 +530,14 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 	for li := len(levels) - 1; li >= 0; li-- {
 		lvl := plan.calls[levels[li]]
 		runs := li < len(plan.levelRuns) && plan.levelRuns[li]
-		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order, runs)
+		if plan.pinRuns && li == len(levels)-1 {
+			if plan.pinRev {
+				slices.Reverse(order)
+			}
+			runs = true
+		}
+		runParts := plan.pinSorts && li == len(levels)-1
+		parts, peers, err := m.partitionAndOrder(plan, lvl, batch, vals, order, runs, runParts)
 		if err != nil {
 			return nil, err
 		}
@@ -574,7 +587,7 @@ func (m *vdbe) computeWindowLevels(plan *windowPlan, batch *windowRows, vals [][
 				}
 			}
 		}
-		if !runs {
+		if !runs && !runParts {
 			if perr := m.sortPartitionsByKey(plan, lvl, parts, batch, vals); perr != nil {
 				return nil, perr
 			}
@@ -1088,8 +1101,9 @@ func (m *vdbe) outerOrderCollations(plan *windowPlan, batch *windowRows, vals []
 // keys it sorted by (windowLevelPeers).
 //
 // runs: C dropped this window's sort (windowRawSorted). A partition is then a
-// run of rows with one key, and its rows stay as they arrive.
-func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int, runs bool) ([][]int, *windowLevelPeers, error) {
+// run of rows with one key, and its rows stay as they arrive. runParts: a
+// partition is such a run, sorted by the ORDER BY (windowPlan.pinSorts).
+func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *windowRows, vals [][]Value, order []int, runs, runParts bool) ([][]int, *windowLevelPeers, error) {
 	spec := lvl.spec
 	if spec == nil {
 		spec = &WindowSpec{}
@@ -1133,7 +1147,7 @@ func (m *vdbe) partitionAndOrder(plan *windowPlan, lvl windowCall, batch *window
 			return nil, nil, err
 		}
 		buf = appendCollatedKeyBytes(buf[:0], pk, partColls, m.encoding())
-		if runs {
+		if runs || runParts {
 			if len(parts) != 0 && string(buf) == last {
 				parts[len(parts)-1] = append(parts[len(parts)-1], i)
 				continue
@@ -2208,6 +2222,18 @@ func compileScanWindow(c *compiler, stmt *SelectStmt, srcs []joinSource, scopes 
 	followed := moved == nil && !movedOpen && (windowFollowJoinPlan(c, stmt, srcs, plan) || windowFollowSubqueryPlan(c, stmt, srcs, plan, -1) || windowFollowScanPlan(c, stmt, srcs, plan))
 	movedFollowed := moved != nil && windowFollowSubqueryPlan(c, stmt, srcs, plan, movedItem)
 	c.nQueryLoop, c.nQueryLoopKnown = nql, nqlKnown
+	if followed && plan.levelsKnown && plan.subLimit == nil && len(srcs) == 1 && len(plan.levelHeads) > 0 &&
+		srcs[0].derived == nil && srcs[0].cteItem == nil && srcs[0].vtabItem == nil {
+		s := &srcs[0]
+		spec := plan.calls[plan.levelHeads[len(plan.levelHeads)-1]].spec
+		switch n := s.nOBSat; {
+		case s.pinConvOB != 0 && (s.orderSat || s.revSat):
+			// C's walk of a rowid scan it takes backward is forward here.
+			plan.pinRuns, plan.pinRev = true, s.revSat
+		case n > 0 && s.pinConvOB&(1<<n-1) != 0 && spec != nil && n == len(spec.PartitionBy):
+			plan.pinSorts = true
+		}
+	}
 	calls, heads := plan.calls, plan.levelHeads
 	if moved != nil {
 		// The sub-select is ordered by the moved terms, as by a window's keys.
