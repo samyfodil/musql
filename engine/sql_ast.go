@@ -82,8 +82,9 @@ type ColumnExpr struct {
 	// qualified resolver branch tell the two apart.
 	UsingRepr bool
 
-	// authRef numbers this reference's span in the text an authorizer's parse
-	// recorded (authPass.spans, from 1); 0 in every other parse. It sits in
+	// authRef numbers this reference's span in the text an authorizer's or a
+	// RENAME COLUMN's parse recorded (parser.authSpans, from 1); 0 in every
+	// other parse. It sits in
 	// the padding after UsingRepr.
 	authRef int32
 
@@ -1361,6 +1362,9 @@ type SelectStmt struct {
 	// (distinctDuplicatesAlike): where the planner cannot say which is kept,
 	// the statement runs as written.
 	distinctNearAlike bool
+	// upfromTable marks pass one of an UPDATE ... FROM of a table, whose FROM
+	// subqueries are flattened as C flattens them.
+	upfromTable bool
 }
 
 // valuesFold is how sqlite3MultiValues folded a multi-row VALUES clause, which
