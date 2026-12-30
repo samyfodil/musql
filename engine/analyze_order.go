@@ -6,9 +6,10 @@ import "sort"
 // table hash iteration order. analyzeDatabase walks the table hash (analyze.c:1403),
 // and analyzeOneTable walks a table's index list (newest-first, per build.c).
 
-// analyzeTableOrder returns main's ordinary tables in sqlite_schema hash iteration
-// order, for a fresh schema load (sqlite3InitCallback's rowid order).
-func (db *DB) analyzeTableOrder() []*tableMeta {
+// analyzeTableOrder returns the ordinary tables of main, or of TEMP, in
+// sqlite_schema hash iteration order, for a fresh schema load
+// (sqlite3InitCallback's rowid order).
+func (db *DB) analyzeTableOrder(temp bool) []*tableMeta {
 	type obj struct {
 		seq  uint64
 		name string
@@ -16,23 +17,27 @@ func (db *DB) analyzeTableOrder() []*tableMeta {
 	}
 	var objs []obj
 	for _, t := range db.tables {
-		if !t.isTemp {
+		if t.isTemp == temp {
 			objs = append(objs, obj{t.schemaSeq, t.name, t})
 		}
 	}
 	for _, v := range db.views {
-		if !v.isTemp {
+		if v.isTemp == temp {
 			objs = append(objs, obj{v.schemaSeq, v.name, nil})
 		}
 	}
 	for _, vt := range db.vtabs {
-		if !vt.isTemp {
+		if vt.isTemp == temp {
 			objs = append(objs, obj{vt.schemaSeq, vt.name, nil})
 		}
 	}
 	sort.SliceStable(objs, func(i, j int) bool { return objs[i].seq < objs[j].seq })
 	keys := make([]string, 0, len(objs)+1)
-	keys = append(keys, "sqlite_master")
+	if temp {
+		keys = append(keys, "sqlite_temp_master")
+	} else {
+		keys = append(keys, "sqlite_master")
+	}
 	for _, o := range objs {
 		keys = append(keys, o.name)
 	}
