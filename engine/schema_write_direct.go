@@ -1033,7 +1033,7 @@ func wsResolveCatalogColumns(table string, names []string) ([]int, error) {
 			}
 		}
 		if idx < 0 {
-			return nil, fmt.Errorf("engine: table %s has no column named %s", table, name)
+			return nil, checkSchema(fmt.Errorf("engine: table %s has no column named %s", table, name))
 		}
 		out[i] = idx
 	}

@@ -487,7 +487,7 @@ func (db *DB) resolveFK(child *tableMeta, def *pragmaTableDef, fk pragmaFK) *fkC
 		if child.isTemp {
 			qual = "temp"
 		}
-		c.resolveErr = fmt.Errorf("engine: no such table: %s.%s", qual, fk.toTable)
+		c.resolveErr = checkSchema(fmt.Errorf("engine: no such table: %s.%s", qual, fk.toTable))
 		c.parentMissing = true
 		return c
 	}

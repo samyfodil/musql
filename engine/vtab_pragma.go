@@ -321,14 +321,6 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 	if idxNum&pragmaVtabSchemaReapplied != 0 {
 		return nil, nil, fmt.Errorf("%w: pragma_%s with a schema constraint other than a literal or a call argument", errVDBEUnsupported, t.pragma)
 	}
-	// No argument (absent, or an explicit NULL) for an arg-taking pragma: zero
-	// rows, except the whole-database listings.
-	if t.shape.arg && argV.Typ == Null && !pragmaVtabAbsentArgListsAll[t.pragma] && t.pragma != "optimize" {
-		return nil, nil, nil
-	}
-	if err := pragmaVtabDecline(t.pragma); err != nil {
-		return nil, nil, err
-	}
 	stmt := &PragmaStmt{Name: t.pragma}
 	if argV.Typ != Null {
 		stmt.HasValue = true
@@ -337,6 +329,17 @@ func (t pragmaVtabTable) pragmaVtabRows(p *ReadOnlyPager, idxNum int, argv []Val
 	}
 	if schemaV.Typ != Null {
 		stmt.Schema = valueToText(schemaV)
+	}
+	if tr := p.trace(); tr != nil {
+		defer tr.ranPragma()()
+	}
+	// No argument (absent, or an explicit NULL) for an arg-taking pragma: zero
+	// rows, except the whole-database listings.
+	if t.shape.arg && argV.Typ == Null && !pragmaVtabAbsentArgListsAll[t.pragma] && t.pragma != "optimize" {
+		return nil, nil, nil
+	}
+	if err := pragmaVtabDecline(t.pragma); err != nil {
+		return nil, nil, err
 	}
 	// An OBJECT-scoped pragma resolves its object across every attached
 	// database, main first -- C SQLite's own pragma resolution. That rule

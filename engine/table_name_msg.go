@@ -15,7 +15,7 @@ func qualifiedTableName(schema, table string) string {
 // database qualifier the FROM item was written with.
 func relabelMissingTable(it FromItem, err error) error {
 	if err != nil && it.Schema != "" && err.Error() == "engine: no such table: "+it.Table {
-		return fmt.Errorf("engine: no such table: %s", qualifiedTableName(it.Schema, it.Table))
+		return keepCheckSchema(err, fmt.Errorf("engine: no such table: %s", qualifiedTableName(it.Schema, it.Table)))
 	}
 	return err
 }

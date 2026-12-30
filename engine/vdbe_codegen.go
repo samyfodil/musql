@@ -706,12 +706,13 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	// group; see validateNoFromGroupBy). Needed here too because a subquery body
 	// (a CTE core, scalar/EXISTS/IN) reaches this compiler with the clause attached
 	// (with3.test).
+	var groupProbe *Program
 	if len(stmt.GroupBy) != 0 {
-		trimmed, gerr := validateNoFromGroupByCompile(pager, stmt, outer, trig, rowOuter)
+		trimmed, probe, gerr := validateNoFromGroupByCompile(pager, stmt, outer, trig, rowOuter)
 		if gerr != nil {
 			return nil, gerr
 		}
-		stmt = trimmed
+		stmt, groupProbe = trimmed, probe
 	}
 	// "SELECT 1 HAVING 1" -- a HAVING on a query with neither GROUP BY nor an
 	// aggregate result set is C SQLite's own "HAVING clause on a
@@ -881,6 +882,9 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 		ColNames:   cols,
 		Correlated: c.correlated,
 	}
+	if groupProbe != nil {
+		prog.verifies = []*Program{groupProbe}
+	}
 	skipLimitZeroBody(stmt, prog)
 	return prog, nil
 }
@@ -891,16 +895,19 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 // ordinal is rejected, GROUP BY with HAVING declines. The probe compiles via
 // compileSelectNoFromTrig, so it needs no parameter values; a term carrying an
 // unresolved bound parameter declines.
-func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler, trig *trigCompileCtx, rowOuter *evalCtx) (*SelectStmt, error) {
+func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler, trig *trigCompileCtx, rowOuter *evalCtx) (*SelectStmt, *Program, error) {
 	if stmt.Having != nil {
-		return nil, fmt.Errorf("%w: GROUP BY without FROM combined with HAVING is not supported", errVDBEUnsupported)
+		return nil, nil, fmt.Errorf("%w: GROUP BY without FROM combined with HAVING is not supported", errVDBEUnsupported)
 	}
-	var probe []SelectColumn
+	var (
+		probe []SelectColumn
+		prog  *Program
+	)
 	for i, g := range stmt.GroupBy {
 		resolved, viaSelectList := g, false
 		if n, ok := orderByOrdinal(g); ok {
 			if n < 1 || n > int64(len(stmt.Columns)) {
-				return nil, semanticf("engine: %s GROUP BY term out of range - should be between 1 and %d", ordinalWord(i+1), len(stmt.Columns))
+				return nil, nil, semanticf("engine: %s GROUP BY term out of range - should be between 1 and %d", ordinalWord(i+1), len(stmt.Columns))
 			}
 			resolved, viaSelectList = stmt.Columns[n-1].Expr, true
 		} else if c, ok := g.(ColumnExpr); ok && c.Qualifier == "" && c.Schema == "" {
@@ -912,16 +919,16 @@ func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 			}
 		}
 		if containsAggregate(resolved) {
-			return nil, semanticf("engine: aggregate functions are not allowed in the GROUP BY clause")
+			return nil, nil, semanticf("engine: aggregate functions are not allowed in the GROUP BY clause")
 		}
 		// A GROUP BY term that is or contains a window function is "misuse of %s
 		// function" (resolve.c:1263), FROM-less or not.
 		if exprHasWindow(resolved) {
-			return nil, semanticf("engine: misuse of window function in GROUP BY")
+			return nil, nil, semanticf("engine: misuse of window function in GROUP BY")
 		}
 		if !viaSelectList {
 			if exprHasParam(g) {
-				return nil, fmt.Errorf("%w: FROM-less subquery GROUP BY term with an unresolved parameter", errVDBEUnsupported)
+				return nil, nil, fmt.Errorf("%w: FROM-less subquery GROUP BY term with an unresolved parameter", errVDBEUnsupported)
 			}
 			probe = append(probe, SelectColumn{Expr: g})
 		}
@@ -934,20 +941,21 @@ func validateNoFromGroupByCompile(pager *ReadOnlyPager, stmt *SelectStmt, outer 
 		check.OrderBy = nil
 		check.Limit, check.Offset = nil, nil
 		check.LimitParam, check.OffsetParam = nil, nil
-		prog, err := compileSelectNoFromTrig(pager, &check, outer, trig, rowOuter, nil)
+		var err error
+		prog, err = compileSelectNoFromTrig(pager, &check, outer, trig, rowOuter, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// A discarded GROUP BY term is never executed, so compiling it only proves it
 		// is well-formed. A correlated probe would need per-row evaluation to prove it
 		// never errors, so it declines.
 		if prog.Correlated {
-			return nil, fmt.Errorf("%w: FROM-less subquery GROUP BY term correlates to an outer row and cannot be probed at compile time", errVDBEUnsupported)
+			return nil, nil, fmt.Errorf("%w: FROM-less subquery GROUP BY term correlates to an outer row and cannot be probed at compile time", errVDBEUnsupported)
 		}
 	}
 	out := *stmt
 	out.GroupBy = nil
-	return &out, nil
+	return &out, prog, nil
 }
 
 // probeSingleRowOrderBy proves a FROM-less SELECT's ORDER BY terms resolve. One
@@ -1379,7 +1387,7 @@ func foldLimitOffsetExpr(pager *ReadOnlyPager, e Expr, args []Value) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	rows, err := prog.exec(pager, args)
+	rows, err := pager.execFold(prog, args)
 	if err != nil {
 		return 0, err
 	}
@@ -2279,7 +2287,7 @@ func (c *compiler) resolveTriggerParam(x ColumnExpr) (int, bool, error) {
 		// counts as a candidate for a rowid, so a FROM item of this level
 		// with one makes it two: "ambiguous" (resolve.c:620-627).
 		if isRowidAliasName(x.Name) && c.ownLevelRowid(x.Qualifier) {
-			return 0, false, semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+			return 0, false, checkSchema(semanticf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 		}
 		return 0, false, nil
 	}
@@ -2494,7 +2502,7 @@ func (c *compiler) emitExcludedParam(ec *exclCompileCtx, x ColumnExpr) (int, boo
 	if idx, ok := buildColIndex(ec.cols)[r33sFoldIdent(x.Name)]; ok {
 		col = idx
 	} else if !isRowidAliasName(r33sFoldIdent(x.Name)) || ec.noRowid {
-		return 0, false, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+		return 0, false, checkSchema(semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name))
 	}
 	dst := c.allocN(1)
 	c.poisonSubSinks()
@@ -2576,7 +2584,7 @@ func (c *compiler) resolveRowReg(x ColumnExpr) (int, bool, error) {
 	// hit otherwise), so exactly one match is the answer and a second is the
 	// "ambiguous column name" C SQLite raises (resolve.c:784).
 	if hits > 1 {
-		return 0, false, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, false, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if hits != 1 {
 		return 0, false, nil
@@ -2697,7 +2705,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 				return 0, semanticf("%v", serr)
 			}
 			if !ok {
-				return 0, semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name)
+				return 0, checkSchema(semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 			}
 		case c.ownSchema != "" && ownSchemaQualifier(c.ownSchema, x.Schema):
 			// No pager but a live write session: the qualifier is still decidable,
@@ -2967,9 +2975,9 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 		// unknown QUALIFIER is still "no such column: nosuch.a", not "no such
 		// table". semanticf because C rejects it at prepare time.
 		if x.Schema != "" {
-			return 0, semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name)
+			return 0, checkSchema(semanticf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 		}
-		return 0, semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name)
+		return 0, checkSchema(semanticf("engine: no such column: %s.%s", x.Qualifier, x.Name))
 	}
 	// An unquoted TRUE/FALSE that resolves to no column anywhere falls back to 1/0,
 	// as the row read does (columnRowValue). Only a plain "no such column" miss
@@ -2983,7 +2991,7 @@ func (c *compiler) compileColumn(x ColumnExpr) (int, error) {
 	// reached RUN state (vdbeaux.c:3335, 3481). Qualified forms keep declining:
 	// the write compiler declines some shapes before building the scope set a
 	// qualifier is resolved against.
-	return 0, semanticf("engine: no such column: %s", x.Name)
+	return 0, checkSchema(semanticf("engine: no such column: %s", x.Name))
 }
 
 // emitColumnRead emits the read of an already-resolved column/rowid: at level 0
@@ -3372,7 +3380,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 				// synthesized condition against a chosen representative, not a
 				// reference the user wrote.
 				if !x.UsingRepr && !x.UsingPinned && qualifiedScopeAmbiguous(scopes, i, lname, wantDBIdx, filterByDB) {
-					return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+					return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 				}
 				// A desugared USING/NATURAL condition (x.UsingRepr) reading its representative
 				// takes the RIGHT/FULL coalesce fallback too, but only from items strictly
@@ -3405,7 +3413,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 						continue
 					}
 					if equalFoldName(other.name, x.Qualifier) && !other.noRowid {
-						return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+						return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 					}
 				}
 				return s.cursor, 0, true, true, fb, nil
@@ -3416,7 +3424,7 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 				// qualifier are ambiguous as above.
 				for _, other := range scopes[i+1:] {
 					if equalFoldName(other.name, x.Qualifier) && (!other.noRowid || other.groupMemberRowid) {
-						return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name)
+						return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", x.Qualifier, x.Name))
 					}
 				}
 				return s.cursor, s.colBase + s.groupRowidRel, false, true, fb, nil
@@ -3515,13 +3523,13 @@ func resolveInScopes(scopes []compileScope, x ColumnExpr, pager *ReadOnlyPager) 
 		}
 	}
 	if foundCursor == -1 && rowidCands > 1 {
-		return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if unknownRowid && foundCursor == -1 {
 		return 0, 0, false, false, fb, fmt.Errorf("%w: %s with a member of a re-wrapped parenthesized join group in scope", errVDBEUnsupported, x.Name)
 	}
 	if ambiguous {
-		return 0, 0, false, false, fb, fmt.Errorf("engine: ambiguous column name: %s", x.Name)
+		return 0, 0, false, false, fb, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", x.Name))
 	}
 	if restarted {
 		return foundCursor, foundIdx, false, true, fb, nil
@@ -3668,6 +3676,9 @@ var cmpOpcode = map[string]OpCode{
 func (c *compiler) compileBinary(x BinaryExpr, top bool) (int, error) {
 	switch x.Op {
 	case "AND", "OR":
+		if besideBoolKeyword(x) {
+			defer c.markCookieMaybe(len(c.insns))
+		}
 		if !c.noAndOrSimplify {
 			if alt, changed := simplifiedAndOr(x); changed {
 				c.inWhereConjunct = top
@@ -4073,7 +4084,12 @@ func (c *compiler) condJumps(e Expr, onTrue, jumpIfNull, top bool) ([]int, error
 		if x.Op != "AND" && x.Op != "OR" {
 			break
 		}
-		if !c.noAndOrSimplify {
+		if besideBoolKeyword(x) && (!top || x.Op != "AND") {
+			defer c.markCookieMaybe(len(c.insns))
+		}
+		// C splits a WHERE at its ANDs (whereSplit) and simplifies each term
+		// alone, so an AND there drops nothing its parse kept (sqlite3ExprAnd).
+		if !c.noAndOrSimplify && (!top || x.Op != "AND" || andFoldsAtParse(x)) {
 			if alt, changed := simplifiedAndOr(x); changed {
 				return c.condJumps(alt, onTrue, jumpIfNull, top)
 			}

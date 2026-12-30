@@ -165,7 +165,7 @@ func (p *ReadOnlyPager) resolveFrom(items []FromItem, params []Value) ([]joinedT
 					return nil, serr
 				}
 				if !ok {
-					return nil, fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table)
+					return nil, checkSchema(fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table))
 				}
 			}
 		}
@@ -195,7 +195,7 @@ func (p *ReadOnlyPager) resolveFrom(items []FromItem, params []Value) ([]joinedT
 			// the resolved table's index chain (select.c:5487-5490), which a CTE
 			// lacks. itemHasNoIndexChain enforces the same on the compiled path.
 			if it.IndexedBy != "" {
-				return nil, fmt.Errorf("engine: no such index: %s", it.IndexedBy)
+				return nil, checkSchema(fmt.Errorf("engine: no such index: %s", it.IndexedBy))
 			}
 			// A recursive CTE is resolved schema-only, by compiling its initial arm
 			// (cteSchemaCols, vdbe_join_codegen.go): resolveFrom's callers only need
@@ -350,7 +350,7 @@ func (p *ReadOnlyPager) resolveFrom(items []FromItem, params []Value) ([]joinedT
 						// the hint can never name a usable index, and it says
 						// "no such index" even when an index of that name
 						// exists on another table (indexedby.test).
-						return nil, fmt.Errorf("engine: no such index: %s", it.IndexedBy)
+						return nil, checkSchema(fmt.Errorf("engine: no such index: %s", it.IndexedBy))
 					}
 					// &items[i], not &it: resolveViewRowsGuarded needs the AST node's stable
 					// address to recognize a repeat ask about the same FromItem.

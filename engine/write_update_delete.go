@@ -29,8 +29,10 @@ type deleteStmt struct {
 	// keeps the scan off every index (DB.updateOnePassOrder).
 	notIndexed bool
 	where      Expr
-	returning  []SelectColumn // RETURNING result columns, nil if no RETURNING clause
-	params     ParamInfo
+	// keptFold: see SelectStmt.keptFold.
+	keptFold  bool
+	returning []SelectColumn // RETURNING result columns, nil if no RETURNING clause
+	params    ParamInfo
 	// ctes are the definitions of a leading "WITH [RECURSIVE] <cte-list>"
 	// clause, which C SQLite allows in front of DELETE exactly as in front
 	// of SELECT. They are pushed onto the subquery pager's own CTE scope stack
@@ -111,7 +113,7 @@ func (db *DB) checkWriteIndexHint(name string, tbl *tableMeta) error {
 		return nil
 	}
 	if db.findTableIndexMeta(tbl, name) == nil {
-		return fmt.Errorf("engine: no such index: %s", name)
+		return checkSchema(fmt.Errorf("engine: no such index: %s", name))
 	}
 	return nil
 }
@@ -219,12 +221,13 @@ func parseDeleteStmtTokens(p *parser) (*deleteStmt, error) {
 	}
 	if p.consumeKeyword("WHERE") {
 		done := p.shapeWriteClause(false)
+		folds := p.keptFolds
 		expr, err := p.parseExpr()
 		done()
 		if err != nil {
 			return nil, err
 		}
-		stmt.where = expr
+		stmt.where, stmt.keptFold = expr, p.keptFolds > folds
 	}
 	ret, err := parseReturningClause(p)
 	if err != nil {
@@ -304,6 +307,7 @@ type updateStmt struct {
 	notIndexed bool
 	sets       []assignment
 	where      Expr
+	keptFold   bool           // see SelectStmt.keptFold
 	from       []FromItem     // FROM-clause join sources for "UPDATE ... FROM ...", nil for a plain single-table UPDATE
 	returning  []SelectColumn // RETURNING result columns, nil if no RETURNING clause
 	params     ParamInfo
@@ -461,12 +465,13 @@ func parseUpdateStmtTokens(p *parser) (*updateStmt, error) {
 	}
 	if p.consumeKeyword("WHERE") {
 		done := p.shapeWriteClause(false)
+		folds := p.keptFolds
 		expr, err := p.parseExpr()
 		done()
 		if err != nil {
 			return nil, err
 		}
-		stmt.where = expr
+		stmt.where, stmt.keptFold = expr, p.keptFolds > folds
 	}
 	ret, err := parseReturningClause(p)
 	if err != nil {

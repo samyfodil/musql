@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -146,6 +145,17 @@ type Conn struct {
 	// before (route's fast path). When non-empty, each statement is routed to
 	// the single database it references; see attach.go's package comment.
 	attached []*attachedDB
+	// routeAux and routeMain are the databases the statement route last saw
+	// references: the attachments, and whether main (or TEMP) is one.
+	routeAux  []*attachedDB
+	routeMain bool
+
+	// heldRows are the SHARED locks of the open autocommit rows holding them,
+	// and pendingRows those of the newest rows until their first Next
+	// (holdReadLocks). Kept here and reused, so a read allocates nothing for
+	// them.
+	heldRows    []rowLocks
+	pendingRows rowLocks
 
 	// ndbs is the held write session for each ATTACHed database file, keyed by
 	// path; main's own is c.ndb. See sessionFor.
@@ -419,14 +429,20 @@ type Conn struct {
 	// FROM sqlite_temp_master" is an opener), and once open it stays open.
 	tempOpened bool
 
-	// cookieWatch is set while main's schema cookie may be stale, or the running
-	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
-	// does a statement pay for followMainCookie.
+	// cookieWatch is set while a schema cookie may be stale, or the running
+	// statement may make one so (a PRAGMA, a rebuild of main's session): only
+	// then does a statement pay for following them (beforeStatement).
 	cookieWatch bool
+	// cookieText is the statement cookieTrace follows.
+	cookieText string
+	// cookieTrace is set on the connection's sessions and pagers once a
+	// statement is followed: for a stale cookie, or for main's transaction.
+	cookieTrace *engine.CookieTrace
 
 	// shownAutoVacuum is the mode an EXPLAIN's auto_vacuum left C reporting for
 	// database shownAutoVacuumSchema, or 0: it holds until that database's next
-	// transaction reads the file again (requestAutoVacuum).
+	// transaction reads the file again (requestAutoVacuum). -1 is either, after
+	// a statement whose programs left that unknown.
 	shownAutoVacuum       int
 	shownAutoVacuumSchema string
 
@@ -724,7 +740,10 @@ func (c *Conn) lockTxStmt(sqlText string) error {
 	}
 	read, write := c.mainTxnOf(c.tx, sqlText)
 	if !read && !write {
-		if _, _, ok := engine.SavepointStmt(sqlText); !ok {
+		// A read of attachments alone leaves main's session as it was, so its
+		// first access may still start from main's newest state.
+		auxRead := len(c.attached) != 0 && !c.routeMain && len(c.routeAux) != 0 && isSelectStmt(sqlText)
+		if _, _, ok := engine.SavepointStmt(sqlText); !ok && !auxRead {
 			c.txFresh = false
 		}
 		return nil
@@ -807,15 +826,85 @@ func (c *Conn) writesMain(sqlText string) bool {
 	return write
 }
 
-// mainTxnOf is db's MainTxnOf for a statement routed to main: one routed to
-// an ATTACHed database locks only that file (auxTxnDB).
+// mainTxnOf is db's MainTxnOf for a statement routed to main. One that names
+// only attachments takes no lock on main, and one routed to an attachment
+// writes only that file (auxTxnDB), reading main if it names it.
 func (c *Conn) mainTxnOf(db *engine.DB, sqlText string) (read, write bool) {
 	if len(c.attached) != 0 {
-		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+		path, _, _, _, err := c.route(sqlText)
+		if err != nil || !c.routeMain {
 			return false, false
+		}
+		if path != c.path {
+			return true, false
 		}
 	}
 	return db.MainTxnOf(sqlText)
+}
+
+// holdReadLocks has the rows of an autocommit read hold SHARED, from their
+// first Next, on each rollback-journal file the statement read: C's statement
+// holds it until it ends, so no other connection commits under rows still
+// open. A result whose one row the first Next delivers takes none.
+func (c *Conn) holdReadLocks(r *Rows, sqlText string) {
+	p := &c.pendingRows
+	p.rows, p.main, p.aux = nil, nil, p.aux[:0]
+	if c.tx != nil || len(r.rows) < 2 || c.ndb == nil {
+		return
+	}
+	if len(c.attached) == 0 || c.routeMain {
+		read := true
+		if c.temp != nil || c.tempOpened {
+			read, _ = c.ndb.DB.MainTxnOf(sqlText)
+		}
+		if read {
+			p.main = c.ndb
+		}
+	}
+	if len(c.attached) != 0 {
+		for _, a := range c.routeAux {
+			if nw := c.ndbs[a.path]; nw != nil {
+				p.aux = append(p.aux, nw)
+			}
+		}
+	}
+	if p.main != nil || len(p.aux) != 0 {
+		p.rows, r.conn = r, c
+	}
+}
+
+// lockRows takes the SHARED locks pendingRows prepared for r.
+func (c *Conn) lockRows(r *Rows) {
+	if c.pendingRows.rows != r {
+		return
+	}
+	if len(c.heldRows) < cap(c.heldRows) {
+		c.heldRows = c.heldRows[:len(c.heldRows)+1]
+	} else {
+		c.heldRows = append(c.heldRows, rowLocks{})
+	}
+	h := &c.heldRows[len(c.heldRows)-1]
+	*h, c.pendingRows = c.pendingRows, rowLocks{aux: h.aux[:0]}
+	h.lock()
+}
+
+// unlockRows gives back the locks r holds.
+func (c *Conn) unlockRows(r *Rows) {
+	if c.pendingRows.rows == r {
+		c.pendingRows.rows = nil
+	}
+	for i := range c.heldRows {
+		h := &c.heldRows[i]
+		if h.rows != r {
+			continue
+		}
+		h.unlock()
+		last := len(c.heldRows) - 1
+		*h, c.heldRows[last] = c.heldRows[last], *h
+		c.heldRows[last].rows = nil
+		c.heldRows = c.heldRows[:last]
+		return
+	}
 }
 
 // waitCommit is Session.WaitCommit for main and every attachment the
@@ -925,6 +1014,7 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 	// ...and the tuning values, one of which the WRITE compiler reads
 	// (reverse_unordered_selects). See engine's DB.SetPragmaTuningValues.
 	db.SetPragmaTuningValues(c.pragmaState)
+	db.SetCookieTrace(c.cookieTrace)
 	// The TEMP database is per CONNECTION, not per statement: this session
 	// writes its temp objects into the file the previous statement's session
 	// created, and reads them back from it. See engine/temp_store.go.
@@ -1047,65 +1137,113 @@ func mayLeadWith(sqlText string, lower byte) bool {
 // verifies it.
 func (c *Conn) noteRebuild(nw *engine.Session) {
 	if nw == c.ndb && nw.TakeSchemaMoved() {
-		c.ensurePragmaState().StaleMainCookie()
-		c.cookieWatch = true
+		c.ensurePragmaState().StaleCookie("main")
+		if !c.cookieTrace.On() {
+			// The statement being run was not followed: it is now.
+			c.cookieWatch = true
+			c.classifyCookies(c.stmtText)
+		}
 	}
 }
 
-// afterStatement follows main's schema cookie after a statement the caller ran,
-// when cookieWatch asks for it. execArgs and queryArgs leave this to their
-// callers, so a statement they run for another is followed once, as that one.
+// beforeStatement and afterStatement follow the schema cookies across a
+// statement the caller runs, when cookieWatch asks for it. execArgs and
+// queryArgs leave this to their callers, so a statement they run for another
+// is followed once, as that one.
+func (c *Conn) beforeStatement(sqlText string) {
+	if c.cookieWatch {
+		c.classifyCookies(sqlText)
+	}
+}
+
 func (c *Conn) afterStatement(sqlText string, err error) {
 	if c.cookieWatch {
-		c.followMainCookie(sqlText, err)
+		c.followCookies(sqlText, err)
 	}
 }
 
 // execArgsFollowed and queryArgsFollowed are execArgs and queryArgs for a
-// statement of the caller's own (afterStatement).
+// statement of the caller's own.
 func (c *Conn) execArgsFollowed(sqlText string, args []engine.Value) (driver.Result, error) {
+	c.beforeStatement(sqlText)
 	res, err := c.execArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return res, err
 }
 
 func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Rows, error) {
+	c.beforeStatement(sqlText)
 	rows, err := c.queryArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return rows, err
 }
 
-// followMainCookie follows main's schema cookie across a statement that ran
-// under cookieWatch. A statement that verifies it while it is stale makes
-// OP_Transaction reset main's and temp's schemas, which its reprepare reads
-// again (vdbe.c).
-func (c *Conn) followMainCookie(sqlText string, err error) {
-	if c.pragmaState.MainCookieStale() {
-		db := c.tx
-		if db == nil && c.ndb != nil {
-			db = c.ndb.DB
-		}
-		checked, known := false, false
-		if db != nil {
-			checked, known = db.MainCookieChecked(sqlText, err)
-		}
-		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+// classifyCookies follows sqlText's cookie checks: its programs report them as
+// they start, and the other statements' implementations where C codes them
+// (engine.CookieTrace).
+func (c *Conn) classifyCookies(sqlText string) {
+	c.cookieText = ""
+	if !c.pragmaState.CookiesStale() && !c.followsMain() {
+		return
 	}
+	c.cookieText = sqlText
+	if c.cookieTrace == nil {
+		c.cookieTrace = &engine.CookieTrace{}
+		if c.ndb != nil {
+			c.ndb.SetCookieTrace(c.cookieTrace)
+		}
+	}
+	if c.tx != nil {
+		c.tx.SetCookieTrace(c.cookieTrace)
+	}
+	c.cookieTrace.Start(c.pragmaState, cookieCatalog{c}, c.tempOpened)
+}
+
+// followCookies applies a statement that ran under cookieWatch: one that
+// verifies a stale cookie makes OP_Transaction reset that database's schema
+// and temp's, which its reprepare reads again (vdbe.c).
+func (c *Conn) followCookies(sqlText string, err error) {
+	var v engine.CookieVerdict
+	prepared, known := true, c.cookieText != "" && c.cookieText == sqlText
+	switch {
+	case known:
+		v, prepared = c.cookieTrace.Stop(err)
+	case c.pragmaState.CookiesStale():
+		// Not followed from its start: it may have checked any.
+		v.All = true
+		c.pragmaState.CheckCookies(v, c.tempOpened)
+	}
+	c.cookieText = ""
 	if err == nil && isPragmaStmt(sqlText) {
-		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
-			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
-			c.ensurePragmaState().StaleMainCookie()
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue {
+			c.ensurePragmaState().StaleCookie(stmt.Schema)
 		}
 	}
-	c.followMainTxn(sqlText, err)
-	c.cookieWatch = c.pragmaState.MainCookieStale() || c.shownAutoVacuum != 0 ||
-		c.tx != nil && c.watchMain && !c.mainHeld
+	c.followMainTxn(sqlText, err, v, prepared, known)
+	c.cookieWatch = c.pragmaState.CookiesStale() || c.followsMain()
+}
+
+// followsMain says the next statement must be followed for whether it starts
+// main's transaction (followMainTxn).
+func (c *Conn) followsMain() bool {
+	return c.shownAutoVacuum != 0 || c.tx != nil && c.watchMain && !c.mainHeld
+}
+
+// cookieCatalog is the connection's attached databases, for the trace.
+type cookieCatalog struct{ c *Conn }
+
+func (k cookieCatalog) AttachedNames() []string {
+	names := make([]string, len(k.c.attached))
+	for i, a := range k.c.attached {
+		names[i] = a.name
+	}
+	return names
 }
 
 // followMainTxn drops shownAutoVacuum when a statement starts main's
 // transaction, which reads the file's mode again (lockBtree); one already held
 // reads nothing.
-func (c *Conn) followMainTxn(sqlText string, failed error) {
+func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.CookieVerdict, prepared, known bool) {
 	held := c.tx != nil && c.mainHeld
 	if held || c.shownAutoVacuum == 0 && !(c.tx != nil && c.watchMain) {
 		return
@@ -1114,13 +1252,21 @@ func (c *Conn) followMainTxn(sqlText string, failed error) {
 	if db == nil && c.ndb != nil {
 		db = c.ndb.DB
 	}
-	starts := db == nil || !db.StartsNoMainTransaction(sqlText, failed)
+	starts, sure := true, true
+	if db != nil {
+		var none bool
+		none, sure = db.StartsNoMainTransaction(sqlText, failed, verified, prepared, known)
+		starts = !none
+	}
 	// ATTACH and DETACH may change what another name means.
-	if starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')) {
+	switch {
+	case !sure && c.shownAutoVacuum != 0:
+		c.shownAutoVacuum = -1
+	case starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')):
 		c.shownAutoVacuum = 0
 	}
 	// A statement that failed to prepare holds nothing.
-	c.mainHeld = starts && failed == nil
+	c.mainHeld = starts && sure && failed == nil
 }
 
 // watchTxn starts following whether the transaction just opened on db holds
@@ -1181,6 +1327,7 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
 	p.SetPragmaTuningValues(c.pragmaState)
+	p.SetCookieTrace(c.cookieTrace)
 }
 
 // openSessionOrCreateFile is the *DB of the session this connection holds for
@@ -1230,6 +1377,11 @@ func (c *Conn) execArgs(sqlText string, args []engine.Value) (driver.Result, err
 	c.stmtText = sqlText
 	if c.tx != nil && c.ndb != nil && !c.ndb.WriteTxnHeld() {
 		if err := c.lockTxStmt(sqlText); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.attached) != 0 {
+		if err := c.lockAux(sqlText); err != nil {
 			return nil, err
 		}
 	}
@@ -2355,15 +2507,9 @@ func (c *Conn) schemaCorruptRefuses(sqlText string) error {
 // top of every read and write, does, because C takes it at the next file access
 // (the pragma alone excludes nobody; TestLockingModeExclusiveOracleSpec).
 // Leaving takes effect in the getter at once and the lock survives until the
-// next access ends.
-//
-// The unqualified setter entering the mode with a database attached is
-// declined, as the engine declines it: C's locks every attached file too. The
-// exception is attachments already exclusive, which took it from the default.
+// next access ends. The unqualified setter moves every attachment's mode too,
+// whose lock its next access takes (applyAuxLockingMode).
 func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
-	if exclusive && bare && slices.ContainsFunc(c.attached, func(a *attachedDB) bool { return !a.lockingExclusive }) {
-		return false, fmt.Errorf("driver: unsupported PRAGMA locking_mode=exclusive while databases are ATTACHed (C SQLite's unqualified setter locks every attached file as well, which this connection would have to hold a descriptor on each of)")
-	}
 	walMode := engine.SegmentFileJournalWAL(c.path)
 	if exclusive && !c.lockingMain {
 		c.lockingEnteredInWAL = walMode
@@ -2390,17 +2536,16 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 }
 
 // attachedLockingMode answers "PRAGMA <attached>.locking_mode [= <mode>]" from
-// that database's own mode. An attachment is exclusive only by taking the
-// connection default; no lock is held on it, so entering here is declined.
+// that database's own mode, whose lock its next access takes or gives back
+// (applyAuxLockingMode).
 func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driver.Rows, error) {
 	if a.isMem {
 		return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode on a memory-backed database", a.name)
 	}
 	if want, ok := engine.LockingModeRequested(stmt); ok {
-		if want && !a.lockingExclusive {
-			return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode=exclusive (the lock is held on the main database only)", a.name)
-		}
-		if !want && !engine.SegmentFileJournalWAL(a.path) {
+		if want {
+			a.lockingExclusive = true
+		} else if !engine.SegmentFileJournalWAL(a.path) {
 			a.lockingExclusive = false
 		}
 	}
@@ -2433,8 +2578,7 @@ func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driv
 //
 // No lock is involved for the getter, an unrecognized value (getLockingMode
 // treats "=xyz" as a query), or "temp." (always EXCLUSIVE, unchangeable). A
-// memory-backed database is declined (lockingModeResult), as is entering the
-// mode with a database attached (lockingModeSet).
+// memory-backed database is declined (lockingModeResult).
 func (c *Conn) lockingModePragma(sqlText string) (driver.Rows, bool, error) {
 	stmt, err := engine.ParsePragma(sqlText)
 	if err != nil || stmt == nil || stmt.Name != "locking_mode" {
@@ -2683,6 +2827,11 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 			return nil, err
 		}
 	}
+	if len(c.attached) != 0 {
+		if err := c.lockAux(sqlText); err != nil {
+			return nil, err
+		}
+	}
 	if rows, handled, perr := c.busyTimeoutPragmaEarly(sqlText); handled {
 		if perr != nil {
 			return nil, perr
@@ -2745,6 +2894,9 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		if c.shownAutoVacuum != 0 {
 			if stmt, err := engine.ParsePragma(sqlText); err == nil && stmt.Name == "auto_vacuum" && !stmt.HasValue &&
 				r33sIdentEq(cmp.Or(stmt.Schema, "main"), c.shownAutoVacuumSchema) {
+				if c.shownAutoVacuum < 0 {
+					return nil, fmt.Errorf("driver: unsupported PRAGMA auto_vacuum after a statement that C may not have run on %s", c.shownAutoVacuumSchema)
+				}
 				v := engine.Value{Typ: engine.Int, I: int64(c.shownAutoVacuum)}
 				return &Rows{cols: []string{"auto_vacuum"}, rows: [][]engine.Value{{v}}}, nil
 			}
@@ -3060,7 +3212,9 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		if err != nil {
 			return nil, err
 		}
-		return c.rowsWithDeclTypes(pager, sqlText, cols, rows), nil
+		r := c.rowsWithDeclTypes(pager, sqlText, cols, rows)
+		c.holdReadLocks(r, sqlText)
+		return r, nil
 	}
 
 	// THE SQLITE READ PATH IS GONE from here. Everything above returns, because a
@@ -3218,7 +3372,7 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 	}
 	r := &Rows{cols: cols, rows: rows, declTypes: declTypes}
 	if timeCols != nil {
-		r.timeCols, r.loc = timeCols, c.loc
+		r.timeCols, r.conn = timeCols, c
 	}
 	return r, nil
 }
@@ -3357,11 +3511,15 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
 			// database attached at that moment (sqlite3BeginTransaction), so
 			// none of them can be detached until it ends, and one that is busy
-			// fails the BEGIN. EXCLUSIVE takes only the write lock on an
-			// attachment, so it does not lock out the attachment's readers.
+			// fails the BEGIN. EXCLUSIVE locks out each one's readers too,
+			// outside WAL mode, as it does main's.
 			for _, a := range c.attached {
 				a.touchedInTxn = true
-				if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+				adb, err := c.auxTxnDB(a.path, a.name)
+				if nw := c.sessionOwning(adb); err == nil && excl && !nw.InWALMode() {
+					err = nw.BeginWriteTxn(true)
+				}
+				if err != nil {
 					c.abandonTxn()
 					return nil, err
 				}

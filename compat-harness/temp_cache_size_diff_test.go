@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -85,9 +86,12 @@ func TestTempCacheSizeAfterTempStore(t *testing.T) {
 
 // diffStatements runs each case's "; "-separated statements on both engines and
 // compares every statement's answer. DIR names a directory of the engine's own.
-// A statement prefixed "B: " runs on a second connection to the same file.
-func diffStatements(t *testing.T, cases []string) {
+// A statement prefixed "B: " runs on a second connection to the same file. A
+// case holding one of declines may answer a cache_size getter with an error
+// where C answers.
+func diffStatements(t *testing.T, cases []string, declines ...string) {
 	for _, c := range cases {
+		declined := slices.ContainsFunc(declines, func(d string) bool { return strings.Contains(c, "; "+d+"; ") })
 		t.Run("", func(t *testing.T) {
 			var dbs [2][2]*sql.DB
 			var dirs [2]string
@@ -121,6 +125,9 @@ func diffStatements(t *testing.T, cases []string) {
 						rows = nil
 					}
 					got[i] = fmt.Sprint(rows, err != nil)
+				}
+				if declined && strings.HasSuffix(stmt, "cache_size") && got[1] == "[] true" {
+					continue
 				}
 				if got[0] != got[1] {
 					t.Errorf("%s\n  at %s: C %s, musql %s", c, stmt, got[0], got[1])

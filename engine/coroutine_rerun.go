@@ -290,6 +290,12 @@ func cFromHasRightJoin(items []FromItem) bool {
 // the body is coded, seedOK whether it is known. ok is false where this does
 // not follow C.
 func cSelectRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *Program, seed logEst, seedOK bool) (logEst, bool) {
+	if cValuesCoroutine(body) {
+		// sqlite3MultiValues coded the clause when it was parsed, so the FROM
+		// loop skips it (select.c:8001) and its table keeps the estimate
+		// sqlite3ExpandSubquery gave it (select.c:5905).
+		return whereDefaultRowLogEst, true
+	}
 	if body == nil || body.ValuesArms != 0 || body.LimitParam != nil {
 		// A multi-row VALUES (multiSelectValues) and a LIMIT that is not an
 		// integer literal are not modelled.
@@ -332,6 +338,13 @@ func cSelectRowEst(body *SelectStmt, prog *Program, compile func(*SelectStmt) *P
 		}
 	}
 	return total, true
+}
+
+// cValuesCoroutine reports a multi-row VALUES clause sqlite3MultiValues codes
+// as a co-routine (valuesFoldCoroutine) and nothing more.
+func cValuesCoroutine(body *SelectStmt) bool {
+	return body != nil && body.ValuesArms != 0 && body.ValuesFold == valuesFoldCoroutine && len(body.Compound) == body.ValuesArms &&
+		len(body.OrderBy) == 0 && body.Limit == nil && body.LimitParam == nil && body.Offset == nil && body.OffsetParam == nil
 }
 
 // cRecursiveRowEst is generateWithRecursiveQuery's estimate for a recursive
@@ -766,7 +779,10 @@ func cSeriesScanEst(body *SelectStmt, limited bool, seed logEst, seedOK bool) (l
 // one C does not flatten (the caller's check). certain is false where the rule
 // reads something this does not model.
 func (p *ReadOnlyPager) cCoroutineVerdict(parent *SelectStmt, items []FromItem, i int, pushFree []bool) (coroutine, certain bool) {
-	_, cte, view, _ := p.cSubqueryBody(items[i])
+	sub, cte, view, _ := p.cSubqueryBody(items[i])
+	if cValuesCoroutine(sub) {
+		return true, true
+	}
 	if cte != nil {
 		if cte.m10d == cteM10dYes { // (2a)
 			return false, true

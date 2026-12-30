@@ -433,7 +433,7 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 			if isRowidAliasName(lname) && !ts.noRowid {
 				return ctx, 0, rowidColumnInfo, ce.UsingPinnedItem, nil
 			}
-			return nil, 0, nil, -1, fmt.Errorf("engine: no such column: %s", name)
+			return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: no such column: %s", name))
 		}
 		foundOffset, foundIdx := ts.offset, colIdx
 		foundCol := &ts.cols[colIdx]
@@ -464,7 +464,7 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 					// (qualifiedScopeAmbiguous, vdbe_codegen.go); this is the
 					// resolver the GROUP BY planner reads through.
 					if sameNamedScopeAlsoExposes(c.tables, &c.tables[i], name) {
-						return nil, 0, nil, -1, fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name)
+						return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name))
 					}
 					foundOffset, foundIdx := ts.offset, colIdx
 					foundCol := &ts.cols[colIdx]
@@ -490,7 +490,7 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 					// answers, b being coalesced away on the second copy).
 					for _, other := range c.tables[i+1:] {
 						if equalFoldName(other.name, qualifier) && !other.noRowid {
-							return nil, 0, nil, -1, fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name)
+							return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name))
 						}
 					}
 					return c, 0, rowidColumnInfo, i, nil
@@ -498,7 +498,7 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 				if isRowidAliasName(lname) && ts.groupRowidRel > 0 {
 					for _, other := range c.tables[i+1:] {
 						if equalFoldName(other.name, qualifier) && (!other.noRowid || other.groupMemberRowid) {
-							return nil, 0, nil, -1, fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name)
+							return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", qualifier, name))
 						}
 					}
 					return c, ts.offset + ts.groupRowidRel, groupRowidColumnInfo, -1, nil
@@ -582,13 +582,13 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 			}
 		}
 		if foundIdx == -1 && rowidCands > 1 {
-			return nil, 0, nil, -1, fmt.Errorf("engine: ambiguous column name: %s", name)
+			return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", name))
 		}
 		if foundIdx != -1 {
 			foundRowidTable, memberRowid = -1, -1
 		}
 		if ambiguous {
-			return nil, 0, nil, -1, fmt.Errorf("engine: ambiguous column name: %s", name)
+			return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: ambiguous column name: %s", name))
 		}
 		if restarted {
 			return c, foundOffset + foundIdx, foundCol, -1, nil
@@ -629,9 +629,9 @@ func resolveColumnEx(ctx *evalCtx, ce ColumnExpr) (foundCtx *evalCtx, idx int, c
 	if qualifier != "" {
 		// resolve.c:785-796 -- an unknown QUALIFIER is cnt==0 exactly like an
 		// unknown column, so C reports "no such column: <qualifier>.<name>".
-		return nil, 0, nil, -1, fmt.Errorf("engine: no such column: %s.%s", qualifier, name)
+		return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: no such column: %s.%s", qualifier, name))
 	}
-	return nil, 0, nil, -1, fmt.Errorf("engine: no such column: %s", name)
+	return nil, 0, nil, -1, checkSchema(fmt.Errorf("engine: no such column: %s", name))
 }
 
 // unqualifiedColumnNotFoundErr reports whether err is exactly the "no such

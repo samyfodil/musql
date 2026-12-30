@@ -286,25 +286,27 @@ func (db *DB) CreateView(sqlText string) error {
 		return fmt.Errorf("engine: parameters are not allowed in views")
 	}
 	if err := db.checkReservedObjectName(stmt.name); err != nil {
-		return err
+		return checkSchema(err)
 	}
 	// Collisions are scoped to the catalog this view is created in: a TEMP
 	// view may shadow a main table of the same name (view.test 14.x).
 	scope := createScope(stmt.isTemp)
 	if db.findViewMetaIn(scope, stmt.name) != nil {
 		if stmt.ifNotExi {
+			db.trace().verify(nil, db.cookieOf(stmt.isTemp))
 			return nil
 		}
-		return fmt.Errorf("engine: view %s already exists", stmt.name)
+		return checkSchema(fmt.Errorf("engine: view %s already exists", stmt.name))
 	}
 	if db.findTableMetaIn(scope, stmt.name) != nil {
 		if stmt.ifNotExi {
+			db.trace().verify(nil, db.cookieOf(stmt.isTemp))
 			return nil
 		}
-		return fmt.Errorf("engine: table %s already exists", stmt.name)
+		return checkSchema(fmt.Errorf("engine: table %s already exists", stmt.name))
 	}
 	if db.findIndexMetaIn(scope, stmt.name) != nil {
-		return fmt.Errorf("engine: there is already an index named %s", stmt.name)
+		return checkSchema(fmt.Errorf("engine: there is already an index named %s", stmt.name))
 	}
 	// Nor may it reference another database. This engine has one schema, so
 	// any qualifier that is not the local one is such a reference -- real
@@ -320,6 +322,7 @@ func (db *DB) CreateView(sqlText string) error {
 		stmt.selectStmt = dbFixer{localSchemaOr(db.localSchema)}.sel(stmt.selectStmt, nil)
 	}
 
+	db.trace().verify(nil, db.cookieOf(stmt.isTemp))
 	db.views = append(db.views, &viewMeta{
 		schemaSeq:  db.nextSchemaSeq(stmt.isTemp),
 		isTemp:     stmt.isTemp,
@@ -489,7 +492,7 @@ func rewriteViewNoSuchTable(err error) error {
 	if len(rest) >= 5 && equalFoldName(rest[:5], "main.") {
 		return err
 	}
-	return fmt.Errorf("%smain.%s", prefix, rest)
+	return keepCheckSchema(err, fmt.Errorf("%smain.%s", prefix, rest))
 }
 
 // viewOutputRows executes pcv's stored SELECT (via resolveDerivedRows --

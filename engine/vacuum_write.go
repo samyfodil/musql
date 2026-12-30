@@ -122,6 +122,7 @@ func (db *DB) execReindex(sqlText string) error {
 			if !db.reindexTargetExistsIn(scope, second) {
 				return fmt.Errorf("engine: unable to identify the object to be reindexed")
 			}
+			db.reindexVerify(scope, second)
 			return nil
 		}
 		if err := expectDropTrailer(p, "engine: REINDEX"); err != nil {
@@ -134,7 +135,12 @@ func (db *DB) execReindex(sqlText string) error {
 		// on purpose: "REINDEX NOCASE" is accepted but "REINDEX main.NOCASE"
 		// is "unable to identify the object to be reindexed" (verified
 		// directly), which is why the qualified branch above never consults it.
-		if isReindexCollationName(first) || db.reindexTargetExistsIn(scopeAny, first) {
+		if isReindexCollationName(first) {
+			db.reindexDatabases(first)
+			return nil
+		}
+		if db.reindexTargetExistsIn(scopeAny, first) {
+			db.reindexVerify(scopeAny, first)
 			return nil
 		}
 		return fmt.Errorf("engine: unable to identify the object to be reindexed")
@@ -144,7 +150,52 @@ func (db *DB) execReindex(sqlText string) error {
 		return err
 	}
 	// Bare "REINDEX": rebuild every index -- a no-op here.
+	db.reindexDatabases("")
 	return nil
+}
+
+// reindexDatabases is reindexDatabases (build.c): a write on each database
+// holding an index that uses collation coll, or any index for "". An
+// attached database's indexes are not in this catalog.
+func (db *DB) reindexDatabases(coll string) {
+	t := db.trace()
+	if t == nil {
+		return
+	}
+	for _, ix := range db.indexes {
+		if coll == "" || indexUsesCollation(ix, coll) {
+			t.verify(nil, db.cookieOf(ix.isTemp))
+		}
+	}
+	t.verifyMaybe(nil, t.attached()...)
+}
+
+// indexUsesCollation is collationMatch (build.c): a column of ix, not an
+// expression, compares with coll.
+func indexUsesCollation(ix *indexMeta, coll string) bool {
+	if ix.exprOrPartial {
+		return slices.ContainsFunc(ix.keys, func(k indexKey) bool { return k.expr == nil && equalFoldName(effectiveCollation(k.collation), coll) })
+	}
+	return slices.ContainsFunc(ix.colCollation, func(c string) bool { return equalFoldName(c, coll) })
+}
+
+// reindexVerify is sqlite3Reindex's write on the database of the table or
+// index name names: a table's when it has an index.
+func (db *DB) reindexVerify(scope schemaScope, name string) {
+	if t := db.findTableMetaIn(scope, name); t != nil {
+		for _, ix := range db.indexes {
+			if ix.isTemp == t.isTemp && equalFoldName(ix.table, t.name) {
+				db.trace().verify(nil, db.cookieOf(t.isTemp))
+			}
+		}
+		return
+	}
+	if db.findViewMetaIn(scope, name) != nil || db.findVtabMetaIn(scope, name) != nil {
+		return
+	}
+	if ix := db.findIndexMetaIn(scope, name); ix != nil {
+		db.trace().verify(nil, db.cookieOf(ix.isTemp))
+	}
 }
 
 // parseVacuumHead consumes "VACUUM [schema] [INTO]": the schema name, its
