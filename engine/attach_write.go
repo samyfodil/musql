@@ -886,19 +886,8 @@ func (db *DB) resolveUnqualifiedAcrossAttached(name string, kinds []string) (str
 		if a.pager == nil {
 			continue
 		}
-		rows, err := a.pager.Schema()
-		if err != nil {
-			continue
-		}
-		for _, r := range rows {
-			if !equalFoldName(r.Name, name) {
-				continue
-			}
-			for _, k := range kinds {
-				if equalFoldName(r.Type, k) {
-					return a.name, true
-				}
-			}
+		if rows, err := a.pager.Schema(); err == nil && CatalogHasObject(rows, name, kinds) {
+			return a.name, true
 		}
 	}
 	return "", false

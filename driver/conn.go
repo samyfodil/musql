@@ -1505,6 +1505,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 		if len(c.attached) != 0 && engine.IsBareAnalyze(sqlText) {
 			return c.analyzeEvery()
 		}
+		if verb, ok := engine.LeadingStatementVerb(sqlText); ok && verb == "REINDEX" {
+			return c.reindex(sqlText)
+		}
 		// SAVEPOINT/RELEASE/ROLLBACK TO open or join the connection's
 		// transaction (c.tx), exactly like BEGIN's -- the autocommit path below
 		// would commit the statement's own transaction at once. See

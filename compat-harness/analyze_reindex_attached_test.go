@@ -1,5 +1,5 @@
 // ANALYZE and REINDEX naming an attached database or an object in one, against
-// C SQLite (#838).
+// C SQLite (#838, #851).
 package compat
 
 import (
@@ -50,6 +50,13 @@ var analyzeAttachedStatements = []string{
 	"REINDEX expressions", "REINDEX aux.expressions", "REINDEX sqlite_master", "REINDEX aux.sqlite_master",
 	"REINDEX aux", "REINDEX main", "REINDEX temp", "REINDEX nosuch", "REINDEX aux.nosuch", "REINDEX nodb.n",
 	"REINDEX NoDb.n", "REINDEX main.n", "REINDEX aux.m", "REINDEX aux.tt",
+	"ANALYZE sqlite_autoindex_wr_1", "ANALYZE SQLITE_AUTOINDEX_WR_1", "ANALYZE sqlite_autoindex_wr_2", "ANALYZE sqlite_autoindex_n_1",
+	"REINDEX sqlite_autoindex_wr_1", "REINDEX sqlite_autoindex_wr_2", "DROP INDEX sqlite_autoindex_wr_1",
+	"ANALYZE aux.n extra", "ANALYZE n extra", "ANALYZE nosuch extra", "ANALYZE nodb.n extra", "REINDEX n extra",
+	"REINDEX aux.n extra", "REINDEX nosuch extra", "ANALYZE 5", "REINDEX 5", "ANALYZE ,", "ANALYZE +", "ANALYZE n 'x'",
+	`ANALYZE n "x"`, "ANALYZE n [x]", "ANALYZE n x'00'", "ANALYZE n 1.5", "ANALYZE 'n' n", "REINDEX n n;",
+	"ANALYZE n select", "ANALYZE n (", "ANALYZE aux.n.x", "ANALYZE aux . n extra", "ANALYZE aux.select",
+	"REINDEX aux.select", "ANALYZE aux.(", "ANALYZE aux.5", "ANALYZE aux.", "REINDEX aux.",
 }
 
 // analyzeAttachedRun runs stmt on a fresh main+aux+aux2 and returns what it
@@ -202,6 +209,9 @@ func TestDriverAnalyzeReindexSequences(t *testing.T) {
 	scripts["bare query only"] = slices.Concat(both, []string{"a PRAGMA query_only=1", "a ANALYZE", "a BEGIN", "a ANALYZE", "a COMMIT", "a PRAGMA query_only=0", stats[0], aux})
 	scripts["bare memory and wal"] = slices.Concat(both, []string{"a ATTACH ':memory:' AS mem", "a CREATE TABLE mem.q(v)", "a INSERT INTO mem.q VALUES(1)",
 		"a PRAGMA journal_mode=wal", "a ANALYZE", "a SELECT * FROM mem.sqlite_stat1"}, all)
+	for name, steps := range reindexLockScripts() {
+		scripts[name] = steps
+	}
 	withAndWithoutJIT(t, func(t *testing.T) {
 		for name, steps := range scripts {
 			t.Run(name, func(t *testing.T) {
@@ -215,4 +225,54 @@ func TestDriverAnalyzeReindexSequences(t *testing.T) {
 			})
 		}
 	})
+}
+
+// reindexLockScripts has a second connection write, read or be written while
+// REINDEX runs: it locks each database holding an index it rebuilds, and no
+// other (#851).
+func reindexLockScripts() map[string][]string {
+	setup := []string{
+		"a ATTACH '{d}/a.db' AS aux", "a ATTACH '{d}/b.db' AS aux2",
+		"a CREATE TABLE m(x)", "a CREATE TABLE aux.n(v)", "a CREATE TABLE aux2.p(v)",
+		"b ATTACH '{d}/a.db' AS aux", "b ATTACH '{d}/b.db' AS aux2",
+	}
+	auxIndex := []string{"a CREATE INDEX aux.ni ON n(v COLLATE nocase)", "a INSERT INTO aux.n VALUES('a'),('b')"}
+	mainIndex := []string{"a CREATE INDEX mi ON m(x)", "a INSERT INTO m VALUES(1),(2)"}
+	indexes := map[string][]string{
+		"none": nil, "aux": auxIndex, "main": mainIndex, "both": slices.Concat(auxIndex, mainIndex),
+		"temp":       {"a CREATE TEMP TABLE tt(a)", "a CREATE INDEX temp.tti ON tt(a)"},
+		"expression": {"a CREATE INDEX aux2.pe ON p(v+1)"},
+		"rowidless":  {"a CREATE TABLE aux.wr(a PRIMARY KEY) WITHOUT ROWID"},
+	}
+	scripts := map[string][]string{}
+	for label, ix := range indexes {
+		for _, stmt := range []string{"REINDEX", "REINDEX nocase", "REINDEX expressions"} {
+			for _, table := range []string{"main.m", "aux.n", "aux2.p"} {
+				write := "b INSERT INTO " + table + " VALUES(9)"
+				name := "reindex " + stmt + " " + label + " " + table
+				scripts[name+" writer"] = slices.Concat(setup, ix, []string{"b BEGIN", write,
+					"a " + stmt, "a BEGIN", "a " + stmt, "a COMMIT", "b COMMIT", "a " + stmt, write})
+				scripts[name+" reader"] = slices.Concat(setup, ix, []string{"b BEGIN", "b SELECT count(*) FROM " + table,
+					"a " + stmt, "a BEGIN", "a " + stmt, "a COMMIT", "b COMMIT", "a COMMIT", "a " + stmt, write})
+				scripts[name+" held"] = slices.Concat(setup, ix, []string{"a BEGIN", "a " + stmt, write,
+					"b SELECT count(*) FROM " + table, "a ROLLBACK", write, "a SAVEPOINT s", "a " + stmt, "a RELEASE s", write})
+			}
+			scripts["reindex "+stmt+" "+label+" query only"] = slices.Concat(setup, ix, []string{"a PRAGMA query_only=1",
+				"a " + stmt, "a BEGIN", "a " + stmt, "a COMMIT", "a PRAGMA query_only=0", "a " + stmt})
+		}
+	}
+	for label, stmt := range map[string]string{"table": "REINDEX n", "index": "REINDEX ni", "qualified": "REINDEX aux.ni"} {
+		for name, ix := range map[string][]string{"indexed": auxIndex, "bare table": nil} {
+			scripts["reindex named "+label+" "+name] = slices.Concat(setup, ix, []string{"b BEGIN", "b INSERT INTO aux.n VALUES(9)",
+				"a " + stmt, "a BEGIN", "a " + stmt, "a COMMIT", "b COMMIT", "b BEGIN", "b SELECT count(*) FROM aux.n",
+				"a " + stmt, "b COMMIT", "a BEGIN", "a " + stmt, "b INSERT INTO aux.n VALUES(9)", "a COMMIT"})
+		}
+	}
+	scripts["reindex main under another name"] = slices.Concat(setup, mainIndex, []string{"a ATTACH '{d}/main.db' AS self",
+		"a REINDEX", "a REINDEX self.mi", "a REINDEX mi", "a BEGIN", "a REINDEX", "a COMMIT"})
+	scripts["reindex one file twice"] = slices.Concat(setup, auxIndex, []string{"a ATTACH '{d}/a.db' AS again", "a REINDEX", "a REINDEX again.ni"})
+	scripts["reindex wal and memory"] = slices.Concat(setup, auxIndex, mainIndex, []string{"a ATTACH ':memory:' AS mem",
+		"a CREATE TABLE mem.q(v UNIQUE)", "a PRAGMA journal_mode=wal", "b BEGIN", "b SELECT count(*) FROM aux.n", "a REINDEX",
+		"a BEGIN", "a REINDEX", "a COMMIT", "b COMMIT", "b BEGIN", "b INSERT INTO aux.n VALUES(9)", "a REINDEX", "b COMMIT", "a REINDEX"})
+	return scripts
 }
