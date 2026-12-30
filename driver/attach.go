@@ -115,20 +115,8 @@ func (c *Conn) walLockedByAlias(sqlText string) error {
 		!strings.EqualFold(strings.TrimSpace(stmt.ValueText), "wal") {
 		return nil
 	}
-	paths := []string{c.path}
-	for _, a := range c.attached {
-		paths = append(paths, a.path)
-	}
-	var seen []os.FileInfo
-	for _, p := range paths {
-		fi, err := os.Stat(p)
-		if err != nil {
-			continue
-		}
-		if !engine.SegmentFileJournalWAL(p) && slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
-			return errors.New("driver: database is locked")
-		}
-		seen = append(seen, fi)
+	if c.aliasedFile(engine.SegmentFileJournalWAL) {
+		return errors.New("driver: database is locked")
 	}
 	return nil
 }
@@ -440,6 +428,14 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 	}
 
 	execSQL = sqlText
+	// A bare ANALYZE writes main and every attachment (analyzeEvery).
+	if engine.IsBareAnalyze(sqlText) {
+		for _, a := range c.attached {
+			c.markTouched(a.name)
+			c.routeAux = append(c.routeAux, a)
+		}
+		return c.path, "", sqlText, "", nil
+	}
 	if p, s, q, ok := c.routeMaintenance(sqlText); ok {
 		c.markTouched(s)
 		if a := c.attachmentAt(p); a != nil {
@@ -588,6 +584,87 @@ func (c *Conn) routeMaintenance(sqlText string) (path, schema, execSQL string, o
 	return path, schema, engine.MainQualifyMaintenance(sqlText, namesDatabase), true
 }
 
+// analyzeEvery is a bare ANALYZE with databases attached. C analyzes main and
+// each of them in one statement, holding every write lock first (sqlite3Analyze):
+// in autocommit that is BEGIN IMMEDIATE's transaction, inside one a savepoint.
+func (c *Conn) analyzeEvery() (res driver.Result, err error) {
+	// A second name for one file finds it locked by the first.
+	if c.aliasedFile(func(string) bool { return false }) {
+		return nil, fmt.Errorf("%w: one file is attached under two names", engine.ErrBusy)
+	}
+	const savepoint = "musql_analyze"
+	own := c.tx == nil
+	if own {
+		c.stmtText = "BEGIN IMMEDIATE"
+		if _, err := c.execTxnStmt(engine.TxnBegin); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, a := range c.attached {
+			if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := c.execSavepointStmt(engine.SavepointOpen, savepoint, "SAVEPOINT "+savepoint); err != nil {
+			return nil, err
+		}
+	}
+	defer func() {
+		switch {
+		case c.tx == nil: // the error rolled the transaction back
+		case own:
+			if err == nil {
+				_, err = c.execTxnStmt(engine.TxnCommit)
+			}
+			if err != nil && c.tx != nil {
+				c.abandonTxn()
+			}
+		default:
+			if err != nil {
+				if _, rerr := c.execSavepointStmt(engine.SavepointRollbackTo, savepoint, "ROLLBACK TO "+savepoint); rerr != nil {
+					err = errors.Join(err, rerr)
+				}
+			}
+			if _, rerr := c.execSavepointStmt(engine.SavepointRelease, savepoint, "RELEASE "+savepoint); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
+		if err != nil {
+			res = nil
+		}
+	}()
+	if _, err := c.execHeldTxn("ANALYZE main", nil); err != nil {
+		return nil, err
+	}
+	for _, a := range c.attached {
+		if _, err := c.execAuxTxn(a.path, a.name, "ANALYZE main", nil); err != nil {
+			return nil, err
+		}
+	}
+	return &execResult{lastInsertID: c.lastInsertRowid}, nil
+}
+
+// aliasedFile reports two of the connection's databases being one file,
+// ignoring the paths skip accepts.
+func (c *Conn) aliasedFile(skip func(path string) bool) bool {
+	paths := []string{c.path}
+	for _, a := range c.attached {
+		paths = append(paths, a.path)
+	}
+	var seen []os.FileInfo
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if !skip(p) && slices.ContainsFunc(seen, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+			return true
+		}
+		seen = append(seen, fi)
+	}
+	return false
+}
+
 // ownerOfMaintained is the attached database an unqualified ANALYZE or REINDEX
 // object resolves to, or "": C looks for an index in every database before a
 // table (sqlite3Analyze).
@@ -727,6 +804,8 @@ func (c *Conn) lockAux(sqlText string) error {
 		return nil
 	}
 	reads := isSelectStmt(sqlText)
+	// Its write locks are taken without reading first, so that they wait.
+	every := engine.IsBareAnalyze(sqlText)
 	var buf [4]*attachedDB
 	for _, a := range append(buf[:0], c.routeAux...) { // joinAux may route again
 		if !a.isMem {
@@ -734,7 +813,7 @@ func (c *Conn) lockAux(sqlText string) error {
 				return err
 			}
 		}
-		if c.tx == nil || a.path == path && !reads {
+		if c.tx == nil || every || a.path == path && !reads {
 			continue
 		}
 		if _, err := c.joinAux(a.path, a.name, false); err != nil {

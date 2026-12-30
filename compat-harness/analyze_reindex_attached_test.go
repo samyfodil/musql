@@ -32,8 +32,7 @@ var analyzeAttachedSetup = []string{
 }
 
 var analyzeAttachedStatements = []string{
-	// Not bare "ANALYZE": through the driver it analyzes main alone.
-	"ANALYZE main", "ANALYZE aux", "ANALYZE AUX", "ANALYZE 'aux'", `ANALYZE "aux2"`, "ANALYZE temp",
+	"ANALYZE", "analyze;", "/* c */ ANALYZE", "ANALYZE main", "ANALYZE aux", "ANALYZE AUX", "ANALYZE 'aux'", `ANALYZE "aux2"`, "ANALYZE temp",
 	"ANALYZE n", "ANALYZE N", "ANALYZE ni", "ANALYZE NI", "ANALYZE far", "ANALYZE fari", "ANALYZE ni2",
 	"ANALYZE both1", "ANALYZE bi", "ANALYZE m", "ANALYZE M", "ANALYZE clash", "ANALYZE c2", "ANALYZE nocase",
 	"ANALYZE wr", "ANALYZE av", "ANALYZE mv", "ANALYZE sqlite_schema", "ANALYZE sqlite_master", "ANALYZE sqlite_stat1",
@@ -173,6 +172,36 @@ func TestDriverAnalyzeReindexSequences(t *testing.T) {
 			"a ANALYZE aux", "a ANALYZE n", "a ANALYZE aux.ni", "b COMMIT", "a ANALYZE aux", aux,
 		}),
 	}
+	both := slices.Concat(attach, []string{
+		"a ATTACH '{d}/b.db' AS aux2", "a CREATE TABLE aux2.p(v)", "a INSERT INTO aux2.p VALUES(1),(2),(3)",
+		"a CREATE TABLE m(x)", "a CREATE INDEX mi ON m(x)", "a INSERT INTO m VALUES(1)",
+	})
+	aux2 := "a SELECT tbl, idx, stat FROM aux2.sqlite_stat1 ORDER BY 1,2,3"
+	all := []string{stats[0], aux, aux2}
+	scripts["bare rollback"] = slices.Concat(both,
+		[]string{"a BEGIN", "a ANALYZE", "a ROLLBACK"}, all,
+		[]string{"a BEGIN IMMEDIATE", "a ANALYZE"}, all, []string{"a DETACH aux", "a COMMIT"}, all,
+		[]string{"a INSERT INTO aux.n VALUES(9)", "a SAVEPOINT s", "a ANALYZE", "a ROLLBACK TO s"}, all,
+		[]string{"a DETACH aux2", "a RELEASE s"}, all,
+		[]string{"a SAVEPOINT musql_analyze", "a ANALYZE", "a ROLLBACK"}, all,
+		[]string{"a BEGIN", "a INSERT INTO aux2.p VALUES(4)", "a SELECT * FROM aux.n", "a ANALYZE", "a COMMIT", "a SELECT last_insert_rowid(), changes(), total_changes()"}, all)
+	other := []string{"b ATTACH '{d}/b.db' AS aux2"}
+	scripts["bare locked by a writer"] = slices.Concat(both, other,
+		[]string{"b BEGIN", "b INSERT INTO aux2.p VALUES(7)", "a ANALYZE"}, all,
+		[]string{"a BEGIN", "a ANALYZE"}, all,
+		[]string{"a INSERT INTO m VALUES(2)", "a COMMIT", "b COMMIT", "a ANALYZE"}, all)
+	scripts["bare locked by a reader"] = slices.Concat(both, other,
+		[]string{"b BEGIN", "b SELECT * FROM aux2.p", "a ANALYZE"}, all,
+		[]string{"a BEGIN", "a ANALYZE", "a COMMIT", "b COMMIT", "a COMMIT"}, all)
+	scripts["bare holds write locks"] = slices.Concat(both, other,
+		[]string{"a BEGIN", "a ANALYZE", "b INSERT INTO aux2.p VALUES(7)", "a ROLLBACK", "b INSERT INTO aux2.p VALUES(8)", "a SELECT * FROM aux2.p"}, all)
+	scripts["bare main under another name"] = slices.Concat(both, []string{"a ATTACH '{d}/main.db' AS self", "a ANALYZE", stats[0], aux,
+		"a BEGIN", "a ANALYZE", "a ROLLBACK", stats[0], aux})
+	scripts["bare one file twice"] = slices.Concat(both, []string{"a ATTACH '{d}/a.db' AS again", "a ANALYZE", stats[0], aux,
+		"a DETACH again", "a ANALYZE", stats[0], aux})
+	scripts["bare query only"] = slices.Concat(both, []string{"a PRAGMA query_only=1", "a ANALYZE", "a BEGIN", "a ANALYZE", "a COMMIT", "a PRAGMA query_only=0", stats[0], aux})
+	scripts["bare memory and wal"] = slices.Concat(both, []string{"a ATTACH ':memory:' AS mem", "a CREATE TABLE mem.q(v)", "a INSERT INTO mem.q VALUES(1)",
+		"a PRAGMA journal_mode=wal", "a ANALYZE", "a SELECT * FROM mem.sqlite_stat1"}, all)
 	withAndWithoutJIT(t, func(t *testing.T) {
 		for name, steps := range scripts {
 			t.Run(name, func(t *testing.T) {

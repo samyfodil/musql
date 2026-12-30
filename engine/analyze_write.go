@@ -144,6 +144,17 @@ func MaintenanceTarget(sqlText string) (verb, schema, name string, ok bool) {
 	return verb, nameText(m.schema), nameText(m.name), true
 }
 
+// IsBareAnalyze reports an ANALYZE naming nothing, which covers every database
+// but TEMP.
+func IsBareAnalyze(sqlText string) bool {
+	verb, lead := LeadingStatementVerb(sqlText)
+	if !lead || verb != "ANALYZE" {
+		return false
+	}
+	m, err := parseMaintenance(sqlText, verb)
+	return err == nil && m.name.Start == m.name.End
+}
+
 // MainQualifyMaintenance rewrites a statement MaintenanceTarget accepted to run
 // on the session of the database it names, which answers to "main": a database
 // name becomes "main", an object is qualified with it.
