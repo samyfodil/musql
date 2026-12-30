@@ -1122,7 +1122,10 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	}
 	if pager != nil && pager.r41ArmsHeld == 0 && len(stmt.Compound) == 0 && len(stmt.From) != 0 {
 		nCTE := len(stmt.CTEs)
+		was := pager.r41Trig
+		pager.r41Trig = enclosingTriggerCtx(outer)
 		stmt = pager.r41FlattenProjection(stmt)
+		pager.r41Trig = was
 		if len(stmt.CTEs) > nCTE {
 			// A WITH that came up with a flattened body (r41FlattenMultiItem,
 			// r41StarCompound).

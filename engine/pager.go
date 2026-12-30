@@ -192,6 +192,9 @@ type ReadOnlyPager struct {
 	// query (windowFlattenJoin): the parent C flattens into is the window's
 	// sub-select, and the copies land in window functions too.
 	r41WinParent bool
+	// r41Trig is the trigger whose body is being flattened: its NEW/OLD bind
+	// before C flattens (resolve.c), so a body's copy reads the same row.
+	r41Trig *trigCompileCtx
 	// r41LimitHeld is non-zero while compileCompound compiles any compound's
 	// arms: a subquery's LIMIT does not move onto a parent that is part of a
 	// compound (flattenSubquery's restriction (15)).

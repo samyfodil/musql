@@ -97,14 +97,51 @@ type Rows struct {
 	// boostText is the current chunk package boost's strings are cut from.
 	boostText []byte
 
-	// timeCols and loc are set for connections whose DSN asks for time coercion.
-	// timeCols[i] true means column i's DECLARED type should convert to time.Time.
+	// timeCols is set for connections whose DSN asks for time coercion, into
+	// conn's location. timeCols[i] true means column i's DECLARED type should
+	// convert to time.Time.
 	timeCols []bool
-	loc      *time.Location
+	// conn is set for rows that coerce time or hold locks (Conn.holdReadLocks).
+	conn *Conn
 
 	// declTypes are the result columns' declared types, when the connection
 	// asked for them (Conn.ReportDeclTypes); "" for a column with none.
 	declTypes []string
+}
+
+// rowLocks are the SHARED locks rows hold, from the first Next that leaves
+// rows to deliver until the last is read or Close.
+type rowLocks struct {
+	rows *Rows
+	main *engine.Session
+	aux  []*engine.Session
+}
+
+// lock takes the SHARED locks, keeping only those taken. One that cannot be
+// had leaves the rows, a snapshot already, as they are.
+func (l *rowLocks) lock() {
+	if l.main != nil {
+		if took, err := l.main.BeginStmtRead(); err != nil || !took {
+			l.main = nil
+		}
+	}
+	held := l.aux[:0]
+	for _, nw := range l.aux {
+		if took, err := nw.BeginStmtRead(); err == nil && took {
+			held = append(held, nw)
+		}
+	}
+	l.aux = held
+}
+
+// unlock gives back what lock took.
+func (l *rowLocks) unlock() {
+	if l.main != nil {
+		l.main.EndStmtRead()
+	}
+	for _, nw := range l.aux {
+		nw.EndStmtRead()
+	}
 }
 
 var _ driver.Rows = (*Rows)(nil)
@@ -122,12 +159,21 @@ func (r *Rows) ColumnTypeDatabaseTypeName(i int) string {
 	return ""
 }
 
-// Close implements driver.Rows. This is a no-op since the pager is already closed.
-func (r *Rows) Close() error { return nil }
+// Close implements driver.Rows: the rows are materialized, so it gives back
+// only the locks they hold.
+func (r *Rows) Close() error {
+	if r.conn != nil {
+		r.conn.unlockRows(r)
+	}
+	return nil
+}
 
 // Next implements driver.Rows: io.EOF once every row has been delivered.
 func (r *Rows) Next(dest []driver.Value) error {
 	if r.pos >= len(r.rows) {
+		if r.conn != nil {
+			r.conn.unlockRows(r)
+		}
 		return io.EOF
 	}
 	if r.slab.left == 0 {
@@ -136,9 +182,12 @@ func (r *Rows) Next(dest []driver.Value) error {
 	r.slab.left--
 	row := r.rows[r.pos]
 	r.pos++
+	if r.pos == 1 && r.conn != nil {
+		r.conn.lockRows(r)
+	}
 	for i, v := range row {
 		if i < len(r.timeCols) && r.timeCols[i] {
-			if tv, ok := declTypeTimeValue(v, r.loc); ok {
+			if tv, ok := declTypeTimeValue(v, r.conn.loc); ok {
 				dest[i] = tv
 				continue
 			}

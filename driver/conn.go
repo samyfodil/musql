@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -146,6 +145,17 @@ type Conn struct {
 	// before (route's fast path). When non-empty, each statement is routed to
 	// the single database it references; see attach.go's package comment.
 	attached []*attachedDB
+	// routeAux and routeMain are the databases the statement route last saw
+	// references: the attachments, and whether main (or TEMP) is one.
+	routeAux  []*attachedDB
+	routeMain bool
+
+	// heldRows are the SHARED locks of the open autocommit rows holding them,
+	// and pendingRows those of the newest rows until their first Next
+	// (holdReadLocks). Kept here and reused, so a read allocates nothing for
+	// them.
+	heldRows    []rowLocks
+	pendingRows rowLocks
 
 	// ndbs is the held write session for each ATTACHed database file, keyed by
 	// path; main's own is c.ndb. See sessionFor.
@@ -730,7 +740,10 @@ func (c *Conn) lockTxStmt(sqlText string) error {
 	}
 	read, write := c.mainTxnOf(c.tx, sqlText)
 	if !read && !write {
-		if _, _, ok := engine.SavepointStmt(sqlText); !ok {
+		// A read of attachments alone leaves main's session as it was, so its
+		// first access may still start from main's newest state.
+		auxRead := len(c.attached) != 0 && !c.routeMain && len(c.routeAux) != 0 && isSelectStmt(sqlText)
+		if _, _, ok := engine.SavepointStmt(sqlText); !ok && !auxRead {
 			c.txFresh = false
 		}
 		return nil
@@ -813,15 +826,85 @@ func (c *Conn) writesMain(sqlText string) bool {
 	return write
 }
 
-// mainTxnOf is db's MainTxnOf for a statement routed to main: one routed to
-// an ATTACHed database locks only that file (auxTxnDB).
+// mainTxnOf is db's MainTxnOf for a statement routed to main. One that names
+// only attachments takes no lock on main, and one routed to an attachment
+// writes only that file (auxTxnDB), reading main if it names it.
 func (c *Conn) mainTxnOf(db *engine.DB, sqlText string) (read, write bool) {
 	if len(c.attached) != 0 {
-		if path, _, _, _, err := c.route(sqlText); err != nil || path != c.path {
+		path, _, _, _, err := c.route(sqlText)
+		if err != nil || !c.routeMain {
 			return false, false
+		}
+		if path != c.path {
+			return true, false
 		}
 	}
 	return db.MainTxnOf(sqlText)
+}
+
+// holdReadLocks has the rows of an autocommit read hold SHARED, from their
+// first Next, on each rollback-journal file the statement read: C's statement
+// holds it until it ends, so no other connection commits under rows still
+// open. A result whose one row the first Next delivers takes none.
+func (c *Conn) holdReadLocks(r *Rows, sqlText string) {
+	p := &c.pendingRows
+	p.rows, p.main, p.aux = nil, nil, p.aux[:0]
+	if c.tx != nil || len(r.rows) < 2 || c.ndb == nil {
+		return
+	}
+	if len(c.attached) == 0 || c.routeMain {
+		read := true
+		if c.temp != nil || c.tempOpened {
+			read, _ = c.ndb.DB.MainTxnOf(sqlText)
+		}
+		if read {
+			p.main = c.ndb
+		}
+	}
+	if len(c.attached) != 0 {
+		for _, a := range c.routeAux {
+			if nw := c.ndbs[a.path]; nw != nil {
+				p.aux = append(p.aux, nw)
+			}
+		}
+	}
+	if p.main != nil || len(p.aux) != 0 {
+		p.rows, r.conn = r, c
+	}
+}
+
+// lockRows takes the SHARED locks pendingRows prepared for r.
+func (c *Conn) lockRows(r *Rows) {
+	if c.pendingRows.rows != r {
+		return
+	}
+	if len(c.heldRows) < cap(c.heldRows) {
+		c.heldRows = c.heldRows[:len(c.heldRows)+1]
+	} else {
+		c.heldRows = append(c.heldRows, rowLocks{})
+	}
+	h := &c.heldRows[len(c.heldRows)-1]
+	*h, c.pendingRows = c.pendingRows, rowLocks{aux: h.aux[:0]}
+	h.lock()
+}
+
+// unlockRows gives back the locks r holds.
+func (c *Conn) unlockRows(r *Rows) {
+	if c.pendingRows.rows == r {
+		c.pendingRows.rows = nil
+	}
+	for i := range c.heldRows {
+		h := &c.heldRows[i]
+		if h.rows != r {
+			continue
+		}
+		h.unlock()
+		last := len(c.heldRows) - 1
+		*h, c.heldRows[last] = c.heldRows[last], *h
+		c.heldRows[last].rows = nil
+		c.heldRows = c.heldRows[:last]
+		return
+	}
 }
 
 // waitCommit is Session.WaitCommit for main and every attachment the
@@ -1294,6 +1377,11 @@ func (c *Conn) execArgs(sqlText string, args []engine.Value) (driver.Result, err
 	c.stmtText = sqlText
 	if c.tx != nil && c.ndb != nil && !c.ndb.WriteTxnHeld() {
 		if err := c.lockTxStmt(sqlText); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.attached) != 0 {
+		if err := c.lockAux(sqlText); err != nil {
 			return nil, err
 		}
 	}
@@ -2419,15 +2507,9 @@ func (c *Conn) schemaCorruptRefuses(sqlText string) error {
 // top of every read and write, does, because C takes it at the next file access
 // (the pragma alone excludes nobody; TestLockingModeExclusiveOracleSpec).
 // Leaving takes effect in the getter at once and the lock survives until the
-// next access ends.
-//
-// The unqualified setter entering the mode with a database attached is
-// declined, as the engine declines it: C's locks every attached file too. The
-// exception is attachments already exclusive, which took it from the default.
+// next access ends. The unqualified setter moves every attachment's mode too,
+// whose lock its next access takes (applyAuxLockingMode).
 func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
-	if exclusive && bare && slices.ContainsFunc(c.attached, func(a *attachedDB) bool { return !a.lockingExclusive }) {
-		return false, fmt.Errorf("driver: unsupported PRAGMA locking_mode=exclusive while databases are ATTACHed (C SQLite's unqualified setter locks every attached file as well, which this connection would have to hold a descriptor on each of)")
-	}
 	walMode := engine.SegmentFileJournalWAL(c.path)
 	if exclusive && !c.lockingMain {
 		c.lockingEnteredInWAL = walMode
@@ -2454,17 +2536,16 @@ func (c *Conn) lockingModeSet(exclusive, bare bool) (refused bool, err error) {
 }
 
 // attachedLockingMode answers "PRAGMA <attached>.locking_mode [= <mode>]" from
-// that database's own mode. An attachment is exclusive only by taking the
-// connection default; no lock is held on it, so entering here is declined.
+// that database's own mode, whose lock its next access takes or gives back
+// (applyAuxLockingMode).
 func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driver.Rows, error) {
 	if a.isMem {
 		return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode on a memory-backed database", a.name)
 	}
 	if want, ok := engine.LockingModeRequested(stmt); ok {
-		if want && !a.lockingExclusive {
-			return nil, fmt.Errorf("driver: unsupported PRAGMA %s.locking_mode=exclusive (the lock is held on the main database only)", a.name)
-		}
-		if !want && !engine.SegmentFileJournalWAL(a.path) {
+		if want {
+			a.lockingExclusive = true
+		} else if !engine.SegmentFileJournalWAL(a.path) {
 			a.lockingExclusive = false
 		}
 	}
@@ -2497,8 +2578,7 @@ func (c *Conn) attachedLockingMode(stmt *engine.PragmaStmt, a *attachedDB) (driv
 //
 // No lock is involved for the getter, an unrecognized value (getLockingMode
 // treats "=xyz" as a query), or "temp." (always EXCLUSIVE, unchangeable). A
-// memory-backed database is declined (lockingModeResult), as is entering the
-// mode with a database attached (lockingModeSet).
+// memory-backed database is declined (lockingModeResult).
 func (c *Conn) lockingModePragma(sqlText string) (driver.Rows, bool, error) {
 	stmt, err := engine.ParsePragma(sqlText)
 	if err != nil || stmt == nil || stmt.Name != "locking_mode" {
@@ -2744,6 +2824,11 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 	c.stmtText = sqlText
 	if c.tx != nil && c.ndb != nil && !c.ndb.WriteTxnHeld() {
 		if err := c.lockTxStmt(sqlText); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.attached) != 0 {
+		if err := c.lockAux(sqlText); err != nil {
 			return nil, err
 		}
 	}
@@ -3127,7 +3212,9 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		if err != nil {
 			return nil, err
 		}
-		return c.rowsWithDeclTypes(pager, sqlText, cols, rows), nil
+		r := c.rowsWithDeclTypes(pager, sqlText, cols, rows)
+		c.holdReadLocks(r, sqlText)
+		return r, nil
 	}
 
 	// THE SQLITE READ PATH IS GONE from here. Everything above returns, because a
@@ -3285,7 +3372,7 @@ func (c *Conn) queryWriteSessionArgs(sqlText string, args []engine.Value, target
 	}
 	r := &Rows{cols: cols, rows: rows, declTypes: declTypes}
 	if timeCols != nil {
-		r.timeCols, r.loc = timeCols, c.loc
+		r.timeCols, r.conn = timeCols, c
 	}
 	return r, nil
 }
@@ -3424,11 +3511,15 @@ func (c *Conn) execTxnStmt(kind engine.TxnKind) (driver.Result, error) {
 			// BEGIN IMMEDIATE / EXCLUSIVE starts a write transaction on every
 			// database attached at that moment (sqlite3BeginTransaction), so
 			// none of them can be detached until it ends, and one that is busy
-			// fails the BEGIN. EXCLUSIVE takes only the write lock on an
-			// attachment, so it does not lock out the attachment's readers.
+			// fails the BEGIN. EXCLUSIVE locks out each one's readers too,
+			// outside WAL mode, as it does main's.
 			for _, a := range c.attached {
 				a.touchedInTxn = true
-				if _, err := c.auxTxnDB(a.path, a.name); err != nil {
+				adb, err := c.auxTxnDB(a.path, a.name)
+				if nw := c.sessionOwning(adb); err == nil && excl && !nw.InWALMode() {
+					err = nw.BeginWriteTxn(true)
+				}
+				if err != nil {
 					c.abandonTxn()
 					return nil, err
 				}
