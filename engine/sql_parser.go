@@ -93,6 +93,9 @@ type parser struct {
 	// triggerVars counts the parameters of a trigger's WHEN clause and body that
 	// survive the parse; a fold that drops an operand uncounts them.
 	triggerVars int
+	// keptFolds counts the ANDs sqlite3ExprAnd reduces to 0 that this parse
+	// keeps with a subquery in them.
+	keptFolds int
 
 	// raiseIgnoreDeclined is set while parsing a trigger body INSERT/UPDATE/DELETE:
 	// RAISE(IGNORE) inside one abandons the whole trigger program, an unwind this
@@ -868,12 +871,14 @@ func (p *parser) parseSelectCore() (*SelectStmt, error) {
 
 	if p.consumeKeyword("WHERE") {
 		done := p.shapeClause()
+		folds := p.keptFolds
 		w, err := p.parseExpr()
 		done()
 		if err != nil {
 			return nil, err
 		}
 		stmt.Where = w
+		stmt.keptFold = p.keptFolds > folds
 	}
 
 	if p.consumeKeyword("GROUP") {
@@ -2435,6 +2440,12 @@ func isFalseOperand(e Expr) bool {
 	return false
 }
 
+// andFoldsAtParse reports an AND that sqlite3ExprAnd reduces to 0: one side is
+// false and neither holds a function.
+func andFoldsAtParse(x BinaryExpr) bool {
+	return (isFalseOperand(x.L) || isFalseOperand(x.R)) && !exprHasFuncCall(x.L) && !exprHasFuncCall(x.R)
+}
+
 // maxExprDepth is SQLITE_MAX_EXPR_DEPTH's default. A chain of n operands of
 // one left-associative operator is a tree of height n, so the n-th operand past
 // the limit is C's "Expression tree is too large" (expr.c: sqlite3ExprCheckHeight).
@@ -2465,13 +2476,16 @@ func (p *parser) parseAnd() (Expr, error) {
 		// sqlite3ExprAnd (expr.c) drops both operands of "0 AND x" unless one
 		// holds a function, and with them any parameter CREATE TRIGGER would
 		// have refused.
-		if p.triggerVars > vars && (isFalseOperand(l) || isFalseOperand(r)) &&
-			!exprHasFuncCall(l) && !exprHasFuncCall(r) {
+		if p.triggerVars > vars && andFoldsAtParse(BinaryExpr{Op: "AND", L: l, R: r}) {
 			p.triggerVars = vars
 			l = LiteralExpr{Val: boolValue(false)}
 			continue
 		}
-		l = BinaryExpr{Op: "AND", L: l, R: r}
+		and := BinaryExpr{Op: "AND", L: l, R: r}
+		if andFoldsAtParse(and) && (exprContainsSubquery(l) || exprContainsSubquery(r)) {
+			p.keptFolds++
+		}
+		l = and
 	}
 	return l, nil
 }

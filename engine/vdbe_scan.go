@@ -184,6 +184,7 @@ func skipLimitZeroBody(stmt *SelectStmt, prog *Program) {
 // collected (empty on the first). armOrdered is compiler.armOrdered. Everything
 // else is compileSelectScanRow's own documented behavior.
 func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, rowOuter *evalCtx, box *hoistBox, hoisted []hoistSpec, armOrdered bool) (prog *Program, err error) {
+	defer keptFoldUnsure(&prog, stmt.keptFold)
 	// noSolution is where.c's "no query solution" for this statement
 	// (selectIndexedByNoSolution below). C raises it from sqlite3WhereBegin,
 	// AFTER sqlite3SelectPrep has resolved every name, so any error the rest

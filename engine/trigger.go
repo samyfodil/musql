@@ -937,6 +937,7 @@ func (db *DB) CreateTrigger(sqlText string) error {
 	}
 	if existing := db.findTriggerMetaIn(createScope(isTemp), stmt.name); existing != nil {
 		if stmt.ifNotExi {
+			db.trace().verify(nil, db.cookieOf(isTemp))
 			return nil
 		}
 		return fmt.Errorf("engine: trigger %s already exists", stmt.name)
@@ -1021,6 +1022,8 @@ func (db *DB) CreateTrigger(sqlText string) error {
 		db.noteTempTriggerCreated()
 		db.tempTrigHash.insert(stmt.name)
 	}
+	// sqlite3FinishTrigger's sqlite3BeginWriteOperation.
+	db.trace().verify(nil, db.cookieOf(isTemp))
 	db.triggers = append(db.triggers, &triggerMeta{
 		schemaSeq:       db.nextSchemaSeq(isTemp),
 		isTemp:          isTemp,
@@ -1063,7 +1066,7 @@ func (db *DB) resolveCreateTriggerAttachedTarget(stmt *parsedCreateTrigger) (*at
 			return nil, fmt.Errorf("engine: trigger %s cannot reference objects in database %s", stmt.name, stmt.tableSchemaText)
 		}
 		if !db.attachedHasTable(ad, stmt.table) {
-			return nil, fmt.Errorf("engine: no such table: %s.%s", stmt.tableSchemaText, stmt.table)
+			return nil, checkSchema(fmt.Errorf("engine: no such table: %s.%s", stmt.tableSchemaText, stmt.table))
 		}
 		return ad, nil
 	}
@@ -1072,9 +1075,9 @@ func (db *DB) resolveCreateTriggerAttachedTarget(stmt *parsedCreateTrigger) (*at
 			return ad, nil
 		}
 		// The TEMP/MAIN/attached search leaves the name unqualified (build.c:373).
-		return nil, fmt.Errorf("engine: no such table: %s", stmt.table)
+		return nil, checkSchema(fmt.Errorf("engine: no such table: %s", stmt.table))
 	}
-	return nil, fmt.Errorf("engine: no such table: main.%s", stmt.table)
+	return nil, checkSchema(fmt.Errorf("engine: no such table: main.%s", stmt.table))
 }
 
 // removeTrigger removes tr from db.triggers, mirroring removeView (view.go)
@@ -1128,14 +1131,16 @@ func (db *DB) DropTrigger(sqlText string) error {
 	}
 	if !unknownSchema {
 		if tr := db.findTriggerMetaIn(scope, bare); tr != nil {
+			db.trace().verify(nil, db.cookieOf(tr.isTemp))
 			db.removeTrigger(tr)
 			return nil
 		}
 	}
 	if ifExists {
+		db.trace().verifyNamed(nil, db.cookieScope(scope))
 		return nil
 	}
-	return fmt.Errorf("engine: no such trigger: %s", display)
+	return checkSchema(fmt.Errorf("engine: no such trigger: %s", display))
 }
 
 // ---- OLD/NEW pseudo-table scopes ----

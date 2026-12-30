@@ -193,7 +193,9 @@ func TestExplainAutoVacuumTempStatements(t *testing.T) {
 		"INSERT INTO tt SELECT 1", "INSERT INTO temp.nosuch VALUES(1)", "SELECT * FROM temp.nosuch", "SELECT nosuch FROM tt", "SELECT * FROM tt WHERE a IN (SELECT a FROM t)", "SELECT (SELECT count(*) FROM t) FROM tt", "UPDATE tt SET a=(SELECT a FROM t)",
 		"CREATE VIRTUAL TABLE temp.f USING fts4(x)", "CREATE VIRTUAL TABLE temp.f USING rtree(i,a,b)",
 		"WITH c AS (SELECT 1) SELECT * FROM c", "SELECT * FROM (SELECT 1)", "SELECT * FROM json_each('[1]')", "SELECT * FROM pragma_table_info('tt')", "SELECT 1 FROM tt UNION SELECT 1 FROM t", "PRAGMA table_info(tt)", "PRAGMA temp.table_info(tt)", "PRAGMA temp.index_list(tt)",
-		"SELECT 'x from t'", "ROLLBACK", "COMMIT", "DETACH nosuch", "SAVEPOINT q")
+		"SELECT 'x from t'", "ROLLBACK", "COMMIT", "DETACH nosuch", "SAVEPOINT q",
+		"WITH c AS (SELECT * FROM t) SELECT 1", "WITH c AS (SELECT * FROM t) SELECT * FROM tt", "WITH c AS (SELECT * FROM t) SELECT * FROM c",
+		"WITH c AS (SELECT * FROM tt) SELECT * FROM c", "SELECT * FROM tt LIMIT (SELECT count(*) FROM t)")
 	add(tv, "SELECT * FROM tv", "DROP VIEW tv", "DROP VIEW temp.tv", "CREATE TEMP VIEW tv AS SELECT 2", "CREATE TEMP TRIGGER r INSTEAD OF INSERT ON tv BEGIN SELECT 1; END")
 	add("CREATE TEMP VIEW mv AS SELECT * FROM t; ", "SELECT * FROM mv", "DROP VIEW mv")
 	add(ttr, "DROP TRIGGER ttr", "DROP TRIGGER temp.ttr", "INSERT INTO tt VALUES(1)", "DROP TABLE tt", "CREATE TEMP TRIGGER ttr AFTER INSERT ON tt BEGIN SELECT 1; END")
@@ -242,6 +244,27 @@ func TestExplainAutoVacuumTempStatements(t *testing.T) {
 				t.Errorf("tx=%v %s%s: C %s, musql %s", inTx, x[0], x[1], got[0], got[1])
 			}
 		}
+	}
+}
+
+// A statement whose programs leave unknown whether C started main's
+// transaction, here a subquery C's parse drops (sqlite3ExprAnd), makes the
+// getter decline rather than guess.
+func TestExplainAutoVacuumDeclinesUnknown(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, s := range []string{"PRAGMA auto_vacuum=1", "CREATE TABLE t(a)", "CREATE TEMP TABLE tt(a)",
+		"EXPLAIN PRAGMA auto_vacuum=2", "SELECT * FROM tt WHERE 0 AND (SELECT 1 FROM t)"} {
+		if _, _, err := queryAll(db, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	if _, rows, err := queryAll(db, "PRAGMA auto_vacuum"); err == nil {
+		t.Errorf("PRAGMA auto_vacuum answered %v, want a decline", rows)
 	}
 }
 

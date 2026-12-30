@@ -1461,7 +1461,7 @@ func rewriteGroupExpr(e Expr, groupExprs []Expr, groupAffs []affinity, groupColl
 			// correlated reference to pass through (which then declined as a
 			// capability gap). semanticf keeps it out of declineOrSemantic's
 			// "unsupported" rewording.
-			return nil, semanticf("%s", berr.Error())
+			return nil, semanticf("%s", berr)
 		}
 		if berr != nil {
 			// A GROUP BY term this query's own scopes cannot resolve -- a

@@ -25,7 +25,7 @@ func validateUpsertTargetQualifiers(stmt *insertStmt, tbl *tableMeta, up *upsert
 			if len(quals) == 2 {
 				written += "." + quals[1]
 			}
-			return semanticf("engine: no such column: %s.%s", written, up.targetCols[i])
+			return checkSchema(semanticf("engine: no such column: %s.%s", written, up.targetCols[i]))
 		}
 	}
 	return nil

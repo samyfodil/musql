@@ -429,14 +429,20 @@ type Conn struct {
 	// FROM sqlite_temp_master" is an opener), and once open it stays open.
 	tempOpened bool
 
-	// cookieWatch is set while main's schema cookie may be stale, or the running
-	// statement may make it so (a PRAGMA, a rebuild of main's session): only then
-	// does a statement pay for followMainCookie.
+	// cookieWatch is set while a schema cookie may be stale, or the running
+	// statement may make one so (a PRAGMA, a rebuild of main's session): only
+	// then does a statement pay for following them (beforeStatement).
 	cookieWatch bool
+	// cookieText is the statement cookieTrace follows.
+	cookieText string
+	// cookieTrace is set on the connection's sessions and pagers once a
+	// statement is followed: for a stale cookie, or for main's transaction.
+	cookieTrace *engine.CookieTrace
 
 	// shownAutoVacuum is the mode an EXPLAIN's auto_vacuum left C reporting for
 	// database shownAutoVacuumSchema, or 0: it holds until that database's next
-	// transaction reads the file again (requestAutoVacuum).
+	// transaction reads the file again (requestAutoVacuum). -1 is either, after
+	// a statement whose programs left that unknown.
 	shownAutoVacuum       int
 	shownAutoVacuumSchema string
 
@@ -1008,6 +1014,7 @@ func (c *Conn) openWriteOrCreatePath(path string) (*engine.DB, error) {
 	// ...and the tuning values, one of which the WRITE compiler reads
 	// (reverse_unordered_selects). See engine's DB.SetPragmaTuningValues.
 	db.SetPragmaTuningValues(c.pragmaState)
+	db.SetCookieTrace(c.cookieTrace)
 	// The TEMP database is per CONNECTION, not per statement: this session
 	// writes its temp objects into the file the previous statement's session
 	// created, and reads them back from it. See engine/temp_store.go.
@@ -1130,65 +1137,113 @@ func mayLeadWith(sqlText string, lower byte) bool {
 // verifies it.
 func (c *Conn) noteRebuild(nw *engine.Session) {
 	if nw == c.ndb && nw.TakeSchemaMoved() {
-		c.ensurePragmaState().StaleMainCookie()
-		c.cookieWatch = true
+		c.ensurePragmaState().StaleCookie("main")
+		if !c.cookieTrace.On() {
+			// The statement being run was not followed: it is now.
+			c.cookieWatch = true
+			c.classifyCookies(c.stmtText)
+		}
 	}
 }
 
-// afterStatement follows main's schema cookie after a statement the caller ran,
-// when cookieWatch asks for it. execArgs and queryArgs leave this to their
-// callers, so a statement they run for another is followed once, as that one.
+// beforeStatement and afterStatement follow the schema cookies across a
+// statement the caller runs, when cookieWatch asks for it. execArgs and
+// queryArgs leave this to their callers, so a statement they run for another
+// is followed once, as that one.
+func (c *Conn) beforeStatement(sqlText string) {
+	if c.cookieWatch {
+		c.classifyCookies(sqlText)
+	}
+}
+
 func (c *Conn) afterStatement(sqlText string, err error) {
 	if c.cookieWatch {
-		c.followMainCookie(sqlText, err)
+		c.followCookies(sqlText, err)
 	}
 }
 
 // execArgsFollowed and queryArgsFollowed are execArgs and queryArgs for a
-// statement of the caller's own (afterStatement).
+// statement of the caller's own.
 func (c *Conn) execArgsFollowed(sqlText string, args []engine.Value) (driver.Result, error) {
+	c.beforeStatement(sqlText)
 	res, err := c.execArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return res, err
 }
 
 func (c *Conn) queryArgsFollowed(sqlText string, args []engine.Value) (driver.Rows, error) {
+	c.beforeStatement(sqlText)
 	rows, err := c.queryArgs(sqlText, args)
 	c.afterStatement(sqlText, err)
 	return rows, err
 }
 
-// followMainCookie follows main's schema cookie across a statement that ran
-// under cookieWatch. A statement that verifies it while it is stale makes
-// OP_Transaction reset main's and temp's schemas, which its reprepare reads
-// again (vdbe.c).
-func (c *Conn) followMainCookie(sqlText string, err error) {
-	if c.pragmaState.MainCookieStale() {
-		db := c.tx
-		if db == nil && c.ndb != nil {
-			db = c.ndb.DB
-		}
-		checked, known := false, false
-		if db != nil {
-			checked, known = db.MainCookieChecked(sqlText, err)
-		}
-		c.pragmaState.CheckMainCookie(checked, known, c.tempOpened)
+// classifyCookies follows sqlText's cookie checks: its programs report them as
+// they start, and the other statements' implementations where C codes them
+// (engine.CookieTrace).
+func (c *Conn) classifyCookies(sqlText string) {
+	c.cookieText = ""
+	if !c.pragmaState.CookiesStale() && !c.followsMain() {
+		return
 	}
+	c.cookieText = sqlText
+	if c.cookieTrace == nil {
+		c.cookieTrace = &engine.CookieTrace{}
+		if c.ndb != nil {
+			c.ndb.SetCookieTrace(c.cookieTrace)
+		}
+	}
+	if c.tx != nil {
+		c.tx.SetCookieTrace(c.cookieTrace)
+	}
+	c.cookieTrace.Start(c.pragmaState, cookieCatalog{c}, c.tempOpened)
+}
+
+// followCookies applies a statement that ran under cookieWatch: one that
+// verifies a stale cookie makes OP_Transaction reset that database's schema
+// and temp's, which its reprepare reads again (vdbe.c).
+func (c *Conn) followCookies(sqlText string, err error) {
+	var v engine.CookieVerdict
+	prepared, known := true, c.cookieText != "" && c.cookieText == sqlText
+	switch {
+	case known:
+		v, prepared = c.cookieTrace.Stop(err)
+	case c.pragmaState.CookiesStale():
+		// Not followed from its start: it may have checked any.
+		v.All = true
+		c.pragmaState.CheckCookies(v, c.tempOpened)
+	}
+	c.cookieText = ""
 	if err == nil && isPragmaStmt(sqlText) {
-		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue &&
-			(stmt.Schema == "" || r33sIdentEq(stmt.Schema, "main")) {
-			c.ensurePragmaState().StaleMainCookie()
+		if stmt, perr := engine.ParsePragma(sqlText); perr == nil && stmt.Name == "schema_version" && stmt.HasValue {
+			c.ensurePragmaState().StaleCookie(stmt.Schema)
 		}
 	}
-	c.followMainTxn(sqlText, err)
-	c.cookieWatch = c.pragmaState.MainCookieStale() || c.shownAutoVacuum != 0 ||
-		c.tx != nil && c.watchMain && !c.mainHeld
+	c.followMainTxn(sqlText, err, v, prepared, known)
+	c.cookieWatch = c.pragmaState.CookiesStale() || c.followsMain()
+}
+
+// followsMain says the next statement must be followed for whether it starts
+// main's transaction (followMainTxn).
+func (c *Conn) followsMain() bool {
+	return c.shownAutoVacuum != 0 || c.tx != nil && c.watchMain && !c.mainHeld
+}
+
+// cookieCatalog is the connection's attached databases, for the trace.
+type cookieCatalog struct{ c *Conn }
+
+func (k cookieCatalog) AttachedNames() []string {
+	names := make([]string, len(k.c.attached))
+	for i, a := range k.c.attached {
+		names[i] = a.name
+	}
+	return names
 }
 
 // followMainTxn drops shownAutoVacuum when a statement starts main's
 // transaction, which reads the file's mode again (lockBtree); one already held
 // reads nothing.
-func (c *Conn) followMainTxn(sqlText string, failed error) {
+func (c *Conn) followMainTxn(sqlText string, failed error, verified engine.CookieVerdict, prepared, known bool) {
 	held := c.tx != nil && c.mainHeld
 	if held || c.shownAutoVacuum == 0 && !(c.tx != nil && c.watchMain) {
 		return
@@ -1197,13 +1252,21 @@ func (c *Conn) followMainTxn(sqlText string, failed error) {
 	if db == nil && c.ndb != nil {
 		db = c.ndb.DB
 	}
-	starts := db == nil || !db.StartsNoMainTransaction(sqlText, failed)
+	starts, sure := true, true
+	if db != nil {
+		var none bool
+		none, sure = db.StartsNoMainTransaction(sqlText, failed, verified, prepared, known)
+		starts = !none
+	}
 	// ATTACH and DETACH may change what another name means.
-	if starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')) {
+	switch {
+	case !sure && c.shownAutoVacuum != 0:
+		c.shownAutoVacuum = -1
+	case starts || c.shownAutoVacuumSchema != "main" && (mayLeadWith(sqlText, 'a') || mayLeadWith(sqlText, 'd')):
 		c.shownAutoVacuum = 0
 	}
 	// A statement that failed to prepare holds nothing.
-	c.mainHeld = starts && failed == nil
+	c.mainHeld = starts && sure && failed == nil
 }
 
 // watchTxn starts following whether the transaction just opened on db holds
@@ -1264,6 +1327,7 @@ func (c *Conn) stampConnState(p *engine.ReadOnlyPager) {
 	// about it reports the -2000 default however many times the connection set
 	// the value -- a wrong answer, not a gap. See Conn.pragmaState.
 	p.SetPragmaTuningValues(c.pragmaState)
+	p.SetCookieTrace(c.cookieTrace)
 }
 
 // openSessionOrCreateFile is the *DB of the session this connection holds for
@@ -2830,6 +2894,9 @@ func (c *Conn) queryArgs(sqlText string, args []engine.Value) (driver.Rows, erro
 		if c.shownAutoVacuum != 0 {
 			if stmt, err := engine.ParsePragma(sqlText); err == nil && stmt.Name == "auto_vacuum" && !stmt.HasValue &&
 				r33sIdentEq(cmp.Or(stmt.Schema, "main"), c.shownAutoVacuumSchema) {
+				if c.shownAutoVacuum < 0 {
+					return nil, fmt.Errorf("driver: unsupported PRAGMA auto_vacuum after a statement that C may not have run on %s", c.shownAutoVacuumSchema)
+				}
 				v := engine.Value{Typ: engine.Int, I: int64(c.shownAutoVacuum)}
 				return &Rows{cols: []string{"auto_vacuum"}, rows: [][]engine.Value{{v}}}, nil
 			}

@@ -208,7 +208,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 		// materialized source (temp_catalog.go). Reaching main's b-tree here
 		// would report main's rows under temp's name -- a WRONG answer.
 		if scope == scopeTemp {
-			return nil, fmt.Errorf("engine: no such table: %s", name)
+			return nil, checkSchema(fmt.Errorf("engine: no such table: %s", name))
 		}
 		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1, catalogName: "sqlite_master"}, nil
 	}
@@ -221,7 +221,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 	// is the answer.
 	found := findSchemaTableRow(rows, scope, name)
 	if found == nil {
-		return nil, fmt.Errorf("engine: no such table: %s", name)
+		return nil, checkSchema(fmt.Errorf("engine: no such table: %s", name))
 	}
 	if found.RootPage == 0 && !isCreateVirtualTableSQL(found.SQL) {
 		// An ordinary table whose catalog row names NO b-tree: only a direct
@@ -327,7 +327,7 @@ func (p *ReadOnlyPager) hintedIndexRow(name, table string, scope schemaScope) (*
 		}
 		return r, nil
 	}
-	return nil, fmt.Errorf("engine: no such index: %s", name)
+	return nil, checkSchema(fmt.Errorf("engine: no such index: %s", name))
 }
 
 // outputColumn is one resolved result-column: its expression and its
@@ -1156,6 +1156,14 @@ func limitOffsetPseudoRowRefs(e Expr, outer *evalCtx) Expr {
 	return syn.Columns[0].Expr
 }
 
+// failLimit fails a statement that ran with a LIMIT or OFFSET OP_MustBeInt
+// refuses.
+func failLimit(cols *[]string, rows *[][]Value, err *error, mismatch error) {
+	if *err == nil {
+		*cols, *rows, *err = nil, nil, mismatch
+	}
+}
+
 // execSelect executes a parsed SelectStmt; it is the reentrant entry point,
 // called with outer == nil for a top-level statement and with the enclosing
 // row's evalCtx for a subquery that needs it.
@@ -1235,6 +1243,12 @@ func (p *ReadOnlyPager) execSelect(stmt *SelectStmt, outer *evalCtx, params []Va
 		resolved := *stmt
 		if stmt.LimitParam != nil {
 			n, ferr := foldLimitOffsetExpr(p, limitOffsetPseudoRowRefs(stmt.LimitParam, outer), params)
+			if errors.Is(ferr, errLimitNotInteger) {
+				// OP_MustBeInt raises it as the program starts: it runs as
+				// LIMIT 0, and fails.
+				defer failLimit(&cols, &rows, &err, ferr)
+				ferr = nil
+			}
 			if ferr != nil {
 				return nil, nil, ferr
 			}
@@ -1248,6 +1262,10 @@ func (p *ReadOnlyPager) execSelect(stmt *SelectStmt, outer *evalCtx, params []Va
 		}
 		if resolved.OffsetParam != nil {
 			n, ferr := foldLimitOffsetExpr(p, limitOffsetPseudoRowRefs(stmt.OffsetParam, outer), params)
+			if errors.Is(ferr, errLimitNotInteger) {
+				defer failLimit(&cols, &rows, &err, ferr)
+				ferr, resolved.Limit = nil, &n
+			}
 			if ferr != nil {
 				return nil, nil, ferr
 			}
@@ -1517,14 +1535,14 @@ func validateColumnRefs(e Expr, ctx *evalCtx) error {
 		// or no pager to check with, declines.
 		if x.Schema != "" && !(ctx.checkConstraintTable != "" && equalFoldName(x.Qualifier, ctx.checkConstraintTable)) {
 			if ctx.pager == nil {
-				return fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier)
+				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier))
 			}
 			ok, serr := ctx.pager.qualifierResolves(x.Schema)
 			if serr != nil {
 				return serr
 			}
 			if !ok {
-				return fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier)
+				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier))
 			}
 		}
 		_, _, _, _, err := resolveColumn(ctx, x.Qualifier, x.Name)
@@ -2072,7 +2090,7 @@ func expandSelectList(sel []SelectColumn, scopes []tableScope, mode colNameMode)
 					// make the column ambiguous (sameNamedScopeAlsoExposes), per reference: "SELECT
 					// 123 FROM t1 JOIN t1 USING(x)" answers, "*" errors.
 					if sameNamedScopeAlsoExposes(scopes, &scopes[si], c.Name) {
-						return nil, fmt.Errorf("engine: ambiguous column name: %s.%s", ts.name, c.Name)
+						return nil, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", ts.name, c.Name))
 					}
 					if ts.coalesceFallback != nil {
 						if _, hasFallback := ts.coalesceFallback[r33sFoldIdent(c.Name)]; hasFallback {

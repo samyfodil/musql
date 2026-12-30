@@ -625,9 +625,6 @@ type DB struct {
 	// spareMachine is a scrubbed VDBE machine runWrite keeps for the session's
 	// next statement (getMachineFrom); nil while one is running.
 	spareMachine *vdbe
-	// ddlHitTemp says the last DROP or ALTER TABLE named a temp object
-	// (noteDDLTarget).
-	ddlHitTemp bool
 	// lastVerbRaw is mainReadTxnOf's raw statement text, and lastVerbRawVerb /
 	// lastVerbRawOK its leading verb: a memo keyed on the text itself.
 	lastVerbRaw     string
@@ -779,6 +776,7 @@ type DB struct {
 	// observable behavior -- see pragma_tuning.go. SnapshotPager copies it onto
 	// the reader so a getter answers what the writer set.
 	pragmaState *PragmaConnState
+	cookieTrace *CookieTrace
 
 	//	// attachedReaders are the other attached databases a cross-database DML
 	//	// statement's source SELECT or subquery may read ("INSERT INTO main.t
@@ -980,6 +978,7 @@ func (db *DB) stampPager(p *ReadOnlyPager) {
 		}
 	}
 	p.sharedPlans = db.plans
+	p.cookieTrace = db.cookieTrace
 	// ...and the statistics the connection last loaded, which is what C's
 	// planner prices with -- not whatever sqlite_stat1 holds now.
 	p.setPlanStats(db.planStats())

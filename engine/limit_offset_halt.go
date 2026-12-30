@@ -140,7 +140,7 @@ func foldLimitOffsetValue(pager *ReadOnlyPager, e Expr, args []Value) (Value, er
 	if err != nil {
 		return Value{}, err
 	}
-	rows, err := prog.exec(pager, args)
+	rows, err := pager.execFold(prog, args)
 	if err != nil {
 		return Value{}, err
 	}
