@@ -1,8 +1,8 @@
 package compat
 
 // This file tests COMPOUND ORDER BY resolution scope. C SQLite restricts ORDER BY
-// term resolution to explicit aliases and ordinals; this engine resolves against
-// derived column names as well.
+// term resolution to explicit aliases, ordinals and each arm's own FROM, and so
+// does this engine.
 
 import (
 	"encoding/json"
@@ -26,7 +26,7 @@ var coCases = []struct {
 	// AS clause, so resolveAsName does not match it; resolveOrderByTermToExprList
 	// then resolves the double-quoted token as SQLite's double-quoted-string
 	// misfeature rather than a column, which matches no result expression.
-	{"derived-name-no-correlation", `SELECT q+0 FROM ot UNION SELECT 9 ORDER BY "q+0"`, true},
+	{"derived-name-no-correlation", `SELECT q+0 FROM ot UNION SELECT 9 ORDER BY "q+0"`, false},
 	// ...and with a real AS clause it is ENAME_NAME, so both engines accept.
 	{"explicit-alias-control", `SELECT q+0 AS "q+0" FROM ot UNION SELECT 9 ORDER BY "q+0"`, false},
 
@@ -34,7 +34,7 @@ var coCases = []struct {
 	// correlated, so nc.pSrcList is empty and nc.pNext is 0: the term resolves
 	// nowhere and the compound is rejected.
 	{"correlated-arm-bare-name",
-		"SELECT k, (SELECT ot.q UNION SELECT 9 ORDER BY q LIMIT 1) FROM ot GROUP BY k", true},
+		"SELECT k, (SELECT ot.q UNION SELECT 9 ORDER BY q LIMIT 1) FROM ot GROUP BY k", false},
 	// The same statement with the alias that makes rule 2 fire: accepted by both.
 	{"correlated-arm-aliased",
 		"SELECT k, (SELECT ot.q AS q UNION SELECT 9 ORDER BY q LIMIT 1) FROM ot GROUP BY k", false},

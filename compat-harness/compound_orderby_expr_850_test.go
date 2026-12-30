@@ -59,16 +59,85 @@ func TestCompoundOrderByExpr850(t *testing.T) {
 		"SELECT a.v+s.x FROM u AS a JOIN s ON a.v<s.v UNION ALL SELECT 0 ORDER BY v+x",
 		"SELECT a.v+s.x FROM u AS a JOIN s ON a.v<s.v UNION ALL SELECT 0 ORDER BY u.v+x",
 		"SELECT s.v+1 FROM s UNION SELECT u.v+2 FROM u ORDER BY x+1",
+		// A result alias stands for its expression (lookupName, NC_UEList),
+		// but only where the arm's FROM has no such name, and each arm takes
+		// its own aliases.
+		"SELECT v AS z, u.v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT v AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC",
+		"SELECT v AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 COLLATE nocase DESC",
+		"SELECT v AS z, v+1 FROM u UNION SELECT 1, 2 ORDER BY \"z\"+1",
+		"SELECT v+1 AS z FROM u UNION SELECT 5 ORDER BY z+1",
+		"SELECT w AS v, v+1 FROM u UNION ALL SELECT 'q', 0 ORDER BY v+1",
+		"SELECT w AS v, u.v+1 FROM u UNION ALL SELECT 'q', 0 ORDER BY v+1 DESC",
+		"SELECT 5, 0 UNION SELECT v AS z, v+1 FROM u ORDER BY z+1",
+		"SELECT 5 AS z, 0 UNION ALL SELECT v AS z, v+1 FROM u ORDER BY z+1",
+		"SELECT 6 AS z, 7 UNION ALL SELECT v, v+1 FROM u ORDER BY z+1",
+		"SELECT w AS z, w||'' FROM u UNION ALL SELECT 'B', 'B' ORDER BY z||'' COLLATE nocase",
+		"SELECT count(v) AS z, count(v)+1 FROM u UNION SELECT 9, 9 ORDER BY z+1",
+		"SELECT CASE WHEN v>1 THEN 1 END AS z, v+1 FROM u UNION SELECT 1, 2 ORDER BY z+1",
+		"SELECT u.w AS v, u.w||'' FROM u, s WHERE u.v=s.v-1 UNION ALL SELECT 'q', 'r' ORDER BY v||''",
+		// A bare name is an AS name or an expression: an implicit name is not
+		// looked up as a name.
+		"SELECT u.v FROM u, s WHERE u.v=s.v UNION SELECT 9 ORDER BY v",
+		"SELECT v+1 FROM u UNION SELECT 2 ORDER BY \"v+1\"",
+		// A FULL JOIN's unqualified USING column is a coalesce() of its
+		// copies, a plain RIGHT JOIN's the right-hand table's.
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY u.v+1",
+		"SELECT u.v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
+		"SELECT u.v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY u.v+1",
+		"SELECT v*1, w FROM u FULL JOIN s USING(v) UNION ALL SELECT 0, '' ORDER BY v*1 DESC",
+		"SELECT v FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY u.v",
+		"SELECT u.v FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v",
+		"SELECT v+1 FROM u RIGHT JOIN s USING(v) UNION SELECT 0 ORDER BY s.v+1",
+		"SELECT v+1 FROM u RIGHT JOIN s USING(v) UNION SELECT 0 ORDER BY u.v+1",
+		"SELECT s.v+1 FROM u RIGHT JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
+		// likely() is not peeled off an unresolved term: it is compared as a
+		// function.
+		"SELECT likely(u.v+1) FROM u UNION SELECT 5 ORDER BY likely(v+1)",
+		"SELECT unlikely(u.v+1) FROM u UNION SELECT 5 ORDER BY unlikely(v+1) DESC",
+		"SELECT likelihood(u.v+1, 0.5) FROM u UNION SELECT 5 ORDER BY likelihood(v+1, 0.5)",
+		"SELECT likelihood(u.v+1, 0.5) FROM u UNION SELECT 5 ORDER BY likelihood(v+1, 0.25)",
+		"SELECT u.v+1 FROM u UNION SELECT 5 ORDER BY likely(v+1)",
+		"SELECT likely(u.v+1) FROM u UNION SELECT 5 ORDER BY v+1",
+		"SELECT u.v, 0 FROM u UNION SELECT 5, 1 ORDER BY likely(2)",
+		"SELECT u.v FROM u UNION SELECT 5 ORDER BY likely(v)",
+		"SELECT u.w FROM u UNION SELECT 'B' ORDER BY likely(w) COLLATE nocase",
 	} {
 		differ(t, q, append(append([]string{}, setup...), q))
 	}
 
-	// C substitutes the result alias z, which this does not follow, and a
-	// RIGHT or FULL JOIN's USING column is a coalesce whose identity this does
-	// not track: both decline rather than guess.
+	// A trigger's NEW and OLD rows resolve in the term (TK_TRIGGER), after
+	// the arm's FROM; the INTEGER PRIMARY KEY is the rowid.
+	for _, tc := range []struct{ event, body string }{
+		{"UPDATE", "SELECT new.b+1, 0 FROM u UNION SELECT 0, 0 ORDER BY new.b+1"},
+		{"UPDATE", "SELECT new.b+1, old.b+1 UNION SELECT 0, 9 ORDER BY old.b+1"},
+		{"UPDATE", "SELECT new.b+1, old.b+1 UNION SELECT 0, 9 ORDER BY NEW.B+1 DESC"},
+		{"UPDATE", "SELECT new.a+1, old.b+1 UNION SELECT 0, 9 ORDER BY new.rowid+1"},
+		{"UPDATE", "SELECT new.b, 0 UNION SELECT 0, 1 ORDER BY new.b"},
+		{"UPDATE", "SELECT new.b+1, 0 UNION SELECT 0, 1 ORDER BY new.c+1"},
+		{"UPDATE", "SELECT old.b+1, 0 UNION SELECT 0, 1 ORDER BY new.b+1"},
+		{"UPDATE", "SELECT b+1, 0 FROM t UNION SELECT 0, 1 ORDER BY new.b+1"},
+		{"UPDATE", "SELECT new.b+1, 0 FROM t AS new UNION SELECT 0, 1 ORDER BY new.b+1"},
+		{"INSERT", "SELECT new.b+1, 0 UNION SELECT 0, 1 ORDER BY new.b+1"},
+		{"INSERT", "SELECT new.b+1, 0 UNION SELECT 0, 1 ORDER BY old.b+1"},
+	} {
+		stmts := append(append([]string{}, setup...),
+			"CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+			"INSERT INTO t VALUES(1, 2, 3)",
+			"CREATE TABLE lg(k, m, n)",
+			"CREATE TRIGGER tr AFTER "+tc.event+" ON t BEGIN INSERT INTO lg SELECT 'x', * FROM ("+tc.body+"); END",
+			"UPDATE t SET b=b+10",
+			"INSERT INTO t VALUES(5, 6, 7)",
+			"SELECT * FROM lg")
+		differ(t, tc.event+" "+tc.body, stmts)
+	}
+
+	// A FULL JOIN's USING column is a coalesce() call to C, which this does
+	// not compare with one written out: declined rather than guessed.
 	for _, q := range []string{
-		"SELECT v AS z, u.v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
-		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY u.v+1",
+		"SELECT coalesce(u.v,s.v)+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)+1",
 	} {
 		res := run(t, "musql", append(append([]string{}, setup...), q))
 		last := res[len(res)-1]

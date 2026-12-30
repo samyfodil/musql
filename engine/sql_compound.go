@@ -9,8 +9,10 @@ package engine
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -319,7 +321,7 @@ func collatedTextKey(collation string, s []byte, enc TextEncoding) []byte {
 //
 //	(1) a literal positive-integer ordinal; else
 //	(2..N) walking the arms left to right, trying for each
-//	    (a) resolveAsName: a bare reference to that arm's output names/aliases,
+//	    (a) resolveAsName: a bare reference to that arm's AS names (ENAME_NAME),
 //	    (b) resolveOrderByTermToExprList: the term resolved in that arm's FROM
 //	        scope and matched by column identity (or structural equality for a
 //	        non-column term) against that arm's select list.
@@ -375,12 +377,14 @@ func resolveCompoundOrderIndex(e Expr, cols []string, arms []armOutput, term int
 			}
 			return 0, errCompoundOrderUnsupported
 		}
-		// (a) resolveAsName: bare name against this arm's own output names/
-		// aliases (alias-first, so an alias beats an underlying-expression
-		// match at a different position, exactly like SQLite).
+		// (a) resolveAsName: bare name against this arm's own AS names, which
+		// a "*" also gives its columns (alias-first, so an alias beats an
+		// underlying-expression match at a different position, exactly like
+		// SQLite). An implicit name is matched as an expression in (b), so
+		// "SELECT t.a FROM t, s ... ORDER BY a" with s.a too is ambiguous.
 		if isBare && !arm.unnamed {
 			for i := 0; i < ncols && i < len(arm.outCols); i++ {
-				if equalFoldName(arm.outCols[i].name, bareName) {
+				if arm.outCols[i].aliased && equalFoldName(arm.outCols[i].name, bareName) {
 					return i, nil
 				}
 			}
@@ -416,32 +420,43 @@ var errCompoundOrderUnsupported = fmt.Errorf("engine: unsupported ORDER BY term 
 
 // matchArmSelectExpr matches term against arm's select-list expressions --
 // resolveOrderByTermToExprList's half (the alias half is resolveAsName, done
-// by the caller). A column reference is matched by identity
-// (resolveColumnIndex in arm's scope) against output columns resolving to the
-// same column, so "ORDER BY t1.a" and "ORDER BY a" both match output "a"; a
-// name that does not resolve in this arm matches nothing. A non-column term
-// is resolved in arm too and compared by exprCompareTri, so "ORDER BY v+1"
-// matches "u.v+1"; one it cannot compare falls back to structural equality
-// ("ORDER BY CAST(b AS TEXT)"), which C is guaranteed to accept too. triUnknown
-// means C's answer for this arm cannot be told.
+// by the caller). A column reference is matched against output columns
+// resolving to the same thing (armOutput.ref), so "ORDER BY t1.a" and "ORDER
+// BY a" both match output "a"; a name that does not resolve in this arm
+// matches nothing. A non-column term is resolved in arm too (armResolveTerm)
+// and compared by exprCompareTri, so "ORDER BY v+1" matches "u.v+1"; one it
+// cannot compare falls back to structural equality ("ORDER BY CAST(b AS
+// TEXT)"), which C is guaranteed to accept too. triUnknown means C's answer
+// for this arm cannot be told.
 func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
-	scopes := arm.scopes()
 	if ce, ok := term.(ColumnExpr); ok {
-		id, ok := armColumnIdentity(scopes, ce)
-		if !ok {
+		k, id := arm.ref(ce)
+		switch k {
+		case refNone:
 			// A double-quoted name this arm cannot resolve is a string here
 			// too, and can equal a result expression.
 			if ce.Qualifier == "" && ce.FallbackLiteral != nil {
 				return matchArmSelectExpr(LiteralExpr{Val: *ce.FallbackLiteral}, arm, ncols)
 			}
 			return 0, triNo
+		case refAmbiguous:
+			return 0, triNo
+		case refUnknown:
+			return 0, triUnknown
 		}
 		for i := 0; i < ncols && i < len(arm.outCols); i++ {
-			oce, ok := stripOrderCollate(arm.outCols[i].expr).(ColumnExpr)
+			out := stripOrderCollate(arm.outCols[i].expr)
+			oce, ok := out.(ColumnExpr)
 			if !ok {
+				if k == refCoalesce && hasCoalesceCall(out) {
+					return 0, triUnknown
+				}
 				continue
 			}
-			if oid, ok := armColumnIdentity(scopes, oce); ok && oid == id {
+			switch ko, oid := arm.ref(oce); {
+			case ko == refUnknown || ko == refAmbiguous:
+				return 0, triUnknown
+			case ko == k && oid == id:
 				return i, triYes
 			}
 		}
@@ -455,31 +470,42 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 		}
 		return 0, triNo
 	}
-	if m := armResolvesTerm(term, arm); m != triYes {
+	term, m := armResolveTerm(term, arm)
+	if m != triYes {
 		return 0, m
 	}
+	// A FULL JOIN's USING column is a coalesce() call to C, which this does
+	// not compare with one written out.
+	if arm.fullJoinCoalesces() && (hasCoalesceCall(term) || slices.ContainsFunc(arm.outCols, func(c outputColumn) bool { return hasCoalesceCall(c.expr) })) {
+		return 0, triUnknown
+	}
 	col := func(x, y ColumnExpr) tri {
+		xk, xid := arm.ref(x)
 		if x.FallbackLiteral == nil && y.FallbackLiteral == nil {
 			if equalFoldName(x.Qualifier, y.Qualifier) && equalFoldName(x.Name, y.Name) {
 				return triYes
 			}
 		} else if x.Qualifier == y.Qualifier && x.Name == y.Name {
+			// The same string, unless the result's name is an enclosing
+			// query's column.
+			if xk == refNone && arm.resolvesOutward(x) {
+				return triUnknown
+			}
 			return triYes
 		}
-		xid, xok := armColumnIdentity(scopes, x)
-		yid, yok := armColumnIdentity(scopes, y)
+		yk, yid := arm.ref(y)
 		switch {
-		case !yok:
-			// y is a string, the only unresolved reference armResolvesTerm
+		case yk == refNone:
+			// y is a string, the only unresolved reference armResolveTerm
 			// lets through.
-			if xok || x.FallbackLiteral != nil {
+			if xk != refNone || x.FallbackLiteral != nil {
 				return triNo
 			}
 			return triUnknown
-		case !xok || refIsRightJoinCoalesced(scopes, x) || refIsRightJoinCoalesced(scopes, y):
+		case xk == refNone || xk == refAmbiguous || xk == refUnknown || yk == refUnknown:
 			return triUnknown
 		}
-		return triOf(xid == yid)
+		return triOf(xk == yk && xid == yid)
 	}
 	for i := 0; i < ncols && i < len(arm.outCols); i++ {
 		switch exprCompareTri(stripOrderCollate(arm.outCols[i].expr), term, col) {
@@ -493,56 +519,196 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 }
 
 // compoundTermComparable reports whether matchArmSelectExpr compares term as
-// C does: every node one exprCompareTri compares, and not a likely() call,
-// which C may or may not have peeled off by then.
+// C does: every node one exprCompareTri compares. A likely() term is not
+// peeled: C peels it only once resolved (EP_Unlikely), and a compound's ORDER
+// BY is matched before it is resolved.
 func compoundTermComparable(term Expr) bool {
-	if f, ok := term.(FuncExpr); ok {
-		switch r33sFoldIdent(f.Name) {
-		case "likely", "unlikely", "likelihood":
-			return false
-		}
-	}
 	return sameTermColumns(term, func(ColumnExpr) bool { return true })
 }
 
-// armResolvesTerm is sqlite3ResolveExprNames of a compound ORDER BY term in
-// one arm, which resolves names against that arm's FROM only: triNo when a
-// reference resolves to nothing there, which C takes as no match in this arm,
-// and triUnknown where C may resolve it to something this scope does not hold
-// (a result alias, a trigger's NEW or OLD row) or a RIGHT or FULL JOIN's
-// coalesced column. A double-quoted name that is nothing else is a string.
-func armResolvesTerm(term Expr, arm armOutput) tri {
-	scopes := arm.scopes()
-	res := triYes
-	sameTermColumns(term, func(c ColumnExpr) bool {
-		if _, ok := armColumnIdentity(scopes, c); ok {
-			if refIsRightJoinCoalesced(scopes, c) {
-				res = triUnknown
-				return false
+// armRefKind is what lookupName resolves a column reference to in one arm.
+type armRefKind uint8
+
+const (
+	refNone      armRefKind = iota // nothing in this arm
+	refAmbiguous                   // more than one thing, an error in C
+	refUnknown                     // something this cannot tell apart
+	refColumn                      // a FROM table's column (TK_COLUMN)
+	refCoalesce                    // a FULL JOIN's USING column, coalesce() of its copies
+	refTrigger                     // a trigger's NEW or OLD row (TK_TRIGGER)
+)
+
+// ref is what lookupName resolves c to in this arm, the only scope C gives a
+// compound ORDER BY term: a FROM column, the coalesce() C builds for an
+// unqualified USING column merged by a FULL JOIN (where the last RIGHT or
+// FULL JOIN is a plain RIGHT JOIN, the right-hand table's column), or, where
+// the FROM has no such name, a trigger's NEW or OLD row, whose INTEGER
+// PRIMARY KEY is its rowid. A name two FROM items hold is an error, and is
+// not looked up further. id tells two of one kind apart.
+func (a armOutput) ref(c ColumnExpr) (armRefKind, int) {
+	scopes := a.scopes()
+	if id, ok := armColumnIdentity(scopes, c); ok {
+		if c.Qualifier == "" && refIsRightJoinCoalesced(scopes, c) && !rightJoinColumnInC(scopes, c) {
+			n := 0
+			for i := range scopes {
+				if _, ok := scopes[i].coalesceFallback[r33sFoldIdent(c.Name)]; ok {
+					n++
+				}
 			}
-			return true
+			if n != 1 {
+				return refUnknown, 0
+			}
+			return refCoalesce, id
 		}
-		switch {
-		case c.Qualifier == "" && arm.hasOutputName(c.Name),
-			equalFoldName(c.Qualifier, "new"), equalFoldName(c.Qualifier, "old"):
-			res = triUnknown
-		case c.Qualifier == "" && c.FallbackLiteral != nil:
-			return true
-		default:
-			res = triNo
+		return refColumn, id
+	}
+	switch _, _, _, _, err := resolveColumn(&evalCtx{tables: scopes}, c.Qualifier, c.Name); {
+	case errors.Is(err, errAmbiguousColumn):
+		return refAmbiguous, 0
+	case !errors.Is(err, errNoSuchColumn):
+		return refUnknown, 0
+	}
+	if a.trig == nil {
+		if equalFoldName(c.Qualifier, "new") || equalFoldName(c.Qualifier, "old") {
+			return refUnknown, 0
 		}
-		return false
-	})
-	return res
+		return refNone, 0
+	}
+	side, ok := a.trig.pseudoRowSide(c.Qualifier)
+	if !ok || c.Schema != "" {
+		return refNone, 0
+	}
+	col := -1
+	if i, ok := buildColIndex(a.trig.cols)[r33sFoldIdent(c.Name)]; ok {
+		if !a.trig.cols[i].IsRowidAlias {
+			col = i
+		}
+	} else if !isRowidAliasName(c.Name) || a.trig.noRowid {
+		return refNone, 0
+	}
+	return refTrigger, (col+1)*2 + side
 }
 
-func (a armOutput) hasOutputName(name string) bool {
-	for _, c := range a.outCols {
-		if equalFoldName(c.name, name) {
+// resolvesOutward reports whether c, which names nothing in this arm,
+// resolves in an enclosing query.
+func (a armOutput) resolvesOutward(c ColumnExpr) bool {
+	if a.ctx == nil || a.ctx.outer == nil {
+		return false
+	}
+	_, _, _, _, err := resolveColumn(a.ctx.outer, c.Qualifier, c.Name)
+	return err == nil
+}
+
+func (a armOutput) fullJoinCoalesces() bool {
+	for _, s := range a.scopes() {
+		if len(s.coalesceFallback) != 0 {
 			return true
 		}
 	}
 	return false
+}
+
+func hasCoalesceCall(e Expr) bool {
+	return !walkExprShallow(e, func(f FuncExpr) bool { return !equalFoldName(f.Name, "coalesce") })
+}
+
+// armResolveTerm is sqlite3ResolveExprNames of a compound ORDER BY term in one
+// arm (resolveOrderByTermToExprList), returning the resolved term: a name is
+// looked up as armOutput.ref does, then, if unqualified, among the arm's
+// result aliases (NC_UEList), whose expression lookupName puts in its place.
+// triNo when a name resolves to nothing, which C takes as no match in this
+// arm; triUnknown where an alias is not followed. A double-quoted name that is
+// nothing else is a string.
+func armResolveTerm(term Expr, arm armOutput) (Expr, tri) {
+	var m, r tri
+	switch x := term.(type) {
+	case ColumnExpr:
+		switch k, _ := arm.ref(x); {
+		case k == refAmbiguous:
+			return x, triNo
+		case k != refNone:
+			return x, triYes
+		case x.Qualifier != "":
+			return x, triNo
+		}
+		if e, ok := arm.aliasExpr(x.Name); ok {
+			return e, arm.aliasFollowed(e)
+		}
+		return x, triOf(x.FallbackLiteral != nil)
+	case UnaryExpr:
+		x.X, m = armResolveTerm(x.X, arm)
+		return x, m
+	case BinaryExpr:
+		x.L, m = armResolveTerm(x.L, arm)
+		x.R, r = armResolveTerm(x.R, arm)
+		return x, triAnd(m, r)
+	case CollateExpr:
+		x.X, m = armResolveTerm(x.X, arm)
+		return x, m
+	case FuncExpr:
+		args := make([]Expr, len(x.Args))
+		m = triYes
+		for i, a := range x.Args {
+			args[i], r = armResolveTerm(a, arm)
+			m = triAnd(m, r)
+		}
+		x.Args = args
+		return x, m
+	}
+	return term, triYes
+}
+
+// aliasExpr is the expression of the arm's first result column named name
+// with AS (ENAME_NAME), the alias lookupName takes.
+func (a armOutput) aliasExpr(name string) (Expr, bool) {
+	if a.unnamed {
+		return nil, false
+	}
+	for _, c := range a.outCols {
+		if c.aliased && equalFoldName(c.name, name) {
+			return c.expr, true
+		}
+	}
+	return nil, false
+}
+
+// aliasFollowed reports whether matchArmSelectExpr compares an alias's
+// expression e as C does once it stands in a term. A window function or row
+// value in it is an error C suppresses here, and every reference exprCompareTri
+// may reach must be one ref names: the alias was resolved in the arm's whole
+// scope chain, the term in the arm alone.
+func (a armOutput) aliasFollowed(e Expr) tri {
+	switch e.(type) {
+	case RowExpr, SubqueryExpr:
+		return triUnknown
+	}
+	if !walkExprShallow(e, func(f FuncExpr) bool { return f.Over == nil }) {
+		return triUnknown
+	}
+	var reached func(Expr) bool
+	reached = func(e Expr) bool {
+		if !sameTermNode(e) {
+			return true
+		}
+		switch x := e.(type) {
+		case ColumnExpr:
+			k, _ := a.ref(x)
+			return k != refNone && k != refAmbiguous
+		case UnaryExpr:
+			return reached(x.X)
+		case BinaryExpr:
+			return reached(x.L) && reached(x.R)
+		case CollateExpr:
+			return reached(x.X)
+		case FuncExpr:
+			return !slices.ContainsFunc(x.Args, func(a Expr) bool { return !reached(a) })
+		}
+		return true
+	}
+	if !reached(e) {
+		return triUnknown
+	}
+	return triYes
 }
 
 // armColumnIdentity is resolveColumnIndex plus the one equivalence SQLite
@@ -597,6 +763,7 @@ type armOutput struct {
 	outCols []outputColumn
 	ok      bool
 	unnamed bool // SelectStmt.valuesUnnamed
+	trig    *trigCompileCtx
 }
 
 // scopes is the arm's schema-only FROM scope (one tableScope per FROM item),
