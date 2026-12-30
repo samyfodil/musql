@@ -5703,6 +5703,9 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 		if err == nil {
 			return "", false
 		}
+		if ue := (*usingColumnError)(nil); errors.As(err, &ue) {
+			return strings.TrimPrefix(ue.Error(), "engine: "), true
+		}
 		msg := err.Error()
 		msg = strings.TrimSuffix(msg, " (no fallback)")
 		if i := strings.LastIndex(msg, "engine: "); i >= 0 {

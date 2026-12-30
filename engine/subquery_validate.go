@@ -47,6 +47,15 @@ func semanticf(format string, args ...any) error {
 	return err
 }
 
+// usingColumnError is sqlite3ProcessJoin's "cannot join using column" error, a
+// semanticError a RENAME's re-check reports as the object's error.
+type usingColumnError struct{ name string }
+
+func (e *usingColumnError) Error() string {
+	return "engine: cannot join using column " + e.name + " - column not present in both tables"
+}
+func (e *usingColumnError) Is(target error) bool { return target == errVDBESemantic }
+
 // subqueryScopes resolves a subquery's own FROM tables into schema-only
 // tableScopes (no cursors, no row values -- enough for "*" expansion and
 // column-affinity resolution). A missing table is a genuine C-SQLite error

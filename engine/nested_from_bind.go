@@ -1074,7 +1074,7 @@ func (b *nfBinder) processJoins(sel *nfSel) {
 		if right.isUsing {
 			for _, name := range right.using {
 				if nfColumnIndex(right.cols, name) < 0 || nfTableAndColumn(items, 0, i, name, right.synthU) < 0 {
-					b.fail(semanticf("engine: cannot join using column %s - column not present in both tables", name))
+					b.fail(&usingColumnError{name})
 					return
 				}
 				if items[0].jt&nfJTLtorj != 0 {
