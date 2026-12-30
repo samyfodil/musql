@@ -12,6 +12,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -1169,9 +1170,9 @@ func errQueryOnlyWrite() error {
 //	         PRAGMA writable_schema, PRAGMA foreign_keys, and every tuning
 //	         pragma -- plus PRAGMA query_only=0 itself
 //
-// Deliberate over-refusals (safe direction): IF EXISTS / IF NOT EXISTS no-ops
-// and REINDEX with nothing to rebuild, which C allows but this token-level gate
-// cannot tell apart without the schema.
+// Deliberate over-refusals (safe direction): IF EXISTS / IF NOT EXISTS no-ops,
+// which C allows but this token-level gate cannot tell apart without the
+// schema.
 func (db *DB) queryOnlyRefusesWrite(sqlText string) error {
 	if !db.queryOnly && db.writeLock == "" {
 		return nil
@@ -1207,6 +1208,14 @@ func (db *DB) queryOnlyRefusesWrite(sqlText string) error {
 			return db.refusedWrite()
 		}
 		return nil
+	case "REINDEX":
+		// One with no index to rebuild writes nothing. An attachment's
+		// catalog is not this one.
+		if len(db.attached) == 0 {
+			if own, temp := db.ReindexWrites(trimmed); !own && !temp {
+				return nil
+			}
+		}
 	}
 	return db.refusedWrite()
 }
@@ -4090,6 +4099,17 @@ func reverseInPlace[T any](s []T) {
 	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
 		s[i], s[j] = s[j], s[i]
 	}
+}
+
+// CatalogHasObject reports whether a catalog holds an object of one of kinds
+// named name, a WITHOUT ROWID table's PRIMARY KEY index included.
+func CatalogHasObject(rows []SchemaRow, name string, kinds []string) bool {
+	for _, r := range rows {
+		if equalFoldName(r.Name, name) && slices.ContainsFunc(kinds, func(k string) bool { return equalFoldName(r.Type, k) }) {
+			return true
+		}
+	}
+	return slices.Contains(kinds, "index") && withoutRowidAutoPKOwner(rows, scopeAny, name) != nil
 }
 
 // withoutRowidAutoPKOwner resolves "sqlite_autoindex_<table>_<N>" to its table

@@ -120,11 +120,18 @@ func parseMaintenance(sqlText, verb string) (m maintenanceStmt, err error) {
 		if p.peekIsPunct(".") {
 			p.next()
 			t := p.peek()
-			if t.kind != tkIdent && t.kind != tkString {
+			switch {
+			case t.kind == tkEOF:
 				return m, fmt.Errorf("engine: %s: expected name after %q., got %q", verb, nameText(m.name), p.tokenDesc(t))
+			case t.kind != tkIdent && t.kind != tkString, t.kind == tkIdent && !t.quoted && nonIdentifierKeywords[t.upper()]:
+				return m, fmt.Errorf("engine: near \"%s\": syntax error", sqlText[t.Start:t.End])
 			}
 			m.schema, m.name = m.name, p.next()
 		}
+	}
+	// What follows a ";" is another statement, expectDropTrailer's to refuse.
+	if t := p.peek(); t.kind != tkEOF && !p.peekIsPunct(";") {
+		return m, fmt.Errorf("engine: near \"%s\": syntax error", sqlText[t.Start:t.End])
 	}
 	return m, expectDropTrailer(p, "engine: "+verb)
 }

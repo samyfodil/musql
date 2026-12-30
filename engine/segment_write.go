@@ -63,6 +63,9 @@ type Session struct {
 	tableIndex map[string]int
 	ipkOf      map[string]int
 
+	// pagesRewritten is MarkPagesRewritten's, until the transaction ends.
+	pagesRewritten bool
+
 	// schemaMoved is a rebuild finding the schema cookie another connection
 	// moved (TakeSchemaMoved).
 	schemaMoved bool
@@ -1527,6 +1530,7 @@ func (n *Session) WriteTxnHeld() bool { return n.txnLock }
 // every end of a transaction reaches it (Commit, Discard, Close, and the
 // driver's ROLLBACK).
 func (n *Session) EndTxn() {
+	n.pagesRewritten = false
 	if !n.txnLock && !n.txnRead {
 		return
 	}
@@ -1598,6 +1602,10 @@ func (n *Session) TxnStale() (bool, error) {
 	stale := baseCtr != n.baseCtr || basePages != n.basePages || endCtr != n.loadedCtr || endPages != n.loadedPages
 	return stale, err
 }
+
+// MarkPagesRewritten says the open write transaction rewrote pages of the file
+// without changing a row, as C's REINDEX does: its commit waits for readers.
+func (n *Session) MarkPagesRewritten() { n.pagesRewritten = true }
 
 // WaitCommit takes, ahead of a COMMIT, the locks its commit waits for, so
 // that one it cannot get fails the COMMIT with the transaction still open, as
@@ -1672,7 +1680,7 @@ func (n *Session) PrepareCommit() (took bool, err error) {
 // file, not only its TEMP database.
 func (n *Session) fileWorkPending() bool {
 	db := n.DB
-	if n.segmentVacuumPending || len(db.txBulks) != 0 {
+	if n.segmentVacuumPending || n.pagesRewritten || len(db.txBulks) != 0 {
 		return true
 	}
 	// The change log first: a write to main ends the search at its first
