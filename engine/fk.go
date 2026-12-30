@@ -487,7 +487,7 @@ func (db *DB) resolveFK(child *tableMeta, def *pragmaTableDef, fk pragmaFK) *fkC
 		if child.isTemp {
 			qual = "temp"
 		}
-		c.resolveErr = checkSchema(fmt.Errorf("engine: no such table: %s.%s", qual, fk.toTable))
+		c.resolveErr = checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", qual, fk.toTable))
 		c.parentMissing = true
 		return c
 	}
@@ -1016,8 +1016,8 @@ func (db *DB) fkRequireResolvable(tbl *tableMeta, reach fkReach, shape *fkStmtSh
 				if levelZeroDecided && u == tbl {
 					continue // level 0, decided above from the statement's shape
 				}
-				return fmt.Errorf("%w: %v -- reached from this statement through a foreign key action, where C SQLite raises it only for the action programs the statement actually generates",
-					errVDBEUnsupported, fk.resolveErr)
+				return fmt.Errorf("%w: %w -- reached from this statement through a foreign key action, where C SQLite raises it only for the action programs the statement actually generates",
+					errVDBEUnsupported, kindOnly(fk.resolveErr))
 			}
 			if fk.deferred && db.fkDeferredUnmodelled() {
 				return fkDeferredDeclined(fk)

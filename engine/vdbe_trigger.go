@@ -286,7 +286,7 @@ func (db *DB) compileTriggerGuard(when Expr, trig *trigCompileCtx) (*Program, er
 			// compile error so it travels through the channel the rest of the
 			// write compiler reports through, and so the shape it names stays
 			// findable in a decline census.
-			return nil, fmt.Errorf("%w: trigger WHEN subquery: %v", errVDBEUnsupported, err)
+			return nil, fmt.Errorf("%w: trigger WHEN subquery: %w", errVDBEUnsupported, kindOnly(err))
 		}
 		return nil, err
 	}

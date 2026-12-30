@@ -1452,7 +1452,7 @@ func checkOneRebuiltGroup(members []FromItem, scopes map[int]compileScope, base 
 		// (selectExpander, the bUsingTerm entry), and lookupName skips only the
 		// members whose own USING names it: two others make it ambiguous.
 		if declaring > coalesceCount[ln]+1 {
-			return checkSchema(semanticf("engine: ambiguous column name: %s", n))
+			return checkSchema(semanticKindf(errAmbiguousColumn, "engine: ambiguous column name: %s", n))
 		}
 	}
 	if len(coalesced) > 0 {
@@ -1964,8 +1964,8 @@ func viewBodyNoSuchTableRewrite(err error) error {
 	if err == nil || !errors.Is(err, errVDBESemantic) {
 		return err
 	}
-	rewritten := rewriteViewNoSuchTable(fmt.Errorf("%s", err.Error()))
-	return keepCheckSchema(err, semanticf("%s", rewritten.Error()))
+	rewritten := rewriteViewNoSuchTable(kindOnly(err))
+	return keepCheckSchema(err, semanticf("%v", rewritten))
 }
 
 // resolveViewColumns computes a view's output columns (the compiled body's
@@ -1995,7 +1995,7 @@ func (p *ReadOnlyPager) resolveViewColumns(c *compiler, it FromItem, pcv *parsed
 	}
 	for _, seen := range p.viewExpansion {
 		if equalFoldName(seen, it.Table) {
-			return nil, nil, false, false, false, fmt.Errorf("engine: view %s is circularly defined", it.Table)
+			return nil, nil, false, false, false, resolvef(errViewCircular, "engine: view %s is circularly defined", it.Table)
 		}
 	}
 	// The FAN-OUT guard, which the cycle stack above structurally cannot cover:

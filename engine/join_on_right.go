@@ -178,9 +178,9 @@ func checkOnReferencesRight(items []FromItem, srcs []joinSource, absToSrcs map[i
 			// SF_NestedFrom subquery (parse.y's UPDATE rule), and a FROM
 			// subquery cannot see its sibling, the target: "no such column".
 			if hidden.Qualifier != "" {
-				return checkSchema(semanticf("engine: no such column: %s.%s", hidden.Qualifier, hidden.Name))
+				return checkSchema(semanticKindf(errNoSuchColumn, "engine: no such column: %s.%s", hidden.Qualifier, hidden.Name))
 			}
-			return checkSchema(semanticf("engine: no such column: %s", hidden.Name))
+			return checkSchema(semanticKindf(errNoSuchColumn, "engine: no such column: %s", hidden.Name))
 		}
 		if bad {
 			return semanticf("engine: ON clause references tables to its right")
@@ -242,7 +242,7 @@ func checkUpdateFromUsingAmbiguity(items []FromItem, srcs []joinSource, absToSrc
 				}
 			}
 			if declaring > merged+1 {
-				return checkSchema(semanticf("engine: ambiguous column name: %s", name))
+				return checkSchema(semanticKindf(errAmbiguousColumn, "engine: ambiguous column name: %s", name))
 			}
 		}
 	}

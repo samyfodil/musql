@@ -169,7 +169,7 @@ func (db *DB) execAnalyze(sqlText string) error {
 			}
 			target, ok := db.analyzeTargetScope(scope, second)
 			if !ok {
-				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", first, second))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", first, second))
 			}
 			db.trace().verify(nil, db.cookieOf(target == scopeTemp))
 			return db.analyzeObject(target, second)
@@ -201,7 +201,7 @@ func (db *DB) execAnalyze(sqlText string) error {
 		}
 		target, ok := db.analyzeTargetScope(scopeAny, first)
 		if !ok {
-			return checkSchema(fmt.Errorf("engine: no such table: %s", first))
+			return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", first))
 		}
 		db.trace().verify(nil, db.cookieOf(target == scopeTemp))
 		return db.analyzeObject(target, first)
@@ -373,7 +373,7 @@ func (db *DB) analyzeAttached(q, name string, scope schemaScope) error {
 	}
 	target, ok := w.analyzeTargetScope(scope, name)
 	if !ok {
-		return checkSchema(fmt.Errorf("engine: no such table: %s.%s", q, name))
+		return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", q, name))
 	}
 	db.trace().verify(nil, q)
 	if err := w.analyzeObject(target, name); err != nil {

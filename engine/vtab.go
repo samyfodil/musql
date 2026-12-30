@@ -794,9 +794,9 @@ func (p *ReadOnlyPager) resolveVtabModuleForItem(it FromItem) (VtabModule, []str
 			}
 			// Nothing of the name: sqlite3LocateTableItem's "no such table".
 			if it.Schema != "" {
-				return nil, nil, checkSchema(semanticf("engine: no such table: %s.%s", it.Schema, it.Table))
+				return nil, nil, checkSchema(semanticKindf(errNoSuchTable, "engine: no such table: %s.%s", it.Schema, it.Table))
 			}
-			return nil, nil, checkSchema(semanticf("engine: no such table: %s", it.Table))
+			return nil, nil, checkSchema(semanticKindf(errNoSuchTable, "engine: no such table: %s", it.Table))
 		}
 		return m, nil, nil
 	}
@@ -814,7 +814,7 @@ func (p *ReadOnlyPager) resolveVtabModuleForItem(it FromItem) (VtabModule, []str
 	if m, found := lookupVtabModule(it.Table); found {
 		return m, nil, nil
 	}
-	return nil, nil, checkSchema(fmt.Errorf("engine: no such table: %s", it.Table))
+	return nil, nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", it.Table))
 }
 
 // errVtabArgNotConstant tags the one buildVtabConstraints failure that is a
