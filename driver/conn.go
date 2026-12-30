@@ -1502,6 +1502,9 @@ func (c *Conn) execArgsBody(sqlText string, args []engine.Value) (res driver.Res
 		if kind, ok := engine.TxnStmtKind(sqlText); ok {
 			return c.execTxnStmt(kind)
 		}
+		if len(c.attached) != 0 && engine.IsBareAnalyze(sqlText) {
+			return c.analyzeEvery()
+		}
 		// SAVEPOINT/RELEASE/ROLLBACK TO open or join the connection's
 		// transaction (c.tx), exactly like BEGIN's -- the autocommit path below
 		// would commit the statement's own transaction at once. See

@@ -1171,7 +1171,7 @@ func (db *DB) DropIndex(sqlText string) error {
 				// C SQLite deletes a dropped index's sqlite_stat1 row along
 				// with it -- verified directly (analyze.test): stale stats for
 				// an object that no longer exists never survive a DROP.
-				return db.dropStat1Rows("idx", ix.name)
+				return db.dropStat1Rows(ix.isTemp, "idx", ix.name)
 			}
 		}
 	}

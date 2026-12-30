@@ -112,7 +112,7 @@ func (db *DB) r35aOptimizeAnalysisLimit(mask int64) int {
 
 // execOptimize implements PRAGMA optimize: for each ordinary main table with an
 // index (pragma.c:2580), decide whether C would re-ANALYZE it and, if so, run
-// analyzeScoped (analyze_write.go).
+// analyzeObject (analyze_write.go).
 //
 // The rule (pragma.c:2485-2511): reanalyze iff (4b: an index lacks a stat1 row,
 // or 4c: the planner used stat1 for this table this session, TF_MaybeReanalyze)
@@ -226,10 +226,10 @@ func (db *DB) execOptimize(stmt *PragmaStmt) error {
 		}
 	}
 	// The act pass: every table above already survived every decline check,
-	// so a failure from here on is a genuine write-path error (analyzeScoped
+	// so a failure from here on is a genuine write-path error (analyzeObject
 	// itself), never a "could this table have been declined" question.
 	for _, name := range toAnalyze {
-		if err := db.analyzeScoped(name); err != nil {
+		if err := db.analyzeObject(scopeMain, name); err != nil {
 			return err
 		}
 	}
@@ -243,7 +243,7 @@ func (db *DB) execOptimize(stmt *PragmaStmt) error {
 // time, so what matters is that every row it could delete is one it would
 // immediately write back, and no row it would write is missing.
 func (db *DB) stat1MatchesFreshAnalyze() bool {
-	want := db.computeStat1Rows()
+	want := db.computeStat1Rows(false)
 	t := db.findTableMetaIn(scopeMain, "sqlite_stat1")
 	if t == nil {
 		// No table at all: only an empty computation matches, and an ANALYZE

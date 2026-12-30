@@ -237,7 +237,7 @@ func applyRiskyCollationOrPlan(p *ReadOnlyPager, c *compiler, stmt *SelectStmt, 
 	candidate := false
 	for i := range rows {
 		r := &rows[i]
-		if equalFoldName(r.Name, "sqlite_stat1") && r.Type == "table" {
+		if equalFoldName(r.Name, "sqlite_stat1") && r.Type == "table" && r.Temp == yTemp {
 			// Statistics put the transform under C SQLite's cost model,
 			// which this engine does not reproduce. (A hostile stat1 did not
 			// flip the probed plan, but that is one data point, not a rule.)

@@ -207,7 +207,7 @@ func (db *DB) DropTable(sqlText string) error {
 			// with it -- verified directly (analyze.test): stale stats for an
 			// object that no longer exists never survive a DROP. The rows are
 			// keyed by TABLE name, which also covers every index it had.
-			return db.dropStat1Rows("tbl", name)
+			return db.dropStat1Rows(tbl.isTemp, "tbl", tbl.name)
 		}
 		// A virtual table (vtab.go) is dropped with DROP TABLE too, exactly like
 		// SQLite. It has no b-tree or indexes to cascade to -- just forget its

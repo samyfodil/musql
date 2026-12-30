@@ -5,9 +5,9 @@
 // must still accept exactly C's forms, since accepting one C rejects would be
 // a wrong answer:
 //   - bare "REINDEX";
-//   - "REINDEX <collation>" for BINARY/NOCASE/RTRIM (a bare name is tried as a
-//     collation first, then as an object);
-//   - "REINDEX <table-index-view-or-vtab>" existing in either catalog;
+//   - "REINDEX <collation>" for BINARY/NOCASE/RTRIM, or "REINDEX expressions"
+//     (a bare name is tried as these first, then as an object);
+//   - "REINDEX <table-index-view-or-vtab>" existing in any database;
 //   - "REINDEX <schema>.<object>" existing in that schema only.
 //
 // Otherwise: "unable to identify the object to be reindexed", or "unknown
@@ -41,8 +41,7 @@ import (
 
 // isVacuumReindexSchemaName reports whether name is one of the two schema
 // names VACUUM and a qualified REINDEX accept -- "main" and "temp" are always
-// valid schema names in C SQLite regardless of ATTACH/TEMP state (the same
-// rule ANALYZE's isAnalyzeSchemaName encodes).
+// valid schema names in C SQLite regardless of ATTACH/TEMP state.
 func isVacuumReindexSchemaName(name string) bool {
 	return equalFoldName(name, "main") || equalFoldName(name, "temp")
 }
@@ -60,97 +59,73 @@ func isReindexCollationName(name string) bool {
 	return false
 }
 
-// reindexTargetExistsIn reports whether name (case-insensitively) is an
-// existing table, index, view or virtual table in scope's catalog -- what C's
-// REINDEX resolves through sqlite3FindTable/FindIndex (a collation is handled
-// separately, for a bare name only). A view or vtab is accepted and has
-// nothing to rebuild. scope is strict: with a main m1 and a temp tt1, "REINDEX
-// main.tt1" and "REINDEX temp.m1" are rejected.
-func (db *DB) reindexTargetExistsIn(scope schemaScope, name string) bool {
-	return db.findTableMetaIn(scope, name) != nil ||
-		db.findIndexMetaIn(scope, name) != nil ||
-		db.findViewMetaIn(scope, name) != nil ||
-		// A VIRTUAL table too: sqlite3Reindex looks the name up with
-		// sqlite3FindTable, which finds one, and reindexTable then loops over
-		// its (empty) index list -- so "REINDEX <vtab>" is a silent no-op
-		// rather than "unable to identify the object to be reindexed".
-		db.findVtabMetaIn(scope, name) != nil
+// IsReindexKeyword reports whether a bare REINDEX name selects indexes in every
+// database by what they hold, before any object of that name: a collation, or
+// "expressions" (sqlite3Reindex).
+func IsReindexKeyword(name string) bool {
+	return isReindexCollationName(name) || equalFoldName(name, "expressions")
 }
 
 // execReindex parses and "executes" (validates, then does nothing -- see this
-// file's package doc comment) a single REINDEX statement.
+// file's package doc comment) a single REINDEX statement. A table, view,
+// virtual table or index is found as ANALYZE finds one (analyzeTargetScope); a
+// view or virtual table has nothing to rebuild.
 func (db *DB) execReindex(sqlText string) error {
-	toks, err := lex(sqlText)
+	m, err := parseMaintenance(sqlText, "REINDEX")
 	if err != nil {
 		return err
 	}
-	p := newParser(sqlText, toks)
-	if !p.consumeKeyword("REINDEX") {
-		return fmt.Errorf("engine: REINDEX: expected REINDEX, got %q", p.tokenDesc(p.peek()))
+	if m.name.Start == m.name.End {
+		// Bare "REINDEX": rebuild every index -- a no-op here.
+		db.reindexDatabases("")
+		return nil
 	}
-
-	if p.peek().kind == tkIdent {
-		// A reserved word cannot be the target name (parse.y: nmnum is an id).
-		if t := p.peek(); !t.quoted && nonIdentifierKeywords[t.upper()] {
-			return fmt.Errorf("engine: near %q: syntax error", t.text)
-		}
-		first := p.next().text
-		if p.peekIsPunct(".") {
-			p.next()
-			t := p.peek()
-			if t.kind != tkIdent {
-				return fmt.Errorf("engine: REINDEX: expected name after %q., got %q", first, p.tokenDesc(t))
+	name := nameText(m.name)
+	unidentified := fmt.Errorf("engine: unable to identify the object to be reindexed")
+	if m.schema.Start != m.schema.End {
+		q := nameText(m.schema)
+		scope, ok := scopeOfQualifier(q)
+		if !ok || q == "" {
+			ad := db.attachedNamed(q)
+			if ad == nil {
+				return fmt.Errorf("engine: unknown database %s", sqlText[m.schema.Start:m.schema.End])
 			}
-			p.next()
-			second := t.text
-			if err := expectDropTrailer(p, "engine: REINDEX"); err != nil {
-				return err
-			}
-			// A schema-qualified name must resolve to an object IN THAT
-			// SCHEMA -- scopeOfQualifier claims exactly main and temp, the
-			// same two names isVacuumReindexSchemaName accepts for VACUUM,
-			// and rejects everything else as an unknown database. The
-			// resolution is scoped rather than catalog-blind: C SQLite
-			// rejects "REINDEX main.<temp object>" and "REINDEX temp.<main
-			// object>" (see reindexTargetExistsIn), so resolving either
-			// against the whole schema would ACCEPT a statement C SQLite
-			// rejects.
-			scope, ok := scopeOfQualifier(first)
-			if !ok {
-				return fmt.Errorf("engine: unknown database %s", first)
-			}
-			if !db.reindexTargetExistsIn(scope, second) {
-				return fmt.Errorf("engine: unable to identify the object to be reindexed")
-			}
-			db.reindexVerify(scope, second)
-			return nil
+			return db.reindexAttached(ad.name, name)
 		}
-		if err := expectDropTrailer(p, "engine: REINDEX"); err != nil {
-			return err
+		// Strict: C rejects "REINDEX main.<temp object>" and "REINDEX
+		// temp.<main object>".
+		if _, ok := db.analyzeTargetScope(scope, name); !ok {
+			return unidentified
 		}
-		// A bare name is resolved as a collation FIRST, then as an object in
-		// EITHER catalog (scopeAny) -- either way REINDEX is a no-op here, so
-		// accepting on either match is exactly right; a name that is neither
-		// is what C SQLite rejects. The collation fallback is bare-name-only
-		// on purpose: "REINDEX NOCASE" is accepted but "REINDEX main.NOCASE"
-		// is "unable to identify the object to be reindexed" (verified
-		// directly), which is why the qualified branch above never consults it.
-		if isReindexCollationName(first) {
-			db.reindexDatabases(first)
-			return nil
-		}
-		if db.reindexTargetExistsIn(scopeAny, first) {
-			db.reindexVerify(scopeAny, first)
-			return nil
-		}
-		return fmt.Errorf("engine: unable to identify the object to be reindexed")
+		db.reindexVerify(scope, name)
+		return nil
 	}
+	// A bare name is a collation FIRST ("REINDEX main.NOCASE" is rejected,
+	// "REINDEX NOCASE" is not), then an object in any database.
+	if IsReindexKeyword(name) {
+		db.reindexDatabases(name)
+		return nil
+	}
+	if q, ok := db.attachedObjectOwner(name, []string{"table", "view"}, []string{"index"}); ok {
+		return db.reindexAttached(q, name)
+	}
+	if _, ok := db.analyzeTargetScope(scopeAny, name); !ok {
+		return unidentified
+	}
+	db.reindexVerify(scopeAny, name)
+	return nil
+}
 
-	if err := expectDropTrailer(p, "engine: REINDEX"); err != nil {
+// reindexAttached is REINDEX of an object in ATTACHed database q.
+func (db *DB) reindexAttached(q, name string) error {
+	w, err := db.attachedWriteSession(q)
+	if err != nil {
 		return err
 	}
-	// Bare "REINDEX": rebuild every index -- a no-op here.
-	db.reindexDatabases("")
+	if _, ok := w.analyzeTargetScope(scopeMain, name); !ok {
+		return fmt.Errorf("engine: unable to identify the object to be reindexed")
+	}
+	db.trace().verifyMaybe(nil, q)
 	return nil
 }
 
