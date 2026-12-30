@@ -2598,43 +2598,69 @@ func wherePlanReduceOuterJoins(jts []joinedTable, scopes []tableScope, srcs []jo
 // accumulator) while the sources must only be rewritten once the plan succeeds
 // -- srcs[i].left is read by other compilers too.
 func wherePlanOuterJoinsReduced(jts []joinedTable, scopes []tableScope, srcs []joinSource, where Expr) []bool {
+	return cOuterJoinsReduced(jts, scopes, srcs, where, false)
+}
+
+// cOuterJoinsReduced is tag-select-0220's loop over p->pWhere as C holds it:
+// the WHERE with every ON clause ANDed onto the end in FROM order
+// (sqlite3ProcessJoin), or, with onsFirst, the ON clauses ahead of the WHERE,
+// where flattening a nested FROM puts them (flattenSubquery). The test is on
+// the whole tree, not each conjunct: sqlite3ExprImpliesNonNullRow strips a
+// TK_NOTNULL only where it recurses, so "X IS NOT NULL" as the right operand
+// of an AND implies nothing. impliesNotNullRow prunes an EP_OuterON node, so
+// an outer join's ON implies nothing but keeps its place; once its join is
+// reduced (unsetJoinExpr) it counts in full for the items after it.
+func cOuterJoinsReduced(jts []joinedTable, scopes []tableScope, srcs []joinSource, where Expr, onsFirst bool) []bool {
 	reduced := make([]bool, len(srcs))
-	// The C tests p->pWhere, which by this point holds every ON clause ANDed onto
-	// the end in FROM order and tagged. impliesNotNullRow PRUNES an EP_OuterON
-	// node outright, so an OUTER join's own ON contributes nothing, while an
-	// INNER join's (EP_InnerON, and isRJ is 0 here) counts in full. So the terms
-	// to test are the WHERE's own conjuncts plus the ON conjuncts of every item
-	// INNER at that point in the loop. Their order is irrelevant: the test is an
-	// OR over independent conjuncts. A desugared row value is one conjunct, as
-	// in C (whereSplitTopAnd).
-	terms := whereSplitTopAnd(where)
-	for i := range srcs {
-		if srcs[i].on != nil && !srcs[i].left && !srcs[i].rightOuter {
-			terms = append(terms, whereSplitTopAnd(srcs[i].on)...)
+	tree := func() Expr {
+		var e Expr
+		if !onsFirst {
+			e = where
 		}
+		for i := range srcs {
+			on := srcs[i].on
+			if on == nil {
+				continue
+			}
+			if (srcs[i].left || srcs[i].rightOuter) && !reduced[i] {
+				on = LiteralExpr{}
+			}
+			e = cExprAnd(e, on)
+		}
+		if onsFirst {
+			e = cExprAnd(e, where)
+		}
+		return e
 	}
 	w := wherePlanNonNullWalk{jts: jts, scopes: scopes}
+	var e Expr
 	for i := range srcs {
 		if !srcs[i].left || srcs[i].rightOuter {
 			continue
 		}
+		if e == nil {
+			e = tree()
+		}
 		w.iTab = i
-		implied := false
-		for _, t := range terms {
-			if wherePlanImpliesNonNullRow(t, w) {
-				implied = true
-				break
+		if wherePlanImpliesNonNullRow(e, w) {
+			reduced[i] = true
+			if srcs[i].on != nil {
+				e = nil
 			}
-		}
-		if !implied {
-			continue
-		}
-		reduced[i] = true
-		if srcs[i].on != nil {
-			terms = append(terms, whereSplitTopAnd(srcs[i].on)...)
 		}
 	}
 	return reduced
+}
+
+// cExprAnd is sqlite3ExprAnd: either side alone where the other is absent.
+func cExprAnd(l, r Expr) Expr {
+	switch {
+	case l == nil:
+		return r
+	case r == nil:
+		return l
+	}
+	return BinaryExpr{Op: "AND", L: l, R: r}
 }
 
 // leftJoinPinsOrder is whether the second of two FROM items is a LEFT JOIN

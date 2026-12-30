@@ -1954,6 +1954,21 @@ func (p *ReadOnlyPager) r41FiringRowRef(ce ColumnExpr) bool {
 	return isRowidAliasName(ce.Name) && !t.noRowid
 }
 
+// r41OrderedLevels counts the ORDER BY clauses down body's chain of
+// one-subquery FROM clauses, body's own included.
+func r41OrderedLevels(body *SelectStmt) int {
+	n := 0
+	for ; body != nil; body = body.From[0].Subquery {
+		if len(body.OrderBy) != 0 {
+			n++
+		}
+		if len(body.From) != 1 {
+			break
+		}
+	}
+	return n
+}
+
 // r41Arm analyses body, the subquery of stmt's FROM item i (it), as a
 // projection of one ordinary table. names, when non-nil, are the derived
 // column names -- a compound's come from its leftmost arm alone.
@@ -1968,6 +1983,14 @@ func (p *ReadOnlyPager) r41Arm(stmt *SelectStmt, i int, it FromItem, body *Selec
 	// same end state C reaches by flattening outermost-first and restarting.
 	if nested {
 		ordered := len(body.OrderBy) != 0
+		if stmt.hasUpdateTarget() && r41OrderedLevels(body) > 1 {
+			// C flattens the outermost body first and, under SF_OrderByReqd,
+			// deletes no ORDER BY, so restriction (11) leaves the second
+			// ordered level a subquery sorted on its own: the parent's sort
+			// keeps its order among ties. Flattened from the inside, that
+			// order is deleted.
+			return nil, false
+		}
 		body = p.r41Flatten(body, false)
 		if !ordered && len(body.OrderBy) != 0 {
 			// The ORDER BY came up from that subquery, which C meets as an
