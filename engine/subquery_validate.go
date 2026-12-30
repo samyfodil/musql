@@ -59,16 +59,20 @@ func resolvef(kind error, format string, args ...any) error {
 }
 
 // semanticf is fmt.Errorf for errVDBESemantic; an error among args keeps its
-// resolution kind.
+// resolution kind, and checkSchema if it set it.
 func semanticf(format string, args ...any) error {
 	e := &typedError{msg: fmt.Sprintf(format, args...), semantic: true}
+	err := error(e)
 	for _, a := range args {
 		var inner *typedError
-		if err, ok := a.(error); ok && errors.As(err, &inner) {
-			e.kind, e.reason = inner.kind, inner.reason
+		if ae, ok := a.(error); ok {
+			if errors.As(ae, &inner) {
+				e.kind, e.reason = inner.kind, inner.reason
+			}
+			err = keepCheckSchema(ae, err)
 		}
 	}
-	return e
+	return err
 }
 
 // semanticKindf is semanticf for a resolution kind.
