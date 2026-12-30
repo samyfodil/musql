@@ -35,6 +35,15 @@ type drItem struct {
 	// kept: it still has the column once the rename lands -- through an
 	// alias, a column list or a reference the rename leaves alone.
 	kept bool
+	// using: it joins the items before it on the name, by USING or NATURAL
+	// (lookupName's isUsing); right and full say how.
+	using, right, full bool
+	// hidden: a member of a parenthesized join C nests into an SF_NestedFrom
+	// subquery. While renaming, that subquery names its columns without their
+	// tables (selectExpander), so no reference reaches a member by a bare name
+	// or the member's own name; group is the subquery's alias.
+	hidden bool
+	group  string
 }
 
 // drScope is a name context: one SELECT's FROM items, or a DML step's.
@@ -66,24 +75,28 @@ func (w *drWith) find(name string) (*CTEDef, *drWith) {
 type drWalk struct {
 	tbl, old  string
 	trigTable string // "" for a view
-	insteadOf bool
 	hasCol    func(table, col string) bool
-	spans     []byteSpan
-	aliases   []byteSpan   // parser.aliasSpans: names the rewrite never edits
-	ends      map[int]bool // where each attributed reference ends
-	res       derivedRename
+	view      func(name string) *viewMeta
+	// inView counts the stored views being expanded: their parse is not this
+	// one, so their references have no span here.
+	inView  int
+	spans   []byteSpan
+	aliases []byteSpan   // parser.aliasSpans: names the rewrite never edits
+	ends    map[int]bool // where each attributed reference ends
+	res     derivedRename
 }
 
 // triggerDerivedRename is renameDerivedAttribution for a trigger.
-func triggerDerivedRename(tr *triggerMeta, tblName, oldName string, hasCol func(table, col string) bool) derivedRename {
-	return renameDerivedAttribution(tr.sql, false, tblName, oldName, hasCol)
+func triggerDerivedRename(tr *triggerMeta, tblName, oldName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
+	return renameDerivedAttribution(tr.sql, false, tblName, oldName, hasCol, views)
 }
 
 // renameDerivedAttribution resolves every reference to tblName's column oldName
 // in a stored trigger or view. hasCol answers for every other table; tblName
-// has the column by construction, before or after the rename lands.
-func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string, hasCol func(table, col string) bool) derivedRename {
-	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, ends: map[int]bool{}}
+// has the column by construction, before or after the rename lands. views
+// finds a view by name, as the schema stood before the rename.
+func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
+	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, view: views, ends: map[int]bool{}}
 	d.res.ok = true
 	if view {
 		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
@@ -96,7 +109,7 @@ func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string
 		if err != nil {
 			return derivedRename{}
 		}
-		d.trigTable, d.insteadOf = st.table, st.insteadOf
+		d.trigTable = st.table
 		// "UPDATE OF" names the trigger's own table's columns (alter.c:1662).
 		if !equalFoldName(st.table, tblName) && containsFoldName(st.updateCols, oldName) {
 			d.res.ok = false
@@ -163,10 +176,12 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 			}
 		}
 		w := d.with(st.ctes, nil)
-		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias)}}
+		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}
 		sc.items = append(sc.items, d.fromItems(st.from, nil, w)...)
-		for _, it := range st.from {
-			d.expr(it.On, sc, w)
+		for i, it := range st.from {
+			if !sc.items[i+1].hidden {
+				d.expr(it.On, sc, w)
+			}
 		}
 		for _, a := range st.sets {
 			d.expr(a.expr, sc, w)
@@ -175,7 +190,7 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 	case bs.delete != nil:
 		st := bs.delete
 		w := d.with(st.ctes, nil)
-		d.expr(st.where, &drScope{items: []drItem{d.tableItem(st.table, st.alias)}}, w)
+		d.expr(st.where, &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}, w)
 	case bs.sel != nil:
 		d.selectStmt(bs.sel, nil, nil)
 	}
@@ -214,15 +229,19 @@ func (d *drWalk) selectStmt(s *SelectStmt, outer *drScope, w *drWith) {
 	}
 	w = d.with(s.CTEs, w)
 	compound := len(s.Compound) > 0
-	d.core(s, outer, w, !compound)
-	for _, arm := range s.Compound {
-		d.core(arm.Stmt, outer, w, false)
-	}
+	sc := d.core(s, outer, w, !compound)
 	if compound {
-		// A compound's ORDER BY term is matched against the arms' result
-		// columns (resolveCompoundOrderBy): not modelled.
+		arms, scopes := []*SelectStmt{s}, []*drScope{sc}
+		for _, arm := range s.Compound {
+			arms, scopes = append(arms, arm.Stmt), append(scopes, d.core(arm.Stmt, outer, w, false))
+		}
 		for _, o := range s.OrderBy {
-			d.expr(o.Expr, nil, w)
+			c, ok := skipCollateAndLikely(o.Expr).(ColumnExpr)
+			if !ok || !equalFoldName(c.Name, d.old) {
+				d.expr(o.Expr, nil, w)
+				continue
+			}
+			d.attribute(c, func() (bool, bool) { return d.compoundTerm(c, arms, scopes, w) })
 		}
 	}
 	d.expr(s.LimitParam, nil, w)
@@ -232,14 +251,9 @@ func (d *drWalk) selectStmt(s *SelectStmt, outer *drScope, w *drWith) {
 // core resolves one SELECT in resolveSelectStep's order: its FROM subqueries
 // against the enclosing query, the result list against its FROM items, then
 // every other clause seeing the result aliases too.
-func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
+func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *drScope {
 	if s == nil {
-		return
-	}
-	for _, n := range s.cFrom {
-		if n.leaf == 0 {
-			d.res.ok = false // a parenthesized join is a nested FROM (SF_NestedFrom)
-		}
+		return &drScope{}
 	}
 	sc := &drScope{sel: s, outer: outer, items: d.fromItems(s.From, outer, w)}
 	for _, c := range s.Columns {
@@ -248,7 +262,18 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
 		}
 	}
 	sc.ueList = true
-	for _, it := range s.From {
+	for i, it := range s.From {
+		if sc.items[i].hidden {
+			// A group's first member carries how the group joins what precedes
+			// it; any other member's ON is the nested subquery's own. One
+			// nested deeper is not modelled, and complete fails it.
+			if g, first := groupScope(s.From, sc.items, i, outer); first {
+				d.expr(it.On, sc, w)
+			} else if g != nil {
+				d.expr(it.On, g, w)
+			}
+			continue
+		}
 		d.expr(it.On, sc, w)
 		for _, a := range it.TableFuncArgs {
 			d.expr(a, sc, w)
@@ -263,28 +288,108 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) {
 		d.window(nw.Spec, sc, w)
 	}
 	if !ownOrder {
-		return
+		return sc
 	}
 	for _, o := range s.OrderBy {
-		// An ORDER BY term that is a result alias binds to it first
+		// An ORDER BY term that names a result column binds to it first
 		// (resolveOrderGroupBy's resolveAsName, under a COLLATE only: a
 		// likely() is not peeled until it is resolved).
 		inner, _ := skipCollateOnly(o.Expr)
-		if c, ok := inner.(ColumnExpr); ok && c.Qualifier == "" && equalFoldName(c.Name, d.old) && resultAliases(s, d.old) {
-			d.attribute(c, func() (bool, bool) { return false, true })
-			continue
+		if c, ok := inner.(ColumnExpr); ok && c.Qualifier == "" && c.Schema == "" && equalFoldName(c.Name, d.old) {
+			if named, ok := d.resultNamed(s, w); named || !ok {
+				d.attribute(c, func() (bool, bool) { return false, ok })
+				continue
+			}
 		}
 		d.expr(o.Expr, sc, w)
 	}
+	return sc
+}
+
+// compoundTerm is resolveCompoundOrderBy (resolve.c) for an ORDER BY term
+// naming the column: each arm from the left, the term matches an alias or a
+// "*"-expanded name of its result list (resolveAsName), which renames nothing,
+// or resolves against the arm's own FROM items alone to the column one of its
+// result expressions reads (resolveOrderByTermToExprList), and is bound there.
+func (d *drWalk) compoundTerm(c ColumnExpr, arms []*SelectStmt, scopes []*drScope, w *drWith) (rename, ok bool) {
+	if c.Schema != "" || d.trigTable != "" && (equalFoldName(c.Qualifier, "new") || equalFoldName(c.Qualifier, "old")) {
+		return false, false
+	}
+	for i, arm := range arms {
+		if c.Qualifier == "" {
+			named, ok := d.resultNamed(arm, w)
+			if !ok {
+				return false, false
+			}
+			if named {
+				return false, true
+			}
+		}
+		sc := &drScope{items: scopes[i].items}
+		it, _, ok := d.lookup(c, sc)
+		if !ok {
+			return false, false
+		}
+		if it == nil {
+			continue
+		}
+		for _, rc := range arm.Columns {
+			if rc.Star {
+				continue
+			}
+			e, _ := skipCollateOnly(rc.Expr)
+			ce, isCol := e.(ColumnExpr)
+			switch {
+			case !isCol:
+			case isRowidAliasName(ce.Name):
+				return false, false // the same column as an INTEGER PRIMARY KEY, perhaps
+			case equalFoldName(ce.Name, d.old):
+				x, _, ok := d.lookup(ce, sc)
+				if !ok {
+					return false, false
+				}
+				if x == it {
+					return d.bind(*it)
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+// resultNamed is resolveAsName (resolve.c): whether s's result list names a
+// column the name, by an alias or a "*" expanding to it.
+func (d *drWalk) resultNamed(s *SelectStmt, w *drWith) (named, ok bool) {
+	for _, c := range s.Columns {
+		if !c.Star {
+			if c.HasAlias && equalFoldName(c.Alias, d.old) {
+				return true, true
+			}
+			continue
+		}
+		for _, it := range s.From {
+			if !starOver(c, it) {
+				continue
+			}
+			src := d.itemOutputs(it, w, 1)
+			if src.unknown {
+				return false, false
+			}
+			if src.has {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}
+
+func starOver(c SelectColumn, it FromItem) bool {
+	return c.StarQualifier == "" || equalFoldName(c.StarQualifier, it.Alias) || it.Alias == "" && equalFoldName(c.StarQualifier, it.Table)
 }
 
 func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem {
 	var items []drItem
 	for _, it := range from {
-		// The text rewrite renames a USING list's names, which C leaves alone.
-		if containsFoldName(it.Using, d.old) {
-			d.res.ok = false
-		}
 		name := it.Alias
 		if name == "" && it.Subquery == nil {
 			name = it.Table
@@ -292,6 +397,8 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 		var item drItem
 		derived := false
 		switch {
+		case it.NestedGroupSpan != nil:
+			item = drItem{unknown: true}
 		case it.Subquery != nil:
 			d.selectStmt(it.Subquery, outer, w)
 			item, derived = d.outputs(it.Subquery, w, 0), true
@@ -302,20 +409,85 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 				item, derived = d.cteOutputs(cte, cw, 0), true
 				break
 			}
-			item = d.tableItem(it.Table, it.Alias)
+			item = d.tableItem(it.Table, it.Alias, 0)
 		}
 		item.name = name
-		if derived && (item.has || item.unknown) {
+		item.hidden, item.group = it.GroupRebuildID != 0, it.GroupAlias
+		if (derived || item.hidden) && (item.has || item.unknown) {
 			d.res.need = true
+		}
+		using := containsFoldName(it.Using, d.old)
+		if len(items) > 0 && (using || it.Natural && item.has && anyHas(items)) {
+			item.using = true
+			item.right, item.full = it.Join == JoinRight || it.Join == JoinFull, it.Join == JoinFull
+		}
+		// C never renames a USING list (renameColumnExprCb edits column
+		// references only), so its re-parse after the rename must still find
+		// the name on both sides (sqlite3ProcessJoin: "cannot join using
+		// column ... not present in both tables"). That error is not modelled.
+		if using && !usingKept(items, item) {
+			d.res.ok = false
 		}
 		items = append(items, item)
 	}
 	return items
 }
 
-// tableItem is a FROM item naming a table, or a view or another object whose
+// groupScope is the name context of the nested subquery from[i] is a member
+// of, one layer deep: its members, seen by their own names, inside the FROM's
+// enclosing names. first reports that from[i] starts the group.
+func groupScope(from []FromItem, items []drItem, i int, outer *drScope) (sc *drScope, first bool) {
+	id := from[i].GroupRebuildID
+	lo, hi := i, i
+	for lo > 0 && from[lo-1].GroupRebuildID == id {
+		lo--
+	}
+	for hi+1 < len(from) && from[hi+1].GroupRebuildID == id {
+		hi++
+	}
+	if i == lo {
+		return nil, true
+	}
+	members := append([]drItem(nil), items[lo:hi+1]...)
+	for k := lo; k <= hi; k++ {
+		if from[k].NestFromWrapDepth != 1 || from[k].NestedGroupSpan != nil {
+			return nil, false
+		}
+		members[k-lo].hidden, members[k-lo].group = false, ""
+	}
+	members[0].using, members[0].right, members[0].full = false, false, false
+	return &drScope{items: members, outer: outer}, false
+}
+
+func anyHas(items []drItem) bool {
+	for _, it := range items {
+		if it.has {
+			return true
+		}
+	}
+	return false
+}
+
+// usingKept reports whether the name still joins it to the items before it
+// once the rename lands: it and every earlier item having the name keep it,
+// and there is one.
+func usingKept(items []drItem, it drItem) bool {
+	if !it.has || !it.kept || it.unknown || it.hidden {
+		return false
+	}
+	left := false
+	for _, l := range items {
+		if l.unknown || l.hidden && l.has || l.has && !l.kept {
+			return false
+		}
+		left = left || l.has
+	}
+	return left
+}
+
+// tableItem is a FROM item naming a table, a view, or another object whose
 // columns hasCol cannot enumerate.
-func (d *drWalk) tableItem(table, alias string) drItem {
+func (d *drWalk) tableItem(table, alias string, depth int) drItem {
 	it := drItem{name: table, table: table}
 	if alias != "" {
 		it.name = alias
@@ -325,6 +497,21 @@ func (d *drWalk) tableItem(table, alias string) drItem {
 		it.has = true
 	case d.hasCol(table, "\x00"):
 		it.table, it.unknown = "", true
+		if d.view == nil {
+			break
+		}
+		if vm := d.view(table); vm != nil && vm.colNames != nil {
+			it.has = containsFoldName(vm.colNames, d.old)
+			it.kept, it.unknown = it.has, false
+		} else if vm != nil {
+			// A view's columns are named as a derived table's
+			// (sqlite3ViewGetColumnNames); a reference to one is the view's,
+			// never the renamed table's.
+			d.inView++
+			v := d.outputs(vm.selectStmt, nil, depth+1)
+			d.inView--
+			it.has, it.kept, it.unknown = v.has, v.kept, v.unknown
+		}
 	default:
 		it.has = d.hasCol(table, d.old)
 		it.kept = it.has
@@ -351,7 +538,7 @@ func (d *drWalk) outputs(s *SelectStmt, w *drWith, depth int) drItem {
 		switch {
 		case c.Star:
 			for _, it := range s.From {
-				if c.StarQualifier != "" && !equalFoldName(c.StarQualifier, it.Alias) && !(it.Alias == "" && equalFoldName(c.StarQualifier, it.Table)) {
+				if !starOver(c, it) {
 					continue
 				}
 				src := d.itemOutputs(it, w, depth+1)
@@ -365,7 +552,7 @@ func (d *drWalk) outputs(s *SelectStmt, w *drWith, depth int) drItem {
 		default:
 			if ce, ok := skipCollateAndLikely(c.Expr).(ColumnExpr); ok && equalFoldName(ce.Name, d.old) {
 				out.has = true
-				out.kept = out.kept || ce.authRef > 0 && int(ce.authRef) <= len(d.spans) && spanListed(d.res.skip, d.spans[ce.authRef-1])
+				out.kept = out.kept || d.inView == 0 && ce.authRef > 0 && int(ce.authRef) <= len(d.spans) && spanListed(d.res.skip, d.spans[ce.authRef-1])
 			}
 		}
 	}
@@ -394,7 +581,7 @@ func (d *drWalk) itemOutputs(it FromItem, w *drWith, depth int) drItem {
 	if cte, cw := w.find(it.Table); cte != nil && it.Schema == "" {
 		return d.cteOutputs(cte, cw, depth)
 	}
-	ti := d.tableItem(it.Table, "")
+	ti := d.tableItem(it.Table, "", depth)
 	ti.table = ""
 	return ti
 }
@@ -472,65 +659,114 @@ func (d *drWalk) resolve(c ColumnExpr, sc *drScope) (rename, ok bool) {
 	if c.Schema != "" {
 		return false, false
 	}
-	if q := c.Qualifier; q != "" {
-		if d.trigTable != "" && (equalFoldName(q, "new") || equalFoldName(q, "old")) {
-			if sc != nil {
-				for _, it := range sc.items {
-					if equalFoldName(it.name, q) {
-						return false, false
-					}
-				}
-			}
-			return equalFoldName(d.trigTable, d.tbl), true
-		}
-		for s := sc; s != nil; s = s.outer {
-			for _, it := range s.items {
-				if !equalFoldName(it.name, q) {
-					continue
-				}
-				if it.unknown {
+	if q := c.Qualifier; q != "" && d.trigTable != "" && (equalFoldName(q, "new") || equalFoldName(q, "old")) {
+		if sc != nil {
+			for _, it := range sc.items {
+				if equalFoldName(it.name, q) {
 					return false, false
 				}
-				if it.has {
-					return d.bind(it)
+			}
+		}
+		return equalFoldName(d.trigTable, d.tbl), true
+	}
+	it, alias, ok := d.lookup(c, sc)
+	switch {
+	case !ok || it == nil && !alias:
+		return false, false
+	case alias:
+		return false, true // the result alias (resolveAlias)
+	}
+	return d.bind(*it)
+}
+
+// lookup is lookupName's search of the FROM items in reach for a reference to
+// the name: the item it binds to, or alias for a result alias, or neither when
+// nothing in reach has it; ok is false when that cannot be told.
+func (d *drWalk) lookup(c ColumnExpr, sc *drScope) (it *drItem, alias, ok bool) {
+	if q := c.Qualifier; q != "" {
+		for s := sc; s != nil; s = s.outer {
+			for i := range s.items {
+				x := &s.items[i]
+				if x.hidden {
+					if equalFoldName(x.name, q) {
+						return nil, false, false
+					}
+					if x.group != "" && equalFoldName(x.group, q) {
+						if g, ok := groupColumn(s.items, x.group); !ok || g != nil {
+							return g, false, ok
+						}
+					}
+					continue
+				}
+				if !equalFoldName(x.name, q) {
+					continue
+				}
+				if x.unknown {
+					return nil, false, false
+				}
+				if x.has {
+					return x, false, true
 				}
 			}
 		}
-		return false, false
+		return nil, false, true
 	}
 	for s := sc; s != nil; s = s.outer {
 		var hit *drItem
 		for i := range s.items {
-			it := &s.items[i]
-			if it.unknown {
-				return false, false
+			x := &s.items[i]
+			if x.unknown || x.hidden && x.has {
+				return nil, false, false
 			}
-			if !it.has {
+			if !x.has || x.hidden {
 				continue
 			}
-			if hit != nil {
-				return false, false // two candidates: a USING column, or an ambiguity
+			switch {
+			case hit == nil:
+				hit = x
+			case !x.using:
+				return nil, false, false // ambiguous
+			case x.full:
+				// A coalesce of both sides (extendFJMatch).
+				if equalFoldName(hit.table, d.tbl) || equalFoldName(x.table, d.tbl) {
+					return nil, false, false
+				}
+			case x.right:
+				hit = x // a RIGHT JOIN takes the right-most
 			}
-			hit = it
 		}
 		if hit != nil {
-			return d.bind(*hit)
+			return hit, false, true
 		}
 		if s.ueList && s.sel != nil && resultAliases(s.sel, d.old) {
-			return false, true // the result alias (resolveAlias)
+			return nil, true, true
 		}
 	}
-	return false, false
+	return nil, false, true
+}
+
+// groupColumn is a reference qualified by a nested FROM's alias: the
+// subquery's own column, never a member's, or nil when it has none.
+func groupColumn(items []drItem, group string) (*drItem, bool) {
+	has := false
+	for _, it := range items {
+		if it.hidden && equalFoldName(it.group, group) {
+			if it.unknown {
+				return nil, false
+			}
+			has = has || it.has
+		}
+	}
+	if !has {
+		return nil, true
+	}
+	return &drItem{name: group, has: true}, true
 }
 
 // bind is a reference's attribution to the FROM item it resolves to. One bound
 // to a derived table that loses the column fails the re-resolution after the
-// rewrite (renameTestSchema), which this engine runs for every trigger but an
-// INSTEAD OF one; that one is declined.
+// rewrite (renameTestSchema).
 func (d *drWalk) bind(it drItem) (rename, ok bool) {
-	if it.table == "" && !it.kept && d.insteadOf {
-		return false, false
-	}
 	return equalFoldName(it.table, d.tbl), true
 }
 

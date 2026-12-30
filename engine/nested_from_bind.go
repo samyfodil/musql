@@ -68,6 +68,9 @@ type nfEntry struct {
 	rowid     bool   // ENAME_ROWID
 	usingTerm bool   // bUsingTerm
 	noExpand  bool   // bNoExpand
+	// nameOnly: ENAME_NAME, as selectExpander names a group's columns while
+	// renaming. ename keeps the "db.tab.col" it would have had otherwise.
+	nameOnly bool
 	// The entry's expression: a bare name (a USING term), or "db.tab.col"
 	// with db possibly empty. self, when set, is the item the qualifier names
 	// (an item with no name a reference could spell).
@@ -166,6 +169,9 @@ type nfNC struct {
 	// unknown marks the end of what the port knows: a reference that reaches
 	// it is left alone, neither bound nor reported.
 	unknown bool
+	// trig, while renaming, is the trigger a body statement is resolved in,
+	// which offers only its NEW and OLD rows.
+	trig *trigCompileCtx
 }
 
 // nfBinder carries one statement's resolution.
@@ -176,6 +182,9 @@ type nfBinder struct {
 	abstain  bool
 	why      string
 	unnamed  int
+	// rename is IN_RENAME_OBJECT: ALTER TABLE's re-resolution of a stored
+	// trigger or view (renameParseState).
+	rename bool
 }
 
 // nfMarker is what a synthetic alias starts with; a SQL name containing a NUL
@@ -188,17 +197,37 @@ func isNFSynthAlias(s string) bool { return strings.HasPrefix(s, nfMarker) }
 // above. It returns stmt itself when no SELECT in it holds a group, or when
 // the port does not cover it.
 func (p *ReadOnlyPager) nfBindSelect(stmt *SelectStmt, topLevel bool) (*SelectStmt, error) {
+	return p.nfBindSelectIn(stmt, topLevel, false, nil)
+}
+
+// nfBindSelectIn is nfBindSelect for a subquery whose enclosing names are
+// known while renaming: none when empty, or only trig's NEW and OLD rows.
+func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, trig *trigCompileCtx) (*SelectStmt, error) {
 	if stmt == nil || stmt.nfBound || !selectTreeHasNested(stmt) {
 		return stmt, nil
 	}
-	if p == nil || p.colNameMode().full {
+	if p == nil {
 		return stmt, nil
 	}
-	b := &nfBinder{p: p}
+	rp := p.renameParse
+	if p.colNameMode().full {
+		rp.decline("full_column_names")
+		return stmt, nil
+	}
+	b := &nfBinder{p: p, rename: rp != nil}
 	cp := nfCopySelect(stmt)
 	var outer *nfNC
 	if !topLevel {
-		outer = &nfNC{unknown: true}
+		switch {
+		case !b.rename:
+			outer = &nfNC{unknown: true}
+		case trig != nil:
+			outer = &nfNC{trig: trig}
+		case !empty:
+			outer = &nfNC{unknown: true}
+		default:
+			outer = &nfNC{}
+		}
 	}
 	role := nfRoleOutput
 	if !topLevel {
@@ -206,9 +235,11 @@ func (p *ReadOnlyPager) nfBindSelect(stmt *SelectStmt, topLevel bool) (*SelectSt
 	}
 	b.selectStmt(cp, outer, role)
 	if b.abstain {
+		rp.decline(b.why)
 		return stmt, nil
 	}
 	if b.err != nil {
+		rp.fail(b.err)
 		return nil, b.err
 	}
 	// Every SELECT in the tree is final: compiling one on its own must not
@@ -551,11 +582,15 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 		}
 	}
 	managed := cFromHasNested(s.cFrom)
-	relevant := managed || outer.hasManaged()
+	// While renaming, a SELECT around a group is resolved too, so a name
+	// leaving the group's scope meets a known one; not one whose FROM
+	// subquery holds the group, which visitInner resolves inside its own
+	// enclosing names.
+	relevant := managed || outer.hasManaged() || b.rename && selectTreeHasNested(s) && !fromSubqueryHoldsGroup(s.From)
 	if !relevant {
 		// Nothing here is renamed and nothing outside is known: only the
 		// SELECTs inside need visiting.
-		b.visitInner(s, &nfNC{unknown: true})
+		b.visitInner(s, &nfNC{unknown: true}, outer)
 		return
 	}
 	if s.cFrom == nil && len(s.From) > 0 {
@@ -588,6 +623,17 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 	}
 }
 
+// fromSubqueryHoldsGroup reports whether a FROM subquery in items holds a
+// group.
+func fromSubqueryHoldsGroup(items []FromItem) bool {
+	for i := range items {
+		if items[i].Subquery != nil && selectTreeHasNested(items[i].Subquery) || fromSubqueryHoldsGroup(items[i].NestedGroupSpan) {
+			return true
+		}
+	}
+	return false
+}
+
 // selectTreeHasNestedOwn is selectTreeHasNested for one arm.
 func selectTreeHasNestedOwn(s *SelectStmt) bool {
 	return s != nil && selectTreeHasNested(s)
@@ -603,17 +649,23 @@ func (nc *nfNC) hasManaged() bool {
 }
 
 // visitInner processes the SELECTs inside s with no knowledge of s itself.
-func (b *nfBinder) visitInner(s *SelectStmt, nc *nfNC) {
+// While renaming, a FROM subquery sees outer, s's own enclosing names, as
+// every FROM subquery does in C.
+func (b *nfBinder) visitInner(s *SelectStmt, nc, outer *nfNC) {
 	sub := func(x *SelectStmt) *SelectStmt {
 		b.selectStmt(x, nc, nfRoleExpr)
 		return x
+	}
+	fromNC := nc
+	if b.rename {
+		fromNC = outer
 	}
 	same := func(ce ColumnExpr) Expr { return ce }
 	var from func(items []FromItem)
 	from = func(items []FromItem) {
 		for i := range items {
 			if items[i].Subquery != nil {
-				b.selectStmt(items[i].Subquery, nc, nfRoleSubquery)
+				b.selectStmt(items[i].Subquery, fromNC, nfRoleSubquery)
 			}
 			from(items[i].NestedGroupSpan)
 			items[i].On = nfMapExpr(items[i].On, same, sub)
@@ -758,7 +810,12 @@ func (b *nfBinder) probeLeaf(it *nfItem, leaf *FromItem) bool {
 		probe.TableFuncArgs = args
 	}
 	restore := p.nfSnapshotCounts()
+	// Only the columns are wanted: the item itself is resolved where C
+	// resolves it.
+	rp := p.renameParse
+	p.renameParse = nil
 	srcs, err := resolveJoinSources(p, &compiler{pager: p}, []FromItem{probe})
+	p.renameParse = rp
 	restore()
 	if err != nil || len(srcs) != 1 || len(srcs[0].memberScopes) > 0 {
 		return false
@@ -1115,9 +1172,10 @@ func (b *nfBinder) expandNested(it *nfItem) {
 			} else {
 				e.ename = zSchema + "." + zTabName + "." + zName
 			}
-			e.rowid = j == len(from.cols)
-			if (from.isUsing && nfInList(from.using, zName)) || (pUsing != nil && nfInList(pUsing, zName)) ||
-				(j < len(from.cols) && from.cols[j].noExpand) {
+			e.rowid = j == len(from.cols) && !b.rename
+			e.nameOnly = b.rename
+			if !b.rename && ((from.isUsing && nfInList(from.using, zName)) || (pUsing != nil && nfInList(pUsing, zName)) ||
+				(j < len(from.cols) && from.cols[j].noExpand)) {
 				e.noExpand = true
 			}
 			n.elist = append(n.elist, e)
@@ -1249,7 +1307,7 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 					continue
 				}
 				var ref ColumnExpr
-				if len(items) > 1 && (from.jt&nfJTLtorj == 0 || !nfInAnyUsing(zName, items[i+1:])) {
+				if len(items) > 1 && (from.jt&nfJTLtorj == 0 || !nfInAnyUsing(zName, items[i+1:])) || b.rename {
 					ref = ColumnExpr{Qualifier: zTabName, Name: zName}
 					if zSchema != "" {
 						ref.Schema = zSchema
@@ -1291,7 +1349,7 @@ func nfInAnyUsing(zName string, later []*nfItem) bool {
 // nfMatchENameTab is sqlite3MatchEName(pItem, 0, zTab, 0, 0).
 func nfMatchENameTab(e *nfEntry, zTab string) bool {
 	_, tab, _, ok := nfSplitEName(e.ename)
-	if !ok || e.rowid {
+	if !ok || e.rowid || e.nameOnly {
 		return false
 	}
 	return equalFoldName(tab, zTab)
@@ -1313,6 +1371,14 @@ func nfSplitEName(s string) (db, tab, col string, ok bool) {
 
 // nfMatchEName is sqlite3MatchEName.
 func nfMatchEName(e *nfEntry, zCol, zTab, zDb string) (match, rowid bool) {
+	if e.nameOnly {
+		return false, false
+	}
+	return nfMatchSpan(e, zCol, zTab, zDb)
+}
+
+// nfMatchSpan is sqlite3MatchEName on e's "db.tab.col", whatever its kind.
+func nfMatchSpan(e *nfEntry, zCol, zTab, zDb string) (match, rowid bool) {
 	db, tab, col, ok := nfSplitEName(e.ename)
 	if !ok {
 		return false, false
@@ -1353,9 +1419,24 @@ type nfLookup struct {
 // lookup ports lookupName for a reference written (zDb, zTab, zCol) in nc.
 func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 	zDb, zTab, zCol := ce.Schema, ce.Qualifier, ce.Name
+	start := nc
 	for ; nc != nil; nc = nc.next {
 		if nc.unknown {
+			if b.rename && nfHiddenHolds(start, nc, ce) {
+				// What lies beyond decides, and the engine would bind the
+				// name to the member C cannot see.
+				b.giveUp("renaming: a name a nested FROM hides reaches past what is known")
+			}
 			return nfLookup{unknown: true}, nil
+		}
+		if nc.trig != nil {
+			// lookupName's NEW/OLD arm; the engine binds those as it always has.
+			if zDb == "" && zTab != "" {
+				if _, ok := nc.trig.pseudoRowSide(zTab); ok {
+					return nfLookup{unknown: true}, nil
+				}
+			}
+			continue
 		}
 		cnt, cntTab := 0, 0
 		var pMatch *nfItem
@@ -1494,6 +1575,31 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 		return nfLookup{fallback: true}, nil
 	}
 	return nfLookup{}, nfNameErr("no such column", zDb, zTab, zCol)
+}
+
+// nfHiddenHolds reports whether a group in a name context from start up to
+// end holds a member column ce would match if its columns kept their tables
+// (nameOnly entries), or could take its rowid.
+func nfHiddenHolds(start, end *nfNC, ce ColumnExpr) bool {
+	for nc := start; nc != nil && nc != end; nc = nc.next {
+		if nc.sel == nil {
+			continue
+		}
+		for _, it := range nc.sel.items {
+			if it.nested == nil {
+				continue
+			}
+			if isRowidAliasName(ce.Name) {
+				return true
+			}
+			for _, e := range it.nested.elist {
+				if ok, _ := nfMatchSpan(e, ce.Name, ce.Qualifier, ce.Schema); ok && e.nameOnly {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type nfFJ struct {

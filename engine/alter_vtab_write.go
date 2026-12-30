@@ -336,7 +336,7 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 		return terr
 	}
 	if !legacy {
-		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil); terr != nil {
+		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil, nil); terr != nil {
 			rollback()
 			return terr
 		}

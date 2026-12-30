@@ -115,7 +115,7 @@ func trigOnlyOuter(trig *trigCompileCtx, ret *retRowCompileCtx) *compiler {
 	if trig == nil && ret == nil {
 		return nil
 	}
-	c := &compiler{trig: trig, retRow: ret}
+	c := &compiler{trig: trig, retRow: ret, trigOnly: true}
 	if ret != nil {
 		// The affected row is also a schema scope, so a reference contributes
 		// the column's declared affinity and collation, as C's RETURNING arm

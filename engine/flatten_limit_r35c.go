@@ -909,6 +909,12 @@ func (p *ReadOnlyPager) r37cViewBody(it FromItem, fresh bool) (*parsedCreateView
 	if len(pcv.selectStmt.Compound) != 0 {
 		return nil, false
 	}
+	// While renaming, C resolves the copy of a view body it inlines in rename
+	// mode too; the view path binds it there (resolveViewColumns), the inline
+	// one would not.
+	if p.renameParse != nil && selectTreeHasNested(pcv.selectStmt) {
+		return nil, false
+	}
 	// "PRAGMA trusted_schema=OFF" reaches a view body and not an inline
 	// subquery, so the expansion has to make the same check viewOutputRows does.
 	if err := p.checkTrustedSchemaSelect(pcv.isTemp, pcv.selectStmt); err != nil {
