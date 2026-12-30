@@ -231,16 +231,21 @@ func (c *Conn) sessionFor(path string) (*engine.Session, error) {
 	nw := c.ndbs[path]
 	if nw == nil {
 		var err error
-		if nw, err = engine.OpenOrCreate(path); err != nil {
+		if nw, err = engine.OpenOrCreateWait(path, c.pragmaState.BusyTimeout()); err != nil {
 			return nil, err
 		}
 		if c.ndbs == nil {
 			c.ndbs = map[string]*engine.Session{}
 		}
 		c.ndbs[path] = nw
+		// Another connection's EXCLUSIVE keeps out only a statement that
+		// names this database (route).
+		nw.SetMainAccess(func() bool { return c.routeNames(path) })
 	}
 	// Same revalidation main's gets, and for the same reason: another connection
-	// may have committed to this file since this session last looked.
+	// may have committed to this file since this session last looked. It waits
+	// on a lock for the connection's busy_timeout.
+	nw.DB.SetPragmaTuningValues(c.pragmaState)
 	if _, rerr := nw.RefreshIfStale(); rerr != nil {
 		return nil, rerr
 	}

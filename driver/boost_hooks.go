@@ -128,6 +128,10 @@ func (c *Conn) boostQuery(ctx context.Context, query string, args []any) (*Rows,
 	if !ok {
 		return nil, fmt.Errorf("driver: boost got rows of type %T", dr)
 	}
+	// Boost reads rows by index and never calls Next, so they take no lock.
+	if c.pendingRows.rows == r {
+		c.pendingRows.rows = nil
+	}
 	return r, nil
 }
 
@@ -194,7 +198,7 @@ func (r *Rows) isTimeCol(i int) bool { return i < len(r.timeCols) && r.timeCols[
 // scanFast stores column i's value v into d.
 func (r *Rows) scanFast(i int, v engine.Value, d any) error {
 	if r.isTimeCol(i) {
-		if tv, ok := declTypeTimeValue(v, r.loc); ok {
+		if tv, ok := declTypeTimeValue(v, r.conn.loc); ok {
 			// database/sql scans the time.Time the column coerces to, and
 			// formats it for a text destination.
 			switch p := d.(type) {

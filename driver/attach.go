@@ -252,8 +252,26 @@ func (c *Conn) attach(name, path string) error {
 		return err
 	}
 	ad.lockingExclusive = c.lockingDefault
+	if !ad.isMem {
+		// C reads the attached schema at once (sqlite3Init), under SHARED,
+		// which exclusive locking mode then keeps.
+		if err := c.attachLock(ad); err != nil {
+			c.ensurePragmaState().ResetSchemas(false)
+			return err
+		}
+	}
 	c.attached = append(c.attached, ad)
 	return nil
+}
+
+// attachLock takes ATTACH's lock on ad's file: SHARED while its schema is
+// read, so another connection's EXCLUSIVE refuses the ATTACH, and held from
+// then on in exclusive locking mode.
+func (c *Conn) attachLock(ad *attachedDB) error {
+	if !ad.lockingExclusive {
+		return engine.WaitReadable(ad.path, c.pragmaState.BusyTimeout())
+	}
+	return c.applyAuxLockingMode(ad)
 }
 
 // checkAttachEncoding enforces SQLite's same-text-encoding rule for ATTACH
@@ -331,6 +349,9 @@ func (c *Conn) detach(name string) error {
 				return fmt.Errorf("driver: database %s is locked", name)
 			}
 			c.attached = append(c.attached[:i], c.attached[i+1:]...)
+			if nw := c.ndbs[a.path]; nw != nil {
+				nw.ReleaseLockingMode() // closing C's Btree gives back its locks
+			}
 			// Per-database settings end with the database.
 			c.pragmaState.ForgetDatabase(name)
 			if c.ndb != nil {
@@ -378,6 +399,7 @@ var errCrossDB = errors.New("driver: cross-database statement is not supported (
 // statement's target qualifier was rewritten to "main" (see below): the name an
 // error about that database gives it (ddlTargetErr).
 func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err error) {
+	c.routeAux, c.routeMain = c.routeAux[:0], true
 	if len(c.attached) == 0 {
 		return c.path, "", sqlText, "", nil
 	}
@@ -410,6 +432,9 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 	// that nothing joins the transaction.
 	if name, ok := engine.VacuumInPlaceSchema(sqlText); ok && c.tx == nil {
 		if p, s, ok := c.dbForSchema(name); ok {
+			if a := c.attachmentAt(p); a != nil {
+				c.routeAux, c.routeMain = append(c.routeAux, a), false
+			}
 			return p, s, sqlText, "", nil
 		}
 	}
@@ -473,8 +498,14 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 		}
 	}
 
+	c.routeMain = len(targets) == 0
 	for _, tg := range targets {
 		c.markTouched(tg.schema)
+		if a := c.attachmentAt(tg.path); a != nil {
+			c.routeAux = append(c.routeAux, a)
+		} else {
+			c.routeMain = true
+		}
 	}
 	switch len(targets) {
 	case 0:
@@ -553,40 +584,70 @@ func ddlTargetErr(err error, shown string) error {
 // the engine's own note in engine/attach_write.go: write the member list, fsync,
 // commit each member, delete it, and consult it on recovery.
 func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
+	return c.joinAux(path, schema, true)
+}
+
+// joinAux is auxTxnDB for a statement that writes the database at path or,
+// with write false, only reads it: C's OP_Transaction there takes SHARED at
+// the first read (sqlite3PagerSharedLock) and RESERVED at the first write
+// (sqlite3PagerBegin), each held until the transaction ends, so the
+// transaction reads one state of the file throughout.
+func (c *Conn) joinAux(path, schema string, write bool) (*engine.DB, error) {
 	for _, db := range c.txAux {
-		if nw := c.sessionOwning(db); nw != nil && c.ndbs[path] == nw {
-			if err := c.borrowTemp(db); err != nil {
+		nw := c.sessionOwning(db)
+		if nw == nil || c.ndbs[path] != nw {
+			continue
+		}
+		if write && !nw.WriteTxnHeld() {
+			// A write after a read fails at once, as the busy handler runs only
+			// for a Btree with no transaction, and fails busy if the file has
+			// moved since the read, as WAL's SQLITE_BUSY_SNAPSHOT does.
+			if err := nw.BeginWriteTxnWait(false, 0); err != nil {
 				return nil, err
 			}
-			return db, nil
+			stale, err := nw.TxnStale()
+			if err == nil && stale {
+				err = fmt.Errorf("%w: another connection committed since this transaction began", engine.ErrBusy)
+			}
+			if err != nil {
+				nw.EndWriteTxn()
+				return nil, err
+			}
 		}
+		if err := c.borrowTemp(db); err != nil {
+			return nil, err
+		}
+		return db, nil
 	}
 	db, err := c.openWriteOrCreatePath(path)
 	if err != nil {
 		return nil, err
 	}
-	// Joining takes the database's write lock, waiting up to busy_timeout, as
-	// the first write to a Btree takes RESERVED on its file
-	// (sqlite3BtreeBeginTrans), and holds it until the transaction ends. The
-	// session re-reads under it, which loses nothing: reads of an attachment
-	// before it joins are not pinned to a snapshot.
+	// The lock first, waiting up to busy_timeout, and then the session
+	// re-reads under it, which loses nothing: the transaction has not read
+	// this file yet.
 	nw := c.sessionOwning(db)
-	if err := nw.BeginWriteTxn(false); err != nil {
+	if write {
+		err = nw.BeginWriteTxn(false)
+	} else {
+		err = nw.BeginReadTxn()
+	}
+	if err != nil {
 		return nil, err
 	}
 	if db, err = c.openWriteOrCreatePath(path); err != nil {
-		nw.EndWriteTxn()
+		nw.EndTxn()
 		return nil, err
 	}
 	db.SetLocalSchema(schema)
 	if err := db.Exec(`BEGIN`); err != nil {
-		nw.EndWriteTxn()
+		nw.EndTxn()
 		return nil, err
 	}
 	for _, sp := range c.tx.SavepointNames() {
 		if err := db.Exec(`SAVEPOINT "` + strings.ReplaceAll(sp, `"`, `""`) + `"`); err != nil {
 			db.Exec(`ROLLBACK`) // the session joined nothing yet; its BEGIN goes
-			nw.EndWriteTxn()
+			nw.EndTxn()
 			return nil, err
 		}
 	}
@@ -594,6 +655,75 @@ func (c *Conn) auxTxnDB(path, schema string) (*engine.DB, error) {
 	db.MarkDeferredFKCommitter()
 	c.txAux = append(c.txAux, db)
 	return db, nil
+}
+
+// lockAux takes, before a statement runs, the locks C's OP_Transaction takes
+// on each attachment it reads or writes, as lockTxStmt does on main. An
+// attachment in exclusive locking mode holds SHARED from its first access
+// on, which its first write makes EXCLUSIVE (Session.HoldLockingMode), and
+// one back in normal mode gives that up at its next access, as refreshOnce
+// does for main. In a transaction each attachment the statement reads joins
+// it (joinAux); the one a write targets joins through auxTxnDB as that write
+// runs.
+func (c *Conn) lockAux(sqlText string) error {
+	if c.inPreCommit || isPragmaStmt(sqlText) {
+		return nil
+	}
+	path, _, _, _, err := c.route(sqlText)
+	if err != nil && !errors.Is(err, errCrossDB) {
+		return nil
+	}
+	reads := isSelectStmt(sqlText)
+	var buf [4]*attachedDB
+	for _, a := range append(buf[:0], c.routeAux...) { // joinAux may route again
+		if !a.isMem {
+			if err := c.applyAuxLockingMode(a); err != nil {
+				return err
+			}
+		}
+		if c.tx == nil || a.path == path && !reads {
+			continue
+		}
+		if _, err := c.joinAux(a.path, a.name, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// routeNames reports whether the statement route last saw names the
+// attachment at path.
+func (c *Conn) routeNames(path string) bool {
+	for _, a := range c.routeAux {
+		if a.path == path {
+			return true
+		}
+	}
+	return false
+}
+
+// applyAuxLockingMode is an access to attachment a under its locking_mode.
+func (c *Conn) applyAuxLockingMode(a *attachedDB) error {
+	nw := c.ndbs[a.path]
+	if !a.lockingExclusive {
+		if nw != nil && nw.LockingModeHeld() {
+			nw.ReleaseLockingMode()
+		}
+		return nil
+	}
+	if nw == nil {
+		var err error
+		if nw, err = c.sessionFor(a.path); err != nil {
+			return err
+		}
+	}
+	if err := nw.HoldLockingMode(false); err != nil {
+		return err
+	}
+	if nw.InWALMode() {
+		return nw.HoldLockingMode(true)
+	}
+	return nil
 }
 
 // wireTxnReaders wires main (as "main") and every OTHER attachment onto db, a
@@ -801,6 +931,9 @@ func (c *Conn) wireAttachedReaders(primary attachedReaderTarget) (closeAll func(
 			return nil, err
 		}
 		anw, aerr := c.sessionFor(a.path)
+		if aerr != nil && errors.Is(aerr, engine.ErrBusy) && !c.routeNames(a.path) {
+			continue // another connection's lock on a database the statement does not name
+		}
 		if aerr != nil {
 			cleanup()
 			return nil, aerr
@@ -876,7 +1009,9 @@ func (c *Conn) crossDBQuery(sqlText string, args []engine.Value) (driver.Rows, e
 	if err != nil {
 		return nil, err
 	}
-	return &Rows{cols: cols, rows: rows}, nil
+	r := &Rows{cols: cols, rows: rows}
+	c.holdReadLocks(r, sqlText)
+	return r, nil
 }
 
 // crossDBExec runs a genuine cross-database DML statement -- one whose write
