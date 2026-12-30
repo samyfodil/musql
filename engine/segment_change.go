@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/samyfodil/musql/internal/fsio"
@@ -203,6 +204,25 @@ func (n *Session) waitExclusive() error {
 		return segmentLockBusy(err, "read")
 	}
 	return releaseLock(lf, segStateByte, 1)
+}
+
+// WaitReadable waits, up to wait, while another connection holds the file at
+// path EXCLUSIVE, and fails busy past it, as the SHARED lock ATTACH's schema
+// read takes on the file does (attachFunc's sqlite3Init). A file no
+// connection has locked has no lock file.
+func WaitReadable(path string, wait time.Duration) error {
+	if _, err := os.Stat(path + segmentLockSuffix); err != nil {
+		return nil
+	}
+	f, err := openSegmentLockFile(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := acquireLock(f, segStateByte, 1, false, wait); err != nil {
+		return segmentLockBusy(err, "read")
+	}
+	return releaseLock(f, segStateByte, 1)
 }
 
 // unmappedWord is the change word read through the session's live
