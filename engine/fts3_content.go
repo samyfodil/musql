@@ -144,7 +144,7 @@ func fts3ContentColumnsOf(cat fts3Catalog, table string) ([]string, error) {
 		// "SELECT * FROM x" over a table with no columns is not reachable in
 		// SQL, so this is the empty-name case: "content=" alone is
 		// "no such table: main." on the oracle, exactly as spelled here.
-		return nil, fmt.Errorf("engine: no such table: main.%s", table)
+		return nil, resolvef(errNoSuchTable, "engine: no such table: main.%s", table)
 	}
 	return cols, nil
 }
@@ -160,7 +160,7 @@ func (db *DB) fts3Catalog() fts3Catalog {
 	return func(table string) ([]string, error) {
 		tbl := db.findTableMeta(table)
 		if tbl == nil {
-			return nil, fmt.Errorf("engine: no such table: main.%s", table)
+			return nil, resolvef(errNoSuchTable, "engine: no such table: main.%s", table)
 		}
 		return columnInfoNames(tbl.cols), nil
 	}
@@ -341,7 +341,7 @@ func fts3WithoutRowidContentErr(name string) error {
 func (db *DB) fts3ContentSourceIn(sch fts3Schema) (*fts3ContentSource, error) {
 	tbl := db.findTableMeta(sch.content)
 	if tbl == nil {
-		return nil, fmt.Errorf("engine: no such table: main.%s", sch.content)
+		return nil, resolvef(errNoSuchTable, "engine: no such table: main.%s", sch.content)
 	}
 	if tbl.withoutRowid {
 		return nil, fts3WithoutRowidContentErr(sch.content)

@@ -12,6 +12,8 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // errVDBESemantic marks a compile-time error that C SQLite ALSO raises
@@ -24,37 +26,87 @@ import (
 // prepare time and the conformance gate compares against.
 var errVDBESemantic = errors.New("vdbe: semantic error")
 
-// semanticError carries errVDBESemantic without putting its text in front of
-// the message: errors.Is(err, errVDBESemantic) holds, and Error() is exactly
-// the error C SQLite raises. Wrapping with "%w: %v" used to leak "vdbe:
-// semantic error: " into every such message, so "INSERT INTO nonexistent
-// VALUES(1)" read "vdbe: semantic error: engine: no such table: nonexistent"
-// where C SQLite says "no such table: nonexistent".
-type semanticError struct{ msg string }
+// The name resolution failures ALTER TABLE's re-check tells apart.
+var (
+	errNoSuchColumn    = errors.New("no such column")
+	errNoSuchTable     = errors.New("no such table")
+	errAmbiguousColumn = errors.New("ambiguous column name")
+	errViewCircular    = errors.New("view is circularly defined")
+	errUsingColumn     = errors.New("cannot join using column")
+)
 
-func (e *semanticError) Error() string        { return e.msg }
-func (e *semanticError) Is(target error) bool { return target == errVDBESemantic }
+// typedError carries errVDBESemantic or a resolution kind without putting its
+// text in front of the message: errors.Is holds, and Error() is exactly the
+// error C SQLite raises. Wrapping with "%w: %v" used to leak "vdbe: semantic
+// error: " into every such message, so "INSERT INTO nonexistent VALUES(1)"
+// read "vdbe: semantic error: engine: no such table: nonexistent" where C
+// SQLite says "no such table: nonexistent".
+type typedError struct {
+	msg      string
+	semantic bool
+	kind     error
+	reason   string // kind's own message, which msg may have wrapped
+}
 
-// semanticf is fmt.Errorf for errVDBESemantic; see semanticError. An error
-// argument that sets checkSchema keeps it.
+func (e *typedError) Error() string { return e.msg }
+func (e *typedError) Is(target error) bool {
+	return e.semantic && target == errVDBESemantic || e.kind != nil && target == e.kind
+}
+
+// resolvef is fmt.Errorf for a resolution kind.
+func resolvef(kind error, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	return &typedError{msg: msg, kind: kind, reason: msg}
+}
+
+// semanticf is fmt.Errorf for errVDBESemantic; an error among args keeps its
+// resolution kind, and checkSchema if it set it.
 func semanticf(format string, args ...any) error {
-	err := error(&semanticError{msg: fmt.Sprintf(format, args...)})
+	e := &typedError{msg: fmt.Sprintf(format, args...), semantic: true}
+	err := error(e)
 	for _, a := range args {
-		if e, ok := a.(error); ok {
-			err = keepCheckSchema(e, err)
+		var inner *typedError
+		if ae, ok := a.(error); ok {
+			if errors.As(ae, &inner) {
+				e.kind, e.reason = inner.kind, inner.reason
+			}
+			err = keepCheckSchema(ae, err)
 		}
 	}
 	return err
 }
 
-// usingColumnError is sqlite3ProcessJoin's "cannot join using column" error, a
-// semanticError a RENAME's re-check reports as the object's error.
-type usingColumnError struct{ name string }
-
-func (e *usingColumnError) Error() string {
-	return "engine: cannot join using column " + e.name + " - column not present in both tables"
+// semanticKindf is semanticf for a resolution kind.
+func semanticKindf(kind error, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	return &typedError{msg: msg, semantic: true, kind: kind, reason: msg}
 }
-func (e *usingColumnError) Is(target error) bool { return target == errVDBESemantic }
+
+// usingColumnErr is sqlite3ProcessJoin's "cannot join using column" error.
+func usingColumnErr(name string) error {
+	return semanticKindf(errUsingColumn, "engine: cannot join using column %s - column not present in both tables", name)
+}
+
+// kindOnly is err's text and resolution kind without the rest of its chain, for
+// a wrapper that must not pass on errVDBESemantic or errVDBEUnsupported.
+func kindOnly(err error) error {
+	e := &typedError{msg: err.Error()}
+	var inner *typedError
+	if errors.As(err, &inner) {
+		e.kind, e.reason = inner.kind, inner.reason
+	}
+	return e
+}
+
+// resolutionReason is the message, without "engine: ", of the failure of one of
+// kinds inside err.
+func resolutionReason(err error, kinds ...error) (string, bool) {
+	var te *typedError
+	if errors.As(err, &te) && slices.Contains(kinds, te.kind) {
+		return strings.TrimPrefix(te.reason, "engine: "), true
+	}
+	return "", false
+}
 
 // subqueryScopes resolves a subquery's own FROM tables into schema-only
 // tableScopes (no cursors, no row values -- enough for "*" expansion and

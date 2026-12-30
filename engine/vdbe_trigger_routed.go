@@ -197,10 +197,10 @@ func (m *vdbe) opTriggerBodyRouted(op *Instruction) error {
 	var ad *attachedDB
 	if rb.schema != "" {
 		if ad = db.attachedNamed(rb.schema); ad == nil {
-			return fmt.Errorf("engine: no such table: %s.%s", rb.schema, rb.table)
+			return resolvef(errNoSuchTable, "engine: no such table: %s.%s", rb.schema, rb.table)
 		}
 	} else if ad = db.firstAttachedTable(rb.table); ad == nil {
-		return fmt.Errorf("engine: no such table: %s", rb.table)
+		return resolvef(errNoSuchTable, "engine: no such table: %s", rb.table)
 	}
 	// Classified BEFORE anything is opened or written, so a shape this cannot
 	// reproduce is an honest decline rather than a write with a trigger left

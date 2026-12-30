@@ -492,7 +492,7 @@ func rewriteViewNoSuchTable(err error) error {
 	if len(rest) >= 5 && equalFoldName(rest[:5], "main.") {
 		return err
 	}
-	return keepCheckSchema(err, fmt.Errorf("%smain.%s", prefix, rest))
+	return keepCheckSchema(err, resolvef(errNoSuchTable, "%smain.%s", prefix, rest))
 }
 
 // viewOutputRows executes pcv's stored SELECT (via resolveDerivedRows --
@@ -690,7 +690,7 @@ type viewBodyFactsEntry struct {
 func (p *ReadOnlyPager) viewColumnsGuarded(viewName string, pcv *parsedCreateView) ([]columnInfo, error) {
 	for _, seen := range p.viewExpansion {
 		if equalFoldName(seen, viewName) {
-			return nil, fmt.Errorf("engine: view %s is circularly defined", viewName)
+			return nil, resolvef(errViewCircular, "engine: view %s is circularly defined", viewName)
 		}
 	}
 	key := viewBodyFactsKey{temp: pcv.isTemp, name: r33sFoldIdent(viewName)}
@@ -733,7 +733,7 @@ func (p *ReadOnlyPager) viewColumnsGuarded(viewName string, pcv *parsedCreateVie
 func (p *ReadOnlyPager) resolveViewRowsGuarded(item *FromItem, viewName string, pcv *parsedCreateView, params []Value) ([]columnInfo, [][]Value, error) {
 	for _, seen := range p.viewExpansion {
 		if equalFoldName(seen, viewName) {
-			return nil, nil, fmt.Errorf("engine: view %s is circularly defined", viewName)
+			return nil, nil, resolvef(errViewCircular, "engine: view %s is circularly defined", viewName)
 		}
 	}
 	if item != nil {

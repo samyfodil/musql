@@ -352,7 +352,7 @@ func (db *DB) tableMissingStat1Index(t *tableMeta) bool {
 			have[who] = true
 		}
 	}
-	for _, r := range db.computeStat1Rows() {
+	for _, r := range db.computeStat1Rows(false) {
 		if !equalFoldName(r.tbl, t.name) {
 			continue
 		}

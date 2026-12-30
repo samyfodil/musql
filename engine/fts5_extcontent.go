@@ -108,7 +108,7 @@ func (p *ReadOnlyPager) fts5ExtRowsOf(st *fts5Store) (*fts5ExtRows, error) {
 func (db *DB) fts5ExtRowsIn(st *fts5Store) (*fts5ExtRows, error) {
 	tbl := db.findTableMeta(st.extContent)
 	if tbl == nil {
-		return nil, fmt.Errorf("engine: no such table: main.%s", st.extContent)
+		return nil, resolvef(errNoSuchTable, "engine: no such table: main.%s", st.extContent)
 	}
 	if err := db.ensureTableLoaded(tbl); err != nil {
 		return nil, err

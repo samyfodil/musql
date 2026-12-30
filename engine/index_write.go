@@ -538,14 +538,14 @@ func (db *DB) CreateIndex(sqlText string) error {
 			return fmt.Errorf("engine: views may not be indexed")
 		}
 		if stmt.scope == scopeMain {
-			return checkSchema(fmt.Errorf("engine: no such table: main.%s", stmt.table))
+			return checkSchema(resolvef(errNoSuchTable, "engine: no such table: main.%s", stmt.table))
 		}
 		if stmt.scope == scopeTemp {
 			// C finds the table wherever it is (main, then each attachment) and
 			// names it as that database stores it.
 			name := db.nonTempTableName(stmt.table)
 			if name == "" {
-				return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.table))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", stmt.table))
 			}
 			return fmt.Errorf("engine: cannot create a TEMP index on non-TEMP table \"%s\"", name)
 		}
@@ -555,7 +555,7 @@ func (db *DB) CreateIndex(sqlText string) error {
 		// parsedCreateIndex carries no schema of its own -- a qualified
 		// "CREATE INDEX s.i" is handled before this point -- so main is the
 		// only catalog that reaches here.
-		return checkSchema(fmt.Errorf("engine: no such table: main.%s", stmt.table))
+		return checkSchema(resolvef(errNoSuchTable, "engine: no such table: main.%s", stmt.table))
 	}
 	// See table_load.go's package doc comment: a UNIQUE (or expression/
 	// partial) index validates against tbl's EXISTING rows before it can be
@@ -693,7 +693,7 @@ func buildExprIndexMeta(name string, tbl *tableMeta, stmt *parsedCreateIndex, st
 		}
 		idx := indexOfColumn(tbl, cname)
 		if idx < 0 {
-			return nil, checkSchema(fmt.Errorf("no such column: %s", cname))
+			return nil, checkSchema(resolvef(errNoSuchColumn, "no such column: %s", cname))
 		}
 		ref[idx] = true
 	}
@@ -750,7 +750,7 @@ func resolvePlainIndexColumns(tbl *tableMeta, stmt *parsedCreateIndex) (colIdx [
 			// resolve.c:785's own wording: an index column is resolved by
 			// ordinary name resolution, so C says "no such column: nosuch"
 			// and names neither the table nor the index.
-			return nil, nil, checkSchema(fmt.Errorf("engine: no such column: %s", cname))
+			return nil, nil, checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s", cname))
 		}
 		colIdx[i] = idx
 		if i < len(stmt.collate) && stmt.collate[i] != "" {
@@ -795,7 +795,7 @@ func resolveIndexKeys(tbl *tableMeta, parsed *parsedCreateIndex) ([]indexKey, er
 		}
 		ci := indexOfColumn(tbl, parsed.cols[i])
 		if ci < 0 {
-			return nil, checkSchema(fmt.Errorf("no such column: %s", parsed.cols[i]))
+			return nil, checkSchema(resolvef(errNoSuchColumn, "no such column: %s", parsed.cols[i]))
 		}
 		keys[i].colIdx = ci
 		if atOrEmpty(parsed.collate, i) == "" {
@@ -996,7 +996,7 @@ func checkAndCollectIndexExprCols(e Expr, tbl *tableMeta, ref map[int]bool, inWh
 				// table. SQLite words the message without the database part
 				// even for the three-part form ("xyzzy.nosuchtab.a" reports
 				// "no such column: nosuchtab.a").
-				return checkSchema(fmt.Errorf("no such column: %s.%s", x.Qualifier, x.Name))
+				return checkSchema(resolvef(errNoSuchColumn, "no such column: %s.%s", x.Qualifier, x.Name))
 			}
 			// The database part (ColumnExpr.Schema) is not checked: the compiled
 			// WHERE drops it (compiler.ignoreDbQualifier, since resolve.c:316's
@@ -1012,7 +1012,7 @@ func checkAndCollectIndexExprCols(e Expr, tbl *tableMeta, ref map[int]bool, inWh
 				// pair. Verified against 3.53.3 -- `WHERE t3."nope">1` is
 				// `no such column: t3.nope` there, where the same name written
 				// bare degrades to the string 'nope'.
-				return checkSchema(fmt.Errorf("no such column: %s.%s", x.Qualifier, x.Name))
+				return checkSchema(resolvef(errNoSuchColumn, "no such column: %s.%s", x.Qualifier, x.Name))
 			}
 			ref[ci] = true
 			return nil
@@ -1033,7 +1033,7 @@ func checkAndCollectIndexExprCols(e Expr, tbl *tableMeta, ref map[int]bool, inWh
 			if x.FallbackLiteral != nil {
 				return nil
 			}
-			return checkSchema(fmt.Errorf("no such column: %s", x.Name))
+			return checkSchema(resolvef(errNoSuchColumn, "no such column: %s", x.Name))
 		}
 		ref[idx] = true
 		return nil
@@ -1171,7 +1171,7 @@ func (db *DB) DropIndex(sqlText string) error {
 				// C SQLite deletes a dropped index's sqlite_stat1 row along
 				// with it -- verified directly (analyze.test): stale stats for
 				// an object that no longer exists never survive a DROP.
-				return db.dropStat1Rows("idx", ix.name)
+				return db.dropStat1Rows(ix.isTemp, "idx", ix.name)
 			}
 		}
 	}
@@ -1360,7 +1360,7 @@ func buildAutoIndexes(tableName string, cols []columnInfo, specs []autoIndexSpec
 				// Same resolver, same wording (resolve.c:785): a table
 				// constraint's column list names columns of the table being
 				// created, and an unknown one is "no such column: x".
-				return nil, nil, checkSchema(fmt.Errorf("engine: no such column: %s", cname))
+				return nil, nil, checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s", cname))
 			}
 			colIdx[j] = idx
 			// A CONSTRAINT-LEVEL "COLLATE x" overrides the column's own

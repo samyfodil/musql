@@ -1022,7 +1022,7 @@ func (db *DB) resolveAlterTarget(bare, display string, scope schemaScope, unknow
 			}
 		}
 	}
-	return nil, checkSchema(fmt.Errorf("engine: no such table: %s", display))
+	return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", display))
 }
 
 // parseAlterTargetIdent parses one "nm" (parse.y:339):
@@ -1702,7 +1702,7 @@ func (db *DB) tempTriggerReparse(tr *triggerMeta, on string, legacy bool, snapsh
 			return "", nil
 		}
 		verr := db.validateViewTriggerExprsOnce(cols, tr.event, []*triggerMeta{&cp})
-		if msg := strings.TrimPrefix(fmt.Sprint(verr), "engine: "); verr != nil && strings.HasPrefix(msg, "no such column: ") {
+		if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
 			return msg, nil
 		}
 		return "", nil
@@ -1721,11 +1721,7 @@ func (db *DB) tempTriggerReparse(tr *triggerMeta, on string, legacy bool, snapsh
 	if err == nil {
 		return "", nil
 	}
-	msg := strings.TrimSuffix(err.Error(), " (no fallback)")
-	if i := strings.LastIndex(msg, "engine: "); i >= 0 {
-		msg = msg[i+len("engine: "):]
-	}
-	if strings.HasPrefix(msg, "no such column: ") {
+	if msg, ok := resolutionReason(err, errNoSuchColumn); ok {
 		return msg, nil
 	}
 	return "", nil
@@ -5007,7 +5003,7 @@ func alterFindCol(tbl *tableMeta, name string) (int, error) {
 			return i, nil
 		}
 	}
-	return -1, semanticf("engine: no such column: %s", name)
+	return -1, semanticKindf(errNoSuchColumn, "engine: no such column: %s", name)
 }
 
 // refreshTableNotNull re-derives every column's NOT NULL, and its conflict
@@ -5541,7 +5537,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 		// schemaObjectsResolveCompiled, which resolves it as C's renaming parse does.
 		if trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table); trTbl != nil && !onTemp && !triggerReadsNestedGroup(tr) {
 			if verr := db.validateTriggerExprsOnce(trTbl, tr.event, []*triggerMeta{tr}); verr != nil {
-				if msg := strings.TrimPrefix(verr.Error(), "engine: "); strings.HasPrefix(msg, "no such column: ") {
+				if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
 					return fmt.Errorf("engine: error in trigger %s: %s", tr.name, msg)
 				}
 			}
@@ -5663,7 +5659,7 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 		if verr == nil {
 			continue
 		}
-		if msg := strings.TrimPrefix(verr.Error(), "engine: "); strings.HasPrefix(msg, "no such column: ") {
+		if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
 			return fmt.Errorf("engine: error in trigger %s %s: %s", tr.name, when, msg)
 		}
 	}
@@ -5695,26 +5691,6 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 	suffix := ""
 	if when != "" {
 		suffix = " " + when
-	}
-	// A name the compiler could not find may arrive wrapped in a decline of the
-	// statement that contained it ("vdbe: unsupported: engine: no such column:
-	// b"); the resolution failure is still C's reason.
-	promote := func(err error) (string, bool) {
-		if err == nil {
-			return "", false
-		}
-		if ue := (*usingColumnError)(nil); errors.As(err, &ue) {
-			return strings.TrimPrefix(ue.Error(), "engine: "), true
-		}
-		msg := err.Error()
-		msg = strings.TrimSuffix(msg, " (no fallback)")
-		if i := strings.LastIndex(msg, "engine: "); i >= 0 {
-			msg = msg[i+len("engine: "):]
-		}
-		if strings.HasPrefix(msg, "no such column: ") || strings.HasSuffix(msg, " is circularly defined") {
-			return msg, true
-		}
-		return "", false
 	}
 	db.keepBodyOrderBy = true
 	rp := &renameParseState{}
@@ -5790,13 +5766,11 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			note(tr.isTemp, tr.schemaSeq, rerr)
 			continue
 		}
-		msg, ok := promote(err)
-		if !ok && err != nil && !tr.isTemp {
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn)
+		if !ok && !tr.isTemp {
 			// A pinned body naming a table its own database lacks, a TEMP one
 			// included: "error in trigger tr: no such table: main.x".
-			if m := err.Error(); strings.Contains(m, "no such table: ") {
-				msg, ok = strings.TrimSuffix(m[strings.LastIndex(m, "no such table: "):], " (no fallback)"), true
-			}
+			msg, ok = resolutionReason(err, errNoSuchTable)
 		}
 		if ok {
 			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
@@ -5834,15 +5808,9 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			note(v.isTemp, v.schemaSeq, rerr)
 			continue
 		}
-		msg, ok := promote(err)
-		if !ok && err != nil {
-			// A view whose body is already ambiguous fails C's re-parse
-			// too: "error in view v: ambiguous column name: b".
-			m := err.Error()
-			if i := strings.LastIndex(m, "ambiguous column name: "); i >= 0 {
-				msg, ok = strings.TrimSuffix(m[i:], " (no fallback)"), true
-			}
-		}
+		// A view whose body is already ambiguous fails C's re-parse too:
+		// "error in view v: ambiguous column name: b".
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errAmbiguousColumn, errUsingColumn)
 		if ok {
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
@@ -5939,7 +5907,7 @@ func (db *DB) indexOnTempShadow(ix *indexMeta, name string) string {
 	}
 	demoteDoubleQuotedIndexColumns(stmt, shadow)
 	if _, err := buildExprIndexMeta(ix.name, shadow, stmt, ix.sql); err != nil {
-		if msg := err.Error(); strings.HasPrefix(msg, "no such column: ") {
+		if msg, ok := resolutionReason(err, errNoSuchColumn); ok {
 			return msg
 		}
 	}

@@ -207,7 +207,7 @@ func (db *DB) DropTable(sqlText string) error {
 			// with it -- verified directly (analyze.test): stale stats for an
 			// object that no longer exists never survive a DROP. The rows are
 			// keyed by TABLE name, which also covers every index it had.
-			return db.dropStat1Rows("tbl", name)
+			return db.dropStat1Rows(tbl.isTemp, "tbl", tbl.name)
 		}
 		// A virtual table (vtab.go) is dropped with DROP TABLE too, exactly like
 		// SQLite. It has no b-tree or indexes to cascade to -- just forget its
@@ -280,7 +280,7 @@ func (db *DB) DropTable(sqlText string) error {
 		db.trace().verifyNamed(nil, db.cookieScope(stmt.scope))
 		return nil
 	}
-	return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.display))
+	return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", stmt.display))
 }
 
 // tableMayNotBeDropped is build.c:3497-3504's name rule: every "sqlite_" table
@@ -296,7 +296,7 @@ func tableMayNotBeDropped(name string) bool {
 func (db *DB) dropSequenceRows(tbl *tableMeta) error {
 	seq := db.findTableMetaIn(createScope(tbl.isTemp), sqliteSequenceTableName)
 	if seq == nil {
-		return fmt.Errorf("engine: no such table: %s.%s", map[bool]string{false: "main", true: "temp"}[tbl.isTemp], sqliteSequenceTableName)
+		return resolvef(errNoSuchTable, "engine: no such table: %s.%s", map[bool]string{false: "main", true: "temp"}[tbl.isTemp], sqliteSequenceTableName)
 	}
 	if err := db.ensureTableLoaded(seq); err != nil {
 		return err

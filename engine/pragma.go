@@ -112,7 +112,7 @@ func (db *DB) r35aOptimizeAnalysisLimit(mask int64) int {
 
 // execOptimize implements PRAGMA optimize: for each ordinary main table with an
 // index (pragma.c:2580), decide whether C would re-ANALYZE it and, if so, run
-// analyzeScoped (analyze_write.go).
+// analyzeObject (analyze_write.go).
 //
 // The rule (pragma.c:2485-2511): reanalyze iff (4b: an index lacks a stat1 row,
 // or 4c: the planner used stat1 for this table this session, TF_MaybeReanalyze)
@@ -226,10 +226,10 @@ func (db *DB) execOptimize(stmt *PragmaStmt) error {
 		}
 	}
 	// The act pass: every table above already survived every decline check,
-	// so a failure from here on is a genuine write-path error (analyzeScoped
+	// so a failure from here on is a genuine write-path error (analyzeObject
 	// itself), never a "could this table have been declined" question.
 	for _, name := range toAnalyze {
-		if err := db.analyzeScoped(name); err != nil {
+		if err := db.analyzeObject(scopeMain, name); err != nil {
 			return err
 		}
 	}
@@ -243,7 +243,7 @@ func (db *DB) execOptimize(stmt *PragmaStmt) error {
 // time, so what matters is that every row it could delete is one it would
 // immediately write back, and no row it would write is missing.
 func (db *DB) stat1MatchesFreshAnalyze() bool {
-	want := db.computeStat1Rows()
+	want := db.computeStat1Rows(false)
 	t := db.findTableMetaIn(scopeMain, "sqlite_stat1")
 	if t == nil {
 		// No table at all: only an empty computation matches, and an ANALYZE
@@ -858,7 +858,7 @@ func (db *DB) execPragma(sqlText string) error {
 				// A virtual table counts too: sqlite3LocateTable finds any Table*
 				// (pragma.c:1725, build.c:337). Vtabs live in db.vtabs, not db.tables.
 				db.findVtabMeta(stmt.ValueText) == nil {
-				return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.ValueText))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", stmt.ValueText))
 			}
 		}
 		// The rows are the read side's; what reaches the exec side is whether
@@ -3671,7 +3671,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	}
 	scopes, serr := p.subqueryAnalysisScopes(sel.From)
 	if serr != nil {
-		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, serr)
+		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(serr))
 	}
 	// A USING/NATURAL join merges columns (one "*" entry, a coalesce or the
 	// RIGHT JOIN's own column for a bare name), which only the desugaring
@@ -3679,7 +3679,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	if fromHasUsingJoin(sel.From) {
 		jts, jerr := p.resolveFromSchemaOnly(sel.From)
 		if jerr != nil {
-			return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, jerr)
+			return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(jerr))
 		}
 		scopes = buildScopes(jts)
 	}
@@ -3687,7 +3687,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	mode.subqueryCols = true // a view's columns are sqlite3ColumnsFromExprList's, not a result set's
 	outCols, oerr := expandSelectList(sel.Columns, scopes, mode)
 	if oerr != nil {
-		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, oerr)
+		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(oerr))
 	}
 	if pcv.colNames != nil && len(pcv.colNames) != len(outCols) {
 		// The body is resolved all the same, but a "(col, ...)" list of the wrong
@@ -4549,7 +4549,7 @@ func (p *ReadOnlyPager) checkIntegrityCheckTarget(scope schemaScope, stmt *Pragm
 		findSchemaRowIn(rows, scope, "view", name) != nil {
 		return nil
 	}
-	return checkSchema(fmt.Errorf("engine: no such table: %s", name))
+	return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", name))
 }
 
 // integrityCheckErrorMax is SQLITE_INTEGRITY_CHECK_ERROR_MAX: the number of

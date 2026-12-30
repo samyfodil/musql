@@ -208,7 +208,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 		// materialized source (temp_catalog.go). Reaching main's b-tree here
 		// would report main's rows under temp's name -- a WRONG answer.
 		if scope == scopeTemp {
-			return nil, checkSchema(fmt.Errorf("engine: no such table: %s", name))
+			return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", name))
 		}
 		return &resolvedTable{root: schemaRootPage, cols: sqliteSchemaCatalogColumns(), ipkIndex: -1, catalogName: "sqlite_master"}, nil
 	}
@@ -221,7 +221,7 @@ func (p *ReadOnlyPager) resolveTableIn(scope schemaScope, name string) (*resolve
 	// is the answer.
 	found := findSchemaTableRow(rows, scope, name)
 	if found == nil {
-		return nil, checkSchema(fmt.Errorf("engine: no such table: %s", name))
+		return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", name))
 	}
 	if found.RootPage == 0 && !isCreateVirtualTableSQL(found.SQL) {
 		// An ordinary table whose catalog row names NO b-tree: only a direct
@@ -1535,14 +1535,14 @@ func validateColumnRefs(e Expr, ctx *evalCtx) error {
 		// or no pager to check with, declines.
 		if x.Schema != "" && !(ctx.checkConstraintTable != "" && equalFoldName(x.Qualifier, ctx.checkConstraintTable)) {
 			if ctx.pager == nil {
-				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", x.Schema, x.Qualifier))
 			}
 			ok, serr := ctx.pager.qualifierResolves(x.Schema)
 			if serr != nil {
 				return serr
 			}
 			if !ok {
-				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", x.Schema, x.Qualifier))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", x.Schema, x.Qualifier))
 			}
 		}
 		_, _, _, _, err := resolveColumn(ctx, x.Qualifier, x.Name)
@@ -2002,7 +2002,7 @@ func expandSelectList(sel []SelectColumn, scopes []tableScope, mode colNameMode)
 				// "no such table: t1".
 				ts, ok := findTableScope(scopes, sc.StarQualifier)
 				if !ok || spanHidesName(ts) {
-					return nil, semanticf("engine: no such table: %s", sc.StarQualifier)
+					return nil, semanticKindf(errNoSuchTable, "engine: no such table: %s", sc.StarQualifier)
 				}
 				// A qualified star matching several FROM items (an unaliased self-join) expands
 				// all of them in C ("SELECT tt.*" over "tt JOIN tt USING(a,b,c)" gives six
@@ -2090,7 +2090,7 @@ func expandSelectList(sel []SelectColumn, scopes []tableScope, mode colNameMode)
 					// make the column ambiguous (sameNamedScopeAlsoExposes), per reference: "SELECT
 					// 123 FROM t1 JOIN t1 USING(x)" answers, "*" errors.
 					if sameNamedScopeAlsoExposes(scopes, &scopes[si], c.Name) {
-						return nil, checkSchema(fmt.Errorf("engine: ambiguous column name: %s.%s", ts.name, c.Name))
+						return nil, checkSchema(resolvef(errAmbiguousColumn, "engine: ambiguous column name: %s.%s", ts.name, c.Name))
 					}
 					if ts.coalesceFallback != nil {
 						if _, hasFallback := ts.coalesceFallback[r33sFoldIdent(c.Name)]; hasFallback {
