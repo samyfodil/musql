@@ -448,6 +448,10 @@ type DB struct {
 	// bodies: a bare SELECT step keeps its ORDER BY, so a name in it is resolved.
 	keepBodyOrderBy bool
 
+	// renameParse is set while schemaObjectsResolveCompiled compiles each
+	// trigger and view, as C re-parses them in rename mode.
+	renameParse *renameParseState
+
 	// textEncoding is this database's TEXT encoding (header byte 56): UTF8, or
 	// UTF16LE/UTF16BE once "PRAGMA encoding" has switched a still-empty database
 	// (pragma.go). It is a property of the FILE, stored in its catalog. Text is held
@@ -991,6 +995,7 @@ func (db *DB) stampPager(p *ReadOnlyPager) {
 	// this snapshot consults before it uses anything non-innocuous (see
 	// DB.untrustedSchema and trusted_schema.go).
 	p.untrustedSchema = db.untrustedSchema
+	p.renameParse = db.renameParse
 	// ...and the connection's r-tree registry (rtree_conn.go).
 	p.rtreeConns = db.rtreeConns
 	// ...and the connection's vec1 state, whose per-table cache and

@@ -264,7 +264,15 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 	sc.ueList = true
 	for i, it := range s.From {
 		if sc.items[i].hidden {
-			continue // resolved inside the nested subquery; complete fails it
+			// A group's first member carries how the group joins what precedes
+			// it; any other member's ON is the nested subquery's own. One
+			// nested deeper is not modelled, and complete fails it.
+			if g, first := groupScope(s.From, sc.items, i, outer); first {
+				d.expr(it.On, sc, w)
+			} else if g != nil {
+				d.expr(it.On, g, w)
+			}
+			continue
 		}
 		d.expr(it.On, sc, w)
 		for _, a := range it.TableFuncArgs {
@@ -423,6 +431,32 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 		items = append(items, item)
 	}
 	return items
+}
+
+// groupScope is the name context of the nested subquery from[i] is a member
+// of, one layer deep: its members, seen by their own names, inside the FROM's
+// enclosing names. first reports that from[i] starts the group.
+func groupScope(from []FromItem, items []drItem, i int, outer *drScope) (sc *drScope, first bool) {
+	id := from[i].GroupRebuildID
+	lo, hi := i, i
+	for lo > 0 && from[lo-1].GroupRebuildID == id {
+		lo--
+	}
+	for hi+1 < len(from) && from[hi+1].GroupRebuildID == id {
+		hi++
+	}
+	if i == lo {
+		return nil, true
+	}
+	members := append([]drItem(nil), items[lo:hi+1]...)
+	for k := lo; k <= hi; k++ {
+		if from[k].NestFromWrapDepth != 1 || from[k].NestedGroupSpan != nil {
+			return nil, false
+		}
+		members[k-lo].hidden, members[k-lo].group = false, ""
+	}
+	members[0].using, members[0].right, members[0].full = false, false, false
+	return &drScope{items: members, outer: outer}, false
 }
 
 func anyHas(items []drItem) bool {
