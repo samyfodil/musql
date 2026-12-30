@@ -142,7 +142,7 @@ func checkKeyTerms(terms []keyTerm, tblName string, cols []columnInfo, pk bool) 
 			// A string converted to a name has lost its quotes; a "..." one
 			// still falls back to a string.
 			if c, isCol := skipCollate(t.expr).(ColumnExpr); ok && (!isCol || c.FallbackLiteral == nil) {
-				return checkSchema(fmt.Errorf("engine: no such column: %s", name))
+				return checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s", name))
 			}
 			if err := resolveKeyTerm(t.expr, tblName, cols); err != nil {
 				return err
@@ -196,7 +196,7 @@ func resolveKeyTerm(e Expr, tblName string, cols []columnInfo) (last error) {
 			if found {
 				return
 			}
-			last, stopped = checkSchema(fmt.Errorf("engine: no such column: %s", name)), true
+			last, stopped = checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s", name)), true
 		case FuncExpr:
 			fn := r33sFoldIdent(x.Name)
 			switch {

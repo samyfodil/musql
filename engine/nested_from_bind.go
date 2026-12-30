@@ -1323,7 +1323,7 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 		}
 		if !tableSeen {
 			if zTName != "" {
-				b.fail(semanticf("engine: no such table: %s", zTName))
+				b.fail(semanticKindf(errNoSuchTable, "engine: no such table: %s", zTName))
 			} else {
 				b.fail(semanticf("engine: no tables specified"))
 			}
@@ -1563,7 +1563,7 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 				}
 				return nfLookup{bind: nfCoalesce(parts), coalesced: true}, nil
 			}
-			return nfLookup{}, nfNameErr("ambiguous column name", zDb, zTab, zCol)
+			return nfLookup{}, nfNameErr(errAmbiguousColumn, zDb, zTab, zCol)
 		}
 		bind, err := b.bindingOf(pMatch, iCol)
 		if err != nil {
@@ -1574,7 +1574,7 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 	if zTab == "" && ce.FallbackLiteral != nil {
 		return nfLookup{fallback: true}, nil
 	}
-	return nfLookup{}, nfNameErr("no such column", zDb, zTab, zCol)
+	return nfLookup{}, nfNameErr(errNoSuchColumn, zDb, zTab, zCol)
 }
 
 // nfHiddenHolds reports whether a group in a name context from start up to
@@ -1607,14 +1607,14 @@ type nfFJ struct {
 	col  int
 }
 
-func nfNameErr(what, zDb, zTab, zCol string) error {
+func nfNameErr(kind error, zDb, zTab, zCol string) error {
 	switch {
 	case zDb != "":
-		return semanticf("engine: %s: %s.%s.%s", what, zDb, zTab, zCol)
+		return semanticKindf(kind, "engine: %v: %s.%s.%s", kind, zDb, zTab, zCol)
 	case zTab != "":
-		return semanticf("engine: %s: %s.%s", what, zTab, zCol)
+		return semanticKindf(kind, "engine: %v: %s.%s", kind, zTab, zCol)
 	}
-	return semanticf("engine: %s: %s", what, zCol)
+	return semanticKindf(kind, "engine: %v: %s", kind, zCol)
 }
 
 // bindingOf follows a match on item column col (-1 for a leaf's rowid) down

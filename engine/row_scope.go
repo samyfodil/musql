@@ -20,8 +20,6 @@
 // lives next door in column_scope.go.
 package engine
 
-import "fmt"
-
 // columnRowValue reads the value a ColumnExpr resolves to out of ctx's live
 // row -- the ONE node kind whose value comes from the row rather than from
 // opcodes: resolveColumnEx answers WHERE the reference binds, and this answers
@@ -79,7 +77,7 @@ func columnRowValue(ctx *evalCtx, x ColumnExpr) (Value, error) {
 			// below, for a pseudo-column reference reached through a
 			// scope with no live row source (e.g. a schema-only probe
 			// ctx -- see rowids' doc comment).
-			return Value{}, fmt.Errorf("engine: no such column: %s (no row context available)", x.Name)
+			return Value{}, resolvef(errNoSuchColumn, "engine: no such column: %s (no row context available)", x.Name)
 		}
 		return foundCtx.rowids[rowidTableIdx], nil
 	}
@@ -97,7 +95,7 @@ func columnRowValue(ctx *evalCtx, x ColumnExpr) (Value, error) {
 		// unsupported, not a crash -- planAggItem rejects this for the
 		// current scope's own columns, and a scope reached via the chain
 		// needs the same guard here.
-		return Value{}, fmt.Errorf("engine: no such column: %s (no row context available)", x.Name)
+		return Value{}, resolvef(errNoSuchColumn, "engine: no such column: %s (no row context available)", x.Name)
 	}
 	return foundCtx.vals[idx], nil
 }

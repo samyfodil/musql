@@ -165,7 +165,7 @@ func (p *ReadOnlyPager) resolveFrom(items []FromItem, params []Value) ([]joinedT
 					return nil, serr
 				}
 				if !ok {
-					return nil, checkSchema(fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table))
+					return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", it.Schema, it.Table))
 				}
 			}
 		}

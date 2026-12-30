@@ -248,7 +248,7 @@ func (db *DB) declineVtabInsertReturning(stmt *insertStmt, trig *trigCompileCtx,
 		plan.caseSensitiveLike = db.caseSensitiveLike
 	}
 	if perr != nil {
-		return fmt.Errorf("%w: INSERT into a virtual table with a RETURNING clause this plan builder rejects (%v)", errVDBEUnsupported, perr)
+		return fmt.Errorf("%w: INSERT into a virtual table with a RETURNING clause this plan builder rejects (%w)", errVDBEUnsupported, kindOnly(perr))
 	}
 	if !plan.compiled() {
 		return fmt.Errorf("%w: INSERT into a virtual table with a RETURNING output column this compiler cannot lower", errVDBEUnsupported)
