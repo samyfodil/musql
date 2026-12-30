@@ -387,19 +387,20 @@ func resolveCompoundOrderIndex(e Expr, cols []string, arms []armOutput, term int
 		}
 		// (b) resolveOrderByTermToExprList: name-resolve the term against this
 		// arm's FROM and match it against one of this arm's own select-list
-		// expressions -- by resolved column IDENTITY for a column reference
-		// (so a qualified "t.col" matches a bare "col" resolving to the same
-		// physical column), else by structural equality.
-		if idx, ok := matchArmSelectExpr(stripped, arm, ncols); ok {
+		// expressions by resolved column IDENTITY (so a qualified "t.col"
+		// matches a bare "col" resolving to the same physical column).
+		switch idx, m := matchArmSelectExpr(stripped, arm, ncols); m {
+		case triYes:
 			return idx, nil
+		case triUnknown:
+			return 0, errCompoundOrderUnsupported
 		}
 	}
-	// A column-reference term that matched no arm is the term C rejects
-	// (resolve.c:1699-1702, "%r ORDER BY term does not match any column in
-	// the result set"). Only a column reference: a non-column expression C
-	// might still match (its comparison is broader than this structural
-	// test), so it keeps the decline.
-	if _, isCol := stripped.(ColumnExpr); isCol {
+	// A term that matched no arm is the term C rejects (resolve.c:1699-1702,
+	// "%r ORDER BY term does not match any column in the result set"), where
+	// every arm was compared as C compares: a column reference, or a term
+	// exprCompareTri compares. Any other term keeps the decline.
+	if _, isCol := stripped.(ColumnExpr); isCol || compoundTermComparable(stripped) {
 		return 0, semanticf("engine: %s ORDER BY term does not match any column in the result set", sqliteOrdinalWord(term))
 	}
 	return 0, errCompoundOrderUnsupported
@@ -419,9 +420,11 @@ var errCompoundOrderUnsupported = fmt.Errorf("engine: unsupported ORDER BY term 
 // (resolveColumnIndex in arm's scope) against output columns resolving to the
 // same column, so "ORDER BY t1.a" and "ORDER BY a" both match output "a"; a
 // name that does not resolve in this arm matches nothing. A non-column term
-// falls back to structural equality ("ORDER BY CAST(b AS TEXT)"), which C is
-// guaranteed to accept too.
-func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, bool) {
+// is resolved in arm too and compared by exprCompareTri, so "ORDER BY v+1"
+// matches "u.v+1"; one it cannot compare falls back to structural equality
+// ("ORDER BY CAST(b AS TEXT)"), which C is guaranteed to accept too. triUnknown
+// means C's answer for this arm cannot be told.
+func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 	scopes := arm.scopes()
 	if ce, ok := term.(ColumnExpr); ok {
 		id, ok := armColumnIdentity(scopes, ce)
@@ -431,25 +434,115 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, bool) {
 			if ce.Qualifier == "" && ce.FallbackLiteral != nil {
 				return matchArmSelectExpr(LiteralExpr{Val: *ce.FallbackLiteral}, arm, ncols)
 			}
-			return 0, false
+			return 0, triNo
 		}
 		for i := 0; i < ncols && i < len(arm.outCols); i++ {
-			oce, ok := arm.outCols[i].expr.(ColumnExpr)
+			oce, ok := stripOrderCollate(arm.outCols[i].expr).(ColumnExpr)
 			if !ok {
 				continue
 			}
 			if oid, ok := armColumnIdentity(scopes, oce); ok && oid == id {
-				return i, true
+				return i, triYes
 			}
 		}
-		return 0, false
+		return 0, triNo
+	}
+	if !compoundTermComparable(term) {
+		for i := 0; i < ncols && i < len(arm.outCols); i++ {
+			if exprEqual(term, arm.outCols[i].expr) {
+				return i, triYes
+			}
+		}
+		return 0, triNo
+	}
+	if m := armResolvesTerm(term, arm); m != triYes {
+		return 0, m
+	}
+	col := func(x, y ColumnExpr) tri {
+		if x.FallbackLiteral == nil && y.FallbackLiteral == nil {
+			if equalFoldName(x.Qualifier, y.Qualifier) && equalFoldName(x.Name, y.Name) {
+				return triYes
+			}
+		} else if x.Qualifier == y.Qualifier && x.Name == y.Name {
+			return triYes
+		}
+		xid, xok := armColumnIdentity(scopes, x)
+		yid, yok := armColumnIdentity(scopes, y)
+		switch {
+		case !yok:
+			// y is a string, the only unresolved reference armResolvesTerm
+			// lets through.
+			if xok || x.FallbackLiteral != nil {
+				return triNo
+			}
+			return triUnknown
+		case !xok || refIsRightJoinCoalesced(scopes, x) || refIsRightJoinCoalesced(scopes, y):
+			return triUnknown
+		}
+		return triOf(xid == yid)
 	}
 	for i := 0; i < ncols && i < len(arm.outCols); i++ {
-		if exprEqual(term, arm.outCols[i].expr) {
-			return i, true
+		switch exprCompareTri(stripOrderCollate(arm.outCols[i].expr), term, col) {
+		case triYes:
+			return i, triYes
+		case triUnknown:
+			return 0, triUnknown
 		}
 	}
-	return 0, false
+	return 0, triNo
+}
+
+// compoundTermComparable reports whether matchArmSelectExpr compares term as
+// C does: every node one exprCompareTri compares, and not a likely() call,
+// which C may or may not have peeled off by then.
+func compoundTermComparable(term Expr) bool {
+	if f, ok := term.(FuncExpr); ok {
+		switch r33sFoldIdent(f.Name) {
+		case "likely", "unlikely", "likelihood":
+			return false
+		}
+	}
+	return sameTermColumns(term, func(ColumnExpr) bool { return true })
+}
+
+// armResolvesTerm is sqlite3ResolveExprNames of a compound ORDER BY term in
+// one arm, which resolves names against that arm's FROM only: triNo when a
+// reference resolves to nothing there, which C takes as no match in this arm,
+// and triUnknown where C may resolve it to something this scope does not hold
+// (a result alias, a trigger's NEW or OLD row) or a RIGHT or FULL JOIN's
+// coalesced column. A double-quoted name that is nothing else is a string.
+func armResolvesTerm(term Expr, arm armOutput) tri {
+	scopes := arm.scopes()
+	res := triYes
+	sameTermColumns(term, func(c ColumnExpr) bool {
+		if _, ok := armColumnIdentity(scopes, c); ok {
+			if refIsRightJoinCoalesced(scopes, c) {
+				res = triUnknown
+				return false
+			}
+			return true
+		}
+		switch {
+		case c.Qualifier == "" && arm.hasOutputName(c.Name),
+			equalFoldName(c.Qualifier, "new"), equalFoldName(c.Qualifier, "old"):
+			res = triUnknown
+		case c.Qualifier == "" && c.FallbackLiteral != nil:
+			return true
+		default:
+			res = triNo
+		}
+		return false
+	})
+	return res
+}
+
+func (a armOutput) hasOutputName(name string) bool {
+	for _, c := range a.outCols {
+		if equalFoldName(c.name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // armColumnIdentity is resolveColumnIndex plus the one equivalence SQLite
