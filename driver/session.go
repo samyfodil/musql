@@ -238,6 +238,7 @@ func (c *Conn) sessionFor(path string) (*engine.Session, error) {
 			c.ndbs = map[string]*engine.Session{}
 		}
 		c.ndbs[path] = nw
+		nw.SetInterrupt(&c.interrupt)
 		// Another connection's EXCLUSIVE keeps out only a statement that
 		// names this database (route).
 		nw.SetMainAccess(func() bool { return c.routeNames(path) })

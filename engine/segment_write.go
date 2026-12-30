@@ -2802,10 +2802,11 @@ func (n *Session) noteChangeSeen(word uint64, ok bool) {
 // a refresh replaces) onto db, since C keeps them on the connection, not the
 // file; otherwise another connection's commit reset e.g. foreign_keys. The
 // driver re-stamps its own copies before each write (openWriteOrCreatePath);
-// this list is the same, for engine API callers. Left out: deferred-FK counters
-// (transaction state; no refresh mid-transaction), the schema-corruption verdict
-// (recomputed), the TEMP database (adoptTempFrom), and main's journal mode
-// (its WAL half lives in the file).
+// this list is the same, for engine API callers, and the interrupt flag, which
+// the driver sets once. Left out: deferred-FK counters (transaction state; no
+// refresh mid-transaction), the schema-corruption verdict (recomputed), the
+// TEMP database (adoptTempFrom), and main's journal mode (its WAL half lives in
+// the file).
 func (db *DB) adoptConnSettingsFrom(old *DB) {
 	db.fkEnforce, db.deferFKs = old.fkEnforce, old.deferFKs
 	db.caseSensitiveLike = old.caseSensitiveLike
@@ -2828,6 +2829,7 @@ func (db *DB) adoptConnSettingsFrom(old *DB) {
 	db.secureDelete = old.secureDelete
 	db.tempJournalMode, db.tempStore = old.tempJournalMode, old.tempStore
 	db.inMemory = old.inMemory
+	db.interrupt = old.interrupt
 }
 
 // ReopenedHookForTest runs right after a reopen's read of the file, where

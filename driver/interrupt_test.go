@@ -61,3 +61,50 @@ func TestContextInterruptsStatement(t *testing.T) {
 		t.Errorf("after the insert: %d rows, %v", n, err)
 	}
 }
+
+// TestContextInterruptsAfterAnotherConnectionWrote: a commit by another
+// connection makes this one read the file again, and its statements must still
+// stop when their context ends, here and in an attached database.
+func TestContextInterruptsAfterAnotherConnectionWrote(t *testing.T) {
+	dir := t.TempDir()
+	open := func(name string) *sql.DB {
+		db, err := sql.Open("sqlite", filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		db.SetMaxOpenConns(1)
+		return db
+	}
+	exec := func(db *sql.DB, s string) {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	db, other, otherAux := open("i.musq"), open("i.musq"), open("aux.musq")
+	exec(other, `CREATE TABLE t(a INTEGER)`)
+	exec(otherAux, `CREATE TABLE u(a INTEGER)`)
+	exec(db, `ATTACH '`+filepath.Join(dir, "aux.musq")+`' AS aux`)
+	exec(db, `CREATE TEMP TABLE w(a INTEGER)`)
+	exec(db, `INSERT INTO w VALUES(1)`)
+	// It ends by itself, so a lost interrupt fails the test and does not hang it.
+	const long = `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000000) SELECT count(*) + (SELECT count(*) FROM `
+	for i := range 3 {
+		for _, q := range []string{long + `t) FROM c`, long + `aux.u) FROM c`, long + `w) FROM c`, `INSERT INTO t ` + long + `t) FROM c`, `INSERT INTO aux.u ` + long + `aux.u) FROM c`} {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			start := time.Now()
+			var err error
+			if strings.HasPrefix(q, "INSERT") {
+				_, err = db.ExecContext(ctx, q)
+			} else {
+				err = db.QueryRowContext(ctx, q).Scan(new(int))
+			}
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("after %d commits of another connection, %s: %v after %v, want interrupted by the deadline", i, q, err, time.Since(start))
+			}
+		}
+		exec(other, `INSERT INTO t VALUES(1)`)
+		exec(otherAux, `INSERT INTO u VALUES(1)`)
+	}
+}
