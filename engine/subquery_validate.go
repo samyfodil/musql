@@ -35,9 +35,16 @@ type semanticError struct{ msg string }
 func (e *semanticError) Error() string        { return e.msg }
 func (e *semanticError) Is(target error) bool { return target == errVDBESemantic }
 
-// semanticf is fmt.Errorf for errVDBESemantic; see semanticError.
+// semanticf is fmt.Errorf for errVDBESemantic; see semanticError. An error
+// argument that sets checkSchema keeps it.
 func semanticf(format string, args ...any) error {
-	return &semanticError{msg: fmt.Sprintf(format, args...)}
+	err := error(&semanticError{msg: fmt.Sprintf(format, args...)})
+	for _, a := range args {
+		if e, ok := a.(error); ok {
+			err = keepCheckSchema(e, err)
+		}
+	}
+	return err
 }
 
 // subqueryScopes resolves a subquery's own FROM tables into schema-only

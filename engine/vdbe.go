@@ -1520,6 +1520,9 @@ func (prog *Program) execOuterTrig(pager *ReadOnlyPager, outer *evalCtx, params 
 // execOuterTrigCap is execOuterTrig stopping after maxRows result rows when
 // maxRows is positive (vdbe.maxRows).
 func (prog *Program) execOuterTrigCap(pager *ReadOnlyPager, outer *evalCtx, params []Value, from *vdbe, maxRows int) (rows [][]Value, err error) {
+	if t := pager.trace(); t != nil {
+		t.started(prog, pager, "")
+	}
 	if prog.Compound != nil {
 		return prog.execCompoundBody(pager, outer, params, from)
 	}

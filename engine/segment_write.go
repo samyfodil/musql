@@ -89,6 +89,12 @@ type Session struct {
 	txnRead, txnShared      bool
 	exclMarked              bool
 	mainAccess              func() bool
+	// stmtReads counts the autocommit statements whose rows are open on a
+	// rollback-journal file, each holding SHARED (BeginStmtRead).
+	stmtReads int
+	// idleLock is lockFile with its locks given back, kept open for the next
+	// lock (takeIdleLock).
+	idleLock *os.File
 
 	// appendAt is where this session's last batch ended, carried so a commit does
 	// not re-read the whole delta to find its own tail. See SegDeltaAppendState.
@@ -700,7 +706,7 @@ var errPromotedToPub = errors.New("engine: segment file now under the publicatio
 // commitUnderLock runs commit under the lock this session's commit takes.
 func (n *Session) commitUnderLock(commit func() error) error {
 	var err error
-	if n.txnShared && !n.txnLock && !n.modeHeld && n.fileWorkPending() {
+	if (n.txnShared || n.stmtReads != 0) && !n.txnLock && !n.modeHeld && n.fileWorkPending() {
 		// The transaction's SHARED is on lockFile, which the commit's check of
 		// the publication, on another descriptor, would wait for: RESERVED
 		// first, as C's commit holds it before EXCLUSIVE, gives it back.
@@ -708,7 +714,14 @@ func (n *Session) commitUnderLock(commit func() error) error {
 			return err
 		}
 	}
-	if n.modeHeld {
+	if n.modeHeld && n.DB != nil && !n.fileWorkPending() {
+		// Nothing for main's file, TEMP alone or a statement on another
+		// database: C's pager stays as it was.
+		if !n.nothingToCommit() {
+			err = n.commitTemp(n.takeTempChanges())
+			n.DB.recycleChangeLog(n.takeChangeLog())
+		}
+	} else if n.modeHeld {
 		// A WRITE under the held lock escalates it to EXCLUSIVE and KEEPS it, which
 		// is what C's pager does in exclusive locking mode (pager.c:5228/5405 keep
 		// what a transaction took): after this, another connection can neither
@@ -1354,12 +1367,15 @@ func (n *Session) Close() error {
 		}
 	}
 	n.closeAttached()
+	n.stmtReads = 0
 	n.EndTxn()
+	n.applyLocks()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.holdDirSynced()
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseIdleLock()
 	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()
@@ -1466,6 +1482,42 @@ func (n *Session) BeginReadTxn() error {
 	return nil
 }
 
+// BeginStmtRead takes SHARED on a rollback-journal file for an autocommit
+// statement whose rows are still being read, as C holds it until the
+// statement ends (sqlite3PagerSharedLock, pager_unlock), so no other
+// connection commits meanwhile. It reports whether it took one, which
+// EndStmtRead gives back: a WAL file needs none, nor a session holding a lock
+// already.
+func (n *Session) BeginStmtRead() (bool, error) {
+	if n.closed || n.DB == nil || n.modeHeld || n.txnRead || n.txnLock || n.segLockFile != nil || n.DB.inWALMode() {
+		return false, nil
+	}
+	n.stmtReads++
+	if n.stmtReads > 1 {
+		return true, nil
+	}
+	if err := n.applyLocks(); err != nil {
+		n.stmtReads--
+		n.applyLocks()
+		return false, segmentLockBusy(err, "read")
+	}
+	return true, nil
+}
+
+// InWALMode reports whether the session's file is in WAL mode as it last
+// read it.
+func (n *Session) InWALMode() bool { return n.DB != nil && n.DB.inWALMode() }
+
+// EndStmtRead gives back what BeginStmtRead took.
+func (n *Session) EndStmtRead() {
+	if n.closed || n.stmtReads == 0 {
+		return
+	}
+	if n.stmtReads--; n.stmtReads == 0 {
+		n.applyLocks()
+	}
+}
+
 // ReadTxnHeld and WriteTxnHeld report what a transaction holds on main: C's
 // TRANS_READ (BeginReadTxn) and TRANS_WRITE (BeginWriteTxn).
 func (n *Session) ReadTxnHeld() bool  { return n.txnRead }
@@ -1489,6 +1541,14 @@ func (n *Session) EndTxn() {
 // transaction as one that wrote does.
 func (n *Session) TouchWriteLock() error {
 	if n.closed || n.DB == nil || n.modeHeld || n.txnLock || n.segLockFile != nil || n.fileWorkPending() {
+		return nil
+	}
+	if n.stmtReads != 0 {
+		// Its own open rows' SHARED is on lockFile, where RESERVED goes too.
+		if err := n.BeginWriteTxn(false); err != nil {
+			return err
+		}
+		n.EndWriteTxn()
 		return nil
 	}
 	err := n.withCommitLock(func() error { return nil })
@@ -1657,7 +1717,7 @@ func (n *Session) applyLocks() error { return n.applyLocksWait(n.busyTimeout()) 
 // keeps every other commit out by itself.
 func (n *Session) applyLocksWait(wait time.Duration) error {
 	stateExcl := (n.modeHeld && n.lockExclusive) || n.txnExclusive
-	stateShared := (n.modeHeld || n.txnShared && !n.txnLock) && !stateExcl
+	stateShared := (n.modeHeld || (n.txnShared || n.stmtReads != 0) && !n.txnLock) && !stateExcl
 	reserved := (n.modeHeld && n.lockExclusive) || n.txnLock
 	if n.exclMarked && !stateExcl {
 		n.markExclusive(false)
@@ -1666,10 +1726,17 @@ func (n *Session) applyLocksWait(wait time.Duration) error {
 		if n.lockFile != nil {
 			releaseLock(n.lockFile, segStateByte, 2)
 			releaseLock(n.lockFile, segPubByte, 1)
-			n.lockFile.Close()
+			if fsstamp.FileStamps && n.idleLock == nil {
+				n.idleLock = n.lockFile
+			} else {
+				n.lockFile.Close()
+			}
 			n.lockFile, n.pubShared = nil, false
 		}
 		return nil
+	}
+	if n.lockFile == nil {
+		n.lockFile = n.takeIdleLock()
 	}
 	if n.lockFile == nil {
 		f, err := openSegmentLockFile(n.segPath)
@@ -1716,6 +1783,28 @@ func (n *Session) applyLocksWait(wait time.Duration) error {
 	}
 	n.pubShared = false
 	return releaseLock(n.lockFile, segPubByte, 1)
+}
+
+// takeIdleLock is idleLock while its file is still linked, so the path still
+// names it: an open per lock costs the descriptor's allocations.
+func (n *Session) takeIdleLock() *os.File {
+	f := n.idleLock
+	if f == nil {
+		return nil
+	}
+	n.idleLock = nil
+	if _, _, linked, ok := fsstamp.OfFile(f.Fd()); ok && linked {
+		return f
+	}
+	f.Close()
+	return nil
+}
+
+func (n *Session) releaseIdleLock() {
+	if n.idleLock != nil {
+		n.idleLock.Close()
+		n.idleLock = nil
+	}
 }
 
 // AccessesMainFile reports whether C would open main's file for sqlText -- a read
@@ -1768,11 +1857,14 @@ func (n *Session) Discard() error {
 	// commitAttachedWrites above.
 	n.discardAttachedWrites()
 	n.closeAttached()
+	n.stmtReads = 0
 	n.EndTxn()
+	n.applyLocks()
 	n.ReleaseLockingMode()
 	n.releaseSegmentLockingModeLock() // the engine-direct pragma's lock (holdLockingModeLock)
 	n.appendAt.release()
 	n.releaseCommitLock()
+	n.releaseIdleLock()
 	n.releaseLive()
 	n.segStat.release()
 	n.deltaStat.release()

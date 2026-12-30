@@ -1651,7 +1651,7 @@ func fts3InsertTargets(m fts3Module, tableName string, sch fts3Schema, names []s
 			}
 		}
 		if pos < 0 {
-			return nil, fmt.Errorf("engine: table %s has no column named %s", tableName, n)
+			return nil, checkSchema(fmt.Errorf("engine: table %s has no column named %s", tableName, n))
 		}
 		out[i] = pos
 	}

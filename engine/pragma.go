@@ -488,6 +488,7 @@ func (db *DB) execPragma(sqlText string) error {
 	if unknownPragmaIsNoop(stmt.Name) {
 		return nil
 	}
+	db.trace().pragmaVerify(nil, stmt, db.cookieName())
 	if !tempPragmaAnswersMain(stmt.Name) {
 		// page_count/freelist_count are getters whose row Exec discards, and C's getter
 		// never rejects (pragma.c:663, 2324), so accept the temp-qualified form here.
@@ -857,7 +858,7 @@ func (db *DB) execPragma(sqlText string) error {
 				// A virtual table counts too: sqlite3LocateTable finds any Table*
 				// (pragma.c:1725, build.c:337). Vtabs live in db.vtabs, not db.tables.
 				db.findVtabMeta(stmt.ValueText) == nil {
-				return fmt.Errorf("engine: no such table: %s", stmt.ValueText)
+				return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.ValueText))
 			}
 		}
 		// The rows are the read side's; what reaches the exec side is whether
@@ -1625,6 +1626,7 @@ func (p *ReadOnlyPager) queryPragmaStmt(stmt *PragmaStmt) (cols []string, rows [
 			return owner.queryPragmaStmt(stmt)
 		}
 	}
+	p.trace().pragmaVerify(p, stmt, p.cookieName())
 	// A "main."/"temp." qualifier scopes the object lookup to that catalog,
 	// exactly like it does on a FROM item: "PRAGMA main.table_info(tt)" over a
 	// temp-only tt answers ZERO rows while the unqualified form (temp first)
@@ -4017,8 +4019,13 @@ func (p *ReadOnlyPager) pragmaIndexList(scope schemaScope, tableName string) (co
 	}
 	tr := findSchemaRowIn(schemaRows, scope, "table", tableName)
 	if tr == nil {
+		// sqlite3FindTable finds a view too, which lists no index.
+		if vr := findSchemaRowIn(schemaRows, scope, "view", tableName); vr != nil {
+			p.trace().verify(p, p.cookieOfRow(vr))
+		}
 		return cols, rows, nil
 	}
+	p.trace().verify(p, p.cookieOfRow(tr))
 	if isCreateVirtualTableSQL(tr.SQL) {
 		// A VIRTUAL table has no Index list of its own -- pTab->pIndex is
 		// null for one -- so PragTyp_INDEX_LIST's loop (pragma.c:1423) runs
@@ -4165,6 +4172,7 @@ func (p *ReadOnlyPager) pragmaIndexInfo(scope schemaScope, idxName string, exten
 	if tr == nil {
 		return nil, nil, fmt.Errorf("engine: PRAGMA index_info: index %s references unknown table %s", idxName, ir.TblName)
 	}
+	p.trace().verify(p, p.cookieOfRow(tr))
 	tblDef, err := parsePragmaTableDef(tr.SQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("engine: PRAGMA index_info: %w", err)
@@ -4368,6 +4376,9 @@ func (p *ReadOnlyPager) pragmaForeignKeyList(scope schemaScope, tableName string
 		return nil, nil, fmt.Errorf("engine: PRAGMA foreign_key_list: %w", err)
 	}
 	n := len(def.fks)
+	if n > 0 {
+		p.trace().verify(p, p.cookieOfRow(tr))
+	}
 	for declIdx := n - 1; declIdx >= 0; declIdx-- {
 		fk := def.fks[declIdx]
 		id := int64(n - 1 - declIdx)
@@ -4538,7 +4549,7 @@ func (p *ReadOnlyPager) checkIntegrityCheckTarget(scope schemaScope, stmt *Pragm
 		findSchemaRowIn(rows, scope, "view", name) != nil {
 		return nil
 	}
-	return fmt.Errorf("engine: no such table: %s", name)
+	return checkSchema(fmt.Errorf("engine: no such table: %s", name))
 }
 
 // integrityCheckErrorMax is SQLITE_INTEGRITY_CHECK_ERROR_MAX: the number of

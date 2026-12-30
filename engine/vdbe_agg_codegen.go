@@ -1689,7 +1689,7 @@ func (c *compiler) noSuchColumn(x ColumnExpr) error {
 	if x.Schema != "" {
 		name = x.Schema + "." + name
 	}
-	return semanticf("engine: no such column: %s", name)
+	return checkSchema(semanticf("engine: no such column: %s", name))
 }
 
 // aggNoSuchColumn is noSuchColumn for the arguments of the aggregates perr
@@ -1926,7 +1926,7 @@ func validateOrderByExprResolves(c *compiler, e Expr) error {
 		if x.FallbackLiteral != nil {
 			return nil
 		}
-		return semanticf("engine: no such column: %s", x.Name)
+		return checkSchema(semanticf("engine: no such column: %s", x.Name))
 	case UnaryExpr:
 		return validateOrderByExprResolves(c, x.X)
 	case BinaryExpr:

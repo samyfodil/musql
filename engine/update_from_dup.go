@@ -56,14 +56,14 @@ func updateFromDupError(stmt *updateStmt, tbl *tableMeta, targetName string, loo
 			srcs := make([]updateFromSource, len(from))
 			for i, it := range from {
 				if srcs[i] = lookup(it); !srcs[i].ok {
-					return semanticf("engine: ambiguous column name: %s", itemName(it))
+					return checkSchema(semanticf("engine: ambiguous column name: %s", itemName(it)))
 				}
 			}
 			for i, it := range from {
 				name := itemName(it)
 				for _, c := range srcs[i].cols {
 					if qualifiedAmbiguous(from, srcs, name, c.Name, itemName) {
-						return semanticf("engine: ambiguous column name: %s.%s.%s", srcs[i].dbName, name, c.Name)
+						return checkSchema(semanticf("engine: ambiguous column name: %s.%s.%s", srcs[i].dbName, name, c.Name))
 					}
 				}
 				if srcs[i].rowid {
@@ -75,7 +75,7 @@ func updateFromDupError(stmt *updateStmt, tbl *tableMeta, targetName string, loo
 						}
 					}
 					if alias != "" && n > 1 {
-						return semanticf("engine: ambiguous column name: %s.%s.%s", srcs[i].dbName, name, alias)
+						return checkSchema(semanticf("engine: ambiguous column name: %s.%s.%s", srcs[i].dbName, name, alias))
 					}
 				}
 			}
@@ -93,7 +93,7 @@ func updateFromDupError(stmt *updateStmt, tbl *tableMeta, targetName string, loo
 	}
 	src := lookup(*clash)
 	if !src.ok {
-		return semanticf("engine: ambiguous column name: %s", targetName)
+		return checkSchema(semanticf("engine: ambiguous column name: %s", targetName))
 	}
 	// sameSrcAlias (select.c:7220) rejects only the same TABLE under the same
 	// alias (both none counts as the same). A different table sharing the
@@ -129,7 +129,7 @@ func updateFromDupError(stmt *updateStmt, tbl *tableMeta, targetName string, loo
 	}
 	visit(stmt.where)
 	if hit != "" {
-		return semanticf("engine: ambiguous column name: %s", hit)
+		return checkSchema(semanticf("engine: ambiguous column name: %s", hit))
 	}
 	return semanticf("engine: target object/alias may not appear in FROM clause: %s", targetName)
 }

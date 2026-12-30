@@ -205,7 +205,7 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 		if findSchemaRowIn(schemaRows, scope, "view", tableName) != nil {
 			return cols, rows, nil
 		}
-		return nil, nil, fmt.Errorf("engine: no such table: %s", tableName)
+		return nil, nil, checkSchema(fmt.Errorf("engine: no such table: %s", tableName))
 	}
 	// A VIRTUAL table has no foreign keys at all, and no CREATE TABLE text
 	// parsePragmaTableDef could parse -- C SQLite answers zero rows for
@@ -232,10 +232,12 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 	if len(def.fks) == 0 {
 		return cols, rows, nil
 	}
+	// C raises a mismatch as it codes the check, before anything runs.
 	plans, err := p.fkCheckPlans(schemaRows, tr, def)
 	if err != nil {
 		return nil, nil, err
 	}
+	p.trace().verify(p, p.cookieOfRow(tr))
 	rowidVals, childRows, err := p.fkCheckChildRows(tr, def)
 	if err != nil {
 		return nil, nil, err

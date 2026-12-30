@@ -382,7 +382,7 @@ func (p *ReadOnlyPager) itemOwner(it FromItem) (*ReadOnlyPager, error) {
 				return ar.pager, nil
 			}
 		}
-		return nil, fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table)
+		return nil, checkSchema(fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table))
 	}
 	// Unqualified: the primary (main) has priority for a CTE, a temp-catalog
 	// name, or any table/view/vtab it owns -- so it shadows a same-named
