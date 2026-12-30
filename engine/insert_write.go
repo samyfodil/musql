@@ -1563,7 +1563,7 @@ func resolveNamedColumns(tbl *tableMeta, displayName string, names []string) ([]
 	for i, cname := range names {
 		idx, ok := resolveColumnOrRowidTarget(tbl, cname)
 		if !ok {
-			return nil, fmt.Errorf("engine: table %s has no column named %s", displayName, cname)
+			return nil, checkSchema(fmt.Errorf("engine: table %s has no column named %s", displayName, cname))
 		}
 		// C SQLite: "cannot INSERT into generated column". A generated
 		// column's value is always derived from the row, never supplied --

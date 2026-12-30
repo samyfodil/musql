@@ -794,9 +794,9 @@ func (p *ReadOnlyPager) resolveVtabModuleForItem(it FromItem) (VtabModule, []str
 			}
 			// Nothing of the name: sqlite3LocateTableItem's "no such table".
 			if it.Schema != "" {
-				return nil, nil, semanticf("engine: no such table: %s.%s", it.Schema, it.Table)
+				return nil, nil, checkSchema(semanticf("engine: no such table: %s.%s", it.Schema, it.Table))
 			}
-			return nil, nil, semanticf("engine: no such table: %s", it.Table)
+			return nil, nil, checkSchema(semanticf("engine: no such table: %s", it.Table))
 		}
 		return m, nil, nil
 	}
@@ -814,7 +814,7 @@ func (p *ReadOnlyPager) resolveVtabModuleForItem(it FromItem) (VtabModule, []str
 	if m, found := lookupVtabModule(it.Table); found {
 		return m, nil, nil
 	}
-	return nil, nil, fmt.Errorf("engine: no such table: %s", it.Table)
+	return nil, nil, checkSchema(fmt.Errorf("engine: no such table: %s", it.Table))
 }
 
 // errVtabArgNotConstant tags the one buildVtabConstraints failure that is a
@@ -860,7 +860,7 @@ func (p *ReadOnlyPager) buildVtabConstraints(it FromItem, cols []columnInfo, par
 	for ai, argExpr := range it.TableFuncArgs {
 		if ai >= len(hidden) {
 			// whereexpr.c:1922 names the eponymous table, which is the module.
-			return nil, nil, nil, nil, fmt.Errorf("engine: too many arguments on %s() - max %d", r33sFoldIdent(it.Table), len(hidden))
+			return nil, nil, nil, nil, &prepareError{fmt.Errorf("engine: too many arguments on %s() - max %d", r33sFoldIdent(it.Table), len(hidden))}
 		}
 		src := vtabCorrArgIndex(corr, ai, hidden[ai])
 		var v Value
@@ -1147,7 +1147,7 @@ func (db *DB) CreateVirtualTable(sqlText string) error {
 	// corpus). Checked before the already-exists tests below, which is the
 	// order sqlite3StartTable applies them in.
 	if err := db.checkReservedObjectName(name); err != nil {
-		return err
+		return checkSchema(err)
 	}
 	// A new object collides only with its OWN catalog's objects -- exactly
 	// createTable's rule (schema_write.go) via the same createScope helper
@@ -1156,13 +1156,18 @@ func (db *DB) CreateVirtualTable(sqlText string) error {
 	scope := createScope(isTemp)
 	if db.findVtabMetaIn(scope, name) != nil || db.findTableMetaIn(scope, name) != nil || db.findViewMetaIn(scope, name) != nil {
 		if ifNotExists {
+			db.trace().verify(nil, db.cookieOf(isTemp))
 			return nil
 		}
-		return fmt.Errorf("engine: table %s already exists", name)
+		return checkSchema(fmt.Errorf("engine: table %s already exists", name))
 	}
 	if db.findIndexMetaIn(scope, name) != nil {
-		return fmt.Errorf("engine: there is already an index named %s", name)
+		return checkSchema(fmt.Errorf("engine: there is already an index named %s", name))
 	}
+	// sqlite3StartTable's sqlite3BeginWriteOperation; the module's xCreate
+	// runs in the program (OP_VCreate).
+	db.trace().verify(nil, db.cookieOf(isTemp))
+	db.trace().run()
 	mod, ok := lookupVtabModule(module)
 	if !ok || eponymousOnlyVtabModule(module) {
 		return fmt.Errorf("engine: no such module: %s", module)

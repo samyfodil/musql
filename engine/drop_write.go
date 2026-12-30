@@ -156,6 +156,10 @@ func (db *DB) DropTable(sqlText string) error {
 			if tableMayNotBeDropped(name) {
 				return fmt.Errorf("engine: table %s may not be dropped", name)
 			}
+			// sqlite3DropTable's sqlite3BeginWriteOperation; the foreign-key
+			// checks below run in its program.
+			db.trace().verify(nil, db.cookieOf(tbl.isTemp))
+			db.trace().run()
 			// See table_load.go's package doc comment: tbl is about to be
 			// REMOVED from db.tables below (removeTableAndIndexes), so
 			// materialize's own backstop would never load it "for free" --
@@ -219,6 +223,7 @@ func (db *DB) DropTable(sqlText string) error {
 		// catalog's table -- found while wiring fts5's temp support in
 		// alongside fts3's.
 		if vt := db.findVtabMetaIn(stmt.scope, stmt.bare); vt != nil {
+			db.trace().verify(nil, db.cookieOf(vt.isTemp))
 			// ...with one exception: an fts3/fts4 table's data lives in
 			// ordinary SHADOW tables created alongside it (vtab_fts3.go), and
 			// C SQLite's DROP TABLE takes them with it -- leaving them
@@ -272,9 +277,10 @@ func (db *DB) DropTable(sqlText string) error {
 		}
 	}
 	if stmt.ifExists {
+		db.trace().verifyNamed(nil, db.cookieScope(stmt.scope))
 		return nil
 	}
-	return fmt.Errorf("engine: no such table: %s", stmt.display)
+	return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.display))
 }
 
 // tableMayNotBeDropped is build.c:3497-3504's name rule: every "sqlite_" table
@@ -325,6 +331,7 @@ func (db *DB) DropView(sqlText string) error {
 	}
 	if !stmt.unknownSchema {
 		if v := db.findViewMetaIn(stmt.scope, stmt.bare); v != nil {
+			db.trace().verify(nil, db.cookieOf(v.isTemp))
 			db.removeView(v)
 			return nil
 		}
@@ -333,9 +340,10 @@ func (db *DB) DropView(sqlText string) error {
 		}
 	}
 	if stmt.ifExists {
+		db.trace().verifyNamed(nil, db.cookieScope(stmt.scope))
 		return nil
 	}
-	return fmt.Errorf("engine: no such view: %s", stmt.display)
+	return checkSchema(fmt.Errorf("engine: no such view: %s", stmt.display))
 }
 
 // removeTableAndIndexes removes tbl from db.tables, every index registered

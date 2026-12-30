@@ -1022,7 +1022,7 @@ func (db *DB) resolveAlterTarget(bare, display string, scope schemaScope, unknow
 			}
 		}
 	}
-	return nil, fmt.Errorf("engine: no such table: %s", display)
+	return nil, checkSchema(fmt.Errorf("engine: no such table: %s", display))
 }
 
 // parseAlterTargetIdent parses one "nm" (parse.y:339):
@@ -1055,6 +1055,25 @@ func parseAlterTargetIdent(p *parser) (name string, quoted bool, err error) {
 		quoted = t2.kind == tkString || t2.quoted
 	}
 	return name, quoted, nil
+}
+
+// alterVerify is the checks of an ALTER TABLE on a table of this session or
+// temp: the nested statements on its database's schema table, and for a
+// rename or a dropped column on temp's as well (renameTestSchema, alter.c).
+func (db *DB) alterVerify(temp bool, verb alterVerb) {
+	db.trace().verify(nil, db.cookieOf(temp))
+	if verb == alterVerbRenameTo || verb == alterVerbRenameColumn || verb == alterVerbDropColumn {
+		db.trace().verify(nil, "temp")
+	}
+}
+
+// alterRun marks where an ALTER TABLE's program starts: its checks so far
+// were C's prepare, the rest raise as the nested statements run. It returns
+// err, an error the program raised.
+func (db *DB) alterRun(tbl *tableMeta, verb alterVerb, err error) error {
+	db.alterVerify(tbl.isTemp, verb)
+	db.trace().run()
+	return err
 }
 
 // AlterTable parses and executes a single "ALTER TABLE [schema.]name ..."
@@ -1193,6 +1212,7 @@ func (db *DB) alterTable(sqlText string) error {
 			// would answer "no such table".
 			if !unknownSchema {
 				if vm := db.findVtabMetaIn(scope, bare); vm != nil {
+					db.alterVerify(vm.isTemp, alterVerbRenameTo)
 					return db.renameVtabTo(vm, newName)
 				}
 			}
@@ -1393,7 +1413,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 		// checkSchemaObjectsResolve. Checked FIRST, so a failure changes
 		// nothing.
 		if err := db.checkSchemaObjectsResolve(tbl); err != nil {
-			return err
+			return db.alterRun(tbl, alterVerbRenameTo, err)
 		}
 	} else if err := db.schemaObjectsResolveCompiled(tbl, "", false); err != nil {
 		return err
@@ -1408,6 +1428,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 		db.findViewMetaIn(scope, newName) != nil || db.findIndexMetaIn(scope, newName) != nil {
 		return fmt.Errorf("engine: there is already another table or index with this name: %s", newName)
 	}
+	db.alterRun(tbl, alterVerbRenameTo, nil)
 	// See checkViewRenameSafe's doc comment: unlike the old blanket "any view
 	// mentioning this table declines" rule, this only declines when a
 	// rewrite genuinely cannot be done safely; affectedViews is applied by
@@ -3393,7 +3414,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	// any trigger or view is left dangling by an earlier DROP -- see
 	// checkSchemaObjectsResolve. Checked FIRST, so a failure changes nothing.
 	if err := db.checkSchemaObjectsResolve(tbl); err != nil {
-		return err
+		return db.alterRun(tbl, alterVerbRenameColumn, err)
 	}
 	colIdx := -1
 	for i, c := range tbl.cols {
@@ -3405,6 +3426,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	if colIdx < 0 {
 		return fmt.Errorf("engine: no such column: %q", oldName)
 	}
+	db.alterRun(tbl, alterVerbRenameColumn, nil)
 	// Skip the renamed column itself: C has no duplicate pre-check
 	// (alter.c:599); "duplicate column name" comes only from re-parsing the
 	// rewritten text (alter.c:676), and "RENAME c TO c" (or a case-only rename)
@@ -4372,6 +4394,13 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	if def.isUnique {
 		return fmt.Errorf("engine: Cannot add a UNIQUE column")
 	}
+	if def.hasCollate && !knownCollations[asciiFold(def.collateName, false)] {
+		// callback.c:230's own words, and the same rejection: C's three
+		// built-in collations are exactly BINARY/NOCASE/RTRIM and this engine
+		// registers no others, so the two refuse the same set of names.
+		return fmt.Errorf("engine: no such collation sequence: %s", def.collateName)
+	}
+	db.alterRun(tbl, alterVerbAddColumn, nil)
 	// A CHECK on the new column is validated against every existing row with the
 	// back-fill value, before anything changes; a definitely-false row refuses the
 	// ALTER (NULL passes), and an empty table always succeeds:
@@ -4404,12 +4433,6 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 	// is "cannot add a STORED column" and the schema is untouched.
 	if def.hasGenerated && def.generatedStored && tbl.rows.len() > 0 {
 		return fmt.Errorf("engine: cannot add a STORED column")
-	}
-	if def.hasCollate && !knownCollations[asciiFold(def.collateName, false)] {
-		// callback.c:230's own words, and the same rejection: C's three
-		// built-in collations are exactly BINARY/NOCASE/RTRIM and this engine
-		// registers no others, so the two refuse the same set of names.
-		return fmt.Errorf("engine: no such collation sequence: %s", def.collateName)
 	}
 	// A non-constant DEFAULT is "Cannot add a column with non-constant default"
 	// only when the table has rows (a RAISE inside the back-fill loop). Over an empty
@@ -4712,7 +4735,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 	// any trigger or view is left dangling by an earlier DROP -- see
 	// checkSchemaObjectsResolve. Checked FIRST, so a failure changes nothing.
 	if err := db.checkSchemaObjectsResolve(tbl); err != nil {
-		return err
+		return db.alterRun(tbl, alterVerbDropColumn, err)
 	}
 	dropIdx := -1
 	for i, c := range tbl.cols {
@@ -4740,7 +4763,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 		}
 	}
 	if !left && !tbl.cols[dropIdx].IsGenerated() {
-		return fmt.Errorf("engine: error in table %s after drop column: must have at least one non-generated column", tbl.name)
+		return db.alterRun(tbl, alterVerbDropColumn, fmt.Errorf("engine: error in table %s after drop column: must have at least one non-generated column", tbl.name))
 	}
 
 	_, _, specs, perr := parseCreateTableColumnsAndAutoIndexes(tbl.sql, tbl.withoutRowid)
@@ -4757,7 +4780,12 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 		if spec.kind == "u" && spec.inline {
 			return fmt.Errorf("engine: cannot drop UNIQUE column: %q", dropName)
 		}
-		return fmt.Errorf("engine: error in table %s after drop column: no such column: %s", tbl.name, dropName)
+	}
+	db.alterRun(tbl, alterVerbDropColumn, nil)
+	for _, spec := range specs {
+		if containsFold(spec.cols, dropName) {
+			return fmt.Errorf("engine: error in table %s after drop column: no such column: %s", tbl.name, dropName)
+		}
 	}
 	// A CHECK elsewhere that still references the dropped column is rejected with
 	// C's "error in table t after drop column: no such column: a". The column's own
@@ -4963,6 +4991,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 // Unlike RENAME and DROP COLUMN, it does not re-validate the whole schema first
 // (an unrelated dangling trigger does not block it) and needs no view cascade.
 func (db *DB) dropConstraint(tbl *tableMeta, name string) error {
+	db.alterRun(tbl, alterVerbDropConstraint, nil)
 	newSQL, _, err := sqliteDropConstraintSQL(tbl.sql, name)
 	if err != nil {
 		return err
@@ -5029,6 +5058,7 @@ func (db *DB) alterDropNotNull(tbl *tableMeta, colName string) error {
 	if err != nil {
 		return err
 	}
+	db.alterRun(tbl, alterVerbDropConstraint, nil)
 	newSQL, err := sqliteDropNotNullSQL(tbl.sql, iCol)
 	if err != nil {
 		return err
@@ -5047,6 +5077,7 @@ func (db *DB) alterSetNotNull(tbl *tableMeta, colName, colText, cons string) err
 	if err != nil {
 		return err
 	}
+	db.alterRun(tbl, alterVerbDropConstraint, nil)
 	if err := db.alterViolation(tbl, "x."+colText+" IS NULL"); err != nil {
 		return err
 	}
@@ -5081,6 +5112,7 @@ func (db *DB) alterAddCheck(tbl *tableMeta, name, exprText, cons string) error {
 	} else if err != nil {
 		return err
 	}
+	db.alterRun(tbl, alterVerbDropConstraint, nil)
 	if name != "" && sqliteFindConstraint(tbl.sql, name) {
 		return fmt.Errorf("engine: constraint %s already exists", strings.ReplaceAll(name, "'", "''"))
 	}

@@ -184,6 +184,7 @@ func skipLimitZeroBody(stmt *SelectStmt, prog *Program) {
 // collected (empty on the first). armOrdered is compiler.armOrdered. Everything
 // else is compileSelectScanRow's own documented behavior.
 func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, rowOuter *evalCtx, box *hoistBox, hoisted []hoistSpec, armOrdered bool) (prog *Program, err error) {
+	defer keptFoldUnsure(&prog, stmt.keptFold)
 	// noSolution is where.c's "no query solution" for this statement
 	// (selectIndexedByNoSolution below). C raises it from sqlite3WhereBegin,
 	// AFTER sqlite3SelectPrep has resolved every name, so any error the rest
@@ -342,7 +343,7 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	}
 	markRecordRows(p, srcs, stmt)
 	if len(stmt.GroupBy) == 0 && !stmt.Distinct && (len(stmt.OrderBy) == 0 || stmt.hasUpdateTarget()) && stmt.Having == nil &&
-		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && wherePlanIndexOrderDecided(p, c, srcs, stmt) {
+		!selectIsAggregateQuery(stmt) && !selectHasWindow(stmt) && (upfromPlanOrdered(p, srcs, stmt) || wherePlanIndexOrderDecided(p, c, srcs, stmt)) {
 		defer func() {
 			if err == nil && prog != nil {
 				prog.orderDecided = true

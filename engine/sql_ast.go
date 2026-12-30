@@ -1174,6 +1174,9 @@ type CompoundArm struct {
 // OrderBy/Limit/Offset belong to the whole statement, the combined result for
 // a compound (vdbe_compound_codegen.go).
 type SelectStmt struct {
+	// keptFold: the WHERE keeps a subquery in an AND C's parse reduces to 0,
+	// which the scan codes where C codes nothing.
+	keptFold bool
 	Columns  []SelectColumn
 	Distinct bool // "SELECT DISTINCT ..."; mutually exclusive with the (no-op, default) "SELECT ALL ..."
 	From     []FromItem

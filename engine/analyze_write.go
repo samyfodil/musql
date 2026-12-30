@@ -169,8 +169,9 @@ func (db *DB) execAnalyze(sqlText string) error {
 			}
 			target, ok := db.analyzeTargetScope(scope, second)
 			if !ok {
-				return fmt.Errorf("engine: no such table: %s.%s", first, second)
+				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", first, second))
 			}
+			db.trace().verify(nil, db.cookieOf(target == scopeTemp))
 			return db.analyzeObject(target, second)
 		}
 		if err := expectDropTrailer(p, "engine: ANALYZE"); err != nil {
@@ -182,9 +183,11 @@ func (db *DB) execAnalyze(sqlText string) error {
 			// "ANALYZE main" analyzes the main schema ALONE -- unlike a bare
 			// ANALYZE, which covers every attachment too (analyze.c:1475-1483
 			// are two different arms).
+			db.trace().verify(nil, db.cookieName())
 			return db.analyzeMainSchema()
 		}
 		if isAnalyzeSchemaName(first) {
+			db.trace().verify(nil, "temp")
 			// "ANALYZE temp" populates a TEMP sqlite_stat1 in C SQLite; not
 			// implemented here (see the file comment).
 			return nil
@@ -198,8 +201,9 @@ func (db *DB) execAnalyze(sqlText string) error {
 		}
 		target, ok := db.analyzeTargetScope(scopeAny, first)
 		if !ok {
-			return fmt.Errorf("engine: no such table: %s", first)
+			return checkSchema(fmt.Errorf("engine: no such table: %s", first))
 		}
+		db.trace().verify(nil, db.cookieOf(target == scopeTemp))
 		return db.analyzeObject(target, first)
 	}
 
@@ -207,6 +211,8 @@ func (db *DB) execAnalyze(sqlText string) error {
 		return err
 	}
 	// Bare "ANALYZE": every database except TEMP (analyze.c:1475-1480).
+	db.trace().verify(nil, db.cookieName())
+	db.trace().verify(nil, db.trace().attached()...)
 	return db.analyzeEveryDatabase()
 }
 
@@ -359,6 +365,7 @@ func (db *DB) analyzeAttached(q, name string, scope schemaScope) error {
 		return fmt.Errorf("engine: unknown database %s", q)
 	}
 	if name == "" {
+		db.trace().verify(nil, q)
 		if err := w.analyzeMainSchema(); err != nil {
 			return err
 		}
@@ -366,8 +373,9 @@ func (db *DB) analyzeAttached(q, name string, scope schemaScope) error {
 	}
 	target, ok := w.analyzeTargetScope(scope, name)
 	if !ok {
-		return fmt.Errorf("engine: no such table: %s.%s", q, name)
+		return checkSchema(fmt.Errorf("engine: no such table: %s.%s", q, name))
 	}
+	db.trace().verify(nil, q)
 	if err := w.analyzeObject(target, name); err != nil {
 		return err
 	}

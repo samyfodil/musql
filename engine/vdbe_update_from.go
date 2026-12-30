@@ -69,11 +69,13 @@
 //
 // # The multi-match winner
 //
-// C's answer follows the query plan (see update_from.go), which this cannot
-// reproduce, so collapseUpfromRows declines a target row matched more than once
-// unless all candidates computed the identical SET tuple (setValueTuplesEqual).
-// It is a run-time error, since the ambiguity depends on the data, not the
-// statement (compat-harness/update_from_multimatch_test.go).
+// C's answer follows the query plan (see update_from.go). Where pass one's rows
+// come in that plan's order (upfromLastWins), the last of a target row's
+// matches is kept, as OP_Insert keeps it. Elsewhere collapseUpfromRows declines
+// a target row matched more than once unless all candidates computed the
+// identical SET tuple (setValueTuplesEqual). It is a run-time error, since the
+// ambiguity depends on the data, not the statement
+// (compat-harness/update_from_multimatch_test.go).
 
 package engine
 
@@ -218,7 +220,8 @@ func (db *DB) compileUpdateFromSource(stmt *updateStmt, tbl *tableMeta, trig *tr
 	}
 	compile := func(s *SelectStmt) (*Program, error) {
 		if trig != nil {
-			return db.compileLiveSubProgram(s, trig, nil, 0, false)
+			// Planned at the firing statement's nQueryLoop (trigger.c:1288).
+			return db.compileLiveSubProgram(s, trig, nil, 0, true)
 		}
 		return compileSubProgram(pager, s, nil)
 	}
@@ -277,6 +280,71 @@ func upfromLastWins(sel *SelectStmt, prog *Program, tbl *tableMeta) bool {
 	return prog.orderDecided && !tbl.withoutRowid && len(sel.From) > 0 && sel.From[0].UpdateTarget
 }
 
+// upfromPlanOrdered reports a pass one whose whole plan markCoroutineReruns
+// took from the ported planner, each subquery handing over its rows in the
+// order C materializes them: a VALUES clause; a plain one-table body behind a
+// LIMIT or MATERIALIZED, which C pushes no term into, whose plan was decided;
+// or one table per arm that no index reaches (selectIndexFree), where a
+// pushed term only filters the scan whose order the body sorts or groups.
+func upfromPlanOrdered(p *ReadOnlyPager, srcs []joinSource, stmt *SelectStmt) bool {
+	if !stmt.hasUpdateTarget() || !cPlanDecidedAll(srcs) || len(stmt.From) != len(srcs) {
+		return false
+	}
+	for i := range srcs {
+		if srcs[i].derived == nil && srcs[i].cteItem == nil {
+			continue
+		}
+		body, cte, _, ok := p.cSubqueryBody(stmt.From[i])
+		if !ok || body == nil {
+			return false
+		}
+		switch {
+		case cValuesCoroutine(body):
+		case p.upfromOneTable(body) && upfromPlainBody(body) && (body.Limit != nil || body.LimitParam != nil || cte != nil && cte.m10d == cteM10dYes):
+			prog := srcs[i].derived
+			if cte != nil {
+				if prog = cte.body.Load(); prog == nil {
+					prog = cte.probeTop.Load()
+				}
+			}
+			if prog == nil || !prog.orderDecided {
+				return false
+			}
+		case p.selectIndexFree(body) && !cHasWindow(body) && (len(body.Compound) == 0 || len(body.OrderBy) == 0):
+			if !p.upfromOneTable(body) {
+				return false
+			}
+			for _, a := range body.Compound {
+				if !p.upfromOneTable(a.Stmt) || cHasWindow(a.Stmt) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// upfromPlainBody is a body that neither sorts, groups nor removes duplicates.
+func upfromPlainBody(body *SelectStmt) bool {
+	return len(body.Compound) == 0 && len(body.OrderBy) == 0 && len(body.GroupBy) == 0 && !body.Distinct && body.Having == nil &&
+		!cSelectIsAggregate(body) && !cHasWindow(body)
+}
+
+// upfromOneTable is a select reading one base table and nothing else.
+func (p *ReadOnlyPager) upfromOneTable(s *SelectStmt) bool {
+	if s == nil || len(s.From) != 1 || len(s.CTEs) != 0 {
+		return false
+	}
+	it := s.From[0]
+	if _, _, _, sub := p.cSubqueryBody(it); sub || it.Subquery != nil || it.TableFunc || it.Table == "" ||
+		it.GroupLen != 0 || len(it.NestedGroupSpan) != 0 {
+		return false
+	}
+	return true
+}
+
 // upfromFlattenedJoin is pass one as C's flattener leaves it when the FROM
 // clause has a join constraint: the target first, then the FROM clause's own
 // items, with the inner joins' ON terms ahead of the WHERE. nil where the
@@ -301,8 +369,14 @@ func (p *ReadOnlyPager) upfromFlattenedJoin(sel *SelectStmt, tbl *tableMeta) *Se
 			where = BinaryExpr{Op: "AND", L: where, R: e}
 		}
 	}
+	// A leading parenthesized join splices flat (parse.y's seltablist rule).
+	lead := from[1].NestedGroupID
 	for i := 1; i < len(from); i++ {
 		it := &from[i]
+		if it.NestedGroupID != 0 && it.NestedGroupID == lead && it.NestFromWrapDepth == 1 &&
+			!it.HasGroupAlias && it.NestedGroupSpan == nil {
+			it.NestFromWrapDepth, it.NestedNonLeading, it.NestedGroupID = 0, false, 0
+		}
 		if it.Join == JoinRight || it.Join == JoinFull || len(it.Using) != 0 || it.Natural ||
 			it.GroupLen != 0 || it.NestedGroupID != 0 {
 			return nil
@@ -318,13 +392,108 @@ func (p *ReadOnlyPager) upfromFlattenedJoin(sel *SelectStmt, tbl *tableMeta) *Se
 		}) || rebinds {
 			return nil
 		}
-		if it.Join != JoinLeft {
+	}
+	// Every ON clause sits ahead of the WHERE, an outer join's too, and a
+	// LEFT JOIN the WHERE turns into an inner one (tag-select-0220) leaves its
+	// ON there as an inner join's.
+	var jts []joinedTable
+	var reduced []bool
+	if slices.ContainsFunc(from, func(it FromItem) bool { return it.Join == JoinLeft }) {
+		var err error
+		if jts, err = p.resolveFromColumns(from); err != nil || len(jts) != len(from) {
+			return nil
+		}
+		srcs := make([]joinSource, len(from))
+		for i, it := range from {
+			srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
+		}
+		scopes := buildScopes(jts)
+		reduced = cOuterJoinsReduced(jts, scopes, srcs, u.Where, true)
+		for i := range srcs {
+			srcs[i].left = srcs[i].left && !reduced[i]
+		}
+		if more := cOuterJoinsReduced(jts, scopes, srcs, u.Where, true); slices.Contains(more, true) {
+			// C runs the loop again once it flattens a subquery, and an
+			// earlier join reduces through a later one's ON then.
+			if !p.upfromRestarts(u, from, reduced) {
+				return nil
+			}
+			for i := range more {
+				if more[i] {
+					reduced[i], srcs[i].left = true, false
+				}
+			}
+			if slices.Contains(cOuterJoinsReduced(jts, scopes, srcs, u.Where, true), true) {
+				return nil
+			}
+		}
+	}
+	for i := 1; i < len(from); i++ {
+		it := &from[i]
+		if it.Join == JoinLeft && reduced[i] {
+			it.Join = JoinInner
+		}
+		if it.On != nil && it.Join != JoinLeft {
 			and(it.On)
 			it.On = nil
 		}
 	}
 	and(u.Where)
+	if jts != nil {
+		// The planner reduces the joins again, with the ON clauses after the
+		// WHERE: it must find none that C left outer.
+		srcs := make([]joinSource, len(from))
+		for i, it := range from {
+			srcs[i] = joinSource{left: it.Join == JoinLeft, on: it.On}
+		}
+		if slices.Contains(wherePlanOuterJoinsReduced(jts, buildScopes(jts), srcs, where), true) {
+			return nil
+		}
+	}
 	out := *u
 	out.From, out.Where = from, where
 	return &out
+}
+
+// upfromRestarts reports that C's FROM loop over from, the pass-one join of
+// u with the target first, flattens a subquery at or past the last join it
+// reduced, and so runs again (select.c:7882, "i = -1"). False where that is
+// not certain.
+func (p *ReadOnlyPager) upfromRestarts(u *SelectStmt, from []FromItem, reduced []bool) bool {
+	last := -1
+	for i, r := range reduced {
+		if r {
+			last = i
+		}
+	}
+	items := slices.Clone(from)
+	for i := range items {
+		if reduced[i] {
+			items[i].Join = JoinInner
+		}
+	}
+	parent := *u
+	parent.From = items
+	for j := 1; j < len(items); j++ {
+		body, _, _, ok := p.cSubqueryBody(items[j])
+		if !ok || body == nil {
+			continue
+		}
+		if j < last {
+			// Flattened, its ORDER BY or LIMIT would move onto the parent
+			// and change what follows.
+			if len(body.OrderBy) != 0 || body.Limit != nil || body.LimitParam != nil {
+				return false
+			}
+			continue
+		}
+		flat, certain := p.cFlattens(&parent, items, j)
+		if !certain {
+			return false
+		}
+		if flat {
+			return true
+		}
+	}
+	return false
 }

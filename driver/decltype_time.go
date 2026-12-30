@@ -137,7 +137,7 @@ func (c *Conn) timeDeclTypeCols(pager *engine.ReadOnlyPager, sqlText string, col
 func (c *Conn) rowsWithDeclTypes(pager *engine.ReadOnlyPager, sqlText string, cols []string, rows [][]engine.Value) *Rows {
 	r := &Rows{cols: cols, rows: rows, declTypes: c.reportedDeclTypes(pager, sqlText, cols)}
 	if marks := c.timeDeclTypeCols(pager, sqlText, cols); marks != nil {
-		r.timeCols, r.loc = marks, c.loc
+		r.timeCols, r.conn = marks, c
 	}
 	return r
 }

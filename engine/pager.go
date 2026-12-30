@@ -511,6 +511,9 @@ type ReadOnlyPager struct {
 	// the connection has set, so a getter over this snapshot answers them
 	// rather than the defaults. See pragma_tuning.go.
 	pragmaState *PragmaConnState
+	// cookieTrace is the connection's, while a schema cookie is stale
+	// (cookie_trace.go).
+	cookieTrace *CookieTrace
 
 	// tempJournalMode is the read-side counterpart of DB.tempJournalMode: the
 	// TEMP database's own journal mode, which C SQLite likewise keeps only
