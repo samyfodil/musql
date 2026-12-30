@@ -7,8 +7,8 @@
 // sqlite_stat4 is not implemented (its sampling is not reproducible), and
 // nothing creates it.
 //
-// Every accepted ANALYZE that targets main creates sqlite_stat1 first if
-// absent, even forms that then write no row:
+// Every accepted ANALYZE first creates sqlite_stat1 in the database it targets
+// if absent, even forms that then write no row:
 //
 //	ANALYZE                 -- on a database with no tables
 //	ANALYZE main            -- likewise
@@ -16,17 +16,15 @@
 //	                           main.sqlite_schema
 //	ANALYZE <view>          -- a view has nothing of its own to analyze
 //
-// "ANALYZE sqlite_master" does nothing else: it neither writes nor erases
-// rows, so the schema cookie moves only on the create.
+// "ANALYZE sqlite_master" writes no row: it only clears what a hand-seeded
+// sqlite_stat1 holds under that name.
 //
-// TEMP-targeting forms ("ANALYZE temp", "ANALYZE temp.<x>", "ANALYZE
-// sqlite_temp_master", a temp object) are a no-op here, where C creates and
-// fills a temp sqlite_stat1. A main-schema ANALYZE records only main objects,
-// as C does (computeStat1Rows' isTemp skip).
+// A TEMP target fills temp.sqlite_stat1. The planner reads main's alone, and a
+// bare ANALYZE leaves TEMP out, as C does.
 //
-// Argument acceptance must match C's exactly: bare ANALYZE; "ANALYZE main" /
-// "ANALYZE temp" (always valid); "ANALYZE <table/index/view>" for one that
-// exists, including the four schema-catalog names; and "ANALYZE schema.name".
+// Argument acceptance must match C's exactly: bare ANALYZE; "ANALYZE <database>";
+// "ANALYZE <table/index/view>" for one that exists in any database, including the
+// four schema-catalog names; and "ANALYZE schema.name".
 // "ANALYZE nosuchtable" is "no such table: nosuchtable" and "ANALYZE
 // nosuchschema.x" is "unknown database nosuchschema".
 //
@@ -49,16 +47,6 @@ import (
 	"strings"
 )
 
-// isAnalyzeSchemaName reports whether name (case-insensitive) is one of the
-// two schema names ANALYZE accepts bare, with no table/index/view lookup at
-// all -- "main" and "temp" are always valid schema names in C SQLite,
-// regardless of whether this session has ever ATTACHed anything or created a
-// TEMP object (verified directly: "ANALYZE temp" succeeds against a
-// freshly-opened database with no temp objects whatsoever).
-func isAnalyzeSchemaName(name string) bool {
-	return equalFoldName(name, "main") || equalFoldName(name, "temp")
-}
-
 // analyzeTargetScope resolves an ANALYZE argument under qualifier scope
 // (scopeAny, scopeMain or scopeTemp) to the catalog its target lives in, or
 // ok=false when nothing of that name resolves there -- exactly what C
@@ -78,11 +66,12 @@ func (db *DB) analyzeTargetScope(scope schemaScope, name string) (schemaScope, b
 		}
 		return scopeMain, true
 	}
-	if t := db.findTableMetaIn(scope, name); t != nil {
-		return createScope(t.isTemp), true
-	}
+	// An index in either catalog wins over a table (analyze.c:1490).
 	if ix := db.findIndexMetaIn(scope, name); ix != nil {
 		return createScope(ix.isTemp), true
+	}
+	if t := db.findTableMetaIn(scope, name); t != nil {
+		return createScope(t.isTemp), true
 	}
 	if v := db.findViewMetaIn(scope, name); v != nil {
 		return createScope(v.isTemp), true
@@ -99,121 +88,190 @@ func (db *DB) analyzeTargetScope(scope schemaScope, name string) (schemaScope, b
 	return scopeAny, false
 }
 
-// analyzeObject performs "ANALYZE <name>" for a target already resolved to the
-// catalog it lives in (analyzeTargetScope).
-func (db *DB) analyzeObject(target schemaScope, name string) error {
-	if target == scopeTemp {
-		// A temp sqlite_stat1 is not implemented; see the file comment.
-		return nil
-	}
-	if isMainSchemaCatalogName(name) {
-		// "ANALYZE sqlite_master" recomputes nothing and erases nothing -- it
-		// only creates sqlite_stat1 if absent (verified; see the doc comment)
-		// -- but it does LOAD it: analyzeTable ends in loadAnalysis for a
-		// table it skips (analyze.c:1442), which is why the test suite's own
-		// idiom for "use the rows I just wrote" is exactly this statement.
-		if err := db.ensureStat1Table(); err != nil {
-			return err
-		}
-		db.loadAnalysis()
-		return nil
-	}
-	return db.analyzeScoped(name)
+// maintenanceStmt is "ANALYZE|REINDEX [[schema .] name]". schema and name are
+// the zero token when absent.
+type maintenanceStmt struct {
+	schema, name token
 }
 
-// execAnalyze parses and "executes" (validates, then does nothing -- see
-// this file's package doc comment) a single ANALYZE statement.
-//
-// The sqlite_stat1 rows it writes go in through the ordinary InsertArgs path,
-// which moves last_insert_rowid() -- and C SQLite's ANALYZE does not
-// (verified: after "INSERT INTO t VALUES(8)" it still reports 8, where this
-// engine reported the last stat row's rowid). ANALYZE is the engine writing
-// SQLite's own internal table, not the connection inserting a row, so the
-// counter is put back. changes()/total_changes() need no such guard: an
-// ANALYZE program is not change-counting (Program.CountsChanges), and nothing
-// on this path publishes them.
-func (db *DB) execAnalyze(sqlText string) error {
-	savedLastInsertRowid := db.lastInsertRowid
-	defer func() { db.lastInsertRowid = savedLastInsertRowid }()
+// nameText is the name a parser "nm" token spells.
+func nameText(t token) string {
+	if t.kind == tkString {
+		return t.str
+	}
+	return t.text
+}
+
+func parseMaintenance(sqlText, verb string) (m maintenanceStmt, err error) {
 	toks, err := lex(sqlText)
 	if err != nil {
-		return err
+		return m, err
 	}
 	p := newParser(sqlText, toks)
-	if !p.consumeKeyword("ANALYZE") {
-		return fmt.Errorf("engine: ANALYZE: expected ANALYZE, got %q", p.tokenDesc(p.peek()))
+	if !p.consumeKeyword(verb) {
+		return m, fmt.Errorf("engine: %s: expected %s, got %q", verb, verb, p.tokenDesc(p.peek()))
 	}
-
-	if p.peek().kind == tkIdent {
-		first := p.next().text
+	if t := p.peek(); t.kind == tkIdent || t.kind == tkString {
+		// A reserved word cannot be the target name (parse.y: nm).
+		if t.kind == tkIdent && !t.quoted && nonIdentifierKeywords[t.upper()] {
+			return m, fmt.Errorf("engine: near %q: syntax error", t.text)
+		}
+		m.name = p.next()
 		if p.peekIsPunct(".") {
 			p.next()
 			t := p.peek()
-			if t.kind != tkIdent {
-				return fmt.Errorf("engine: ANALYZE: expected name after %q., got %q", first, p.tokenDesc(t))
+			if t.kind != tkIdent && t.kind != tkString {
+				return m, fmt.Errorf("engine: %s: expected name after %q., got %q", verb, nameText(m.name), p.tokenDesc(t))
 			}
-			p.next()
-			second := t.text
-			if err := expectDropTrailer(p, "engine: ANALYZE"); err != nil {
-				return err
-			}
-			scope, ok := scopeOfQualifier(first)
-			if !ok {
-				// Not "main"/"temp": it may be an ATTACHed database, whose
-				// objects C SQLite's ANALYZE reaches through
-				// sqlite3TwoPartName exactly like main's (analyze.c:1486).
-				if db.attachedNamed(first) != nil {
-					return db.analyzeAttached(first, second, scopeMain)
-				}
-				return fmt.Errorf("engine: unknown database %s", first)
-			}
-			target, ok := db.analyzeTargetScope(scope, second)
-			if !ok {
-				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", first, second))
-			}
-			db.trace().verify(nil, db.cookieOf(target == scopeTemp))
-			return db.analyzeObject(target, second)
+			m.schema, m.name = m.name, p.next()
 		}
-		if err := expectDropTrailer(p, "engine: ANALYZE"); err != nil {
-			return err
-		}
-		// A bare "main"/"temp" names a whole SCHEMA, not an object -- and does
-		// so even if a table of that name exists, exactly as before.
-		if equalFoldName(first, "main") {
-			// "ANALYZE main" analyzes the main schema ALONE -- unlike a bare
-			// ANALYZE, which covers every attachment too (analyze.c:1475-1483
-			// are two different arms).
-			db.trace().verify(nil, db.cookieName())
-			return db.analyzeMainSchema()
-		}
-		if isAnalyzeSchemaName(first) {
-			db.trace().verify(nil, "temp")
-			// "ANALYZE temp" populates a TEMP sqlite_stat1 in C SQLite; not
-			// implemented here (see the file comment).
-			return nil
-		}
-		// A bare ATTACHed database NAME is form 2 as well, and it wins over a
-		// same-named table for the same reason "main" does: sqlite3Analyze
-		// tests "sqlite3FindDb(db, pName1)>=0" BEFORE it ever looks for an
-		// object (analyze.c:1481).
-		if db.attachedNamed(first) != nil {
-			return db.analyzeAttached(first, "", scopeAny)
-		}
-		target, ok := db.analyzeTargetScope(scopeAny, first)
-		if !ok {
-			return checkSchema(fmt.Errorf("engine: no such table: %s", first))
-		}
-		db.trace().verify(nil, db.cookieOf(target == scopeTemp))
-		return db.analyzeObject(target, first)
 	}
+	return m, expectDropTrailer(p, "engine: "+verb)
+}
 
-	if err := expectDropTrailer(p, "engine: ANALYZE"); err != nil {
+// MaintenanceTarget is what an ANALYZE or REINDEX statement names, for a caller
+// holding the ATTACHed databases itself. ok is false for any other statement and
+// for one that names nothing.
+func MaintenanceTarget(sqlText string) (verb, schema, name string, ok bool) {
+	verb, lead := LeadingStatementVerb(sqlText)
+	if !lead || verb != "ANALYZE" && verb != "REINDEX" {
+		return "", "", "", false
+	}
+	m, err := parseMaintenance(sqlText, verb)
+	if err != nil || m.name.kind != tkIdent && m.name.kind != tkString {
+		return "", "", "", false
+	}
+	return verb, nameText(m.schema), nameText(m.name), true
+}
+
+// MainQualifyMaintenance rewrites a statement MaintenanceTarget accepted to run
+// on the session of the database it names, which answers to "main": a database
+// name becomes "main", an object is qualified with it.
+func MainQualifyMaintenance(sqlText string, namesDatabase bool) string {
+	verb, _ := LeadingStatementVerb(sqlText)
+	m, err := parseMaintenance(sqlText, verb)
+	switch {
+	case err != nil:
+		return sqlText
+	case namesDatabase:
+		return sqlText[:m.name.Start] + "main" + sqlText[m.name.End:]
+	case nameText(m.schema) != "":
+		return sqlText[:m.schema.Start] + "main" + sqlText[m.schema.End:]
+	}
+	return sqlText[:m.name.Start] + "main." + sqlText[m.name.Start:]
+}
+
+// attachedObjectOwner is the attachment an unqualified ANALYZE or REINDEX name
+// resolves to, C searching every database for the first of kinds; ok is false
+// when this session's own catalogs hold it, or no database does.
+func (db *DB) attachedObjectOwner(name string, kinds ...[]string) (string, bool) {
+	for _, k := range kinds {
+		if db.hasLocalObject(name, k) {
+			return "", false
+		}
+		if q, ok := db.resolveUnqualifiedAcrossAttached(name, k); ok {
+			return q, true
+		}
+	}
+	return "", false
+}
+
+// analyzeObject performs "ANALYZE <name>" for a target already resolved to the
+// catalog it lives in (analyzeTargetScope): it replaces the rows of that index
+// or table and no other (analyze.test).
+func (db *DB) analyzeObject(target schemaScope, name string) error {
+	temp := target == scopeTemp
+	if ix := db.findIndexMetaIn(target, name); ix != nil {
+		// A WITHOUT ROWID table's PRIMARY KEY records under the table's name,
+		// while the rows cleared are those under the index's own (analyze.c).
+		recorded := ix.name
+		if ix.isTablePK {
+			recorded = ix.table
+		}
+		var keep []stat1Row
+		for _, r := range db.computeStat1Rows(temp) {
+			if r.idx.Typ == Text && equalFoldName(r.tbl, ix.table) && equalFoldName(string(r.idx.S), recorded) {
+				keep = append(keep, r)
+			}
+		}
+		return db.storeStat1Scoped(temp, keep, stat1ColIdx, ix.name)
+	}
+	// The clear is by the object's stored spelling, not the one written.
+	var keep []stat1Row
+	if t := db.findTableMetaIn(target, name); t != nil && !isMainSchemaCatalogName(name) && !isTempSchemaCatalogName(name) {
+		name = t.name
+		for _, r := range db.computeStat1Rows(temp) {
+			if equalFoldName(r.tbl, name) {
+				keep = append(keep, r)
+			}
+		}
+	} else if v := db.findViewMetaIn(target, name); v != nil {
+		name = v.name
+	} else if vt := db.findVtabMetaIn(target, name); vt != nil {
+		name = vt.name
+	} else if temp {
+		name = "sqlite_temp_master"
+	} else {
+		name = "sqlite_master"
+	}
+	return db.storeStat1Scoped(temp, keep, stat1ColTbl, name)
+}
+
+// execAnalyze runs a single ANALYZE statement.
+//
+// The sqlite_stat1 rows it writes must not move last_insert_rowid(), as C's do
+// not, so the counter is put back. changes()/total_changes() need no such
+// guard: an ANALYZE program is not change-counting (Program.CountsChanges).
+func (db *DB) execAnalyze(sqlText string) error {
+	savedLastInsertRowid := db.lastInsertRowid
+	defer func() { db.lastInsertRowid = savedLastInsertRowid }()
+	m, err := parseMaintenance(sqlText, "ANALYZE")
+	if err != nil {
 		return err
 	}
-	// Bare "ANALYZE": every database except TEMP (analyze.c:1475-1480).
-	db.trace().verify(nil, db.cookieName())
-	db.trace().verify(nil, db.trace().attached()...)
-	return db.analyzeEveryDatabase()
+	if m.name.Start == m.name.End {
+		// Bare "ANALYZE": every database except TEMP (analyze.c:1475-1480).
+		db.trace().verify(nil, db.cookieName())
+		db.trace().verify(nil, db.trace().attached()...)
+		return db.analyzeEveryDatabase()
+	}
+	name := nameText(m.name)
+	if m.schema.Start != m.schema.End {
+		q := nameText(m.schema)
+		scope, ok := scopeOfQualifier(q)
+		if !ok || q == "" {
+			if ad := db.attachedNamed(q); ad != nil {
+				return db.analyzeAttached(ad.name, name, scopeMain)
+			}
+			return fmt.Errorf("engine: unknown database %s", sqlText[m.schema.Start:m.schema.End])
+		}
+		target, ok := db.analyzeTargetScope(scope, name)
+		if !ok {
+			return checkSchema(fmt.Errorf("engine: no such table: %s.%s", strings.ToLower(q), name))
+		}
+		db.trace().verify(nil, db.cookieOf(target == scopeTemp))
+		return db.analyzeObject(target, name)
+	}
+	// A database name wins over an object of that name (analyze.c:1481).
+	switch {
+	case equalFoldName(name, "main"):
+		db.trace().verify(nil, db.cookieName())
+		return db.analyzeSchema(false)
+	case equalFoldName(name, "temp"):
+		db.trace().verify(nil, "temp")
+		return db.analyzeSchema(true)
+	case db.attachedNamed(name) != nil:
+		return db.analyzeAttached(name, "", scopeAny)
+	}
+	if q, ok := db.attachedObjectOwner(name, []string{"index"}, []string{"table", "view"}); ok {
+		return db.analyzeAttached(q, name, scopeMain)
+	}
+	target, ok := db.analyzeTargetScope(scopeAny, name)
+	if !ok {
+		return checkSchema(fmt.Errorf("engine: no such table: %s", name))
+	}
+	db.trace().verify(nil, db.cookieOf(target == scopeTemp))
+	return db.analyzeObject(target, name)
 }
 
 // dropStat1Rows removes every sqlite_stat1 row whose col ("tbl" or "idx")
@@ -221,50 +279,20 @@ func (db *DB) execAnalyze(sqlText string) error {
 // deletes a dropped object's stats along with it (verified directly against
 // analyze.test's own DROP sequence). A no-op when sqlite_stat1 does not
 // exist, which is the common case.
-func (db *DB) dropStat1Rows(col, name string) error {
-	if db.findTableMeta("sqlite_stat1") == nil {
+func (db *DB) dropStat1Rows(temp bool, col, name string) error {
+	if db.stat1Table(temp) == nil {
 		return nil
 	}
 	c := stat1ColumnIndex(col)
 	if c < 0 {
 		return fmt.Errorf("engine: dropStat1Rows: unknown sqlite_stat1 column %q", col)
 	}
-	return db.clearStat1Rows(c, name)
+	return db.clearStat1Rows(temp, c, name)
 }
 
-// analyzeScoped implements "ANALYZE <table>" and "ANALYZE <index>": it
-// recomputes and replaces only that object's sqlite_stat1 rows
-// (analyze.test). A view target writes no row but still creates sqlite_stat1
-// (ensureStat1Table). Only main objects reach here, so lookups are scopeMain
-// and "ANALYZE ix" cannot pick a same-named temp index.
-func (db *DB) analyzeScoped(target string) error {
-	all := db.computeStat1Rows()
-	if idx := db.findIndexMetaIn(scopeMain, target); idx != nil {
-		var keep []stat1Row
-		for _, r := range all {
-			if r.idx.Typ == Text && equalFoldName(string(r.idx.S), target) {
-				keep = append(keep, r)
-			}
-		}
-		return db.storeStat1Scoped(keep, stat1ColIdx, target)
-	}
-	if db.findTableMetaIn(scopeMain, target) == nil {
-		// A view: nothing of its own to analyze, but sqlite_stat1 is still
-		// created (see this function's doc comment), and loaded as for
-		// "ANALYZE sqlite_master".
-		if err := db.ensureStat1Table(); err != nil {
-			return err
-		}
-		db.loadAnalysis()
-		return nil
-	}
-	var keep []stat1Row
-	for _, r := range all {
-		if equalFoldName(r.tbl, target) {
-			keep = append(keep, r)
-		}
-	}
-	return db.storeStat1Scoped(keep, stat1ColTbl, target)
+// stat1Table is main's sqlite_stat1, or TEMP's.
+func (db *DB) stat1Table(temp bool) *tableMeta {
+	return db.findTableMetaIn(createScope(temp), "sqlite_stat1")
 }
 
 // stat1Row is one computed sqlite_stat1 row: the table name, the index name
@@ -277,13 +305,11 @@ type stat1Row struct {
 	stat string
 }
 
-// analyzeMainSchema recomputes the whole main schema's sqlite_stat1 content
-// and stores it -- the effect of a bare "ANALYZE" (or "ANALYZE main") in real
-// SQLite: create sqlite_stat1 if it does not exist, clear it, then insert one
-// row per index (and one idx=NULL row per table with no full index). See
-// storeStat1.
-func (db *DB) analyzeMainSchema() error {
-	return db.storeStat1(db.computeStat1Rows())
+// analyzeSchema is analyzeDatabase (analyze.c) for main or TEMP: create
+// sqlite_stat1 if it does not exist, clear it, then insert one row per index
+// (and one idx=NULL row per table with no full index).
+func (db *DB) analyzeSchema(temp bool) error {
+	return db.storeStat1Scoped(temp, db.computeStat1Rows(temp), stat1ColAll, "")
 }
 
 // analyzeEveryDatabase is a bare "ANALYZE": every database except TEMP
@@ -335,11 +361,11 @@ func (db *DB) analyzeEveryDatabase() error {
 		}
 		targets = append(targets, target{name: ad.name, path: ad.path, w: w})
 	}
-	if err := db.analyzeMainSchema(); err != nil {
+	if err := db.analyzeSchema(false); err != nil {
 		return err
 	}
 	for _, t := range targets {
-		if err := t.w.analyzeMainSchema(); err != nil {
+		if err := t.w.analyzeSchema(false); err != nil {
 			return err
 		}
 		if err := db.analyzeAttachedDone(t.name); err != nil {
@@ -366,7 +392,7 @@ func (db *DB) analyzeAttached(q, name string, scope schemaScope) error {
 	}
 	if name == "" {
 		db.trace().verify(nil, q)
-		if err := w.analyzeMainSchema(); err != nil {
+		if err := w.analyzeSchema(false); err != nil {
 			return err
 		}
 		return db.analyzeAttachedDone(q)
@@ -413,7 +439,7 @@ func statColValue(t *tableMeta, rowid uint64, row []Value, colIdx int) Value {
 }
 
 // computeStat1Rows computes the sqlite_stat1 rows C's ANALYZE would write for
-// the current main-schema content:
+// the current content of main, or of TEMP:
 //
 //   - sqlite_-prefixed tables are skipped.
 //   - An empty table contributes nothing, not even an idx=NULL row.
@@ -457,9 +483,9 @@ func (db *DB) tableHasPartialIndex(t *tableMeta) bool {
 	return false
 }
 
-func (db *DB) computeStat1Rows() []stat1Row {
+func (db *DB) computeStat1Rows(temp bool) []stat1Row {
 	var out []stat1Row
-	for _, t := range db.analyzeTableOrder() {
+	for _, t := range db.analyzeTableOrder(temp) {
 		if strings.HasPrefix(r33sFoldIdent(t.name), "sqlite_") {
 			continue
 		}
@@ -472,16 +498,6 @@ func (db *DB) computeStat1Rows() []stat1Row {
 			if db.pendingLoadErr == nil {
 				db.pendingLoadErr = err
 			}
-			continue
-		}
-		// A TEMP table belongs to the temp DATABASE, whose stats C SQLite
-		// keeps in its own temp.sqlite_stat1 -- verified directly: a bare
-		// ANALYZE with a temp table present writes only the MAIN table's rows
-		// into main.sqlite_stat1 and creates no temp.sqlite_stat1 at all. This
-		// engine's ANALYZE writes main's sqlite_stat1 only (temp's own is not
-		// built), so folding a temp table's stats in here reported a row real
-		// SQLite never puts in main -- a wrong answer.
-		if t.isTemp {
 			continue
 		}
 		// An EMPTY table is skipped -- except that a PARTIAL index still gets
@@ -666,46 +682,39 @@ func (db *DB) computeStat1Rows() []stat1Row {
 
 // ensureStat1Table creates sqlite_stat1 if it does not already exist, verbatim
 // "CREATE TABLE sqlite_stat1(tbl,idx,stat)" so it appears in sqlite_master
-// identically to C SQLite. This is the step EVERY accepted main-schema
+// identically to C SQLite. This is the step EVERY accepted
 // ANALYZE performs first, whether or not it goes on to write a row -- see this
 // file's doc comment for the forms that do nothing else.
-func (db *DB) ensureStat1Table() error {
-	if db.findTableMeta("sqlite_stat1") != nil {
+func (db *DB) ensureStat1Table(temp bool) error {
+	if db.stat1Table(temp) != nil {
 		return nil
 	}
 	// "sqlite_" is a reserved prefix for USER-created objects; this one is
 	// the engine creating SQLite's own internal stat table, exactly as
 	// C SQLite does with db->init.busy set. See DB.internalSchemaInit.
 	db.internalSchemaInit = true
-	err := db.CreateTable("CREATE TABLE sqlite_stat1(tbl,idx,stat)")
+	create := "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+	if temp {
+		create = "CREATE TABLE temp.sqlite_stat1(tbl,idx,stat)"
+	}
+	err := db.CreateTable(create)
 	db.internalSchemaInit = false
 	return err
 }
 
-// storeStat1 writes rows into sqlite_stat1 as C SQLite's ANALYZE does:
-// create the table (verbatim "CREATE TABLE sqlite_stat1(tbl,idx,stat)", so it
-// appears in sqlite_master identically to C SQLite) if absent, DELETE all
-// existing rows, then INSERT the freshly computed set. Once created it is a
-// completely ordinary writable/queryable table -- the tests that hand-seed
-// stats ("DELETE FROM sqlite_stat1; INSERT INTO sqlite_stat1 VALUES(...)")
-// then drive it through the normal write path.
-func (db *DB) storeStat1(rows []stat1Row) error {
-	return db.storeStat1Scoped(rows, stat1ColAll, "")
-}
-
-// storeStat1Scoped is storeStat1 with a narrower clear step: delCol/delName
-// select exactly the rows the caller is about to replace. A whole-schema
-// ANALYZE clears everything; "ANALYZE <table>" clears that table's rows and
-// "ANALYZE <index>" only that index's, leaving every other table's stats
-// intact -- verified directly against C SQLite (analyze.test).
-func (db *DB) storeStat1Scoped(rows []stat1Row, delCol int, delName string) error {
-	if err := db.ensureStat1Table(); err != nil {
+// storeStat1Scoped writes rows into sqlite_stat1 as C SQLite's ANALYZE does:
+// create the table if absent, clear the rows delCol/delName select (all of them,
+// one table's or one index's), then insert the freshly computed set. Once
+// created it is an ordinary table: the tests that hand-seed stats drive it
+// through the normal write path.
+func (db *DB) storeStat1Scoped(temp bool, rows []stat1Row, delCol int, delName string) error {
+	if err := db.ensureStat1Table(temp); err != nil {
 		return err
 	}
-	if err := db.clearStat1Rows(delCol, delName); err != nil {
+	if err := db.clearStat1Rows(temp, delCol, delName); err != nil {
 		return err
 	}
-	t := db.findTableMeta("sqlite_stat1")
+	t := db.stat1Table(temp)
 	if t == nil {
 		return fmt.Errorf("engine: storeStat1Scoped: sqlite_stat1 missing after ensureStat1Table")
 	}
@@ -720,8 +729,12 @@ func (db *DB) storeStat1Scoped(rows []stat1Row, delCol int, delName string) erro
 			{Typ: Text, S: []byte(r.stat)},
 		})
 	}
-	// Every ANALYZE form funnels through here (analyzeMainSchema/
-	// analyzeScoped, and execOptimize's own re-ANALYZE, pragma.go), so this
+	// The planner reads main's statistics alone.
+	if temp {
+		return nil
+	}
+	// Every ANALYZE form funnels through here (analyzeSchema/analyzeObject,
+	// and execOptimize's own re-ANALYZE, pragma.go), so this
 	// is the one choke point that must refresh *DB.stat1Baseline -- mirroring
 	// analyze.c:1384's loadAnalysis, unconditionally emitted at the end of
 	// every real ANALYZE. See refreshStat1Baseline's doc comment
@@ -732,7 +745,6 @@ func (db *DB) storeStat1Scoped(rows []stat1Row, delCol int, delName string) erro
 	db.loadAnalysis()
 	return nil
 }
-
 
 // sqlite_stat1's column positions, and the sentinel for "every row".
 // "CREATE TABLE sqlite_stat1(tbl,idx,stat)" is verbatim what C SQLite
@@ -764,8 +776,8 @@ func stat1ColumnIndex(col string) int {
 // opcode body, so ExecArgs here would nest a VM in the running VM. It also
 // leaves last_insert_rowid() alone, as C's ANALYZE does. sqlite_stat1 has no
 // indexes, triggers, FKs or CHECKs, so a compiled write would add nothing.
-func (db *DB) clearStat1Rows(col int, name string) error {
-	t := db.findTableMeta("sqlite_stat1")
+func (db *DB) clearStat1Rows(temp bool, col int, name string) error {
+	t := db.stat1Table(temp)
 	if t == nil {
 		return nil
 	}

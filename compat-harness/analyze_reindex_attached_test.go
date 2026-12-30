@@ -1,0 +1,189 @@
+// ANALYZE and REINDEX naming an attached database or an object in one, against
+// C SQLite (#838).
+package compat
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var analyzeAttachedSetup = []string{
+	"ATTACH '{d}/a.db' AS aux",
+	"ATTACH '{d}/b.db' AS aux2",
+	"CREATE TABLE m(x)", "CREATE INDEX mi ON m(x)", "INSERT INTO m VALUES(1),(1),(3)",
+	"CREATE TABLE aux.n(v)", "CREATE INDEX aux.ni ON n(v)", "INSERT INTO aux.n VALUES(1),(2)",
+	"CREATE TABLE both1(a)", "CREATE INDEX bi ON both1(a)", "INSERT INTO both1 VALUES(1)",
+	"CREATE TABLE aux.both1(a)", "CREATE INDEX aux.bi ON both1(a)", "INSERT INTO aux.both1 VALUES(1),(2),(3),(4)",
+	"CREATE TABLE aux2.n(v)", "CREATE INDEX aux2.ni2 ON n(v)", "INSERT INTO aux2.n VALUES(1),(2),(3),(4),(5)",
+	"CREATE TABLE aux2.far(v)", "CREATE INDEX aux2.fari ON far(v)", "INSERT INTO aux2.far VALUES(7)",
+	// a table in one database, an index of the same name in a later one
+	"CREATE TABLE clash(a)", "INSERT INTO clash VALUES(1)",
+	"CREATE TABLE aux.c2(a)", "CREATE INDEX aux.clash ON c2(a)", "INSERT INTO aux.c2 VALUES(1),(2)",
+	"CREATE TABLE aux.nocase(a)", "CREATE INDEX aux.nci ON nocase(a)", "INSERT INTO aux.nocase VALUES('a')",
+	"CREATE TABLE aux.wr(a PRIMARY KEY, b) WITHOUT ROWID", "INSERT INTO aux.wr VALUES(1,2),(3,4)",
+	"CREATE VIEW aux.av AS SELECT v FROM n",
+	"CREATE VIEW mv AS SELECT x FROM m",
+	"CREATE TEMP TABLE tt(a)", "CREATE INDEX temp.tti ON tt(a)", "INSERT INTO tt VALUES(1),(2)",
+}
+
+var analyzeAttachedStatements = []string{
+	// Not bare "ANALYZE": through the driver it analyzes main alone.
+	"ANALYZE main", "ANALYZE aux", "ANALYZE AUX", "ANALYZE 'aux'", `ANALYZE "aux2"`, "ANALYZE temp",
+	"ANALYZE n", "ANALYZE N", "ANALYZE ni", "ANALYZE NI", "ANALYZE far", "ANALYZE fari", "ANALYZE ni2",
+	"ANALYZE both1", "ANALYZE bi", "ANALYZE m", "ANALYZE M", "ANALYZE clash", "ANALYZE c2", "ANALYZE nocase",
+	"ANALYZE wr", "ANALYZE av", "ANALYZE mv", "ANALYZE sqlite_schema", "ANALYZE sqlite_master", "ANALYZE sqlite_stat1",
+	"ANALYZE aux.n", "ANALYZE Aux.N", "ANALYZE aux.ni", "ANALYZE aux.both1", "ANALYZE aux.bi", "ANALYZE main.both1",
+	"ANALYZE aux.clash", "ANALYZE main.clash", "ANALYZE aux.av", "ANALYZE aux.wr", "ANALYZE aux2.n",
+	"ANALYZE aux.sqlite_master", "ANALYZE aux.sqlite_schema", "ANALYZE aux.sqlite_temp_master",
+	"ANALYZE aux.m", "ANALYZE main.n", "ANALYZE temp.n", "ANALYZE aux.tt", "ANALYZE aux.nosuch", "ANALYZE Aux.NoSuch",
+	"ANALYZE main.nosuch", "ANALYZE nosuch", "ANALYZE nodb.n", "ANALYZE NoDb.n", `ANALYZE "no db".n`,
+	"ANALYZE aux.sqlite_autoindex_wr_1", "ANALYZE 'n'", "ANALYZE aux.'n'",
+	"ANALYZE tt", "ANALYZE tti", "ANALYZE temp.tt", "ANALYZE temp.tti", "ANALYZE sqlite_temp_master",
+	"REINDEX", "REINDEX n", "REINDEX ni", "REINDEX far", "REINDEX fari", "REINDEX both1", "REINDEX clash",
+	"REINDEX av", "REINDEX mv", "REINDEX wr", "REINDEX tt", "REINDEX tti",
+	"REINDEX aux.n", "REINDEX aux.ni", "REINDEX AUX.NI", "REINDEX aux2.ni2", "REINDEX aux.av", "REINDEX temp.tt", "REINDEX temp.tti",
+	"REINDEX binary", "REINDEX NOCASE", "REINDEX rtrim", "REINDEX nocase", "REINDEX aux.nocase", "REINDEX aux.binary",
+	"REINDEX expressions", "REINDEX aux.expressions", "REINDEX sqlite_master", "REINDEX aux.sqlite_master",
+	"REINDEX aux", "REINDEX main", "REINDEX temp", "REINDEX nosuch", "REINDEX aux.nosuch", "REINDEX nodb.n",
+	"REINDEX NoDb.n", "REINDEX main.n", "REINDEX aux.m", "REINDEX aux.tt",
+}
+
+// analyzeAttachedRun runs stmt on a fresh main+aux+aux2 and returns what it
+// answered and what every database holds afterwards.
+func analyzeAttachedRun(t *testing.T, driverName, stmt string, before []string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := sql.Open(driverName, filepath.Join(dir, "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	message := func(err error) string {
+		msg := err.Error()
+		for _, prefix := range []string{"engine: ", "sqlite: ", "driver: "} {
+			msg = strings.TrimPrefix(msg, prefix)
+		}
+		return strings.ReplaceAll(msg, dir, "{d}")
+	}
+	for _, q := range slices.Concat(analyzeAttachedSetup, before) {
+		if _, err := c.ExecContext(ctx, strings.ReplaceAll(q, "{d}", dir)); err != nil {
+			t.Fatalf("%s: %s: %v", driverName, q, err)
+		}
+	}
+	answer := "ok"
+	if _, err := c.ExecContext(ctx, stmt); err != nil {
+		answer = "error: " + message(err)
+	}
+	out := []string{answer}
+	dump := func(label, q string) {
+		rows, err := c.QueryContext(ctx, q)
+		if err != nil {
+			out = append(out, label+": "+message(err))
+			return
+		}
+		defer rows.Close()
+		var got []string
+		for rows.Next() {
+			var a, b, s any
+			if err := rows.Scan(&a, &b, &s); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, fmt.Sprintf("%s|%s|%s", a, b, s))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, label+": "+strings.Join(got, " "))
+	}
+	dump("temp.schema", "SELECT type, name, sql FROM sqlite_temp_master WHERE name LIKE 'sqlite_stat%'")
+	for _, s := range []string{"main", "aux", "aux2", "temp"} {
+		dump(s+".stat1", "SELECT tbl, idx, stat FROM "+s+".sqlite_stat1 ORDER BY 1,2,3")
+	}
+	return out
+}
+
+func TestDriverAnalyzeReindexAttached(t *testing.T) {
+	withAndWithoutJIT(t, func(t *testing.T) {
+		for name, before := range map[string][]string{
+			"autocommit": nil,
+			"txn":        {"BEGIN"},
+			// every database already holds stats, some of them stale
+			"restat": {"ANALYZE main", "ANALYZE aux", "ANALYZE aux2", "INSERT INTO m VALUES(9),(10)", "INSERT INTO aux.n VALUES(9),(10)", "INSERT INTO aux2.n VALUES(9)"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				for _, stmt := range analyzeAttachedStatements {
+					want := analyzeAttachedRun(t, "sqlite3", stmt, before)
+					got := analyzeAttachedRun(t, "sqlite", stmt, before)
+					if !slices.Equal(got, want) {
+						t.Errorf("%s:\n got %q\nwant %q", stmt, got, want)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestDriverAnalyzeReindexSequences(t *testing.T) {
+	stats := []string{
+		"a SELECT tbl, idx, stat FROM main.sqlite_stat1 ORDER BY 1,2,3",
+		"a SELECT tbl, idx, stat FROM temp.sqlite_stat1 ORDER BY 1,2,3",
+		"a SELECT type, name, sql FROM sqlite_temp_master ORDER BY 1,2",
+	}
+	aux := "a SELECT tbl, idx, stat FROM aux.sqlite_stat1 ORDER BY 1,2,3"
+	sameNames := []string{
+		"a CREATE TABLE t(x)", "a CREATE INDEX i ON t(x)", "a INSERT INTO t VALUES(1),(2)",
+		"a CREATE TEMP TABLE t(x)", "a CREATE INDEX temp.i ON t(x)", "a INSERT INTO temp.t VALUES(5),(5),(5)",
+		"a CREATE TABLE u(x)", "a INSERT INTO u VALUES(1)", "a CREATE TEMP TABLE s(x)", "a CREATE INDEX temp.u ON s(x)",
+		"a INSERT INTO s VALUES(1),(2),(3),(4)",
+	}
+	attach := []string{"a ATTACH '{d}/a.db' AS Aux", "a CREATE TABLE aux.n(v)", "a CREATE INDEX aux.ni ON n(v)", "a INSERT INTO aux.n VALUES(1),(2)"}
+	scripts := map[string][]string{
+		"no temp objects": {"a CREATE TABLE m(x)", "a ANALYZE temp", "a ANALYZE temp", "a REINDEX temp"},
+		"temp catalog":    {"a ANALYZE sqlite_temp_master", "a ANALYZE temp.sqlite_master"},
+		"same names": slices.Concat(sameNames, []string{"a ANALYZE t", "a ANALYZE i", "a ANALYZE u", "a ANALYZE main"}, stats,
+			[]string{"a ANALYZE temp", "a ANALYZE T"}, stats,
+			[]string{"a DROP INDEX temp.i"}, stats,
+			[]string{"a DROP TABLE temp.t"}, stats,
+			[]string{"a DROP TABLE T"}, stats),
+		"rollback": slices.Concat(sameNames, attach, []string{"a BEGIN", "a ANALYZE temp", "a ANALYZE aux", "a ANALYZE t", "a ROLLBACK"}, stats, []string{aux},
+			[]string{"a BEGIN", "a ANALYZE ni", "a COMMIT", aux, "a SAVEPOINT s", "a ANALYZE aux", "a REINDEX n", "a ROLLBACK TO s", "a RELEASE s", aux}),
+		"spellings": slices.Concat(attach, []string{"a ANALYZE aux", "a ANALYZE NI", "a ANALYZE N", aux,
+			"a ANALYZE AUX.nope", "a ANALYZE MAIN.nope", "a ANALYZE Temp.nope", `a ANALYZE "x y".n`, "a REINDEX [x y].n",
+			"a ANALYZE select", "a REINDEX select", `a REINDEX "NI"`, "a DROP INDEX aux.ni", aux, "a DETACH aux",
+			"a ANALYZE aux", "a ANALYZE n", "a ANALYZE aux.n", "a REINDEX n", "a REINDEX aux.n"}),
+		"without rowid": {
+			"a CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID", "a INSERT INTO w VALUES(1,1),(2,2)",
+			"a ANALYZE", "a ANALYZE sqlite_autoindex_w_1", stats[0],
+		},
+		"main under another name": {"a CREATE TABLE m(x)", "a CREATE INDEX mi ON m(x)", "a INSERT INTO m VALUES(1)",
+			"a ATTACH '{d}/main.db' AS self", "a ANALYZE self.m", stats[0], "a REINDEX self.mi", "a ANALYZE self", stats[0]},
+		"locked": slices.Concat(attach, []string{
+			"b ATTACH '{d}/a.db' AS aux", "b BEGIN", "b INSERT INTO aux.n VALUES(3)",
+			"a ANALYZE aux", "a ANALYZE n", "a ANALYZE aux.ni", "b COMMIT", "a ANALYZE aux", aux,
+		}),
+	}
+	withAndWithoutJIT(t, func(t *testing.T) {
+		for name, steps := range scripts {
+			t.Run(name, func(t *testing.T) {
+				want := vacuumScript(t, "sqlite3", steps)
+				got := vacuumScript(t, "sqlite", steps)
+				for i := range want {
+					if got[i] != want[i] {
+						t.Errorf("step %d:\n got %s\nwant %s", i, got[i], want[i])
+					}
+				}
+			})
+		}
+	})
+}

@@ -440,6 +440,13 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 	}
 
 	execSQL = sqlText
+	if p, s, q, ok := c.routeMaintenance(sqlText); ok {
+		c.markTouched(s)
+		if a := c.attachmentAt(p); a != nil {
+			c.routeAux, c.routeMain = append(c.routeAux, a), false
+		}
+		return p, s, q, s, nil
+	}
 	if !understood {
 		// Not a SELECT/INSERT/UPDATE/DELETE. A CREATE/DROP/ALTER names a single
 		// target database (StatementTargetSchema), as a qualified PRAGMA does;
@@ -550,6 +557,52 @@ func (c *Conn) route(sqlText string) (path, schema, execSQL, shown string, err e
 		path, schema = c.path, ""
 	}
 	return path, schema, execSQL, shown, nil
+}
+
+// routeMaintenance sends an ANALYZE or REINDEX naming an attached database, or
+// an object only one of them holds, to that database. A database name wins for
+// ANALYZE (sqlite3Analyze), a collation for REINDEX.
+func (c *Conn) routeMaintenance(sqlText string) (path, schema, execSQL string, ok bool) {
+	verb, qualifier, name, ok := engine.MaintenanceTarget(sqlText)
+	if !ok {
+		return "", "", "", false
+	}
+	namesDatabase := false
+	if qualifier == "" {
+		switch {
+		case verb == "ANALYZE":
+			_, _, namesDatabase = c.dbForSchema(name)
+		case engine.IsReindexKeyword(name):
+			return "", "", "", false
+		}
+		if namesDatabase {
+			qualifier = name
+		} else {
+			qualifier = c.ownerOfMaintained(name)
+		}
+	}
+	path, schema, ok = c.dbForSchema(qualifier)
+	if !ok || schema == "" {
+		return "", "", "", false
+	}
+	return path, schema, engine.MainQualifyMaintenance(sqlText, namesDatabase), true
+}
+
+// ownerOfMaintained is the attached database an unqualified ANALYZE or REINDEX
+// object resolves to, or "": C looks for an index in every database before a
+// table (sqlite3Analyze).
+func (c *Conn) ownerOfMaintained(name string) string {
+	for _, types := range [][]string{{"index"}, {"table", "view"}} {
+		if c.tempHasTable(name, types...) || c.dbHasTable(c.path, name, types...) {
+			return ""
+		}
+		for _, a := range c.attached {
+			if c.dbHasTable(a.path, name, types...) {
+				return a.name
+			}
+		}
+	}
+	return ""
 }
 
 // ddlTargetErr names the attached database in an error about a DDL statement
