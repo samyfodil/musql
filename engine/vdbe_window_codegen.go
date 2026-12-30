@@ -354,7 +354,7 @@ func compileFrameOffset(c *compiler, e Expr) (int, error) {
 	}
 	r, err := c.compileExpr(e)
 	if err != nil {
-		return 0, fmt.Errorf("%w: window frame offset: %v", errVDBEUnsupported, err)
+		return 0, fmt.Errorf("%w: window frame offset: %w", errVDBEUnsupported, kindOnly(err))
 	}
 	c.emit(Instruction{Op: OpSCopy, P1: r, P2: dst})
 	return dst + 1, nil

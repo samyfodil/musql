@@ -11,7 +11,6 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
 )
@@ -62,7 +61,7 @@ func (db *DB) vec1Shadow(scope schemaScope, name string) *vec1DBShadow {
 func (s *vec1DBShadow) table(suffix string) (*tableMeta, error) {
 	tbl := s.db.findTableMetaIn(s.scope, s.name+suffix)
 	if tbl == nil {
-		return nil, fmt.Errorf("no such table: %s.%s%s", schemaScopeName(s.scope), s.name, suffix)
+		return nil, resolvef(errNoSuchTable, "no such table: %s.%s%s", schemaScopeName(s.scope), s.name, suffix)
 	}
 	if err := s.db.ensureTableLoaded(tbl); err != nil {
 		return nil, err

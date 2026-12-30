@@ -1922,7 +1922,7 @@ func checkNoQualifiedColumnRef(tblName string, e Expr) error {
 		return errCheckParams
 	case ColumnExpr:
 		if x.Qualifier != "" && !equalFoldName(x.Qualifier, tblName) {
-			return checkSchema(fmt.Errorf("engine: no such column: %s.%s", x.Qualifier, x.Name))
+			return checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s.%s", x.Qualifier, x.Name))
 		}
 		return nil
 	case FuncExpr:

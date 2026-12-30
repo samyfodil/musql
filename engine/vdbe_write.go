@@ -1091,9 +1091,9 @@ func (db *DB) compileInsertStmt(stmt *insertStmt, trig *trigCompileCtx) (*Progra
 		// another session's catalog (attachedOriginatingFireInsert, attach_write.go),
 		// so a body keeps the decline.
 		if trig != nil {
-			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
+			return nil, fmt.Errorf("%w: %w", errVDBEUnsupported, resolvef(errNoSuchTable, "no such table: %s", stmt.table))
 		}
-		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
+		return nil, checkSchema(semanticKindf(errNoSuchTable, "engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment: this compile-time target
 	// resolution is one of the choke points that must load tbl before the
@@ -1539,7 +1539,7 @@ func (c *compiler) emitUpsertArm(db *DB, tbl *tableMeta, stmt *insertStmt, up *u
 			// (upsert.c:325-326 hands it to sqlite3Update), so an unknown name
 			// is resolve.c:785's "no such column: x" -- a prepare-time
 			// rejection, not this engine declining to compile the statement.
-			return nil, checkSchema(semanticf("engine: no such column: %s", a.col))
+			return nil, checkSchema(semanticKindf(errNoSuchColumn, "engine: no such column: %s", a.col))
 		}
 		if idx == tbl.ipkIndex {
 			// A DO UPDATE that reassigns the INTEGER PRIMARY KEY -- i.e. that
@@ -2056,7 +2056,7 @@ func (c *compiler) emitReturning(db *DB, tbl *tableMeta, ret []SelectColumn, row
 				// Decline, not a semantic error: a live sub-program has no enclosing compiler,
 				// so a subquery correlated to the affected row fails "no such column", which C
 				// answers via NC_UBaseReg (trigger.c:1074).
-				return nil, fmt.Errorf("%w: subquery in RETURNING: %v", errVDBEUnsupported, cerr)
+				return nil, fmt.Errorf("%w: subquery in RETURNING: %w", errVDBEUnsupported, kindOnly(cerr))
 			}
 			return nil, cerr
 		}
@@ -2595,9 +2595,9 @@ func (db *DB) compileDeleteStmt(stmt *deleteStmt, trig *trigCompileCtx) (prog *P
 		// another session's catalog (attachedOriginatingFireInsert, attach_write.go),
 		// so a body keeps the decline.
 		if trig != nil {
-			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
+			return nil, fmt.Errorf("%w: %w", errVDBEUnsupported, resolvef(errNoSuchTable, "no such table: %s", stmt.table))
 		}
-		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
+		return nil, checkSchema(semanticKindf(errNoSuchTable, "engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment.
 	if err := db.ensureTableLoaded(tbl); err != nil {
@@ -2856,9 +2856,9 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (prog *P
 		// another session's catalog (attachedOriginatingFireInsert, attach_write.go),
 		// so a body keeps the decline.
 		if trig != nil {
-			return nil, fmt.Errorf("%w: no such table: %s", errVDBEUnsupported, stmt.table)
+			return nil, fmt.Errorf("%w: %w", errVDBEUnsupported, resolvef(errNoSuchTable, "no such table: %s", stmt.table))
 		}
-		return nil, checkSchema(semanticf("engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
+		return nil, checkSchema(semanticKindf(errNoSuchTable, "engine: no such table: %s", qualifiedTableName(stmt.schema, stmt.table)))
 	}
 	// See table_load.go's package doc comment.
 	if err := db.ensureTableLoaded(tbl); err != nil {
@@ -2935,7 +2935,7 @@ func (db *DB) compileUpdateStmt(stmt *updateStmt, trig *trigCompileCtx) (prog *P
 			// update.c:494's own error, so semanticf: as a DECLINE it reached
 			// the caller as "unsupported: no such column: nosuch", the real
 			// diagnosis wearing a wrapper C has no counterpart for.
-			return nil, checkSchema(semanticf("engine: no such column: %s", a.col))
+			return nil, checkSchema(semanticKindf(errNoSuchColumn, "engine: no such column: %s", a.col))
 		}
 		// C SQLite: "cannot UPDATE generated column". A generated column's
 		// value is always derived from the row, never assigned.
@@ -4909,9 +4909,9 @@ func (db *DB) compileInsertSelectWrite(stmt *insertStmt, tbl *tableMeta, colIdx 
 	}
 	if cerr != nil {
 		// A SELECT the compiler cannot lower has nowhere else to run, so this is a hard
-		// error with execSelect's wording (query.go). %v, not %w: dropping
+		// error with execSelect's wording (query.go). kindOnly: dropping
 		// errVDBEUnsupported marks it as the statement's own error.
-		return nil, fmt.Errorf("engine: INSERT into %s: engine: VDBE-only: %v (no fallback)", stmt.table, cerr)
+		return nil, fmt.Errorf("engine: INSERT into %s: engine: VDBE-only: %w (no fallback)", stmt.table, kindOnly(cerr))
 	}
 	// A column-list-less INSERT supplies a value for every NON-generated
 	// column only (C SQLite counts generated columns out entirely), and

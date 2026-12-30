@@ -859,7 +859,7 @@ func (db *DB) execPragma(sqlText string) error {
 				// A virtual table counts too: sqlite3LocateTable finds any Table*
 				// (pragma.c:1725, build.c:337). Vtabs live in db.vtabs, not db.tables.
 				db.findVtabMeta(stmt.ValueText) == nil {
-				return checkSchema(fmt.Errorf("engine: no such table: %s", stmt.ValueText))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", stmt.ValueText))
 			}
 		}
 		// The rows are the read side's; what reaches the exec side is whether
@@ -3680,7 +3680,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	}
 	scopes, serr := p.subqueryAnalysisScopes(sel.From)
 	if serr != nil {
-		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, serr)
+		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(serr))
 	}
 	// A USING/NATURAL join merges columns (one "*" entry, a coalesce or the
 	// RIGHT JOIN's own column for a bare name), which only the desugaring
@@ -3688,7 +3688,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	if fromHasUsingJoin(sel.From) {
 		jts, jerr := p.resolveFromSchemaOnly(sel.From)
 		if jerr != nil {
-			return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, jerr)
+			return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(jerr))
 		}
 		scopes = buildScopes(jts)
 	}
@@ -3696,7 +3696,7 @@ func (p *ReadOnlyPager) pragmaViewInfo(vr *SchemaRow, extended bool) (cols []str
 	mode.subqueryCols = true // a view's columns are sqlite3ColumnsFromExprList's, not a result set's
 	outCols, oerr := expandSelectList(sel.Columns, scopes, mode)
 	if oerr != nil {
-		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %v", errVDBEUnsupported, vr.Name, oerr)
+		return nil, nil, fmt.Errorf("%w: PRAGMA table_info over view %s: %w", errVDBEUnsupported, vr.Name, kindOnly(oerr))
 	}
 	if pcv.colNames != nil && len(pcv.colNames) != len(outCols) {
 		// The body is resolved all the same, but a "(col, ...)" list of the wrong
@@ -4569,7 +4569,7 @@ func (p *ReadOnlyPager) checkIntegrityCheckTarget(scope schemaScope, stmt *Pragm
 		findSchemaRowIn(rows, scope, "view", name) != nil {
 		return nil
 	}
-	return checkSchema(fmt.Errorf("engine: no such table: %s", name))
+	return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", name))
 }
 
 // integrityCheckErrorMax is SQLITE_INTEGRITY_CHECK_ERROR_MAX: the number of

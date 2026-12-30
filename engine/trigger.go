@@ -1066,7 +1066,7 @@ func (db *DB) resolveCreateTriggerAttachedTarget(stmt *parsedCreateTrigger) (*at
 			return nil, fmt.Errorf("engine: trigger %s cannot reference objects in database %s", stmt.name, stmt.tableSchemaText)
 		}
 		if !db.attachedHasTable(ad, stmt.table) {
-			return nil, checkSchema(fmt.Errorf("engine: no such table: %s.%s", stmt.tableSchemaText, stmt.table))
+			return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", stmt.tableSchemaText, stmt.table))
 		}
 		return ad, nil
 	}
@@ -1075,9 +1075,9 @@ func (db *DB) resolveCreateTriggerAttachedTarget(stmt *parsedCreateTrigger) (*at
 			return ad, nil
 		}
 		// The TEMP/MAIN/attached search leaves the name unqualified (build.c:373).
-		return nil, checkSchema(fmt.Errorf("engine: no such table: %s", stmt.table))
+		return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", stmt.table))
 	}
-	return nil, checkSchema(fmt.Errorf("engine: no such table: main.%s", stmt.table))
+	return nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: main.%s", stmt.table))
 }
 
 // removeTrigger removes tr from db.triggers, mirroring removeView (view.go)
@@ -2082,7 +2082,7 @@ func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 				if tr.isTemp && db.attachedTableAnywhere(name) {
 					continue
 				}
-				return fmt.Errorf("engine: no such table: %s.%s", schema, name)
+				return resolvef(errNoSuchTable, "engine: no such table: %s.%s", schema, name)
 			}
 		}
 	}
@@ -2152,7 +2152,7 @@ func (db *DB) checkTriggerTempScope(trs []*triggerMeta) error {
 			// sqlite3LocateTable finds a view or virtual table as well.
 			if tempTables[r33sFoldIdent(name)] && db.findTableMetaIn(scopeMain, name) == nil &&
 				db.findViewMetaIn(scopeMain, name) == nil && db.findVtabMetaIn(scopeMain, name) == nil {
-				return fmt.Errorf("engine: no such table: main.%s", name)
+				return resolvef(errNoSuchTable, "engine: no such table: main.%s", name)
 			}
 		}
 	}

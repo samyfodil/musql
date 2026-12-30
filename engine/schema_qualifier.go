@@ -170,7 +170,7 @@ func (p *ReadOnlyPager) validateSelectSchemaQualifiersIn(stmt *SelectStmt, from 
 				return err
 			}
 			if !ok {
-				return checkSchema(fmt.Errorf("engine: no such table: %s.%s", it.Schema, it.Table))
+				return checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s.%s", it.Schema, it.Table))
 			}
 		}
 		if it.Subquery != nil {
@@ -257,7 +257,7 @@ func (p *ReadOnlyPager) validateExprSchemaQualifiersIn(e Expr, from []FromItem) 
 			return err
 		}
 		if !ok {
-			return checkSchema(fmt.Errorf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
+			return checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 		}
 		// The written catalog must be the one the FROM item providing this
 		// name actually lives in: "SELECT temp.t.a FROM t" is an error while
@@ -351,7 +351,7 @@ func (p *ReadOnlyPager) columnQualifierCatalogMismatch(x ColumnExpr, from []From
 	if !ok || scope == scopeAny {
 		return nil, false
 	}
-	notFound := checkSchema(fmt.Errorf("engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
+	notFound := checkSchema(resolvef(errNoSuchColumn, "engine: no such column: %s.%s.%s", x.Schema, x.Qualifier, x.Name))
 	for _, it := range from {
 		name := it.Alias
 		if name == "" {

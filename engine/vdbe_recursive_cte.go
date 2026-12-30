@@ -328,7 +328,7 @@ var recInlineOffForTest bool
 // pre-pass -- and nothing else, so the compiled plan is that path's plan.
 func (p *ReadOnlyPager) compileRecursiveCTEPart(stmt *SelectStmt, queue *compiler) (*Program, error) {
 	if err := p.validateSelectSchemaQualifiers(stmt); err != nil {
-		return nil, keepCheckSchema(err, fmt.Errorf("%w: %v", errVDBESemantic, err))
+		return nil, keepCheckSchema(err, fmt.Errorf("%w: %w", errVDBESemantic, kindOnly(err)))
 	}
 	if err := p.schemaCatalogQueryGuard(stmt); err != nil {
 		return nil, declineOrSemantic(err)

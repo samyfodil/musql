@@ -205,7 +205,7 @@ func (p *ReadOnlyPager) pragmaForeignKeyCheckTable(scope schemaScope, tableName 
 		if findSchemaRowIn(schemaRows, scope, "view", tableName) != nil {
 			return cols, rows, nil
 		}
-		return nil, nil, checkSchema(fmt.Errorf("engine: no such table: %s", tableName))
+		return nil, nil, checkSchema(resolvef(errNoSuchTable, "engine: no such table: %s", tableName))
 	}
 	// A VIRTUAL table has no foreign keys at all, and no CREATE TABLE text
 	// parsePragmaTableDef could parse -- C SQLite answers zero rows for
