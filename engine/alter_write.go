@@ -1415,6 +1415,8 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 		if err := db.checkSchemaObjectsResolve(tbl); err != nil {
 			return db.alterRun(tbl, alterVerbRenameTo, err)
 		}
+	} else if err := db.schemaObjectsResolveCompiled(tbl, "", false); err != nil {
+		return err
 	}
 	if err := db.checkReservedObjectName(newName); err != nil {
 		return err
@@ -1639,6 +1641,9 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 			rollback()
 			return verr
 		}
+	} else if _, verr := db.indexesOnTempShadow(tbl, "after rename"); verr != nil {
+		rollback()
+		return verr
 	}
 	// sqlite_sequence's rows -- last, for the same reason the index-expression
 	// refresh just above is last: nothing follows it, so a failure here never
@@ -1650,6 +1655,80 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 
 	db.bumpSchema(tbl.isTemp)
 	return nil
+}
+
+// triggerOnTemp reports whether C's re-parse of tr, bound to a table outside
+// TEMP, binds it to a TEMP object instead. sqlite3BeginTrigger looks an ON
+// clause that names no database up TEMP-first and, finding it in TEMP, moves the
+// trigger there (iDb 1): its NEW and OLD are that object's and its body is not
+// pinned. on is the name as written.
+func (db *DB) triggerOnTemp(tr *triggerMeta) (on string, ok bool) {
+	if tr.tableIsTemp || tr.tableAttachName != "" || !db.tempHolds(tr.table) {
+		return "", false
+	}
+	stmt, err := parseCreateTriggerStmt(tr.sql)
+	if err != nil || stmt.tableScope != scopeAny || stmt.tableSchemaText != "" {
+		return "", false
+	}
+	return stmt.table, true
+}
+
+// tempTriggerReparse is why tr, re-parsed as a TEMP trigger on the TEMP object
+// on, fails (sqlite3BeginTrigger, renameResolveTrigger), or "".
+func (db *DB) tempTriggerReparse(tr *triggerMeta, on string, legacy bool, snapshot func() (*ReadOnlyPager, error)) (string, error) {
+	temp := createScope(true)
+	if db.findVtabMetaIn(temp, on) != nil {
+		return "cannot create triggers on virtual tables", nil
+	}
+	cp := *tr
+	cp.isTemp = true
+	if vm := db.findViewMetaIn(temp, on); vm != nil {
+		if !tr.insteadOf {
+			timing := "AFTER"
+			if tr.timing == triggerBefore {
+				timing = "BEFORE"
+			}
+			return fmt.Sprintf("cannot create %s trigger on view: %s", timing, on), nil
+		}
+		if legacy {
+			return "", nil
+		}
+		pager, err := snapshot()
+		if err != nil {
+			return "", err
+		}
+		cols, cerr := pager.viewColumnInfos(vm.name, viewMetaToParsed(vm))
+		if cerr != nil {
+			return "", nil
+		}
+		verr := db.validateViewTriggerExprsOnce(cols, tr.event, []*triggerMeta{&cp})
+		if msg := strings.TrimPrefix(fmt.Sprint(verr), "engine: "); verr != nil && strings.HasPrefix(msg, "no such column: ") {
+			return msg, nil
+		}
+		return "", nil
+	}
+	tempTbl := db.findTableMetaIn(temp, on)
+	if tempTbl == nil {
+		return "", nil
+	}
+	if tr.insteadOf {
+		return "cannot create INSTEAD OF trigger on table: " + on, nil
+	}
+	if legacy {
+		return "", nil
+	}
+	_, err := db.compileTriggerFirePlanFor(tempTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(&cp)})
+	if err == nil {
+		return "", nil
+	}
+	msg := strings.TrimSuffix(err.Error(), " (no fallback)")
+	if i := strings.LastIndex(msg, "engine: "); i >= 0 {
+		msg = msg[i+len("engine: "):]
+	}
+	if strings.HasPrefix(msg, "no such column: ") {
+		return msg, nil
+	}
+	return "", nil
 }
 
 // tempHolds reports whether a TEMP table, view or virtual table is named name.
@@ -5429,10 +5508,11 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 				collectSelectTables(bs.sel, &names)
 			}
 		}
-		if n := missing(names, tr.isTemp); n != "" {
+		_, onTemp := db.triggerOnTemp(tr)
+		if n := missing(names, tr.isTemp || onTemp); n != "" {
 			// A TEMP trigger's names are not pinned to a schema at CREATE, so C
 			// reports the bare name.
-			if tr.isTemp {
+			if tr.isTemp || onTemp {
 				return fmt.Errorf("engine: error in trigger %s: no such table: %s", tr.name, n)
 			}
 			return fmt.Errorf("engine: error in trigger %s: no such table: %s.%s", tr.name, schema, n)
@@ -5443,7 +5523,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 		// not C's reasons. The table is looked up in the catalog the trigger is bound to
 		// (tableIsTemp), so a TEMP shadow is not what OLD/NEW validate against
 		// (fkey2.test 14.2tmp).
-		if trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table); trTbl != nil {
+		if trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table); trTbl != nil && !onTemp {
 			if verr := db.validateTriggerExprsOnce(trTbl, tr.event, []*triggerMeta{tr}); verr != nil {
 				if msg := strings.TrimPrefix(verr.Error(), "engine: "); strings.HasPrefix(msg, "no such column: ") {
 					return fmt.Errorf("engine: error in trigger %s: %s", tr.name, msg)
@@ -5508,6 +5588,9 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 		if alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
 			continue
 		}
+		if _, onTemp := db.triggerOnTemp(tr); onTemp {
+			continue
+		}
 		var verr error
 		switch {
 		case db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table) != nil:
@@ -5555,13 +5638,13 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // "no such column", a circular view and a pinned trigger's missing table are
 // promoted: any other complaint is this engine's own decline, not C's reason.
 //
-// shadowed is for a RENAME TO of a main table onto a name TEMP holds. C's
-// re-parse looks up the table of a main index or trigger TEMP-first (build.c,
-// trigger.c: the lookup precedes the schema fix), so those on the renamed table
-// are checked against the TEMP object; a main view stays bound to main. Such a
-// trigger is re-parsed as a TEMP one (sqlite3BeginTrigger moves it to iDb 1 when
-// its table resolves there), so sqlite3FixTriggerStep pins nothing and its body
-// resolves TEMP-first; every other main trigger's body stays pinned to main.
+// C's re-parse looks up the table of an index or trigger outside TEMP TEMP-first
+// (build.c, trigger.c: the lookup precedes the schema fix), so one whose table a
+// TEMP object now shadows is checked against that object; a view stays bound to
+// its own database. Such a trigger is re-parsed as a TEMP one (triggerOnTemp).
+// Under legacy_alter_table only what the parse itself checks is reported.
+// shadowed is for a RENAME TO of a main table onto a name TEMP holds: main views
+// were rewritten and stay pinned, so only TEMP ones are re-checked.
 func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
 	if db.writableSchema {
 		return nil
@@ -5599,47 +5682,42 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			firstTemp, firstSeq, first = temp, seq, err
 		}
 	}
+	legacy := db.LegacyAlterTable()
+	var pager *ReadOnlyPager
+	snapshot := func() (*ReadOnlyPager, error) {
+		if pager == nil {
+			p, perr := db.SnapshotPager()
+			if perr != nil {
+				return nil, perr
+			}
+			pager = p
+		}
+		return pager, nil
+	}
 	for _, tr := range db.triggers {
-		if tr.tableAttachName != "" || tr.insteadOf || alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
+		if tr.tableAttachName != "" || alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
+			continue
+		}
+		if on, ok := db.triggerOnTemp(tr); ok {
+			msg, err := db.tempTriggerReparse(tr, on, legacy, snapshot)
+			if err != nil {
+				return err
+			}
+			if msg != "" {
+				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
+			}
+			continue
+		}
+		if tr.insteadOf || legacy {
 			continue
 		}
 		trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
-		parsed := tr
-		if shadowed && !tr.tableIsTemp && equalFoldName(tr.table, tbl.name) {
-			temp := createScope(true)
-			var bad string
-			if db.findViewMetaIn(temp, tbl.name) != nil {
-				// An INSTEAD OF trigger never sits on a table, so this one is
-				// BEFORE or AFTER.
-				timing := "AFTER"
-				if tr.timing == triggerBefore {
-					timing = "BEFORE"
-				}
-				bad = fmt.Sprintf("cannot create %s trigger on view: %s", timing, tbl.name)
-			} else if db.findVtabMetaIn(temp, tbl.name) != nil {
-				bad = "cannot create triggers on virtual tables"
-			}
-			if bad != "" {
-				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, bad))
-				continue
-			}
-			// The legacy re-parse looks the table up but resolves no body.
-			if db.LegacyAlterTable() {
-				continue
-			}
-			trTbl = db.findTableMetaIn(temp, tbl.name)
-			cp := *tr
-			cp.isTemp = true
-			parsed = &cp
-		} else if shadowed && db.LegacyAlterTable() {
-			continue
-		}
 		if trTbl == nil {
 			continue
 		}
-		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(parsed)})
+		_, err := db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		msg, ok := promote(err)
-		if !ok && err != nil && !parsed.isTemp {
+		if !ok && err != nil && !tr.isTemp {
 			// A pinned body naming a table its own database lacks, a TEMP one
 			// included: "error in trigger tr: no such table: main.x".
 			if m := err.Error(); strings.Contains(m, "no such table: ") {
@@ -5650,17 +5728,12 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
 		}
 	}
-	var pager *ReadOnlyPager
 	for _, v := range db.views {
-		if alterSkipsCatalog(tbl.isTemp, v.isTemp) || shadowed && (!v.isTemp || db.LegacyAlterTable()) {
+		if alterSkipsCatalog(tbl.isTemp, v.isTemp) || legacy || shadowed && !v.isTemp {
 			continue
 		}
-		if pager == nil {
-			p, perr := db.SnapshotPager()
-			if perr != nil {
-				return perr
-			}
-			pager = p
+		if _, perr := snapshot(); perr != nil {
+			return perr
 		}
 		catalog := "main"
 		if v.isTemp {
@@ -5668,12 +5741,20 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 		}
 		// The view's own SELECT, not the view: C prepares the body without marking
 		// the view as being expanded, so a cycle is reported at the other view
-		// ('error in view v2: view v1 is circularly defined').
+		// ('error in view v2: view v1 is circularly defined'). A view outside TEMP
+		// reads its own database (sqlite3FixSelect).
 		q := fmt.Sprintf("SELECT * FROM %s.%s LIMIT 0", catalog, quoteIdent(v.name))
-		if body := viewBodyText(v.sql); body != "" {
-			q = "SELECT * FROM (" + body + ") LIMIT 0"
+		var err error
+		if body := viewBodyText(v.sql); body == "" {
+			_, _, err = pager.Query(q)
+		} else if stmt, perr := ParseSelect("SELECT * FROM (" + body + ") LIMIT 0"); perr != nil {
+			err = perr
+		} else {
+			if !v.isTemp {
+				stmt.From[0].Subquery = dbFixer{localSchemaOr(db.localSchema)}.sel(stmt.From[0].Subquery, nil)
+			}
+			_, _, err = pager.execSelect(stmt, nil, nil, "")
 		}
-		_, _, err := pager.Query(q)
 		msg, ok := promote(err)
 		if !ok && err != nil {
 			// A view whose body is already ambiguous fails C's re-parse
@@ -5687,15 +5768,38 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
 	}
-	for _, ix := range db.indexes {
-		if !shadowed || ix.isTemp || ix.sql == "" || !equalFoldName(ix.table, tbl.name) {
-			continue
-		}
-		if msg := db.indexOnTempShadow(ix, tbl.name); msg != "" {
-			note(false, ix.schemaSeq, fmt.Errorf("engine: error in index %s%s: %s", ix.name, suffix, msg))
-		}
+	if seq, ierr := db.indexesOnTempShadow(tbl, when); ierr != nil {
+		note(false, seq, ierr)
 	}
 	return first
+}
+
+// indexesOnTempShadow is the first index outside TEMP whose re-parse fails
+// because its table now resolves to a TEMP object: sqlite3CreateIndex looks the
+// table up TEMP-first and moves the index there. Only the renamed table's
+// indexes are re-parsed before the rename (renameTableFunc), every one after it.
+func (db *DB) indexesOnTempShadow(tbl *tableMeta, when string) (uint64, error) {
+	if tbl.isTemp || db.writableSchema {
+		return 0, nil
+	}
+	var first *indexMeta
+	var firstMsg string
+	for _, ix := range db.indexes {
+		if ix.isTemp || ix.sql == "" || when == "" && !equalFoldName(ix.table, tbl.name) || first != nil && ix.schemaSeq > first.schemaSeq {
+			continue
+		}
+		if msg := db.indexOnTempShadow(ix, ix.table); msg != "" {
+			first, firstMsg = ix, msg
+		}
+	}
+	if first == nil {
+		return 0, nil
+	}
+	suffix := ""
+	if when != "" {
+		suffix = " " + when
+	}
+	return first.schemaSeq, fmt.Errorf("engine: error in index %s%s: %s", first.name, suffix, firstMsg)
 }
 
 // indexOnTempShadow is why ix's CREATE INDEX no longer parses when its table

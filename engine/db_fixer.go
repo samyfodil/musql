@@ -60,6 +60,27 @@ func (f dbFixer) step(bs triggerBodyStmt) triggerBodyStmt {
 	return bs
 }
 
+// trigger is tr with its WHEN and steps pinned, for a check that resolves them
+// without compiling.
+func (f dbFixer) trigger(tr *triggerMeta) *triggerMeta {
+	cp := *tr
+	cp.when = f.expr(tr.when, nil)
+	cp.body = make([]triggerBodyStmt, len(tr.body))
+	for i, bs := range tr.body {
+		cp.body[i] = f.step(bs)
+	}
+	return &cp
+}
+
+// pinnedTrigger is tr as its own database's schema fix leaves it; a TEMP
+// trigger is not pinned.
+func (db *DB) pinnedTrigger(tr *triggerMeta) *triggerMeta {
+	if tr.isTemp {
+		return tr
+	}
+	return dbFixer{localSchemaOr(db.localSchema)}.trigger(tr)
+}
+
 // with returns ctes plus the names defs binds; ctes itself is not changed.
 func (f dbFixer) with(ctes map[string]bool, defs []CTEDef) map[string]bool {
 	if len(defs) == 0 {

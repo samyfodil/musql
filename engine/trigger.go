@@ -1195,6 +1195,7 @@ func (db *DB) validateTriggerExprsOnce(tbl *tableMeta, event triggerEventKind, t
 	}
 	schemaOuter := triggerSchemaCtx(tbl, event)
 	for _, tr := range trs {
+		tr = db.pinnedTrigger(tr)
 		if tr.when != nil {
 			if err := validateColumnRefs(tr.when, schemaOuter); err != nil {
 				return err
@@ -1825,7 +1826,7 @@ func (db *DB) validateTriggerBodyStmtExprsOnce(bs triggerBodyStmt, outer *evalCt
 			}
 		}
 		if st.upsert != nil {
-			if t2 := db.findTableMeta(st.table); t2 != nil {
+			if t2 := db.stepTargetTable(st.schema, st.table); t2 != nil {
 				tblScope := tableScope{name: t2.name, cols: t2.cols, colIndex: buildColIndex(t2.cols), offset: 0}
 				exclScope := tableScope{name: "excluded", cols: t2.cols, colIndex: buildColIndex(t2.cols), offset: 0, unqualifiedHidden: true}
 				ctx := &evalCtx{tables: []tableScope{tblScope, exclScope}, outer: outer}
@@ -1851,7 +1852,7 @@ func (db *DB) validateTriggerBodyStmtExprsOnce(bs triggerBodyStmt, outer *evalCt
 			// at CREATE TRIGGER.
 			return nil
 		}
-		t2 := db.findTableMeta(st.table)
+		t2 := db.stepTargetTable(st.schema, st.table)
 		if t2 == nil {
 			return nil
 		}
@@ -1866,7 +1867,7 @@ func (db *DB) validateTriggerBodyStmtExprsOnce(bs triggerBodyStmt, outer *evalCt
 		}
 	case bs.delete != nil:
 		st := bs.delete
-		t2 := db.findTableMeta(st.table)
+		t2 := db.stepTargetTable(st.schema, st.table)
 		if t2 == nil {
 			return nil
 		}
@@ -1874,6 +1875,21 @@ func (db *DB) validateTriggerBodyStmtExprsOnce(bs triggerBodyStmt, outer *evalCt
 		if err := validateColumnRefs(st.where, ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// stepTargetTable is the table a body step writes, in its own database when the
+// step is pinned there.
+func (db *DB) stepTargetTable(schema, name string) *tableMeta {
+	if schema == "" {
+		return db.findTableMeta(name)
+	}
+	if s, ok := scopeOfQualifier(schema); ok {
+		return db.findTableMetaIn(s, name)
+	}
+	if equalFoldName(schema, localSchemaOr(db.localSchema)) {
+		return db.findTableMetaIn(scopeMain, name)
 	}
 	return nil
 }

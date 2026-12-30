@@ -350,6 +350,9 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 			rollback()
 			return verr
 		}
+	} else if _, verr := db.indexesOnTempShadow(standIn, "after rename"); verr != nil {
+		rollback()
+		return verr
 	}
 
 	db.bumpSchema(vm.isTemp)
