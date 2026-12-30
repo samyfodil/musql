@@ -96,15 +96,121 @@ var rename798Served = []rename798Case{
 	{"insert-column-list", []string{`CREATE TABLE t1(a UNIQUE, b)`, `CREATE TABLE t2(p)`, `CREATE TRIGGER tr AFTER INSERT ON t2 BEGIN INSERT INTO t1(a,b) WITH a(a) AS (SELECT new.p) SELECT a, a FROM a; END`}, `ALTER TABLE t1 RENAME COLUMN a TO aaa`},
 }
 
-// rename798Declined are shapes C answers that this engine still declines: a
-// USING list naming the column, which the text rewrite would rename; a view
-// beside the derived table, whose columns are not resolved here; and an
-// INSTEAD OF trigger the rename breaks, whose re-resolution this engine does
-// not run. Declining must leave the schema as it was.
+// rename798Declined are shapes C answers that this engine still declines.
+// Declining must leave the schema as it was.
 var rename798Declined = []rename798Case{
+	// A compound's ORDER BY term that is an expression is matched against the
+	// arms' result expressions by sqlite3ExprCompare, which is not modelled.
+	{"order-by-expr", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+1 FROM u UNION SELECT v FROM c ORDER BY v+1;`)}, ""},
+	// A derived table over a parenthesized join: its columns are not modelled.
+	{"nested-from-star", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM (SELECT * FROM t JOIN (c JOIN log));`)}, ""},
+}
+
+// rename798Refused are shapes where C fails the ALTER with an error this
+// engine does not produce, so it declines: a USING list the rename leaves
+// naming a column one side no longer has ("cannot join using column v -
+// column not present in both tables"), and a reference into a parenthesized
+// join, which C's renaming parse cannot resolve at all ("error in trigger tr:
+// no such column: v", before the rename).
+var rename798Refused = []rename798Case{
+	{"using-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u), d AS (SELECT v AS v FROM u) SELECT d.v FROM c JOIN d USING(v);`)}, ""},
+	{"using-renamed", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM c JOIN u USING(v);`)}, ""},
+	{"using-renamed-left", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM u JOIN c USING(v);`)}, ""},
+	{"using-inner-base", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u2 JOIN u USING(v)) SELECT v FROM c;`)}, ""},
+	{"using-view-bare", []string{`CREATE VIEW vv AS SELECT v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c JOIN vv USING(v);`)}, ""},
+	{"using-plain", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log SELECT v FROM u JOIN u2 USING(v);`)}, ""},
+	{"using-plain-view", []string{`CREATE TABLE u2(v)`, `CREATE VIEW vw AS SELECT v FROM u2 JOIN u USING(v)`}, ""},
+	{"nested-bare", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v FROM t JOIN (u JOIN log);`)}, ""},
+	{"nested-qualified", []string{trig798("INSERT", "t", `INSERT INTO log SELECT u.v FROM t JOIN (u JOIN log);`)}, ""},
+	{"nested-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM t JOIN (c JOIN log);`)}, ""},
+	{"nested-cte-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM t JOIN (c JOIN log);`)}, ""},
+	{"nested-in-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT u.v AS v FROM t JOIN (u JOIN log)) SELECT v FROM c;`)}, ""},
+}
+
+// rename819Served are #819's shapes, which C answers by its error or its
+// rewrite: a USING list (never renamed), a view beside the derived table, an
+// INSTEAD OF trigger the rename breaks, a compound's ORDER BY and a
+// parenthesized join.
+var rename819Served = []rename798Case{
 	{"using", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c JOIN d USING(v);`)}, ""},
+	{"using-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT c.v + d.v FROM c JOIN d USING(v);`)}, ""},
+	{"using-left", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c LEFT JOIN d USING(v);`)}, ""},
+	{"using-right", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c RIGHT JOIN d USING(v);`)}, ""},
+	{"using-full", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c FULL JOIN d USING(v);`)}, ""},
+	{"using-multi", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v, 1 AS k FROM u), d AS (SELECT v AS v, 1 AS k FROM u) SELECT v + k FROM c JOIN d USING(k, v);`)}, ""},
+	{"using-other-name", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v, 1 AS k FROM u), d AS (SELECT 1 AS k) SELECT v FROM c JOIN d USING(k);`)}, ""},
+	{"using-column-list", []string{trig798("INSERT", "t", `INSERT INTO log WITH c(v) AS (SELECT v FROM u), d(v) AS (SELECT v FROM u) SELECT v FROM c JOIN d USING(v);`)}, ""},
+	{"using-base-left", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM u2 JOIN c USING(v);`)}, ""},
+	{"using-base-right", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c RIGHT JOIN u2 USING(v);`)}, ""},
+	{"using-base-qualified", []string{`CREATE TABLE u2(v)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT u2.v + c.v FROM u2 JOIN c USING(v);`)}, ""},
+	{"using-subqueries", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v FROM (SELECT v AS v FROM u) JOIN (SELECT v AS v FROM u) USING(v);`)}, ""},
+	{"using-view-item", []string{`CREATE VIEW vv AS SELECT v AS v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c JOIN vv USING(v);`)}, ""},
+	{"using-in-view", []string{`CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c JOIN d USING(v)`}, ""},
+	{"using-nested", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (WITH d AS (SELECT v AS v FROM u) SELECT d.v FROM d JOIN d AS e USING(v)) SELECT v FROM c;`)}, ""},
+	{"using-nested-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (WITH d AS (SELECT v FROM u) SELECT v FROM d) SELECT v FROM c JOIN c AS e USING(v);`)}, ""},
+	{"natural", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT v AS v FROM u) SELECT v FROM c NATURAL JOIN d;`)}, ""},
+	// A view beside the derived table: a reference to its column is the
+	// view's, which the rename leaves alone.
 	{"view-in-scope", []string{`CREATE VIEW vv AS SELECT v AS q FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c, vv;`)}, ""},
+	{"view-in-scope-qualified", []string{`CREATE VIEW vv AS SELECT v AS q FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v + vv.q FROM c, vv;`)}, ""},
+	{"view-alias", []string{`CREATE VIEW vv AS SELECT v AS v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v + vv.v FROM c, vv;`)}, ""},
+	{"view-bare", []string{`CREATE VIEW vv AS SELECT v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v + vv.v FROM c, vv;`)}, ""},
+	{"view-star", []string{`CREATE VIEW vv AS SELECT * FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT vv.v FROM c, vv;`)}, ""},
+	{"view-column-list", []string{`CREATE VIEW vv(v) AS SELECT v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT vv.v + c.v FROM c, vv;`)}, ""},
+	{"view-in-view", []string{`CREATE VIEW vv AS SELECT v AS q FROM u`, `CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u) SELECT v FROM c, vv`}, ""},
+	{"view-in-cte", []string{`CREATE VIEW vv AS SELECT v AS v FROM u`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT vv.v FROM vv) SELECT c.v + d.v FROM c, d;`)}, ""},
+	// An INSTEAD OF trigger is re-resolved after the rename like any other.
 	{"instead-of", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`}, ""},
+	{"instead-of-qualified", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT c.v FROM c; END`}, ""},
+	{"instead-of-derived", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log SELECT v FROM (SELECT v FROM u); END`}, ""},
+	{"instead-of-new", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u WHERE v > new.a) SELECT v FROM c; END`}, ""},
+	{"instead-of-old", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF DELETE ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u WHERE v > old.a) SELECT v FROM c; END`}, ""},
+	{"instead-of-update", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF UPDATE ON vv BEGIN UPDATE log SET x = (SELECT max(v) FROM (SELECT v FROM u)); END`}, ""},
+	{"instead-of-when", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv WHEN (SELECT max(v) FROM (SELECT v FROM u)) > 0 BEGIN INSERT INTO log VALUES(new.a); END`}, ""},
+	{"instead-of-plain", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log SELECT v FROM u; END`}, ""},
+	{"instead-of-view-body", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE VIEW vb AS SELECT v FROM u`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log SELECT v FROM vb; END`}, ""},
+	{"instead-of-new-renamed", []string{`CREATE VIEW vv AS SELECT v FROM u`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT new.v + v FROM c; END`}, ""},
+	{"instead-of-new-kept", []string{`CREATE VIEW vv AS SELECT v AS v FROM u`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT new.v + v FROM c; END`}, ""},
+	// The first object to fail in creation order is the one C reports.
+	{"instead-of-first", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`, `CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`}, ""},
+	{"instead-of-second", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`}, ""},
+	{"instead-of-before-view", []string{`CREATE VIEW vv AS SELECT a FROM t`, `CREATE TRIGGER tr INSTEAD OF INSERT ON vv BEGIN INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c; END`, `CREATE VIEW vw AS WITH c AS (SELECT v FROM u) SELECT v FROM c`}, ""},
+	// A compound's ORDER BY term matches an arm's alias or "*" name, which
+	// renames nothing, or the first arm whose result reads the column it
+	// resolves to there.
+	{"order-by-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v FROM c ORDER BY v;`)}, ""},
+	{"order-by-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM c UNION ALL SELECT 1 ORDER BY v;`)}, ""},
+	{"order-by-base-first", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM u UNION SELECT v FROM c ORDER BY v;`)}, ""},
+	{"order-by-derived-first", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v FROM u ORDER BY v;`)}, ""},
+	{"order-by-ordinal", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v FROM u ORDER BY 1;`)}, ""},
+	{"order-by-collate", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM u UNION SELECT v FROM c ORDER BY v COLLATE nocase;`)}, ""},
+	{"order-by-desc", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM u UNION SELECT v FROM c ORDER BY v DESC;`)}, ""},
+	{"order-by-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM c UNION SELECT v FROM u ORDER BY c.v;`)}, ""},
+	{"order-by-qualified-base", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT u.v FROM u UNION SELECT v FROM c ORDER BY u.v;`)}, ""},
+	{"order-by-second-arm", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT 1 FROM c UNION SELECT v FROM u ORDER BY v;`)}, ""},
+	{"order-by-second-arm-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT 1 FROM c UNION SELECT c.v FROM c ORDER BY c.v;`)}, ""},
+	{"order-by-first-resolves", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT 1 FROM u UNION SELECT v FROM c ORDER BY v;`)}, ""},
+	{"order-by-other-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v AS z FROM u UNION SELECT v FROM c ORDER BY v;`)}, ""},
+	{"order-by-third-arm", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT 1 FROM c UNION SELECT 2 FROM c UNION SELECT v FROM u ORDER BY v;`)}, ""},
+	{"order-by-star", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT * FROM c UNION SELECT v FROM u ORDER BY v;`)}, ""},
+	{"order-by-star-base", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT * FROM u UNION SELECT v FROM c ORDER BY v;`)}, ""},
+	{"order-by-two-terms", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v, 1 FROM u UNION SELECT v, 2 FROM c ORDER BY 2, v;`)}, ""},
+	{"order-by-limit", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION ALL SELECT v FROM u ORDER BY v LIMIT 3;`)}, ""},
+	{"order-by-in-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u UNION SELECT v FROM u ORDER BY v) SELECT v FROM c;`)}, ""},
+	{"order-by-in-cte-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u UNION SELECT v FROM u ORDER BY v) SELECT v FROM c;`)}, ""},
+	{"order-by-subquery", []string{trig798("INSERT", "t", `INSERT INTO log SELECT (WITH c AS (SELECT v AS v FROM u) SELECT v FROM u UNION SELECT v FROM c ORDER BY v LIMIT 1);`)}, ""},
+	{"order-by-nested", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT * FROM (SELECT v AS v FROM u UNION SELECT v FROM u ORDER BY v)) SELECT v FROM c;`)}, ""},
+	{"order-by-nested-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u), d AS (SELECT 1 FROM c UNION SELECT u.v FROM u ORDER BY u.v) SELECT c.v FROM c, d;`)}, ""},
+	{"order-by-view", []string{`CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u) SELECT v FROM u UNION SELECT v FROM c ORDER BY v`}, ""},
+	{"order-by-view-derived", []string{`CREATE VIEW vw AS SELECT v FROM (SELECT v AS v FROM u UNION SELECT 2 ORDER BY v)`}, ""},
+	// A parenthesized join: one leading the FROM is spliced flat; any other is
+	// a nested subquery only its own alias reaches.
+	{"paren-leading", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM (c JOIN t);`)}, ""},
+	{"paren-leading-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM (c JOIN t);`)}, ""},
+	{"paren-leading-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v FROM u) SELECT v FROM (c JOIN t);`)}, ""},
+	{"paren-beside", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM c, (t JOIN log);`)}, ""},
+	{"paren-alias", []string{`CREATE TABLE u2(v)`, `INSERT INTO u2 VALUES(7)`, trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT j.v + c.v FROM c, (u2 JOIN t) AS j;`)}, ""},
+	{"paren-in-view", []string{`CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u) SELECT c.v FROM c, (t JOIN log)`}, ""},
 }
 
 var rename798Setup = []string{
@@ -209,6 +315,12 @@ func runRename798(t *testing.T, prefix string, cases []rename798Case) {
 // one C had before its own ALTER, and never a different rewrite.
 func TestRenameColumnThroughCTE798Declined(t *testing.T) {
 	runRename798Declined(t, rename798Declined)
+	runRename798Declined(t, rename798Refused)
+}
+
+// TestRenameColumnThroughCTE819 is #819: the shapes #798 left declined.
+func TestRenameColumnThroughCTE819(t *testing.T) {
+	runRename798(t, "rename819-", rename819Served)
 }
 
 func runRename798Declined(t *testing.T, cases []rename798Case) {

@@ -714,7 +714,7 @@ func (db *DB) applyAttachedTriggerRenameCascade(trs []*triggerMeta, oldName, new
 		renameAttachedTargetTriggerOnClause(trs, newName)
 		return nil
 	}
-	return applyTriggerRename(trs, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", nil)
+	return applyTriggerRename(trs, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", nil, nil)
 }
 
 // attachedRoutedStatementWrites reports whether the statement delegated to an
