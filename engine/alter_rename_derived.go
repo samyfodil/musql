@@ -1,10 +1,5 @@
 package engine
 
-import (
-	"bytes"
-	"math"
-)
-
 // derivedRename attributes each reference to a renamed column in a trigger or
 // view body that reads a derived table -- a FROM subquery or a CTE -- which may
 // expose a column of that name. renameColumnFunc (alter.c) edits exactly the
@@ -447,87 +442,26 @@ func (d *drWalk) plainColumn(c ColumnExpr, it *drItem, items []drItem) bool {
 // termRefs collects the references in an ORDER BY term, reporting false for
 // any node sameTerm does not compare or a reference it cannot resolve.
 func (d *drWalk) termRefs(e Expr, refs []ColumnExpr) ([]ColumnExpr, bool) {
-	if !sameTermNode(e) {
-		return nil, false
-	}
-	switch x := e.(type) {
-	case ColumnExpr:
+	ok := sameTermColumns(e, func(x ColumnExpr) bool {
 		if !equalFoldName(x.Name, d.old) || isRowidAliasName(x.Name) || x.FallbackLiteral != nil || x.authRef <= 0 ||
 			d.trigTable != "" && (equalFoldName(x.Qualifier, "new") || equalFoldName(x.Qualifier, "old")) {
-			return nil, false
-		}
-		return append(refs, x), true
-	case UnaryExpr:
-		return d.termRefs(x.X, refs)
-	case BinaryExpr:
-		refs, ok := d.termRefs(x.L, refs)
-		if !ok {
-			return nil, false
-		}
-		return d.termRefs(x.R, refs)
-	case CollateExpr:
-		return d.termRefs(x.X, refs)
-	case FuncExpr:
-		for _, a := range x.Args {
-			var ok bool
-			if refs, ok = d.termRefs(a, refs); !ok {
-				return nil, false
-			}
-		}
-	}
-	return refs, true
-}
-
-// sameTermNode reports whether sameTerm compares e's node: one whose parse is
-// C's own node, with no desugaring in between.
-func sameTermNode(e Expr) bool {
-	switch x := e.(type) {
-	case LiteralExpr:
-		v := x.Val
-		if x.deferredErr != "" || x.aff != affNone || x.materialized || x.coll != "" || v.Subtype != 0 {
 			return false
 		}
-		switch v.Typ {
-		case Int:
-			return x.tok != "" || v.I >= 0 && v.I <= math.MaxInt32
-		case Float:
-			return x.tok != ""
-		case Text, Null:
-			return true
-		}
-		return false
-	case ColumnExpr:
-		return x.Schema == ""
-	case UnaryExpr:
-		return x.Op == "-" || x.Op == "+" || x.Op == "~"
-	case BinaryExpr:
-		switch x.Op {
-		case "+", "-", "*", "/", "%", "||", "&", "|", "<<", ">>":
-			return x.row == nil
-		}
-		return false
-	case CollateExpr:
+		refs = append(refs, x)
 		return true
-	case FuncExpr:
-		return x.Over == nil && x.Filter == nil && len(x.OrderBy) == 0 && !x.CurrentTimeKw
+	})
+	if !ok {
+		return nil, false
 	}
-	return false
+	return refs, true
 }
 
 // sameTerm is sqlite3ExprCompare (expr.c) of a result expression a with the
 // resolved ORDER BY term b, whose references bound names. It answers triNo only
 // where C's comparison certainly differs.
 func (d *drWalk) sameTerm(a, b Expr, items []drItem, bound map[int32]*drItem) tri {
-	if !sameTermNode(a) {
-		return triUnknown
-	}
-	ca, aCol := a.(ColumnExpr)
-	switch y := b.(type) {
-	case ColumnExpr:
-		switch {
-		case !aCol:
-			return triNo
-		case !equalFoldName(ca.Name, d.old):
+	return exprCompareTri(a, b, func(ca, y ColumnExpr) tri {
+		if !equalFoldName(ca.Name, d.old) {
 			if isRowidAliasName(ca.Name) {
 				return triUnknown // an INTEGER PRIMARY KEY is the rowid
 			}
@@ -541,75 +475,7 @@ func (d *drWalk) sameTerm(a, b Expr, items []drItem, bound map[int32]*drItem) tr
 			return triYes
 		}
 		return triNo
-	case LiteralExpr:
-		x, ok := a.(LiteralExpr)
-		switch {
-		case aCol && ca.FallbackLiteral != nil:
-			return triUnknown // a string, if it names no column
-		case !ok:
-			return triNo
-		case x.Val.Typ != y.Val.Typ || (x.tok == "") != (y.tok == ""):
-			return triNo
-		case x.tok != "":
-			return triOf(x.tok == y.tok)
-		case x.Val.Typ == Int:
-			return triOf(x.Val.I == y.Val.I)
-		case x.Val.Typ == Text:
-			return triOf(bytes.Equal(x.Val.S, y.Val.S))
-		}
-		return triYes
-	case UnaryExpr:
-		x, ok := a.(UnaryExpr)
-		if !ok || x.Op != y.Op {
-			return triNo
-		}
-		return d.sameTerm(x.X, y.X, items, bound)
-	case BinaryExpr:
-		x, ok := a.(BinaryExpr)
-		if !ok || x.Op != y.Op {
-			return triNo
-		}
-		return triAnd(d.sameTerm(x.L, y.L, items, bound), d.sameTerm(x.R, y.R, items, bound))
-	case CollateExpr:
-		x, ok := a.(CollateExpr)
-		if !ok || !equalFoldName(x.Name, y.Name) {
-			return triNo
-		}
-		return d.sameTerm(x.X, y.X, items, bound)
-	case FuncExpr:
-		x, ok := a.(FuncExpr)
-		switch {
-		case !ok || !equalFoldName(x.Name, y.Name) || x.Distinct != y.Distinct:
-			return triNo
-		case x.Star != y.Star:
-			return triUnknown // count() and count(*) both have no arguments
-		case len(x.Args) != len(y.Args):
-			return triNo
-		}
-		res := triYes
-		for i := range x.Args {
-			res = triAnd(res, d.sameTerm(x.Args[i], y.Args[i], items, bound))
-		}
-		return res
-	}
-	return triUnknown
-}
-
-func triOf(b bool) tri {
-	if b {
-		return triYes
-	}
-	return triNo
-}
-
-func triAnd(a, b tri) tri {
-	switch {
-	case a == triNo || b == triNo:
-		return triNo
-	case a == triUnknown || b == triUnknown:
-		return triUnknown
-	}
-	return triYes
+	})
 }
 
 // resultNamed is resolveAsName (resolve.c): whether s's result list names a
