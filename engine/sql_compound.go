@@ -479,7 +479,12 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 	if arm.fullJoinCoalesces() && (hasCoalesceCall(term) || slices.ContainsFunc(arm.outCols, func(c outputColumn) bool { return hasCoalesceCall(c.expr) })) {
 		return 0, triUnknown
 	}
-	col := func(x, y ColumnExpr) tri {
+	col := func(a, b Expr) tri {
+		x, xc := a.(ColumnExpr)
+		y, yc := b.(ColumnExpr)
+		if !xc || !yc {
+			return arm.columnLiteral(a, b)
+		}
 		xk, xid := arm.ref(x)
 		if x.FallbackLiteral == nil && y.FallbackLiteral == nil {
 			if equalFoldName(x.Qualifier, y.Qualifier) && equalFoldName(x.Name, y.Name) {
@@ -487,8 +492,9 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 			}
 		} else if x.Qualifier == y.Qualifier && x.Name == y.Name {
 			// The same string, unless the result's name is an enclosing
-			// query's column.
-			if xk == refNone && arm.resolvesOutward(x) {
+			// query's column, or one is the TRUE or FALSE keyword.
+			if xk == refNone && (arm.resolvesOutward(x) || x.FallbackLiteral == nil || y.FallbackLiteral == nil ||
+				x.FallbackLiteral.Typ != y.FallbackLiteral.Typ) {
 				return triUnknown
 			}
 			return triYes
@@ -516,6 +522,32 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 		}
 	}
 	return 0, triNo
+}
+
+// columnLiteral is exprCompareTri's comparison of a result expression a with a
+// resolved term b where one is a column reference and the other a literal: a
+// reference this arm resolves is a column, and a double-quoted name nothing
+// holds the string it spells.
+func (a armOutput) columnLiteral(x, y Expr) tri {
+	c, result := x.(ColumnExpr)
+	if !result {
+		c = y.(ColumnExpr)
+	}
+	switch k, _ := a.ref(c); {
+	case k == refAmbiguous || k == refUnknown:
+		return triUnknown
+	case k != refNone || c.FallbackLiteral == nil:
+		return triNo
+	case c.FallbackLiteral.Typ != Text:
+		return triUnknown // TK_TRUEFALSE
+	case result && a.resolvesOutward(c):
+		return triNo
+	}
+	s := LiteralExpr{Val: *c.FallbackLiteral}
+	if result {
+		return exprCompareTri(s, y, nil)
+	}
+	return exprCompareTri(x, s, nil)
 }
 
 // compoundTermComparable reports whether matchArmSelectExpr compares term as
@@ -620,9 +652,7 @@ func hasCoalesceCall(e Expr) bool {
 // arm; triUnknown where an alias is not followed. A double-quoted name that is
 // nothing else is a string.
 func armResolveTerm(term Expr, arm armOutput) (Expr, tri) {
-	var m, r tri
-	switch x := term.(type) {
-	case ColumnExpr:
+	if x, ok := term.(ColumnExpr); ok {
 		switch k, _ := arm.ref(x); {
 		case k == refAmbiguous:
 			return x, triNo
@@ -635,27 +665,18 @@ func armResolveTerm(term Expr, arm armOutput) (Expr, tri) {
 			return e, arm.aliasFollowed(e)
 		}
 		return x, triOf(x.FallbackLiteral != nil)
-	case UnaryExpr:
-		x.X, m = armResolveTerm(x.X, arm)
-		return x, m
-	case BinaryExpr:
-		x.L, m = armResolveTerm(x.L, arm)
-		x.R, r = armResolveTerm(x.R, arm)
-		return x, triAnd(m, r)
-	case CollateExpr:
-		x.X, m = armResolveTerm(x.X, arm)
-		return x, m
-	case FuncExpr:
-		args := make([]Expr, len(x.Args))
-		m = triYes
-		for i, a := range x.Args {
-			args[i], r = armResolveTerm(a, arm)
-			m = triAnd(m, r)
-		}
-		x.Args = args
-		return x, m
 	}
-	return term, triYes
+	kids := termKids(term)
+	if len(kids) == 0 {
+		return term, triYes
+	}
+	out, m := make([]Expr, len(kids)), triYes
+	for i, k := range kids {
+		var r tri
+		out[i], r = armResolveTerm(k, arm)
+		m = triAnd(m, r)
+	}
+	return withTermKids(term, out), m
 }
 
 // aliasExpr is the expression of the arm's first result column named name
@@ -690,20 +711,11 @@ func (a armOutput) aliasFollowed(e Expr) tri {
 		if !sameTermNode(e) {
 			return true
 		}
-		switch x := e.(type) {
-		case ColumnExpr:
+		if x, ok := e.(ColumnExpr); ok {
 			k, _ := a.ref(x)
 			return k != refNone && k != refAmbiguous
-		case UnaryExpr:
-			return reached(x.X)
-		case BinaryExpr:
-			return reached(x.L) && reached(x.R)
-		case CollateExpr:
-			return reached(x.X)
-		case FuncExpr:
-			return !slices.ContainsFunc(x.Args, func(a Expr) bool { return !reached(a) })
 		}
-		return true
+		return !slices.ContainsFunc(termKids(e), func(k Expr) bool { return !reached(k) })
 	}
 	if !reached(e) {
 		return triUnknown
