@@ -1304,8 +1304,11 @@ func (db *DB) MainTxnOf(sqlText string) (read, write bool) {
 		return true, false
 	case "SELECT", "VALUES", "WITH":
 		return db.readsMain(trimmed), false
+	case "REINDEX":
+		own, _ := db.ReindexWrites(trimmed)
+		return own, own
 	}
-	return true, true // VACUUM, ANALYZE, REINDEX
+	return true, true // VACUUM, ANALYZE
 }
 
 // readsMain reports whether a statement names a table that is not TEMP.
