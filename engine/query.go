@@ -2002,7 +2002,7 @@ func expandSelectList(sel []SelectColumn, scopes []tableScope, mode colNameMode)
 				// "no such table: t1".
 				ts, ok := findTableScope(scopes, sc.StarQualifier)
 				if !ok || spanHidesName(ts) {
-					return nil, semanticKindf(errNoSuchTable, "engine: no such table: %s", sc.StarQualifier)
+					return nil, noSuchStarTable(sc.StarQualifier)
 				}
 				// A qualified star matching several FROM items (an unaliased self-join) expands
 				// all of them in C ("SELECT tt.*" over "tt JOIN tt USING(a,b,c)" gives six
