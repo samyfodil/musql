@@ -132,6 +132,9 @@ func (db *DB) compileViewUpdateFromSource(stmt *updateStmt, vm *viewMeta, viewCo
 		return nil, nil, declineOrSemantic(jerr)
 	}
 	sel := &SelectStmt{CTEs: joinCTEs, Columns: cols, From: from, Where: stmt.where}
+	if db.renameParse == nil {
+		sel.cFrom = upfromCFrom(sel, stmt.fromC, trig != nil)
+	}
 
 	// A trigger BODY's pass one must bind at FIRE time, not at the firing
 	// statement's compile time -- see compileUpdateFromSource's identical seam

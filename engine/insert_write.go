@@ -1842,6 +1842,12 @@ func validateFromTablesExist(pager *ReadOnlyPager, items []FromItem) error {
 			}
 			continue
 		}
+		if it.NestedGroupSpan != nil {
+			if err := validateFromTablesExist(pager, it.NestedGroupSpan); err != nil {
+				return err
+			}
+			continue
+		}
 		// An in-scope CTE exists, like a view below; problems in its body
 		// surface when the statement runs.
 		if _, ok := pager.lookupCTE(it.Table); ok {
