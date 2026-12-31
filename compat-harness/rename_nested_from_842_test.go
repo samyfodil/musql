@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -84,16 +85,29 @@ var nested842Served = []nested842Case{
 }
 
 // nested842Declined are shapes this engine still declines under some ALTER:
-// a subquery whose enclosing names the nested-FROM port does not know reads a
-// name a group hides (C errors), and a RENAME COLUMN of a column named in the
-// ON of a group nested in another (C renames it).
+// a subquery in an UPDATE or DELETE step reading a name a group hides that
+// the step's own target or FROM also has (C binds it there; the engine would
+// bind the member); a RENAME COLUMN through a group in an UPDATE step's FROM,
+// or through an aliased group inside a group (the parser's
+// re-wrapped stand-in, NestedGroupSpan); the RENAME of a column an unused CTE
+// reads through a group, which C's rename walk fails to resolve and leaves;
+// and a "*" over a group with full_column_names on and short_column_names
+// off, whose expansion C names "tab.col" while a view's columns keep their
+// short names.
 var nested842Declined = []struct {
-	tc     nested842Case
+	name   string
+	pre    []string
+	ddl    string
 	alters []string
 }{
-	{nested842Case{"update-where-subquery", `UPDATE log SET z=1 WHERE z IN (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v))`, true, false}, nested842Alters},
-	{nested842Case{"cte-body", `INSERT INTO log WITH c AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT * FROM c`, true, false}, nested842Alters},
-	{nested842Case{"inner-on-twice-nested", `SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v)) AS j`, false, false}, nested842Alters[:1]},
+	{"update-where-outer-has", nil, nested842Trig(`UPDATE t2 SET q=1 WHERE q IN (SELECT v FROM x JOIN (u JOIN t ON u.a=t.v))`), nested842Alters},
+	{"update-from-group", nil, nested842Trig(`UPDATE log SET z=1 FROM y JOIN (u JOIN t ON u.a=t.v) WHERE z IN (SELECT 1)`), nested842Alters[:1]},
+	{"cte-unused", nil, nested842Trig(`INSERT INTO log WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT 1`), nested842Alters[3:4]},
+	{"on-aliased-group-joined", nil, nested842View(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k ON y.e=k.a) AS j`), []string{nested842OnAlters[0], nested842OnAlters[2]}},
+	{"long-names-aliased-inner", []string{`PRAGMA full_column_names=1`}, nested842View(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k) AS j`), []string{nested842Alters[0], nested842Alters[3]}},
+	{"long-names-aliased-inner-trigger", []string{`PRAGMA full_column_names=1`}, nested842Trig(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k) AS j`), []string{nested842Alters[0], nested842Alters[3]}},
+	{"long-names-aliased-inner-short-off", []string{`PRAGMA full_column_names=1`, `PRAGMA short_column_names=0`}, nested842View(`SELECT j."k.t.w" FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k) AS j`), nested842Alters[:1]},
+	{"long-names-star", []string{`PRAGMA full_column_names=1`, `PRAGMA short_column_names=0`}, nested842View(`SELECT * FROM x JOIN (u JOIN t ON u.a=t.v) AS j`), nested842Alters},
 }
 
 func nested842DDL(kind string, tc nested842Case) string {
@@ -141,8 +155,11 @@ func nested842Stmts(ddl []string, alter string) []string {
 }
 
 func runNested842(t *testing.T, name string, ddl []string, alter string) {
+	runNested842Stmts(t, name, nested842Stmts(ddl, alter))
+}
+
+func runNested842Stmts(t *testing.T, name string, stmts []string) {
 	t.Run(name, func(t *testing.T) {
-		stmts := nested842Stmts(ddl, alter)
 		differ(t, "nested842-"+name, stmts)
 		withAndWithoutJIT(t, func(t *testing.T) {
 			c, m := rename798Pair(t)
@@ -195,12 +212,11 @@ func TestRenameThroughNestedFrom842Order(t *testing.T) {
 // nothing.
 func TestRenameThroughNestedFrom842Declined(t *testing.T) {
 	for _, d := range nested842Declined {
-		tc := d.tc
 		for _, alter := range d.alters {
-			t.Run(tc.name+"/"+alter, func(t *testing.T) {
+			t.Run(d.name+"/"+alter, func(t *testing.T) {
 				withAndWithoutJIT(t, func(t *testing.T) {
 					_, m := rename798Pair(t)
-					before := append(append([]string{}, nested842Setup...), nested842DDL("trigger", tc))
+					before := append(append(append([]string{}, nested842Setup...), d.pre...), d.ddl)
 					rename798Run(m, before)
 					schema := `SELECT name, sql FROM sqlite_schema ORDER BY name`
 					want := boundRows(m, schema)
@@ -213,6 +229,150 @@ func TestRenameThroughNestedFrom842Declined(t *testing.T) {
 					}
 				})
 			})
+		}
+	}
+}
+
+// nested842Shape is a trigger or view body and the ALTERs it is run under.
+type nested842Shape struct {
+	name   string
+	ddl    []string
+	alters []string
+}
+
+func nested842Trig(body string) string {
+	return `CREATE TRIGGER tr AFTER INSERT ON ev BEGIN ` + body + `; END`
+}
+
+func nested842View(body string) string { return `CREATE VIEW vw AS ` + body }
+
+// nested842Steps: C resolves an UPDATE or DELETE step's subqueries inside the
+// step's target and FROM items and the trigger's NEW and OLD, a CTE body
+// where a FROM item copies it in, and an unused one not at all; a USING
+// column of the name inside a group, which C never renames, and an ON two or
+// more groups deep, which it does; full_column_names, which renames nothing
+// with short_column_names on.
+var nested842Steps = []nested842Shape{
+	{"update-where-in", []string{nested842Trig(`UPDATE log SET z=1 WHERE z IN (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-set-subquery", []string{nested842Trig(`UPDATE log SET z=(SELECT w FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-from-where", []string{nested842Trig(`UPDATE log SET z=1 FROM y WHERE z IN (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-from-column", []string{nested842Trig(`UPDATE log SET z=1 FROM y WHERE z IN (SELECT e FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-new", []string{nested842Trig(`UPDATE log SET z=1 WHERE z IN (SELECT new.k FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-new-missing", []string{nested842Trig(`UPDATE log SET z=1 WHERE z IN (SELECT new.w FROM x JOIN (u JOIN t ON u.a=t.v))`)}, nil},
+	{"update-group-alias", []string{nested842Trig(`UPDATE log SET z=1 WHERE z IN (SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j)`)}, nil},
+	{"delete-exists", []string{nested842Trig(`DELETE FROM log WHERE EXISTS (SELECT 1 FROM y JOIN (u JOIN t ON u.a=t.v) WHERE w=y.e)`)}, nil},
+	{"delete-exists-target", []string{nested842Trig(`DELETE FROM log WHERE EXISTS (SELECT 1 FROM y JOIN (u JOIN t ON u.a=t.v) WHERE z=y.e)`)}, nil},
+	{"temp-update-where-in", []string{`CREATE TEMP TRIGGER tr AFTER INSERT ON ev BEGIN UPDATE log SET z=1 WHERE z IN (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)); END`}, nil},
+	{"cte-body", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT * FROM cc`)}, nil},
+	{"cte-body-alias", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j) SELECT * FROM cc`)}, nil},
+	{"cte-select-step", []string{nested842Trig(`WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT * FROM cc`)}, nil},
+	{"cte-in-where", []string{nested842Trig(`UPDATE log SET z=1 WHERE z IN (WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT * FROM cc)`)}, nil},
+	{"cte-unused", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT 1`)}, nested842NotW},
+	{"cte-view", []string{nested842View(`WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT * FROM cc`)}, nil},
+	{"cte-view-alias", []string{nested842View(`WITH cc AS (SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j) SELECT * FROM cc`)}, nil},
+	{"cte-view-twice", []string{nested842View(`WITH cc AS (SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j) SELECT * FROM cc, cc AS d`)}, nil},
+	{"cte-view-unused", []string{nested842View(`WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT 1`)}, nested842NotW},
+	{"cte-view-correlated", []string{nested842View(`WITH cc AS (SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j) SELECT b FROM x WHERE EXISTS (SELECT 1 FROM cc WHERE cc.w=x.b)`)}, nil},
+	{"using-bare", []string{nested842View(`SELECT v FROM x JOIN (t JOIN t2 USING(v))`)}, nested842UsingAlters},
+	{"using-alias", []string{nested842View(`SELECT j.q FROM x JOIN (t JOIN t2 USING(v)) AS j`)}, nested842UsingAlters},
+	{"using-trigger", []string{nested842Trig(`INSERT INTO log SELECT j.q FROM x JOIN (t JOIN t2 USING(v)) AS j`)}, nested842UsingAlters},
+	{"using-three", []string{nested842View(`SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v JOIN t2 USING(v)) AS j`)}, nested842UsingAlters},
+	{"using-twice-nested", []string{nested842View(`SELECT j.e FROM x JOIN (y JOIN (t JOIN t2 USING(v))) AS j`)}, nested842UsingAlters},
+	{"on-twice", []string{nested842View(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v)) AS j`)}, nested842OnAlters},
+	{"on-twice-trigger", []string{nested842Trig(`INSERT INTO log SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v)) AS j`)}, nested842OnAlters},
+	{"on-twice-bare", []string{nested842View(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON a=v)) AS j`)}, nested842OnAlters},
+	{"on-twice-outer", []string{nested842View(`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) ON y.e=u.a) AS j`)}, nested842OnAlters},
+	{"on-thrice", []string{nested842View(`SELECT j.w FROM x JOIN (y JOIN (t2 JOIN (u JOIN t ON u.a=t.v))) AS j`)}, nested842OnAlters},
+}
+
+// nested842NotW leaves out the RENAME of the column an unused CTE reads
+// through a group: C's rename walk fails to resolve it and edits nothing.
+var nested842NotW = []string{nested842Alters[0], nested842Alters[1], nested842Alters[2], nested842Alters[4]}
+
+var nested842UsingAlters = []string{
+	`ALTER TABLE t RENAME COLUMN v TO v9`,
+	`ALTER TABLE t2 RENAME COLUMN v TO v9`,
+	`ALTER TABLE t2 RENAME COLUMN q TO q9`,
+	`ALTER TABLE t RENAME TO t9`,
+}
+
+var nested842OnAlters = []string{
+	`ALTER TABLE u RENAME COLUMN a TO a2`,
+	`ALTER TABLE t RENAME COLUMN v TO v2`,
+	`ALTER TABLE y RENAME COLUMN e TO e2`,
+	`ALTER TABLE u RENAME TO u9`,
+}
+
+// nested842FullNamesDeclined: by mode and body, the nested842Alters an
+// aliased group inside a group still declines (nested842Declined).
+var nested842FullNamesDeclined = map[string][]int{"08": {0, 3}, "19": {0}}
+
+// nested842FullNames: the served shapes under full_column_names.
+var nested842FullNames = []string{
+	`SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)`,
+	`SELECT j.w FROM x JOIN (u JOIN t ON u.a=t.v) AS j`,
+	`SELECT v FROM x JOIN (t JOIN t2 USING(v))`,
+	`SELECT * FROM x JOIN (u JOIN t ON u.a=t.v) AS j`,
+	`SELECT j.* FROM x JOIN (u JOIN t ON u.a=t.v) AS j`,
+	`SELECT w FROM (u JOIN t ON u.a=t.v) JOIN x`,
+	`SELECT j.v FROM x JOIN (t JOIN t2 USING(v)) AS j`,
+	`SELECT j."t.w" FROM x JOIN (u JOIN t ON u.a=t.v) AS j`,
+	`SELECT j.w FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k) AS j`,
+	`SELECT j."k.t.w" FROM x JOIN (y JOIN (u JOIN t ON u.a=t.v) AS k) AS j`,
+}
+
+func TestRenameThroughNestedFrom842Steps(t *testing.T) {
+	// pragmas are in force for the ALTER alone.
+	type shape struct {
+		nested842Shape
+		pragmas []string
+	}
+	var shapes []shape
+	for _, sh := range nested842Steps {
+		shapes = append(shapes, shape{sh, nil})
+	}
+	// short_column_names off too: selectExpander names a group's columns
+	// "tab.col" while renaming, so only its alias's USING columns keep a name
+	// a reference can spell.
+	for mi, mode := range [][]string{
+		{`PRAGMA full_column_names=1`},
+		{`PRAGMA full_column_names=1`, `PRAGMA short_column_names=0`},
+	} {
+		for i, body := range nested842FullNames {
+			if mi == 1 && strings.HasPrefix(body, "SELECT * ") {
+				continue // nested842Declined
+			}
+			n := string(rune('0'+mi)) + string(rune('0'+i))
+			var alters []string
+			for ai, a := range nested842Alters {
+				if !slices.Contains(nested842FullNamesDeclined[n], ai) {
+					alters = append(alters, a)
+				}
+			}
+			// A view reading "j.*" fails its own SELECT with a different
+			// error text in each engine ("no such table: j" in C), whatever
+			// the ALTER did.
+			if !strings.HasPrefix(body, "SELECT j.* ") {
+				shapes = append(shapes, shape{nested842Shape{"full-names-view" + n, []string{nested842View(body)}, alters}, mode})
+			}
+			shapes = append(shapes, shape{nested842Shape{"full-names-trigger" + n, []string{nested842Trig(body)}, alters}, mode})
+		}
+	}
+	for _, sh := range shapes {
+		alters := sh.alters
+		if alters == nil {
+			alters = nested842Alters
+		}
+		for ai, alter := range alters {
+			stmts := nested842Stmts(sh.ddl, alter)
+			if len(sh.pragmas) > 0 {
+				// The schema's own column names differ under full_column_names
+				// (sqlite_master), so they are read with it off.
+				at := len(nested842Setup) + len(sh.ddl)
+				stmts = append(append(append(append([]string{}, stmts[:at]...), sh.pragmas...), alter,
+					`PRAGMA full_column_names=0`, `PRAGMA short_column_names=1`), stmts[at+1:]...)
+			}
+			runNested842Stmts(t, sh.name+"/"+strings.Fields(alter)[2]+string(rune('0'+ai)), stmts)
 		}
 	}
 }

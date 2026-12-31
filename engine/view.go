@@ -12,6 +12,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -477,11 +478,16 @@ func (p *ReadOnlyPager) sharedViewDefIn(scope schemaScope, name string) (*parsed
 // rewriteViewNoSuchTable adds "main." to an unqualified "no such table: X"
 // error: C reports a table missing from within a view's SQL (its FROM or a
 // nested subquery) qualified ("no such table: main.x"), unlike the same miss
-// at top level. Applied once at viewOutputRows; a no-op on an already
-// prefixed message, so nested views get one prefix.
+// at top level. A "t.*" miss stays unqualified. Applied once at
+// viewOutputRows; a no-op on an already prefixed message, so nested views get
+// one prefix.
 func rewriteViewNoSuchTable(err error) error {
 	if err == nil {
 		return nil
+	}
+	var te *typedError
+	if errors.As(err, &te) && te.starName {
+		return err
 	}
 	const prefix = "engine: no such table: "
 	msg := err.Error()
