@@ -46,6 +46,14 @@ type drItem struct {
 	// or the member's own name; group is the subquery's alias.
 	hidden bool
 	group  string
+	// nested: hidden, as the SELECT's FROM tree (SelectStmt.cFrom) places
+	// it, so a bare name or its own name never reaches it; exposes: its
+	// group's own list joins on the name by USING, which the subquery
+	// exposes bare (selectExpander's "..name" entry).
+	nested, exposes bool
+	// innerUsing: it joins on the name inside its group, which groupLists
+	// checks.
+	innerUsing bool
 }
 
 // drScope is a name context: one SELECT's FROM items, or a DML step's.
@@ -180,6 +188,9 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		w := d.with(st.ctes, nil)
 		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}
 		sc.items = append(sc.items, d.fromItems(st.from, nil, w)...)
+		if pendingUsing(sc.items) {
+			d.res.ok = false
+		}
 		for i, it := range st.from {
 			if !sc.items[i+1].hidden {
 				d.expr(it.On, sc, w)
@@ -263,6 +274,10 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 		return &drScope{}
 	}
 	sc := &drScope{sel: s, outer: outer, items: d.fromItems(s.From, outer, w)}
+	on := d.groupLists(s, sc.items, outer)
+	if on == nil && pendingUsing(sc.items) {
+		d.res.ok = false
+	}
 	for _, c := range s.Columns {
 		if !c.Star {
 			d.expr(c.Expr, sc, w)
@@ -270,6 +285,19 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 	}
 	sc.ueList = true
 	for i, it := range s.From {
+		if on != nil {
+			g := on[i]
+			if g == nil {
+				g = sc
+			}
+			d.expr(it.On, g, w)
+			if !sc.items[i].hidden {
+				for _, a := range it.TableFuncArgs {
+					d.expr(a, g, w)
+				}
+			}
+			continue
+		}
 		if sc.items[i].hidden {
 			// A group's first member carries how the group joins what precedes
 			// it; any other member's ON is the nested subquery's own. One
@@ -680,13 +708,173 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 		// C never renames a USING list (renameColumnExprCb edits column
 		// references only), so the re-check after the rename finds the name
 		// on both sides or fails (sqlite3ProcessJoin). Which item a reference
-		// binds to must be known.
-		if using && !usingKnown(items, item) {
+		// binds to must be known. Inside a group, groupLists checks it
+		// against the group's own list.
+		item.innerUsing = item.using && item.hidden && from[len(items)-1].GroupRebuildID == it.GroupRebuildID
+		if using && !item.innerUsing && !usingKnown(items, item) {
 			d.res.ok = false
 		}
 		items = append(items, item)
 	}
 	return items
+}
+
+// groupLists places each FROM item of s as C's parser nests it: for each, the
+// name context of the nested FROM list whose join it carries (nil for s's
+// own list), each list seeing its own items and s's enclosing names, with a
+// group inside it seen through its alias and USING columns only. It marks
+// items nested, and the attribution fails on a USING of the name inside a
+// group that cannot be checked. nil when s has no group or its tree is not
+// the FROM items'.
+func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*drScope {
+	if !cFromHasNested(s.cFrom) || len(items) != len(s.From) {
+		return nil
+	}
+	idx := make(map[int]int, len(s.From))
+	for i, it := range s.From {
+		if it.cID == 0 || it.NestedGroupSpan != nil {
+			return nil
+		}
+		idx[it.cID] = i
+	}
+	var leaves func(n cSrcNode, out []int) []int
+	leaves = func(n cSrcNode, out []int) []int {
+		if n.leaf != 0 {
+			if i, ok := idx[n.leaf]; ok {
+				return append(out, i)
+			}
+			return append(out, -1)
+		}
+		for _, c := range n.sub {
+			out = leaves(c, out)
+		}
+		return out
+	}
+	on := make([]*drScope, len(items))
+	ok := true
+	// joins reports whether the node whose first item is i, of members,
+	// joins the nodes before it in its list (prev) on the name.
+	joins := func(i int, members, prev []drItem) bool {
+		it := s.From[i]
+		if containsFoldName(it.Using, d.old) {
+			return true
+		}
+		if !it.Natural || !anyHas(members) && !anyUnknown(members) || !anyHas(prev) && !anyUnknown(prev) {
+			return false
+		}
+		if anyUnknown(members) || anyUnknown(prev) {
+			ok = false
+		}
+		return true
+	}
+	// list returns the items of a nested list as its own subquery sees them,
+	// and whether the list joins on the name by USING.
+	var list func(nodes []cSrcNode) ([]drItem, bool)
+	list = func(nodes []cSrcNode) ([]drItem, bool) {
+		var out []drItem
+		exposes := false
+		sc := &drScope{outer: outer}
+		for k, n := range nodes {
+			ls := leaves(n, nil)
+			if len(ls) == 0 || ls[0] < 0 {
+				ok = false
+				return nil, false
+			}
+			var members []drItem
+			var inner bool
+			if n.leaf == 0 {
+				sub, joined := list(n.sub)
+				if !ok {
+					return nil, false
+				}
+				// The group's own scope keeps its members as they are.
+				members, inner = append([]drItem(nil), sub...), joined
+				for m := range members {
+					members[m].hidden, members[m].nested, members[m].exposes = true, true, false
+					members[m].group = ""
+					if n.hasAlias {
+						members[m].group = n.alias
+					}
+				}
+				members[0].exposes = inner
+			} else {
+				members = []drItem{items[ls[0]]}
+				members[0].hidden, members[0].nested, members[0].exposes, members[0].group = false, false, false, ""
+			}
+			members[0].using, members[0].right, members[0].full = false, false, false
+			if k > 0 {
+				i := ls[0]
+				on[i] = sc
+				if joins(i, members, out) {
+					it := s.From[i]
+					members[0].using = true
+					members[0].right, members[0].full = it.Join == JoinRight || it.Join == JoinFull, it.Join == JoinFull
+					exposes = true
+					if !usingKnown(out, members[0]) {
+						ok = false
+					}
+				}
+			}
+			out = append(out, members...)
+		}
+		sc.items = out
+		return out, exposes
+	}
+	for _, n := range s.cFrom {
+		if n.leaf != 0 {
+			continue
+		}
+		members, exposes := list(n.sub)
+		if !ok {
+			break
+		}
+		ls := leaves(n, nil)
+		if len(ls) != len(members) {
+			ok = false
+			break
+		}
+		for m, i := range ls {
+			if i < 0 || !items[i].hidden {
+				ok = false
+				break
+			}
+			items[i].nested, items[i].exposes = true, m == 0 && exposes
+		}
+	}
+	if !ok {
+		d.res.ok = false
+		for i := range items {
+			items[i].nested, items[i].exposes = false, false
+		}
+		return nil
+	}
+	for i := range items {
+		if items[i].hidden && !items[i].nested {
+			d.res.ok = false
+			return nil
+		}
+	}
+	return on
+}
+
+func anyUnknown(items []drItem) bool {
+	for _, it := range items {
+		if it.unknown {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingUsing reports an item fromItems left to groupLists: a USING or
+// NATURAL join on the name inside a group.
+func pendingUsing(items []drItem) bool {
+	for _, it := range items {
+		if it.innerUsing {
+			return true
+		}
+	}
+	return false
 }
 
 // groupScope is the name context of the nested subquery from[i] is a member
@@ -779,15 +967,14 @@ func (d *drWalk) outputs(s *SelectStmt, w *drWith, depth int) drItem {
 	if s == nil || depth > 16 || s.ValuesArms > 0 || s.valuesUnnamed {
 		return drItem{unknown: true}
 	}
-	for _, n := range s.cFrom {
-		if n.leaf == 0 {
-			return drItem{unknown: true}
-		}
-	}
 	w = &drWith{ctes: s.CTEs, outer: w}
 	var out drItem
 	for _, c := range s.Columns {
 		switch {
+		case c.Star && cFromHasNested(s.cFrom):
+			// A star's columns over a group are not modelled; a named
+			// column is the name whatever FROM holds it.
+			out.unknown = true
 		case c.Star:
 			for _, it := range s.From {
 				if !starOver(c, it) {
@@ -929,7 +1116,7 @@ func (d *drWalk) lookup(c ColumnExpr, sc *drScope) (it *drItem, alias, ok bool) 
 			for i := range s.items {
 				x := &s.items[i]
 				if x.hidden {
-					if equalFoldName(x.name, q) {
+					if equalFoldName(x.name, q) && !x.nested {
 						return nil, false, false
 					}
 					if x.group != "" && equalFoldName(x.group, q) {
@@ -956,7 +1143,15 @@ func (d *drWalk) lookup(c ColumnExpr, sc *drScope) (it *drItem, alias, ok bool) 
 		var hit *drItem
 		for i := range s.items {
 			x := &s.items[i]
-			if x.unknown || x.hidden && x.has {
+			if x.exposes {
+				// The group's own column, joined on the name inside it.
+				if hit != nil || x.using {
+					return nil, false, false
+				}
+				hit = &drItem{name: x.group, has: true}
+				continue
+			}
+			if x.unknown || x.hidden && x.has && !x.nested {
 				return nil, false, false
 			}
 			if !x.has || x.hidden {

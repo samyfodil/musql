@@ -108,11 +108,10 @@ var rename798Declined = []rename798Case{
 	{"nested-from-star", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM (SELECT * FROM t JOIN (c JOIN log));`)}, ""},
 }
 
-// rename798Refused are shapes where C fails the ALTER with an error this
-// engine does not produce, so it declines: a reference into a parenthesized
-// join inside a CTE body, whose enclosing names the nested-FROM port does not
-// know.
-var rename798Refused = []rename798Case{
+// rename842Served are shapes C fails with an error this engine once declined:
+// a reference into a parenthesized join inside a CTE body, resolved where the
+// FROM item copies it in (#842).
+var rename842Served = []rename798Case{
 	{"nested-in-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT u.v AS v FROM t JOIN (u JOIN log)) SELECT v FROM c;`)}, ""},
 }
 
@@ -355,12 +354,12 @@ func runRename798(t *testing.T, prefix string, cases []rename798Case) {
 // one C had before its own ALTER, and never a different rewrite.
 func TestRenameColumnThroughCTE798Declined(t *testing.T) {
 	runRename798Declined(t, rename798Declined)
-	runRename798Declined(t, rename798Refused)
 }
 
 // TestRenameColumnThroughCTE819 is #819: the shapes #798 left declined.
 func TestRenameColumnThroughCTE819(t *testing.T) {
 	runRename798(t, "rename819-", rename819Served)
+	runRename798(t, "rename842-", rename842Served)
 }
 
 func runRename798Declined(t *testing.T, cases []rename798Case) {
