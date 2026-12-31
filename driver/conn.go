@@ -598,11 +598,10 @@ func (c *Conn) paramInfoOf(query string) (engine.ParamInfo, error) {
 
 // mayBeScript reports whether query MIGHT need splitting: a ";" with anything
 // other than whitespace after it, a further ";" (an empty statement) included.
-// Deliberately
-// crude -- it cannot tell a separator from a ";" inside a string literal, and
-// does not try, because its only job is to decide whether the real (lexing)
-// splitter is worth running. A false positive costs one lex; a false negative
-// is impossible, since every separator is a literal ";" byte.
+// Deliberately crude -- it cannot tell a separator from a ";" inside a string
+// literal, and does not try, because its only job is to decide whether the
+// real (lexing) splitter is worth running. A false positive costs one lex; a
+// false negative is impossible, since every separator is a literal ";" byte.
 func mayBeScript(query string) bool {
 	// IndexByte scans a block at a time: a statement can be megabytes of
 	// literal text with no ';' in it at all.
