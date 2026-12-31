@@ -1323,7 +1323,7 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 		}
 		if !tableSeen {
 			if zTName != "" {
-				b.fail(semanticKindf(errNoSuchTable, "engine: no such table: %s", zTName))
+				b.fail(noSuchStarTable(zTName))
 			} else {
 				b.fail(semanticf("engine: no tables specified"))
 			}
