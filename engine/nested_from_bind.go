@@ -172,6 +172,9 @@ type nfNC struct {
 	// trig, while renaming, is the trigger a body statement is resolved in,
 	// which offers only its NEW and OLD rows.
 	trig *trigCompileCtx
+	// outerc, while renaming, is the compile a subquery is nested in: a
+	// trigger step's target and FROM items, then NEW and OLD.
+	outerc *compiler
 }
 
 // nfBinder carries one statement's resolution.
@@ -185,6 +188,12 @@ type nfBinder struct {
 	// rename is IN_RENAME_OBJECT: ALTER TABLE's re-resolution of a stored
 	// trigger or view (renameParseState).
 	rename bool
+	// longNames: while renaming, selectExpander names a group's columns
+	// "tab.col" (full_column_names on, short_column_names off).
+	longNames bool
+	// cteDefer holds, per SELECT, the CTE bodies resolved where its FROM
+	// names them.
+	cteDefer map[*SelectStmt]map[string]*SelectStmt
 }
 
 // nfMarker is what a synthetic alias starts with; a SQL name containing a NUL
@@ -201,8 +210,8 @@ func (p *ReadOnlyPager) nfBindSelect(stmt *SelectStmt, topLevel bool) (*SelectSt
 }
 
 // nfBindSelectIn is nfBindSelect for a subquery whose enclosing names are
-// known while renaming: none when empty, or only trig's NEW and OLD rows.
-func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, trig *trigCompileCtx) (*SelectStmt, error) {
+// known while renaming: none when empty, else those outer resolves.
+func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, outerc *compiler) (*SelectStmt, error) {
 	if stmt == nil || stmt.nfBound || !selectTreeHasNested(stmt) {
 		return stmt, nil
 	}
@@ -210,19 +219,21 @@ func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, t
 		return stmt, nil
 	}
 	rp := p.renameParse
-	if p.colNameMode().full {
-		rp.decline("full_column_names")
+	m := p.colNameMode()
+	if m.full && rp == nil {
 		return stmt, nil
 	}
-	b := &nfBinder{p: p, rename: rp != nil}
+	b := &nfBinder{p: p, rename: rp != nil, longNames: m.full && !m.short}
 	cp := nfCopySelect(stmt)
 	var outer *nfNC
 	if !topLevel {
 		switch {
 		case !b.rename:
 			outer = &nfNC{unknown: true}
-		case trig != nil:
-			outer = &nfNC{trig: trig}
+		case outerc != nil && outerc.trigOnly && outerc.retRow == nil:
+			outer = &nfNC{trig: outerc.trig}
+		case outerc != nil && !rp.outerHidden:
+			outer = &nfNC{outerc: outerc}
 		case !empty:
 			outer = &nfNC{unknown: true}
 		default:
@@ -574,13 +585,39 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 	}
 	defer popCTE()
 	// A CTE body is resolved where C copies it into a FROM item; it cannot see
-	// the statement around it here.
+	// the statement around it here. While renaming, a body holding a group
+	// that only s's own FROM names is resolved there (resolveItem), as that
+	// FROM subquery, inside s's enclosing names.
 	for i := range s.CTEs {
+		body := s.CTEs[i].Select
+		own, other := nfCTEUses(s, s.CTEs[i].Name)
+		if b.rename && selectTreeHasNested(body) && own+other == 0 {
+			// C resolves only the copies FROM items take.
+			continue
+		}
+		if b.rename && selectTreeHasNested(body) && own > 0 && other == 0 {
+			if b.cteDefer == nil {
+				b.cteDefer = map[*SelectStmt]map[string]*SelectStmt{}
+			}
+			if b.cteDefer[s] == nil {
+				b.cteDefer[s] = map[string]*SelectStmt{}
+			}
+			b.cteDefer[s][r33sFoldIdent(s.CTEs[i].Name)] = body
+			continue
+		}
 		b.selectStmt(s.CTEs[i].Select, &nfNC{unknown: true}, nfRoleSubquery)
 		if b.stop() {
 			return
 		}
 	}
+	defer func() {
+		for _, body := range b.cteDefer[s] {
+			if body != nil {
+				b.selectStmt(body, &nfNC{unknown: true}, nfRoleSubquery)
+			}
+		}
+		delete(b.cteDefer, s)
+	}()
 	managed := cFromHasNested(s.cFrom)
 	// While renaming, a SELECT around a group is resolved too, so a name
 	// leaving the group's scope meets a known one; not one whose FROM
@@ -593,9 +630,15 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 		b.visitInner(s, &nfNC{unknown: true}, outer)
 		return
 	}
-	if s.cFrom == nil && len(s.From) > 0 {
-		b.giveUp("no FROM tree")
-		return
+	nodes := s.cFrom
+	if nodes == nil && len(s.From) > 0 {
+		// A SELECT the engine builds, such as an UPDATE ... FROM step's
+		// join, has no tree; with no group among its items it is flat.
+		if !b.rename || !nfFlatFrom(s.From) {
+			b.giveUp("no FROM tree")
+			return
+		}
+		nodes = nfFlatNodes(s.From)
 	}
 	if relevant && len(s.Compound) > 0 {
 		// A compound's ORDER BY names its result columns, not a FROM
@@ -604,7 +647,7 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 		return
 	}
 	sel := &nfSel{stmt: s, owner: s, managed: managed, outer: outer}
-	if !b.buildFrom(sel, s.cFrom, s.From, outer) {
+	if !b.buildFrom(sel, nodes, s.From, outer) {
 		return
 	}
 	if managed {
@@ -705,6 +748,7 @@ func flatLeaves(items []FromItem, out map[int]*FromItem) {
 func (b *nfBinder) buildFrom(sel *nfSel, nodes []cSrcNode, flat []FromItem, outer *nfNC) bool {
 	leaves := map[int]*FromItem{}
 	flatLeaves(flat, leaves)
+	bodyErr := false
 	var build func(s *nfSel, nodes []cSrcNode) bool
 	build = func(s *nfSel, nodes []cSrcNode) bool {
 		for i := range nodes {
@@ -714,6 +758,10 @@ func (b *nfBinder) buildFrom(sel *nfSel, nodes []cSrcNode, flat []FromItem, oute
 			if n.leaf != 0 {
 				leaf := leaves[n.leaf]
 				if leaf == nil || !b.probeLeaf(it, leaf) {
+					if leaf != nil && b.deferredBodyFails(sel.owner, leaf, outer) {
+						bodyErr = true
+						continue
+					}
 					b.giveUp("a FROM item whose table could not be learned")
 					return false
 				}
@@ -744,7 +792,85 @@ func (b *nfBinder) buildFrom(sel *nfSel, nodes []cSrcNode, flat []FromItem, oute
 		nfShiftJoinType(s.items)
 		return true
 	}
-	return build(sel, nodes)
+	if !build(sel, nodes) {
+		return false
+	}
+	if bodyErr {
+		// C reports the body's error when it resolves the copy, after the
+		// whole FROM is expanded: certain only where expanding it can fail
+		// nowhere else.
+		if b.err == nil || nfFromJoinsByName(nodes) || nfHasTableStar(sel.owner) {
+			b.giveUp("a CTE body that fails beside a FROM that may fail first")
+		}
+		return false
+	}
+	return true
+}
+
+// deferredBodyFails resolves the body of the CTE leaf names, when it is one
+// of owner's that resolveItem would resolve, reporting whether that stopped
+// the statement.
+func (b *nfBinder) deferredBodyFails(owner *SelectStmt, leaf *FromItem, outer *nfNC) bool {
+	m := b.cteDefer[owner]
+	key := r33sFoldIdent(leaf.Table)
+	body, ok := m[key]
+	if !ok || leaf.Subquery != nil || leaf.Schema != "" {
+		return false
+	}
+	if body != nil {
+		// Resolved once: each copy is the same body in the same names.
+		m[key] = nil
+		b.selectStmt(body, outer, nfRoleSubquery)
+	}
+	return b.stop()
+}
+
+func nfFromJoinsByName(nodes []cSrcNode) bool {
+	for i := range nodes {
+		if nodes[i].natural || len(nodes[i].using) > 0 || nfFromJoinsByName(nodes[i].sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// nfHasTableStar reports a "T.*" in s, which fails when nothing is named T;
+// a bare "*" over a FROM never does.
+func nfHasTableStar(s *SelectStmt) bool {
+	for _, c := range s.Columns {
+		if c.Star && c.StarQualifier != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// nfFlatFrom reports whether no item of from is a group or holds one.
+func nfFlatFrom(from []FromItem) bool {
+	for i := range from {
+		if from[i].GroupRebuildID != 0 || from[i].NestedGroupSpan != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// nfFlatNodes is the tree of a flat FROM list in the working copy with no
+// tree of its own. An item the parser numbered none takes a negative number
+// no parsed item carries.
+func nfFlatNodes(from []FromItem) []cSrcNode {
+	nodes := make([]cSrcNode, len(from))
+	for i := range from {
+		if from[i].cID == 0 {
+			from[i].cID = -(i + 1)
+		}
+		n := cSrcNode{leaf: from[i].cID}
+		if i > 0 {
+			n = n.joined(from[i])
+		}
+		nodes[i] = n
+	}
+	return nodes
 }
 
 // nfJoinBits is the JT_* bits C stores for a node's join operator.
@@ -1186,6 +1312,14 @@ func (b *nfBinder) expandNested(it *nfItem) {
 	seen := map[string]*nfEntry{}
 	for _, e := range n.elist {
 		name := e.refCol
+		if b.longNames && !e.usingTerm {
+			if strings.HasPrefix(e.refTab, "\x00") {
+				// C names an unnamed item "(subquery-N)", N its own count.
+				b.giveUp("full_column_names: a group member with no name")
+				return
+			}
+			name = e.refTab + "." + e.refCol
+		}
 		col := nfCol{}
 		cnt := 0
 		for {
@@ -1301,6 +1435,12 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 				}
 				if from.cols[j].noExpand && zTName == "" {
 					continue
+				}
+				if b.longNames {
+					// C names the expansion "tab.col" here, but a view's
+					// columns keep their short names (sqlite3ViewGetColumnNames).
+					b.giveUp("full_column_names: a \"*\" over a group")
+					return
 				}
 				tableSeen = true
 				if i > 0 && zTName == "" && from.isUsing && nfInList(from.using, zName) {
@@ -1437,6 +1577,15 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 				}
 			}
 			continue
+		}
+		if nc.outerc != nil {
+			if nc.outerc.noSuchColumn(ce) != nil {
+				continue
+			}
+			if nfHiddenHolds(start, nc, ce) {
+				b.giveUp("renaming: a name a nested FROM hides is also an enclosing statement's")
+			}
+			return nfLookup{unknown: true}, nil
 		}
 		cnt, cntTab := 0, 0
 		var pMatch *nfItem
@@ -1860,6 +2009,38 @@ func (b *nfBinder) resolveItem(it *nfItem, outer *nfNC) {
 	if it.leaf != nil && it.leaf.Subquery != nil {
 		b.selectStmt(it.leaf.Subquery, outer, nfRoleSubquery)
 	}
+	if it.leaf != nil && it.leaf.Subquery == nil && it.leaf.Schema == "" && it.sel != nil {
+		if m := b.cteDefer[it.sel.owner]; m != nil {
+			if body := m[r33sFoldIdent(it.leaf.Table)]; body != nil {
+				m[r33sFoldIdent(it.leaf.Table)] = nil
+				b.selectStmt(body, outer, nfRoleSubquery)
+			}
+		}
+	}
+}
+
+// nfCTEUses counts the FROM items naming the CTE name: in s's own FROM,
+// groups included, and in every other SELECT in s, which copies the body into
+// another name context.
+func nfCTEUses(s *SelectStmt, name string) (own, other int) {
+	var count func(items []FromItem) int
+	count = func(items []FromItem) int {
+		n := 0
+		for i := range items {
+			if items[i].Subquery == nil && items[i].Schema == "" && equalFoldName(items[i].Table, name) {
+				n++
+			}
+			n += count(items[i].NestedGroupSpan)
+		}
+		return n
+	}
+	own = count(s.From)
+	nfWalkSelects(s, func(x *SelectStmt) {
+		if x != s {
+			other += count(x.From)
+		}
+	})
+	return own, other
 }
 
 // rewriteOn rewrites the ON clause a node carries, held on the FromItem that
