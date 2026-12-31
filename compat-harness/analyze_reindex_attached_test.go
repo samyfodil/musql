@@ -5,6 +5,7 @@ package compat
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -57,6 +58,8 @@ var analyzeAttachedStatements = []string{
 	`ANALYZE n "x"`, "ANALYZE n [x]", "ANALYZE n x'00'", "ANALYZE n 1.5", "ANALYZE 'n' n", "REINDEX n n;",
 	"ANALYZE n select", "ANALYZE n (", "ANALYZE aux.n.x", "ANALYZE aux . n extra", "ANALYZE aux.select",
 	"REINDEX aux.select", "ANALYZE aux.(", "ANALYZE aux.5", "ANALYZE aux.", "REINDEX aux.",
+	// empty statements
+	"ANALYZE;;", "ANALYZE; ;", ";;ANALYZE", "ANALYZE n;;", "ANALYZE aux.ni ; ;", "REINDEX;;", "REINDEX n;;", "ANALYZE nosuch;;", "ANALYZE n extra;;",
 }
 
 // analyzeAttachedRun runs stmt on a fresh main+aux+aux2 and returns what it
@@ -227,6 +230,69 @@ func TestDriverAnalyzeReindexSequences(t *testing.T) {
 	})
 }
 
+// TestDriverEmptyStatements runs statements followed or preceded by empty ones,
+// which C skips. The oracle's driver runs them through Exec only: its Query does
+// not step a statement that has a tail.
+func TestDriverEmptyStatements(t *testing.T) {
+	run := func(driverName, stmt string, query bool) (out []string) {
+		db, err := sql.Open(driverName, filepath.Join(t.TempDir(), "main.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		for _, q := range []string{
+			"CREATE TABLE t(x,y,z)", "CREATE INDEX i ON t(x)", "CREATE VIEW v AS SELECT 1",
+			"CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "INSERT INTO t VALUES(1,1,1)",
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatalf("%s: %s: %v", driverName, q, err)
+			}
+		}
+		if query {
+			rows, err := db.Query(stmt)
+			if err == nil {
+				for rows.Next() {
+				}
+				err = errors.Join(rows.Err(), rows.Close())
+			}
+			if err != nil {
+				out = append(out, "error: "+err.Error())
+			}
+		} else if _, err := db.Exec(stmt); err != nil {
+			out = append(out, "error: "+err.Error())
+		}
+		for _, q := range []string{
+			"SELECT group_concat(sql, ';') FROM sqlite_master", "SELECT user_version FROM pragma_user_version",
+			"SELECT group_concat(name) FROM pragma_database_list", "SELECT group_concat(x) FROM t",
+		} {
+			var got sql.NullString
+			if err := db.QueryRow(q).Scan(&got); err != nil {
+				got.String = err.Error()
+			}
+			out = append(out, got.String)
+		}
+		return out
+	}
+	withAndWithoutJIT(t, func(t *testing.T) {
+		for _, stmt := range []string{
+			"SELECT 1;;", "INSERT INTO t VALUES(1,2,3);;", "UPDATE t SET x=2;;", "DELETE FROM t;;",
+			"CREATE TABLE q(a);;", "CREATE INDEX j ON t(x);;", "CREATE VIEW w AS SELECT 1;;",
+			"DROP TABLE t;;", "DROP INDEX i; ;", "DROP VIEW v;;", "DROP TRIGGER tr;;", ";;DROP TABLE t",
+			"ALTER TABLE t ADD c;;", "ALTER TABLE t RENAME TO u;;", "ALTER TABLE t RENAME x TO k;;", "ALTER TABLE t DROP COLUMN z;;",
+			"VACUUM;;", "VACUUM; ;", "ANALYZE t;;", "REINDEX t;;", "PRAGMA user_version=3;;",
+			"BEGIN;;", "SAVEPOINT s;;", "ATTACH ':memory:' AS z;;", ";;", ";", " ; ; ",
+		} {
+			want := run("sqlite3", stmt, false)
+			for _, query := range []bool{false, true} {
+				if got := run("sqlite", stmt, query); !slices.Equal(got, want) {
+					t.Errorf("%q query=%t:\n got %q\nwant %q", stmt, query, got, want)
+				}
+			}
+		}
+	})
+}
+
 // reindexLockScripts has a second connection write, read or be written while
 // REINDEX runs: it locks each database holding an index it rebuilds, and no
 // other (#851).
@@ -270,6 +336,36 @@ func reindexLockScripts() map[string][]string {
 	}
 	scripts["reindex main under another name"] = slices.Concat(setup, mainIndex, []string{"a ATTACH '{d}/main.db' AS self",
 		"a REINDEX", "a REINDEX self.mi", "a REINDEX mi", "a BEGIN", "a REINDEX", "a COMMIT"})
+	// one name, indexes in several databases
+	named := slices.Concat(setup, []string{"a CREATE TABLE x1(a)", "a CREATE TABLE aux.x2(a)", "a CREATE TABLE aux2.x3(a)"})
+	for label, ix := range map[string][]string{
+		"index in main and aux":     {"a CREATE INDEX x ON x1(a)", "a CREATE INDEX aux.x ON x2(a)"},
+		"index in aux and aux2":     {"a CREATE INDEX aux.x ON x2(a)", "a CREATE INDEX aux2.x ON x3(a)"},
+		"table main, index aux":     {"a CREATE TABLE x(a)", "a CREATE INDEX xm ON x(a)", "a CREATE INDEX aux.x ON x2(a)"},
+		"table aux, index main":     {"a CREATE TABLE aux.x(a)", "a CREATE INDEX aux.xa ON x(a)", "a CREATE INDEX x ON x1(a)"},
+		"table aux, index aux2":     {"a CREATE TABLE aux.x(a)", "a CREATE INDEX aux.xa ON x(a)", "a CREATE INDEX aux2.x ON x3(a)"},
+		"table aux2, index aux":     {"a CREATE TABLE aux2.x(a)", "a CREATE INDEX aux2.xa ON x(a)", "a CREATE INDEX aux.x ON x2(a)"},
+		"table temp, index main":    {"a CREATE TEMP TABLE x(a)", "a CREATE INDEX temp.xt ON x(a)", "a CREATE INDEX x ON x1(a)"},
+		"table temp, index aux":     {"a CREATE TEMP TABLE x(a)", "a CREATE INDEX temp.xt ON x(a)", "a CREATE INDEX aux.x ON x2(a)"},
+		"table main, index temp":    {"a CREATE TABLE x(a)", "a CREATE INDEX xm ON x(a)", "a CREATE TEMP TABLE tt(a)", "a CREATE INDEX temp.x ON tt(a)"},
+		"bare table, index aux":     {"a CREATE TABLE x(a)", "a CREATE INDEX aux.x ON x2(a)"},
+		"view main, index aux":      {"a CREATE VIEW x AS SELECT 1", "a CREATE INDEX aux.x ON x2(a)"},
+		"tables in main and aux":    {"a CREATE TABLE x(a)", "a CREATE INDEX xm ON x(a)", "a CREATE TABLE aux.x(a)", "a CREATE INDEX aux.xa ON x(a)"},
+		"collation name two places": {"a CREATE INDEX rtrim ON x1(a)", "a CREATE INDEX aux.rtrim ON x2(a COLLATE rtrim)"},
+	} {
+		name := "x"
+		if label == "collation name two places" {
+			name = "rtrim"
+		}
+		for _, table := range []string{"main.x1", "aux.x2", "aux2.x3"} {
+			write := "b INSERT INTO " + table + " VALUES(9)"
+			scripts["reindex name "+label+" "+table] = slices.Concat(named, ix, []string{"b BEGIN", write,
+				"a REINDEX " + name, "a BEGIN", "a REINDEX " + name, "a COMMIT", "b COMMIT",
+				"b BEGIN", "b SELECT count(*) FROM " + table, "a REINDEX " + name, "b COMMIT",
+				"a BEGIN", "a REINDEX " + name, write, "a ROLLBACK", write,
+				"a PRAGMA query_only=1", "a REINDEX " + name})
+		}
+	}
 	scripts["reindex one file twice"] = slices.Concat(setup, auxIndex, []string{"a ATTACH '{d}/a.db' AS again", "a REINDEX", "a REINDEX again.ni"})
 	scripts["reindex wal and memory"] = slices.Concat(setup, auxIndex, mainIndex, []string{"a ATTACH ':memory:' AS mem",
 		"a CREATE TABLE mem.q(v UNIQUE)", "a PRAGMA journal_mode=wal", "b BEGIN", "b SELECT count(*) FROM aux.n", "a REINDEX",
