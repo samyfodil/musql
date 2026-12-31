@@ -570,6 +570,10 @@ func (c *Conn) routeMaintenance(sqlText string) (path, schema, execSQL string, o
 			_, _, namesDatabase = c.dbForSchema(name)
 		case engine.IsReindexKeyword(name):
 			return "", "", "", false
+		case c.firstOwner(name, "table", "view") == "main":
+			// REINDEX rebuilds that table's indexes, so the statement is
+			// main's too, whoever holds an index of the name.
+			return "", "", "", false
 		}
 		if namesDatabase {
 			qualifier = name
@@ -653,6 +657,21 @@ func (c *Conn) reindex(sqlText string) (res driver.Result, err error) {
 	if engine.ReindexNamesEveryDatabase(sqlText) {
 		for _, a := range c.attached {
 			targets = append(targets, target{a.path, a.name, sqlText})
+		}
+	} else if _, qualifier, name, ok := engine.MaintenanceTarget(sqlText); ok && qualifier == "" && !engine.IsReindexKeyword(name) {
+		// The first table of the name and the first index of it, wherever each
+		// is (sqlite3Reindex).
+		table, index := c.firstOwner(name, "table", "view"), c.firstOwner(name, "index")
+		if table != "" || index != "" {
+			targets = targets[:0]
+			if table == "main" || index == "main" {
+				targets = append(targets, target{c.path, "", sqlText})
+			}
+			for _, a := range c.attached {
+				if a.name == table || a.name == index {
+					targets = append(targets, target{a.path, a.name, engine.MainQualifyMaintenance(sqlText, false)})
+				}
+			}
 		}
 	} else if p, s, q, ok := c.routeMaintenance(sqlText); ok {
 		targets[0] = target{p, s, q}
@@ -756,13 +775,26 @@ func (c *Conn) aliasedFile(skip func(path string) bool) bool {
 // table (sqlite3Analyze).
 func (c *Conn) ownerOfMaintained(name string) string {
 	for _, types := range [][]string{{"index"}, {"table", "view"}} {
-		if c.tempHasTable(name, types...) || c.dbHasTable(c.path, name, types...) {
+		switch owner := c.firstOwner(name, types...); owner {
+		case "":
+		case "main":
 			return ""
+		default:
+			return owner
 		}
-		for _, a := range c.attached {
-			if c.dbHasTable(a.path, name, types...) {
-				return a.name
-			}
+	}
+	return ""
+}
+
+// firstOwner is the database holding the first object of one of types named
+// name: "main" (TEMP too, on the same session), an attachment, or "".
+func (c *Conn) firstOwner(name string, types ...string) string {
+	if c.tempHasTable(name, types...) || c.dbHasTable(c.path, name, types...) {
+		return "main"
+	}
+	for _, a := range c.attached {
+		if c.dbHasTable(a.path, name, types...) {
+			return a.name
 		}
 	}
 	return ""

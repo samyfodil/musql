@@ -99,11 +99,16 @@ var rename798Served = []rename798Case{
 // rename798Declined are shapes C answers that this engine still declines.
 // Declining must leave the schema as it was.
 var rename798Declined = []rename798Case{
-	// A compound's ORDER BY expression naming another column, or a
-	// double-quoted name that may be a string: whether an arm resolves it is
-	// not modelled.
-	{"order-by-expr-other-name", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+a FROM u, t UNION SELECT v FROM c ORDER BY v+a;`)}, ""},
-	{"order-by-expr-dq", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT "v"+1 FROM u UNION SELECT v FROM c ORDER BY "v"+1;`)}, ""},
+	// A compound's ORDER BY expression naming a result alias of an arm that
+	// resolves it: lookupName puts the alias's expression in its place, which
+	// is not followed here.
+	// A double-quoted name that is a string in the arm the term matches: C
+	// rewrites it in single quotes (renameFixQuotes), which the quotefix pass
+	// here, resolving a compound's ORDER BY against every arm at once, does not.
+	{"order-by-expr-dq-string", []string{trig798("INSERT", "t", `INSERT INTO log SELECT 'v'||a FROM t UNION SELECT v||1 FROM u ORDER BY "v"||a;`)}, ""},
+	{"order-by-dq-string", []string{trig798("INSERT", "t", `INSERT INTO log SELECT 'v' FROM t UNION SELECT v FROM u ORDER BY "v";`)}, ""},
+	{"order-by-dq-view", []string{`CREATE VIEW vw AS SELECT 'v' FROM t UNION SELECT v FROM u ORDER BY "v"`}, ""},
+	{"order-by-expr-other-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+1 AS a FROM u UNION SELECT v FROM c ORDER BY v+a;`)}, ""},
 	// A derived table over a parenthesized join: its columns are not modelled.
 	{"nested-from-star", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM (SELECT * FROM t JOIN (c JOIN log));`)}, ""},
 }
@@ -209,6 +214,37 @@ var rename819Served = []rename798Case{
 	{"order-by-expr-view", []string{`CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v+1 FROM u ORDER BY v+1`}, ""},
 	{"order-by-expr-in-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v+1 AS k FROM u UNION SELECT v FROM u ORDER BY v+1) SELECT k FROM c;`)}, ""},
 	{"order-by-expr-alias", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT 1 AS v FROM t UNION SELECT v+1 FROM u ORDER BY v+1;`)}, ""},
+	// The term names another column too: each name resolves in the arm, and
+	// an arm that leaves one unresolved does not match.
+	{"order-by-expr-other-name", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+a FROM u, t UNION SELECT v FROM c ORDER BY v+a;`)}, ""},
+	{"order-by-expr-other-second", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v+a FROM u, t ORDER BY v+a;`)}, ""},
+	{"order-by-expr-other-derived", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+a FROM u, t UNION SELECT v+x FROM c, log ORDER BY v+x;`)}, ""},
+	{"order-by-expr-other-qualified", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+a FROM u, t UNION SELECT v FROM c ORDER BY u.v+t.a;`)}, ""},
+	{"order-by-expr-other-cte", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v, 1 AS k FROM u) SELECT v*k FROM c UNION SELECT v FROM u ORDER BY v*k;`)}, ""},
+	{"order-by-expr-other-lost", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v, 1 AS k FROM u) SELECT v*k FROM c UNION SELECT v FROM u ORDER BY v*k;`)}, ""},
+	{"order-by-expr-other-differs", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+a FROM u, t UNION SELECT a+v FROM c, t ORDER BY a+v;`)}, ""},
+	{"order-by-expr-other-view", []string{`CREATE VIEW vw AS WITH c AS (SELECT v AS v FROM u) SELECT v FROM c UNION SELECT v-a FROM u, t ORDER BY v-a`}, ""},
+	// A double-quoted name is the column where an arm resolves it, and a
+	// string where it does not.
+	{"order-by-expr-dq", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT "v"+1 FROM u UNION SELECT v FROM c ORDER BY "v"+1;`)}, ""},
+	{"order-by-expr-dq-plain", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v+1 FROM u UNION SELECT v FROM c ORDER BY "v"+1;`)}, ""},
+	{"order-by-expr-dq-string-later", []string{trig798("INSERT", "t", `INSERT INTO log SELECT 'x'||1 FROM t UNION SELECT v||1 FROM u ORDER BY "v"||1;`)}, ""},
+	{"order-by-dq", []string{trig798("INSERT", "t", `INSERT INTO log SELECT v FROM u UNION SELECT 1 ORDER BY "v";`)}, ""},
+	{"order-by-dq-later", []string{trig798("INSERT", "t", `INSERT INTO log SELECT 1 FROM t UNION SELECT v FROM u ORDER BY "v";`)}, ""},
+	// CAST, comparisons, NOT, IS NULL, BETWEEN, IN lists and CASE compare as
+	// C's nodes do.
+	{"order-by-expr-cast", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT CAST(v AS TEXT) FROM u UNION SELECT v FROM c ORDER BY CAST(v AS TEXT);`)}, ""},
+	{"order-by-expr-cast-tok", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT CAST(v AS text) FROM u UNION SELECT CAST(v AS TEXT) FROM c ORDER BY CAST(v AS TEXT);`)}, ""},
+	{"order-by-expr-compare", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v>1 FROM u UNION SELECT v FROM c ORDER BY v>1;`)}, ""},
+	{"order-by-expr-eq", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v==1 FROM u UNION SELECT v FROM c ORDER BY v=1;`)}, ""},
+	{"order-by-expr-compare-differs", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v<1 FROM u UNION SELECT v>1 FROM c ORDER BY v>1;`)}, ""},
+	{"order-by-expr-not", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT NOT v FROM u UNION SELECT v FROM c ORDER BY NOT v;`)}, ""},
+	{"order-by-expr-isnull", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v IS NULL FROM u UNION SELECT v FROM c ORDER BY v ISNULL;`)}, ""},
+	{"order-by-expr-between", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT NOT v BETWEEN 1 AND 2 FROM u UNION SELECT v FROM c ORDER BY v NOT BETWEEN 1 AND 2;`)}, ""},
+	{"order-by-expr-in", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v IN (1,2) FROM u UNION SELECT v FROM c ORDER BY v IN (1,2);`)}, ""},
+	{"order-by-expr-in-differs", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT v IN (1,2) FROM u UNION SELECT v IN (1,2,3) FROM c ORDER BY v IN (1,2,3);`)}, ""},
+	{"order-by-expr-case", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT CASE v WHEN 1 THEN 'a' ELSE 'b' END FROM u UNION SELECT v FROM c ORDER BY CASE v WHEN 1 THEN 'a' ELSE 'b' END;`)}, ""},
+	{"order-by-expr-case-else", []string{trig798("INSERT", "t", `INSERT INTO log WITH c AS (SELECT v AS v FROM u) SELECT CASE WHEN v THEN 1 END FROM u UNION SELECT CASE WHEN v THEN 1 ELSE NULL END FROM c ORDER BY CASE WHEN v THEN 1 ELSE NULL END;`)}, ""},
 	// A compound's ORDER BY term matches an arm's alias or "*" name, which
 	// renames nothing, or the first arm whose result reads the column it
 	// resolves to there.

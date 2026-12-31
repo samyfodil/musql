@@ -248,6 +248,9 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		}
 	}
 	arms := pager.resolveAllArmOutputsOuter(stmt, outerSchemaCtx(pager, outer))
+	for i := range arms {
+		arms[i].trig = enclosingTriggerCtx(outer)
+	}
 	if pager != nil {
 		pager.viewRefCount = savedViewRefCount
 	}

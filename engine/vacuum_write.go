@@ -184,17 +184,16 @@ func (db *DB) reindexedByContent(what string) (own, temp bool) {
 }
 
 // reindexedByName is reindexedByContent for a table or index name: a table's
-// when it has an index.
+// when it has an index, and an index of that name too, which may be in the
+// other catalog (sqlite3Reindex looks up both).
 func (db *DB) reindexedByName(scope schemaScope, name string) (own, temp bool) {
-	if t := db.findTableMetaIn(scope, name); t != nil {
-		has := slices.ContainsFunc(db.indexes, func(ix *indexMeta) bool { return ix.isTemp == t.isTemp && equalFoldName(ix.table, t.name) })
-		return has && !t.isTemp, has && t.isTemp
+	if t := db.findTableMetaIn(scope, name); t != nil && slices.ContainsFunc(db.indexes, func(ix *indexMeta) bool { return ix.isTemp == t.isTemp && equalFoldName(ix.table, t.name) }) {
+		own, temp = !t.isTemp, t.isTemp
 	}
-	if db.findViewMetaIn(scope, name) != nil || db.findVtabMetaIn(scope, name) != nil {
-		return false, false
+	if ix := db.findIndexMetaIn(scope, name); ix != nil {
+		own, temp = own || !ix.isTemp, temp || ix.isTemp
 	}
-	ix := db.findIndexMetaIn(scope, name)
-	return ix != nil && !ix.isTemp, ix != nil && ix.isTemp
+	return own, temp
 }
 
 // reindexVerify records the databases a REINDEX writes.
