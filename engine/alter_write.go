@@ -5593,16 +5593,22 @@ func triggerReadsNestedGroup(tr *triggerMeta) bool {
 	for _, e := range r34vTriggerExprs(tr) {
 		nfWalkExprSelects(e, visit)
 	}
+	return found || triggerUpdateFromHoldsGroup(tr)
+}
+
+// triggerUpdateFromHoldsGroup reports whether an UPDATE step of tr joins a
+// parenthesized join C nests in its FROM.
+func triggerUpdateFromHoldsGroup(tr *triggerMeta) bool {
 	for _, bs := range tr.body {
 		if bs.update != nil {
 			for _, it := range bs.update.from {
 				if it.GroupRebuildID != 0 || it.NestedGroupSpan != nil {
-					found = true
+					return true
 				}
 			}
 		}
 	}
-	return found
+	return false
 }
 
 // r33rTriggersResolveAfter is the post-cascade half of renameTestSchema
@@ -5759,7 +5765,7 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 		if tr.tableAttachName != "" {
 			continue
 		}
-		*rp = renameParseState{}
+		*rp = renameParseState{outerHidden: triggerUpdateFromHoldsGroup(tr)}
 		trSuffix := suffix
 		if when == "" {
 			trSuffix = check.triggerSuffix(tbl, tr)
@@ -5888,6 +5894,9 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 type renameParseState struct {
 	err      error
 	declined string
+	// outerHidden: an UPDATE step's FROM holds a group, whose members the
+	// step's own compile sees by name where C does not.
+	outerHidden bool
 }
 
 func (rp *renameParseState) fail(err error) {

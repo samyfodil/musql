@@ -41,6 +41,14 @@ type drItem struct {
 	// or the member's own name; group is the subquery's alias.
 	hidden bool
 	group  string
+	// nested: hidden, as the SELECT's FROM tree (SelectStmt.cFrom) places
+	// it, so a bare name or its own name never reaches it; exposes: its
+	// group's own list joins on the name by USING, which the subquery
+	// exposes bare (selectExpander's "..name" entry).
+	nested, exposes bool
+	// innerUsing: it joins on the name inside its group, which groupLists
+	// checks.
+	innerUsing bool
 }
 
 // drScope is a name context: one SELECT's FROM items, or a DML step's.
@@ -175,6 +183,9 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		w := d.with(st.ctes, nil)
 		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}
 		sc.items = append(sc.items, d.fromItems(st.from, nil, w)...)
+		if pendingUsing(sc.items) {
+			d.res.ok = false
+		}
 		for i, it := range st.from {
 			if !sc.items[i+1].hidden {
 				d.expr(it.On, sc, w)
@@ -239,11 +250,12 @@ func (d *drWalk) selectStmt(s *SelectStmt, outer *drScope, w *drWith) {
 				d.attribute(c, func() (bool, bool) { return d.compoundTerm(c, arms, scopes, w) })
 				continue
 			}
-			if refs, ok := d.termRefs(t, nil); !ok || len(refs) == 0 {
+			refs, ok := d.termRefs(t)
+			if !ok || len(refs) == 0 {
 				d.expr(o.Expr, nil, w)
 				continue
 			}
-			d.compoundExprTerm(t, arms, scopes)
+			d.compoundExprTerm(t, refs, arms, scopes, w)
 		}
 	}
 	d.expr(s.LimitParam, nil, w)
@@ -258,6 +270,10 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 		return &drScope{}
 	}
 	sc := &drScope{sel: s, outer: outer, items: d.fromItems(s.From, outer, w)}
+	on := d.groupLists(s, sc.items, outer)
+	if on == nil && pendingUsing(sc.items) {
+		d.res.ok = false
+	}
 	for _, c := range s.Columns {
 		if !c.Star {
 			d.expr(c.Expr, sc, w)
@@ -265,6 +281,19 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 	}
 	sc.ueList = true
 	for i, it := range s.From {
+		if on != nil {
+			g := on[i]
+			if g == nil {
+				g = sc
+			}
+			d.expr(it.On, g, w)
+			if !sc.items[i].hidden {
+				for _, a := range it.TableFuncArgs {
+					d.expr(a, g, w)
+				}
+			}
+			continue
+		}
 		if sc.items[i].hidden {
 			// A group's first member carries how the group joins what precedes
 			// it; any other member's ON is the nested subquery's own. One
@@ -333,6 +362,20 @@ func (d *drWalk) compoundTerm(c ColumnExpr, arms []*SelectStmt, scopes []*drScop
 			return false, false
 		}
 		if it == nil {
+			// A double-quoted name nothing here holds is a string.
+			if c.Qualifier != "" || c.FallbackLiteral == nil {
+				continue
+			}
+			if c.FallbackLiteral.Typ != Text {
+				return false, false
+			}
+			switch d.armCompare(arm, LiteralExpr{Val: *c.FallbackLiteral}, d.armItems(arm, scopes[i].items, w)) {
+			case triYes:
+				d.quotedString()
+				return false, false
+			case triUnknown:
+				return false, false
+			}
 			continue
 		}
 		for _, rc := range arm.Columns {
@@ -364,40 +407,104 @@ func (d *drWalk) compoundTerm(c ColumnExpr, arms []*SelectStmt, scopes []*drScop
 // term is resolved against the arm's own FROM items and its result aliases,
 // and bound there when sqlite3ExprCompare finds it equal to one of the arm's
 // result expressions. An arm that leaves a name unresolved does not match.
-func (d *drWalk) compoundExprTerm(t Expr, arms []*SelectStmt, scopes []*drScope) {
-	refs, _ := d.termRefs(t, nil)
-	bound := make(map[int32]*drItem, len(refs))
-	found := false
-	for i := 0; i < len(arms) && !found; i++ {
-		bound, found = d.armMatch(t, refs, arms[i], scopes[i].items, bound)
-		if bound == nil {
-			break
-		}
+// refs are the term's references to the name.
+func (d *drWalk) compoundExprTerm(t Expr, refs []ColumnExpr, arms []*SelectStmt, scopes []*drScope, w *drWith) {
+	var bound map[int32]*drItem
+	found, ok := false, true
+	for i := 0; i < len(arms) && !found && ok; i++ {
+		bound, found, ok = d.armMatch(t, arms[i], d.armItems(arms[i], scopes[i].items, w))
 	}
 	for _, r := range refs {
 		d.attribute(r, func() (bool, bool) {
-			if !found {
+			if !found || !ok {
 				return false, false
 			}
-			return d.bind(*bound[r.authRef])
+			if it := bound[r.authRef]; it != nil {
+				return d.bind(*it)
+			}
+			d.quotedString()
+			return false, false
 		})
 	}
 }
 
-// armMatch resolves refs in one arm and compares t with its result list. bound
-// comes back nil when that cannot be told.
-func (d *drWalk) armMatch(t Expr, refs []ColumnExpr, arm *SelectStmt, items []drItem, bound map[int32]*drItem) (map[int32]*drItem, bool) {
-	sc := &drScope{items: items, sel: arm, ueList: true}
-	for _, r := range refs {
-		it, alias, ok := d.lookup(r, sc)
-		if !ok || alias || it != nil && !d.plainColumn(r, it, items) {
-			return nil, false
-		}
-		if it == nil {
-			return bound, false
-		}
-		bound[r.authRef] = it
+// quotedString declines a reference that is the string a double-quoted name
+// spells in the arm the term matches. C's renameFixQuotes rewrites it in
+// single quotes, but the quotefix pass here resolves a compound's ORDER BY
+// against every arm's names at once, which keep it double-quoted.
+func (d *drWalk) quotedString() {
+	d.res.need = true
+}
+
+// drArmItems gives an arm's FROM items as a reference to a name sees them,
+// and the walk that resolves that name.
+type drArmItems func(name string) (*drWalk, []drItem)
+
+// armItems is drArmItems for arm, whose items for the name are items. Another
+// name's are built by a walk of its own.
+func (d *drWalk) armItems(arm *SelectStmt, items []drItem, w *drWith) drArmItems {
+	type named struct {
+		o     *drWalk
+		items []drItem
 	}
+	var other []named
+	return func(name string) (*drWalk, []drItem) {
+		if equalFoldName(name, d.old) {
+			return d, items
+		}
+		for _, n := range other {
+			if equalFoldName(n.o.old, name) {
+				return n.o, n.items
+			}
+		}
+		o := &drWalk{old: name, trigTable: d.trigTable, hasCol: d.hasCol, view: d.view, ends: map[int]bool{}}
+		n := named{o, o.fromItems(arm.From, nil, w)}
+		other = append(other, n)
+		return n.o, n.items
+	}
+}
+
+// armMatch resolves t's references in one arm and compares t with its result
+// list, binding each reference to the name by its authRef: to its FROM item,
+// or to nil where it is a string. ok is false when that cannot be told.
+func (d *drWalk) armMatch(t Expr, arm *SelectStmt, items drArmItems) (bound map[int32]*drItem, found, ok bool) {
+	bound = map[int32]*drItem{}
+	unresolved := false
+	ok = sameTermColumns(t, func(r ColumnExpr) bool {
+		o, its := items(r.Name)
+		it, alias, ok := o.lookup(r, &drScope{items: its, sel: arm, ueList: true})
+		switch {
+		case !ok || alias || it != nil && !o.plainColumn(r, it, its):
+			return false
+		case it != nil:
+		case r.Qualifier != "" || r.FallbackLiteral == nil:
+			unresolved = true
+		case r.FallbackLiteral.Typ != Text:
+			return false
+		}
+		if equalFoldName(r.Name, d.old) {
+			bound[r.authRef] = it
+		}
+		return true
+	})
+	if unresolved {
+		return bound, false, true
+	}
+	if !ok {
+		return nil, false, false
+	}
+	switch d.armCompare(arm, t, items) {
+	case triYes:
+		return bound, true, true
+	case triUnknown:
+		return nil, false, false
+	}
+	return bound, false, true
+}
+
+// armCompare is sqlite3ExprCompare of the resolved term t with each of arm's
+// result expressions: triYes when one is equal, whichever is the first.
+func (d *drWalk) armCompare(arm *SelectStmt, t Expr, items drArmItems) tri {
 	res := triNo
 	for _, rc := range arm.Columns {
 		if rc.Star {
@@ -411,17 +518,14 @@ func (d *drWalk) armMatch(t Expr, refs []ColumnExpr, arm *SelectStmt, items []dr
 			}
 			e = c.X
 		}
-		switch d.sameTerm(e, t, items, bound) {
+		switch d.sameTerm(e, t, arm, items) {
 		case triYes:
-			return bound, true
+			return triYes
 		case triUnknown:
 			res = triUnknown
 		}
 	}
-	if res == triUnknown {
-		return nil, false
-	}
-	return bound, false
+	return res
 }
 
 // plainColumn reports whether c, resolved to it, is a TK_COLUMN of one FROM
@@ -439,42 +543,84 @@ func (d *drWalk) plainColumn(c ColumnExpr, it *drItem, items []drItem) bool {
 	return in && !it.hidden
 }
 
-// termRefs collects the references in an ORDER BY term, reporting false for
-// any node sameTerm does not compare or a reference it cannot resolve.
-func (d *drWalk) termRefs(e Expr, refs []ColumnExpr) ([]ColumnExpr, bool) {
+// termRefs collects the references to the name in an ORDER BY term, reporting
+// false for any node sameTerm does not compare or a reference that cannot be
+// attributed.
+func (d *drWalk) termRefs(e Expr) ([]ColumnExpr, bool) {
+	var refs []ColumnExpr
 	ok := sameTermColumns(e, func(x ColumnExpr) bool {
-		if !equalFoldName(x.Name, d.old) || isRowidAliasName(x.Name) || x.FallbackLiteral != nil || x.authRef <= 0 ||
-			d.trigTable != "" && (equalFoldName(x.Qualifier, "new") || equalFoldName(x.Qualifier, "old")) {
+		if d.trigTable != "" && (equalFoldName(x.Qualifier, "new") || equalFoldName(x.Qualifier, "old")) {
+			return false
+		}
+		if !equalFoldName(x.Name, d.old) {
+			return true
+		}
+		if isRowidAliasName(x.Name) || x.authRef <= 0 || x.FallbackLiteral != nil && x.FallbackLiteral.Typ != Text {
 			return false
 		}
 		refs = append(refs, x)
 		return true
 	})
-	if !ok {
-		return nil, false
-	}
-	return refs, true
+	return refs, ok
 }
 
-// sameTerm is sqlite3ExprCompare (expr.c) of a result expression a with the
-// resolved ORDER BY term b, whose references bound names. It answers triNo only
-// where C's comparison certainly differs.
-func (d *drWalk) sameTerm(a, b Expr, items []drItem, bound map[int32]*drItem) tri {
-	return exprCompareTri(a, b, func(ca, y ColumnExpr) tri {
-		if !equalFoldName(ca.Name, d.old) {
-			if isRowidAliasName(ca.Name) {
+// sameTerm is sqlite3ExprCompare (expr.c) of a result expression a of arm with
+// the resolved ORDER BY term b. It answers triNo only where C's comparison
+// certainly differs.
+func (d *drWalk) sameTerm(a, b Expr, arm *SelectStmt, items drArmItems) tri {
+	return exprCompareTri(a, b, func(x, y Expr) tri {
+		// What each reference resolves to in the arm: the result's in its
+		// FROM items alone, the term's with the result aliases too.
+		var at, bt *drItem
+		var ac, bc ColumnExpr
+		var aCol, bCol bool
+		if ac, aCol = x.(ColumnExpr); aCol {
+			o, its := items(ac.Name)
+			it, _, ok := o.lookup(ac, &drScope{items: its})
+			if !ok || it != nil && !o.plainColumn(ac, it, its) {
+				return triUnknown
+			}
+			at = it
+		}
+		if bc, bCol = y.(ColumnExpr); bCol {
+			o, its := items(bc.Name)
+			it, _, ok := o.lookup(bc, &drScope{items: its, sel: arm, ueList: true})
+			if !ok {
+				return triUnknown
+			}
+			bt = it
+		}
+		switch {
+		case !bCol:
+			// Unresolved here, the result's name may be a string.
+			if at != nil {
+				return triNo
+			}
+			return triUnknown
+		case bt == nil:
+			// The term's name is the string it spells.
+			if bc.FallbackLiteral == nil {
+				return triUnknown
+			}
+			s := LiteralExpr{Val: *bc.FallbackLiteral}
+			if !aCol {
+				return exprCompareTri(x, s, nil)
+			}
+			if at != nil {
+				return triNo
+			}
+			return triUnknown
+		case !aCol:
+			return triNo
+		case !equalFoldName(ac.Name, bc.Name):
+			if isRowidAliasName(ac.Name) || isRowidAliasName(bc.Name) {
 				return triUnknown // an INTEGER PRIMARY KEY is the rowid
 			}
 			return triNo
-		}
-		it, _, ok := d.lookup(ca, &drScope{items: items})
-		if !ok || it == nil || !d.plainColumn(ca, it, items) {
+		case at == nil:
 			return triUnknown
 		}
-		if it == bound[y.authRef] {
-			return triYes
-		}
-		return triNo
+		return triOf(at == bt)
 	})
 }
 
@@ -546,13 +692,173 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 		// C never renames a USING list (renameColumnExprCb edits column
 		// references only), so the re-check after the rename finds the name
 		// on both sides or fails (sqlite3ProcessJoin). Which item a reference
-		// binds to must be known.
-		if using && !usingKnown(items, item) {
+		// binds to must be known. Inside a group, groupLists checks it
+		// against the group's own list.
+		item.innerUsing = item.using && item.hidden && from[len(items)-1].GroupRebuildID == it.GroupRebuildID
+		if using && !item.innerUsing && !usingKnown(items, item) {
 			d.res.ok = false
 		}
 		items = append(items, item)
 	}
 	return items
+}
+
+// groupLists places each FROM item of s as C's parser nests it: for each, the
+// name context of the nested FROM list whose join it carries (nil for s's
+// own list), each list seeing its own items and s's enclosing names, with a
+// group inside it seen through its alias and USING columns only. It marks
+// items nested, and the attribution fails on a USING of the name inside a
+// group that cannot be checked. nil when s has no group or its tree is not
+// the FROM items'.
+func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*drScope {
+	if !cFromHasNested(s.cFrom) || len(items) != len(s.From) {
+		return nil
+	}
+	idx := make(map[int]int, len(s.From))
+	for i, it := range s.From {
+		if it.cID == 0 || it.NestedGroupSpan != nil {
+			return nil
+		}
+		idx[it.cID] = i
+	}
+	var leaves func(n cSrcNode, out []int) []int
+	leaves = func(n cSrcNode, out []int) []int {
+		if n.leaf != 0 {
+			if i, ok := idx[n.leaf]; ok {
+				return append(out, i)
+			}
+			return append(out, -1)
+		}
+		for _, c := range n.sub {
+			out = leaves(c, out)
+		}
+		return out
+	}
+	on := make([]*drScope, len(items))
+	ok := true
+	// joins reports whether the node whose first item is i, of members,
+	// joins the nodes before it in its list (prev) on the name.
+	joins := func(i int, members, prev []drItem) bool {
+		it := s.From[i]
+		if containsFoldName(it.Using, d.old) {
+			return true
+		}
+		if !it.Natural || !anyHas(members) && !anyUnknown(members) || !anyHas(prev) && !anyUnknown(prev) {
+			return false
+		}
+		if anyUnknown(members) || anyUnknown(prev) {
+			ok = false
+		}
+		return true
+	}
+	// list returns the items of a nested list as its own subquery sees them,
+	// and whether the list joins on the name by USING.
+	var list func(nodes []cSrcNode) ([]drItem, bool)
+	list = func(nodes []cSrcNode) ([]drItem, bool) {
+		var out []drItem
+		exposes := false
+		sc := &drScope{outer: outer}
+		for k, n := range nodes {
+			ls := leaves(n, nil)
+			if len(ls) == 0 || ls[0] < 0 {
+				ok = false
+				return nil, false
+			}
+			var members []drItem
+			var inner bool
+			if n.leaf == 0 {
+				sub, joined := list(n.sub)
+				if !ok {
+					return nil, false
+				}
+				// The group's own scope keeps its members as they are.
+				members, inner = append([]drItem(nil), sub...), joined
+				for m := range members {
+					members[m].hidden, members[m].nested, members[m].exposes = true, true, false
+					members[m].group = ""
+					if n.hasAlias {
+						members[m].group = n.alias
+					}
+				}
+				members[0].exposes = inner
+			} else {
+				members = []drItem{items[ls[0]]}
+				members[0].hidden, members[0].nested, members[0].exposes, members[0].group = false, false, false, ""
+			}
+			members[0].using, members[0].right, members[0].full = false, false, false
+			if k > 0 {
+				i := ls[0]
+				on[i] = sc
+				if joins(i, members, out) {
+					it := s.From[i]
+					members[0].using = true
+					members[0].right, members[0].full = it.Join == JoinRight || it.Join == JoinFull, it.Join == JoinFull
+					exposes = true
+					if !usingKnown(out, members[0]) {
+						ok = false
+					}
+				}
+			}
+			out = append(out, members...)
+		}
+		sc.items = out
+		return out, exposes
+	}
+	for _, n := range s.cFrom {
+		if n.leaf != 0 {
+			continue
+		}
+		members, exposes := list(n.sub)
+		if !ok {
+			break
+		}
+		ls := leaves(n, nil)
+		if len(ls) != len(members) {
+			ok = false
+			break
+		}
+		for m, i := range ls {
+			if i < 0 || !items[i].hidden {
+				ok = false
+				break
+			}
+			items[i].nested, items[i].exposes = true, m == 0 && exposes
+		}
+	}
+	if !ok {
+		d.res.ok = false
+		for i := range items {
+			items[i].nested, items[i].exposes = false, false
+		}
+		return nil
+	}
+	for i := range items {
+		if items[i].hidden && !items[i].nested {
+			d.res.ok = false
+			return nil
+		}
+	}
+	return on
+}
+
+func anyUnknown(items []drItem) bool {
+	for _, it := range items {
+		if it.unknown {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingUsing reports an item fromItems left to groupLists: a USING or
+// NATURAL join on the name inside a group.
+func pendingUsing(items []drItem) bool {
+	for _, it := range items {
+		if it.innerUsing {
+			return true
+		}
+	}
+	return false
 }
 
 // groupScope is the name context of the nested subquery from[i] is a member
@@ -645,15 +951,14 @@ func (d *drWalk) outputs(s *SelectStmt, w *drWith, depth int) drItem {
 	if s == nil || depth > 16 || s.ValuesArms > 0 || s.valuesUnnamed {
 		return drItem{unknown: true}
 	}
-	for _, n := range s.cFrom {
-		if n.leaf == 0 {
-			return drItem{unknown: true}
-		}
-	}
 	w = &drWith{ctes: s.CTEs, outer: w}
 	var out drItem
 	for _, c := range s.Columns {
 		switch {
+		case c.Star && cFromHasNested(s.cFrom):
+			// A star's columns over a group are not modelled; a named
+			// column is the name whatever FROM holds it.
+			out.unknown = true
 		case c.Star:
 			for _, it := range s.From {
 				if !starOver(c, it) {
@@ -795,7 +1100,7 @@ func (d *drWalk) lookup(c ColumnExpr, sc *drScope) (it *drItem, alias, ok bool) 
 			for i := range s.items {
 				x := &s.items[i]
 				if x.hidden {
-					if equalFoldName(x.name, q) {
+					if equalFoldName(x.name, q) && !x.nested {
 						return nil, false, false
 					}
 					if x.group != "" && equalFoldName(x.group, q) {
@@ -822,7 +1127,15 @@ func (d *drWalk) lookup(c ColumnExpr, sc *drScope) (it *drItem, alias, ok bool) 
 		var hit *drItem
 		for i := range s.items {
 			x := &s.items[i]
-			if x.unknown || x.hidden && x.has {
+			if x.exposes {
+				// The group's own column, joined on the name inside it.
+				if hit != nil || x.using {
+					return nil, false, false
+				}
+				hit = &drItem{name: x.group, has: true}
+				continue
+			}
+			if x.unknown || x.hidden && x.has && !x.nested {
 				return nil, false, false
 			}
 			if !x.has || x.hidden {
