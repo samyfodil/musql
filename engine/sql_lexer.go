@@ -550,10 +550,17 @@ func SplitStatements(sqlText string) ([]string, error) {
 		}
 		if first < 0 {
 			first = i
-			// A CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER opens a body whose
-			// own ";"s must not split the script.
-			if t.kind == tkIdent && !t.quoted && t.isKw("CREATE") {
-				for j := i + 1; j < len(toks) && j <= i+4; j++ {
+			// A CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER, EXPLAINed or not,
+			// opens a body whose own ";"s must not split the script.
+			c := i
+			if t.kind == tkIdent && !t.quoted && t.isKw("EXPLAIN") {
+				c++
+				if c+1 < len(toks) && toks[c].kind == tkIdent && !toks[c].quoted && toks[c].isKw("QUERY") {
+					c += 2
+				}
+			}
+			if c < len(toks) && toks[c].kind == tkIdent && !toks[c].quoted && toks[c].isKw("CREATE") {
+				for j := c + 1; j < len(toks) && j <= c+4; j++ {
 					if toks[j].kind != tkIdent || toks[j].quoted {
 						break
 					}
