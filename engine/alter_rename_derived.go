@@ -97,33 +97,53 @@ type drWalk struct {
 	// reaches: a reference there is never renamed.
 	frozen int
 	// cte is the CTE body being resolved on its own (renameWalkWith), nil
-	// outside one. cteFailed: a reference to the name failed to resolve in an
-	// unused one; cteRenamed: one in any body was renamed.
-	cte                   *drCTE
-	cteFailed, cteRenamed bool
+	// outside one.
+	cte *drCTE
 	// text is the object's SQL; quoted, that the reference being resolved
 	// is written in double quotes.
 	text   string
 	quoted bool
+	// newName is the renamed column's new name. A walk probing another name
+	// (probe) sees the renamed table's columns as they stood before the
+	// rename, renamed among them.
+	newName, renamed string
+	// probe, on such a walk, records whether each reference to its name
+	// resolves; miss, that the one being resolved found nothing.
+	probe map[int]drOutcome
+	miss  bool
+	// bodies holds each CTE body's resolution on its own (drBody). trouble
+	// holds, by its first CTE, each WITH clause with a body where C's walk
+	// stops or may stop; loose, that one stopped where no body says. cteRefs
+	// are the references in CTE bodies, settled once every clause is known
+	// (settleCTERefs).
+	bodies  map[*CTEDef]*drBody
+	trouble map[*CTEDef]bool
+	loose   bool
+	cteRefs []drCTERef
 }
 
 // drCTE is one CTE body resolved by renameWalkWith: unused, when no FROM item
-// in the object names it.
+// in the object names it; expanded, when the object's own resolution
+// expands it, so it resolves. stopped and unsure: a body before it in its
+// WITH clause stops C's walk, or may.
 type drCTE struct {
-	unused bool
+	unused, expanded bool
+	body             *drBody
+	clause           *CTEDef
+	stopped, unsure  bool
 }
 
 // triggerDerivedRename is renameDerivedAttribution for a trigger.
-func triggerDerivedRename(tr *triggerMeta, tblName, oldName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
-	return renameDerivedAttribution(tr.sql, false, tblName, oldName, hasCol, views)
+func triggerDerivedRename(tr *triggerMeta, tblName, oldName, newName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
+	return renameDerivedAttribution(tr.sql, false, tblName, oldName, newName, hasCol, views)
 }
 
-// renameDerivedAttribution resolves every reference to tblName's column oldName
-// in a stored trigger or view. hasCol answers for every other table; tblName
-// has the column by construction, before or after the rename lands. views
-// finds a view by name, as the schema stood before the rename.
-func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
-	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, view: views, ends: map[int]bool{}, text: sqlText}
+// renameDerivedAttribution resolves every reference to tblName's column oldName,
+// renamed newName, in a stored trigger or view. hasCol answers for every other
+// table; tblName has the column by construction, before or after the rename
+// lands. views finds a view by name, as the schema stood before the rename.
+func renameDerivedAttribution(sqlText string, view bool, tblName, oldName, newName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
+	d := &drWalk{tbl: tblName, old: oldName, newName: newName, hasCol: hasCol, view: views, ends: map[int]bool{}, text: sqlText}
 	d.res.ok = true
 	if view {
 		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
@@ -146,13 +166,7 @@ func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string
 			d.step(bs)
 		}
 	}
-	// C's walk resolves an unused CTE body on its own and ignores the error:
-	// the first reference that fails stops it, and neither that one nor any
-	// it would have resolved after is renamed. Which ones come after is not
-	// modelled, so only a failure that renames nothing is served.
-	if d.cteFailed && d.cteRenamed {
-		d.res.ok = false
-	}
+	d.settleCTERefs()
 	d.complete(sqlText)
 	return d.res
 }
@@ -193,9 +207,9 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		if !equalFoldName(st.table, d.tbl) && (containsFoldName(st.cols, d.old) || upsertNamesColumn(st.upsert, d.old)) {
 			d.res.ok = false
 		}
-		w := d.with(st.ctes, nil, func(name string) bool {
-			return len(st.rows) > 0 || st.upsert != nil || drCTEUsed(st.selectStmt, name) || drCTEsUse(st.ctes, name)
-		})
+		w := d.with(st.ctes, nil, drExpanded(st.ctes, func(name string) bool {
+			return len(st.rows) > 0 || st.upsert != nil || drCTEUsed(st.selectStmt, name)
+		}))
 		for _, row := range st.rows {
 			for _, e := range row {
 				d.expr(e, nil, w)
@@ -262,18 +276,38 @@ func upsertNamesColumn(u *upsertClause, name string) bool {
 }
 
 // with pushes a WITH clause and resolves each CTE body as renameWalkWith
-// (alter.c) does: on its own, outside any enclosing query. used reports
-// whether a FROM item names a CTE; nil when that is not known.
+// (alter.c) does: on its own, outside any enclosing query, one after the
+// other, so a body that fails to resolve stops the resolution of every body
+// after it (drBody). used reports whether the object's own resolution expands
+// a CTE; nil when that is not known.
 func (d *drWalk) with(ctes []CTEDef, outer *drWith, used func(name string) bool) *drWith {
 	if len(ctes) == 0 {
 		return outer
 	}
 	w := &drWith{ctes: ctes, outer: outer}
+	if d.probe != nil {
+		for i := range ctes {
+			d.selectStmt(ctes[i].Select, nil, w)
+		}
+		return w
+	}
+	var stopped, unsure bool
 	for i := range ctes {
+		expanded := used != nil && used(ctes[i].Name) && (d.cte == nil || d.cte.expanded)
+		b := d.bodyStatus(&ctes[i], w)
 		prev := d.cte
-		d.cte = &drCTE{unused: used != nil && !used(ctes[i].Name)}
+		d.cte = &drCTE{unused: used != nil && !expanded, expanded: expanded, body: b, clause: &ctes[0], stopped: stopped, unsure: unsure}
 		d.selectStmt(ctes[i].Select, nil, w)
 		d.cte = prev
+		may := b.blind || !expanded && b.unsure >= 0
+		stopped = stopped || b.stops
+		unsure = unsure || may
+		if b.stops || may {
+			if d.trouble == nil {
+				d.trouble = map[*CTEDef]bool{}
+			}
+			d.trouble[&ctes[0]] = true
+		}
 	}
 	return w
 }
@@ -287,20 +321,15 @@ func drCTEUsed(s *SelectStmt, name string) bool {
 	return own+other > 0
 }
 
-func drCTEsUse(ctes []CTEDef, name string) bool {
-	for i := range ctes {
-		if drCTEUsed(ctes[i].Select, name) {
-			return true
-		}
-	}
-	return false
-}
-
 func (d *drWalk) selectStmt(s *SelectStmt, outer *drScope, w *drWith) {
 	if s == nil {
 		return
 	}
-	w = d.with(s.CTEs, w, func(name string) bool { return drCTEUsed(s, name) })
+	if len(s.CTEs) > 0 {
+		outside := *s
+		outside.CTEs = nil
+		w = d.with(s.CTEs, w, drExpanded(s.CTEs, func(name string) bool { return drCTEUsed(&outside, name) }))
+	}
 	compound := len(s.Compound) > 0
 	sc := d.core(s, outer, w, !compound)
 	if compound {
@@ -1061,8 +1090,10 @@ func (d *drWalk) tableItem(table, alias string, depth int) drItem {
 		it.name = alias
 	}
 	switch {
-	case equalFoldName(table, d.tbl):
+	case equalFoldName(table, d.tbl) && d.probe == nil:
 		it.has = true
+	case equalFoldName(table, d.tbl):
+		it.has = equalFoldName(d.old, d.renamed) || !equalFoldName(d.old, d.newName) && d.hasCol(table, d.old)
 	case d.hasCol(table, "\x00"):
 		it.table, it.unknown = "", true
 		if d.view == nil {
@@ -1199,6 +1230,18 @@ func (d *drWalk) attribute(c ColumnExpr, resolve func() (rename, ok bool)) {
 		return
 	}
 	d.ends[sp.end] = true
+	d.quoted = sp.start < len(d.text) && d.text[sp.start] == '"'
+	if d.probe != nil {
+		d.miss = false
+		_, ok := resolve()
+		switch {
+		case d.miss:
+			d.probe[sp.end] = drFails
+		case ok:
+			d.probe[sp.end] = drResolves
+		}
+		return
+	}
 	d.res.refs = append(d.res.refs, sp)
 	if d.frozen > 0 {
 		// The text rewrite would edit it.
@@ -1206,15 +1249,16 @@ func (d *drWalk) attribute(c ColumnExpr, resolve func() (rename, ok bool)) {
 		d.res.skip = append(d.res.skip, sp)
 		return
 	}
-	d.quoted = sp.start < len(d.text) && d.text[sp.start] == '"'
+	if c := d.cte; c != nil && c.body != nil {
+		d.cteRefs = append(d.cteRefs, c.ref(sp, resolve))
+		return
+	}
 	rename, ok := resolve()
 	switch {
 	case !ok:
 		d.res.ok = false
 	case !rename:
 		d.res.skip = append(d.res.skip, sp)
-	case d.cte != nil:
-		d.cteRenamed = true
 	}
 }
 
@@ -1225,7 +1269,7 @@ func (d *drWalk) resolve(c ColumnExpr, sc *drScope) (rename, ok bool) {
 		return false, false
 	}
 	if q := c.Qualifier; q != "" && d.trigTable != "" && (equalFoldName(q, "new") || equalFoldName(q, "old")) {
-		if sc != nil {
+		if sc != nil || d.probe != nil {
 			for _, it := range sc.items {
 				if equalFoldName(it.name, q) {
 					return false, false
@@ -1236,10 +1280,20 @@ func (d *drWalk) resolve(c ColumnExpr, sc *drScope) (rename, ok bool) {
 	}
 	it, alias, ok := d.lookup(c, sc)
 	switch {
+	case ok && it == nil && !alias && d.probe != nil:
+		switch {
+		case c.FallbackLiteral != nil:
+			return false, true // a string, or TRUE or FALSE
+		case isRowidAliasName(c.Name):
+			return false, false
+		}
+		d.miss = true
+		return false, true
 	case ok && it == nil && !alias && d.cte != nil && d.cte.unused && !d.quoted:
-		// No such column: the walk's resolution of the body stops here. A
-		// double-quoted name would be a string that renameFixQuotes rewrites.
-		d.cteFailed = true
+		// No such column, where the body's resolution (drBody) did not say
+		// it stops. A double-quoted name would be a string that
+		// renameFixQuotes rewrites.
+		d.loose = true
 		return false, true
 	case !ok || it == nil && !alias:
 		return false, false

@@ -1937,7 +1937,7 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 			// r45TriggerColumnRenameSkips. The caller proved these recoverable
 			// for every affected trigger, or declined.
 			others, ok := r45TriggerColumnRenameSkips(tr, ownerTable, oldName, hasCol)
-			if dr := triggerDerivedRename(tr, ownerTable, oldName, hasCol, views); dr.need && dr.ok {
+			if dr := triggerDerivedRename(tr, ownerTable, oldName, repl.name, hasCol, views); dr.need && dr.ok {
 				others, ok = append(spansOutside(others, dr.refs), dr.skip...), true
 				skips.resolved = true
 			}
@@ -2014,7 +2014,7 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 	// (triggerDerivedRename) tells a same-named column of another table apart.
 	resolved := map[*triggerMeta]bool{}
 	for _, atr := range affected {
-		if dr := triggerDerivedRename(atr, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
+		if dr := triggerDerivedRename(atr, tbl.name, oldName, repl.name, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
 			resolved[atr] = true
 		}
 		if _, ok := r45TriggerColumnRenameSkips(atr, tbl.name, oldName, db.tableHasColumn); !ok {
@@ -2055,7 +2055,7 @@ func (db *DB) renameTriggerColumnReferences(tbl *tableMeta, oldName string, repl
 		// Where a reference can bind to a derived table's column, every one is
 		// attributed by resolution (triggerDerivedRename), and the rewritten
 		// trigger's re-resolution reports what C's does.
-		if dr := triggerDerivedRename(tr, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need {
+		if dr := triggerDerivedRename(tr, tbl.name, oldName, repl.name, db.tableHasColumn, db.findViewMeta); dr.need {
 			if !dr.ok {
 				return fmt.Errorf("engine: unsupported: ALTER TABLE RENAME COLUMN: renaming %s.%s, which trigger %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the trigger-body rewrite could not tell the two apart)", tbl.name, oldName, tr.name)
 			}
@@ -3266,7 +3266,7 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 		// table may expose the name, every reference is attributed by resolution
 		// (see triggerDerivedRename), and the view's re-resolution after the
 		// rewrite reports what C's does.
-		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, db.tableHasColumn, db.findViewMeta)
+		dr := renameDerivedAttribution(v.sql, true, tbl.name, oldName, newName, db.tableHasColumn, db.findViewMeta)
 		if dr.need && !dr.ok || !dr.need && r34vDerivedRebindsColumn(v.selectStmt, oldName) &&
 			(r34vDerivedRebindsColumnBy(v.selectStmt, oldName, false) || !viewColumnRenameAttributable(v, tbl.name, oldName, db.tableHasColumn)) {
 			return nil, fmt.Errorf("engine: unsupported: %s: renaming %s.%s, which view %s references THROUGH a derived table that outputs a column of the same name, is not supported by this write path (the reference resolves to the SUBQUERY's column, which C SQLite leaves alone, and the view-body rewrite could not tell the two apart)", verb, tbl.name, oldName, v.name)
@@ -3284,7 +3284,7 @@ func (db *DB) checkViewColumnRenameSafe(tbl *tableMeta, oldName, newName, verb s
 	provable := len(affected) > 0
 	resolved := map[*viewMeta]bool{}
 	for _, av := range affected {
-		if dr := renameDerivedAttribution(av.sql, true, tbl.name, oldName, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
+		if dr := renameDerivedAttribution(av.sql, true, tbl.name, oldName, newName, db.tableHasColumn, db.findViewMeta); dr.need && dr.ok {
 			resolved[av] = true
 		}
 		if _, ok := r45ViewColumnRenameSkips(av.sql, tbl.name, oldName, db.tableHasColumn); !ok {
@@ -3358,7 +3358,7 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			// r45ViewColumnRenameSkips. The caller has already proved
 			// these are recoverable for every affected view, or declined.
 			tableRefs, ok := r45ViewColumnRenameSkips(v.sql, ownerTable, oldName, hasCol)
-			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, hasCol, views); dr.need && dr.ok {
+			if dr := renameDerivedAttribution(v.sql, true, ownerTable, oldName, repl.name, hasCol, views); dr.need && dr.ok {
 				tableRefs, ok = append(spansOutside(tableRefs, dr.refs), dr.skip...), true
 				skips.resolved = true
 			}
@@ -5509,13 +5509,13 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 			switch {
 			case bs.insert != nil:
 				names = append(names, bs.insert.table)
-				collectSelectTables(bs.insert.selectStmt, &names)
+				collectReachedTables(bs.insert.selectStmt, &names)
 			case bs.update != nil:
 				names = append(names, bs.update.table)
 			case bs.delete != nil:
 				names = append(names, bs.delete.table)
 			case bs.sel != nil:
-				collectSelectTables(bs.sel, &names)
+				collectReachedTables(bs.sel, &names)
 			}
 		}
 		_, onTemp := db.triggerOnTemp(tr)
@@ -5548,7 +5548,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 			continue
 		}
 		var names []string
-		collectSelectTables(v.selectStmt, &names)
+		collectReachedTables(v.selectStmt, &names)
 		if n := missing(names, v.isTemp); n != "" {
 			if v.isTemp {
 				return fmt.Errorf("engine: error in view %s: no such table: %s", v.name, n)
@@ -5955,7 +5955,14 @@ func viewBodyText(createSQL string) string {
 // omission only costs coverage (an ALTER stays accepted); a false positive
 // would cost correctness, which is why this errs so far toward omission.
 func collectSelectTables(sel *SelectStmt, out *[]string) {
-	collectSelectTablesScoped(sel, nil, out)
+	collectSelectTablesScoped(sel, nil, out, false)
+}
+
+// collectReachedTables is collectSelectTables without the CTE bodies sel's
+// own resolution never expands: C resolves those only while renaming, where
+// it ignores what fails (renameWalkWith).
+func collectReachedTables(sel *SelectStmt, out *[]string) {
+	collectSelectTablesScoped(sel, nil, out, true)
 }
 
 // collectSelectTablesScoped is collectSelectTables with the CTE names bound by
@@ -5967,9 +5974,15 @@ func collectSelectTables(sel *SelectStmt, out *[]string) {
 //	WITH RECURSIVE t3(x,y,z) AS (SELECT ... UNION SELECT ... FROM t3, t2) SELECT * FROM t3   -- self
 //	WITH p AS (SELECT 1 FROM t1), g AS (SELECT 1 FROM p, t1) SELECT 1 FROM g                  -- sibling
 //	WITH x AS (WITH y AS (SELECT * FROM x) SELECT 1) SELECT 1                                 -- outer
-func collectSelectTablesScoped(sel *SelectStmt, cteNames map[string]bool, out *[]string) {
+func collectSelectTablesScoped(sel *SelectStmt, cteNames map[string]bool, out *[]string, reached bool) {
 	if sel == nil {
 		return
+	}
+	expanded := func(string) bool { return true }
+	if reached && len(sel.CTEs) > 0 {
+		outside := *sel
+		outside.CTEs = nil
+		expanded = drExpanded(sel.CTEs, func(name string) bool { return drCTEUsed(&outside, name) })
 	}
 	if len(sel.CTEs) > 0 {
 		next := make(map[string]bool, len(cteNames)+len(sel.CTEs))
@@ -5982,16 +5995,18 @@ func collectSelectTablesScoped(sel *SelectStmt, cteNames map[string]bool, out *[
 		cteNames = next
 	}
 	for _, cte := range sel.CTEs {
-		collectSelectTablesScoped(cte.Select, cteNames, out)
+		if expanded(cte.Name) {
+			collectSelectTablesScoped(cte.Select, cteNames, out, reached)
+		}
 	}
 	for _, f := range sel.From {
 		if f.Table != "" && !f.TableFunc && f.Subquery == nil && !cteNames[r33sFoldIdent(f.Table)] {
 			*out = append(*out, f.Table)
 		}
-		collectSelectTablesScoped(f.Subquery, cteNames, out)
+		collectSelectTablesScoped(f.Subquery, cteNames, out, reached)
 	}
 	for _, arm := range sel.Compound {
-		collectSelectTablesScoped(arm.Stmt, cteNames, out)
+		collectSelectTablesScoped(arm.Stmt, cteNames, out, reached)
 	}
 }
 
