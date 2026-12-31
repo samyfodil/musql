@@ -249,7 +249,7 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	}
 	arms := pager.resolveAllArmOutputsOuter(stmt, outerSchemaCtx(pager, outer))
 	for i := range arms {
-		arms[i].trig = enclosingTriggerCtx(outer)
+		arms[i].trig, arms[i].outer, arms[i].compiled = enclosingTriggerCtx(outer), outer, true
 	}
 	if pager != nil {
 		pager.viewRefCount = savedViewRefCount
@@ -441,8 +441,9 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 // the trigger table (trigPseudoRowScopes), and a "new.a" is a TK_COLUMN that
 // carries its declared collation into multiSelectCollSeq (select.c:2574-2589).
 // So over s3(a TEXT COLLATE NOCASE) holding 'abc', "(SELECT new.a INTERSECT
-// SELECT 'ABC')" in a trigger body is 'abc'. They are appended and the walk
-// then stops.
+// SELECT 'ABC')" in a trigger body is 'abc'. They follow each level's FROM, as
+// in affCtx, reachable only by their qualifier, and the walk goes on: a FROM
+// column of the trigger body's query carries its collation too.
 //
 // The aggregate item compiler's register scopes are the exception that can be
 // modelled: they are the aggregate query's own FROM items over the anchor row
@@ -457,8 +458,8 @@ func outerSchemaCtx(pager *ReadOnlyPager, outer *compiler) *evalCtx {
 		// there dropped the enclosing column's collation, so
 		// "group_concat((SELECT a EXCEPT SELECT 'ABC'))" over a NOCASE a
 		// deduped BINARY on the drain while the hash path deduped NOCASE.
-		if oc.trig != nil || (oc.hasOpaqueRegScope() && oc.aggRegs == nil) {
-			if ps := trigPseudoRowScopes(oc.trig); len(ps) != 0 {
+		if oc.hasOpaqueRegScope() && oc.aggRegs == nil {
+			if ps := trigPseudoRows(nil, oc.trig); len(ps) != 0 {
 				ctx := &evalCtx{tables: ps, pager: pager}
 				if tail == nil {
 					head = ctx
@@ -479,6 +480,7 @@ func outerSchemaCtx(pager *ReadOnlyPager, outer *compiler) *evalCtx {
 				tables = append(tables, *rs.scope)
 			}
 		}
+		tables = append(tables, trigPseudoRows(tables, oc.trig)...)
 		ctx := &evalCtx{tables: tables, pager: pager}
 		if tail == nil {
 			head = ctx
@@ -501,6 +503,22 @@ func outerSchemaCtx(pager *ReadOnlyPager, outer *compiler) *evalCtx {
 		}
 	}
 	return head
+}
+
+// trigPseudoRows is trig's NEW and OLD rows, numbered after tables' columns so
+// no two share a value offset, and reached only by their qualifier (lookupName's
+// pTriggerTab case needs zTab).
+func trigPseudoRows(tables []tableScope, trig *trigCompileCtx) []tableScope {
+	ps := trigPseudoRowScopes(trig)
+	n := 0
+	for _, t := range tables {
+		n = max(n, t.offset+len(t.cols))
+	}
+	for i := range ps {
+		ps[i].offset, ps[i].unqualifiedHidden = n, true
+		n += len(ps[i].cols)
+	}
+	return ps
 }
 
 // exec runs every arm's sub-Program to completion -- uncorrelated, so no
