@@ -1,9 +1,6 @@
 package compat
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // A compound's ORDER BY expression is resolved in each arm from the left and
 // matched against that arm's result expressions by resolved column, not by
@@ -103,6 +100,33 @@ func TestCompoundOrderByExpr850(t *testing.T) {
 		"SELECT u.v, 0 FROM u UNION SELECT 5, 1 ORDER BY likely(2)",
 		"SELECT u.v FROM u UNION SELECT 5 ORDER BY likely(v)",
 		"SELECT u.w FROM u UNION SELECT 'B' ORDER BY likely(w) COLLATE nocase",
+		// CAST, comparisons, NOT, IS NULL, BETWEEN, IN lists and CASE compare
+		// as C's nodes do: a negated BETWEEN or IN is a NOT over it.
+		"SELECT CAST(u.v AS TEXT) FROM u UNION SELECT 'x' ORDER BY CAST(v AS TEXT)",
+		"SELECT CAST(u.v AS text) FROM u UNION SELECT 'x' ORDER BY CAST(v AS TEXT)",
+		"SELECT u.v>2 FROM u UNION SELECT 5 ORDER BY v>2",
+		"SELECT u.v==3 FROM u UNION SELECT 5 ORDER BY v=3 DESC",
+		"SELECT u.v<>3 FROM u UNION SELECT 5 ORDER BY v!=3",
+		"SELECT u.v<3 FROM u UNION SELECT 5 ORDER BY v>3",
+		"SELECT NOT u.v>3 FROM u UNION SELECT 5 ORDER BY NOT v>3",
+		"SELECT NOT u.v BETWEEN 2 AND 5 FROM u UNION SELECT 5 ORDER BY v NOT BETWEEN 2 AND 5",
+		"SELECT u.v BETWEEN 2 AND 5 FROM u UNION SELECT 5 ORDER BY v BETWEEN 2 AND 6",
+		"SELECT u.v IN (1,3) FROM u UNION SELECT 5 ORDER BY v IN (1,3)",
+		"SELECT u.v NOT IN (1,3) FROM u UNION SELECT 5 ORDER BY NOT v IN (1,3)",
+		"SELECT u.v IN (1,3) FROM u UNION SELECT 5 ORDER BY v IN (1,3,4)",
+		"SELECT u.v IS NULL, 1 FROM u UNION SELECT 5, 2 ORDER BY v ISNULL",
+		"SELECT u.v NOTNULL FROM u UNION SELECT 5 ORDER BY v IS NOT NULL",
+		"SELECT u.v NOTNULL FROM u UNION SELECT 5 ORDER BY NOT v ISNULL",
+		"SELECT CASE u.v WHEN 1 THEN 'a' ELSE 'b' END FROM u UNION SELECT 'c' ORDER BY CASE v WHEN 1 THEN 'a' ELSE 'b' END",
+		"SELECT CASE WHEN u.v>1 THEN 'a' END FROM u UNION SELECT 'c' ORDER BY CASE WHEN v>1 THEN 'a' ELSE NULL END",
+		"SELECT CAST(u.v AS INT)+1 FROM u UNION SELECT 5 ORDER BY CAST(v AS INT)+1 DESC",
+		"SELECT (u.v>1)+(u.v IN (3,7)) FROM u UNION SELECT 9 ORDER BY (v>1)+(v IN (3,7))",
+		// A double-quoted name an arm does not hold is the string it spells.
+		"SELECT 'x'||1 FROM p UNION SELECT w||1 FROM u ORDER BY \"w\"||1",
+		"SELECT 'w'||1 FROM p UNION SELECT w||2 FROM u ORDER BY \"w\"||1",
+		"SELECT \"q\"||1 FROM p UNION SELECT 'z' ORDER BY 'q'||1",
+		"SELECT 'q'||1 FROM p UNION SELECT 'z' ORDER BY \"q\"||1 DESC",
+		"SELECT \"b\"||1 FROM p UNION SELECT 'z' ORDER BY 'b'||1",
 	} {
 		differ(t, q, append(append([]string{}, setup...), q))
 	}
@@ -133,16 +157,98 @@ func TestCompoundOrderByExpr850(t *testing.T) {
 		differ(t, tc.event+" "+tc.body, stmts)
 	}
 
-	// A FULL JOIN's USING column is a coalesce() call to C, which this does
-	// not compare with one written out: declined rather than guessed.
+	// A FULL JOIN's unqualified USING column is a coalesce() of its copies to
+	// C, which never equals one written out: its node keeps the right-hand
+	// table's cursor, a written call's is 0. Two of them, or two written
+	// calls, compare as any expression does.
+	fj := append(append([]string{}, setup...),
+		"CREATE TABLE r(x, v)",
+		"INSERT INTO r VALUES(30,3),(40,4)",
+		"CREATE TABLE q(a, c)",
+		"INSERT INTO q VALUES(4,1),(9,2)",
+		"CREATE TABLE f(v, y)",
+		"INSERT INTO f VALUES(1,0),(8,0)",
+	)
 	for _, q := range []string{
-		"SELECT coalesce(u.v,s.v)+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
 		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY COALESCE(u.v, s.v)+1 DESC",
+		"SELECT v, w FROM u FULL JOIN s USING(v) UNION ALL SELECT 0, '' ORDER BY coalesce(u.v,s.v)",
+		"SELECT w, v FROM u FULL JOIN s USING(v) UNION ALL SELECT '', 0 ORDER BY coalesce(\"u\".v,S.V) DESC",
+		"SELECT v FROM u AS a FULL JOIN s AS b USING(v) UNION SELECT 0 ORDER BY coalesce(a.v,b.v)",
+		"SELECT v FROM u NATURAL FULL JOIN f UNION SELECT 0 ORDER BY coalesce(u.v,f.v) DESC",
+		"SELECT v FROM u LEFT JOIN f USING(v) FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)",
+		"SELECT v FROM u FULL JOIN s USING(v) LEFT JOIN f USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)",
+		"SELECT v FROM u FULL JOIN (SELECT v, x FROM s) AS d USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,d.v)",
+		"SELECT v FROM r FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(r.v,s.v)",
+		"SELECT 0, v FROM u FULL JOIN s USING(v) UNION ALL SELECT v+0, 1 FROM s ORDER BY coalesce(u.v,s.v)",
+		"SELECT coalesce(v,0)*2 FROM u FULL JOIN s USING(v) UNION SELECT 1 ORDER BY coalesce(v,0)*2",
+		"SELECT coalesce(u.v,s.v)+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)+1",
+		"SELECT v FROM u FULL JOIN r USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,r.v)",
+		"SELECT a FROM q FULL JOIN p USING(a) UNION SELECT 0 ORDER BY coalesce(q.a,p.a)",
+		"SELECT v FROM u FULL JOIN s USING(v) FULL JOIN f USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v,f.v)",
+		"SELECT v FROM u FULL JOIN (s JOIN q ON 1) USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)",
+		"SELECT coalesce(u.v,s.v)+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v+1",
+		"SELECT coalesce(u.v,s.v) FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY v",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(s.v,u.v)+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY ifnull(u.v,s.v)+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v,NULL)+1",
+		"SELECT v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.x)+1",
+		"SELECT u.v+1 FROM u FULL JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)+1",
+		"SELECT v+1 FROM u RIGHT JOIN s USING(v) UNION SELECT 0 ORDER BY coalesce(u.v,s.v)+1",
 	} {
-		res := run(t, "musql", append(append([]string{}, setup...), q))
-		last := res[len(res)-1]
-		if last["kind"] != "error" || !strings.Contains(last["err"].(string), "unsupported ORDER BY term") {
-			t.Errorf("%s: want the compound ORDER BY decline, got %v", q, last)
+		differ(t, q, append(append([]string{}, fj...), q))
+	}
+
+	// A result alias holding a window function or a row value is an error C
+	// suppresses, and one holding a subquery never compares equal: the term
+	// matches nothing in that arm.
+	for _, q := range []string{
+		"SELECT row_number() OVER () AS z, 1 FROM u UNION ALL SELECT v AS z, v+1 FROM u ORDER BY z+1",
+		"SELECT row_number() OVER (ORDER BY v) AS z, v FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT sum(v) OVER ()+0 AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT (v, 1) AS z, 1 FROM u UNION ALL SELECT v AS z, v+1 FROM u ORDER BY z+1",
+		"SELECT (SELECT 1) AS z, 2 FROM u UNION ALL SELECT v AS z, v+1 FROM u ORDER BY z+1",
+		"SELECT (SELECT max(v) FROM s) AS z, (SELECT max(v) FROM s)+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT EXISTS (SELECT 1) AS z, 1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT v IN (SELECT v FROM s) AS z, 1 FROM u UNION ALL SELECT v AS z, v+1 FROM u ORDER BY z+1 DESC",
+		"SELECT v IN (SELECT v FROM s) AS z, 1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+	} {
+		differ(t, q, append(append([]string{}, setup...), q))
+	}
+	// Both reject these, C at the ORDER BY term, musql at the row value it
+	// compiles first.
+	for _, q := range []string{
+		"SELECT (v, 1) AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT (SELECT v, x FROM s) AS z, 1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+	} {
+		for _, eng := range []string{"cgo", "musql"} {
+			res := run(t, eng, append(append([]string{}, setup...), q))
+			if last := res[len(res)-1]; last["kind"] != "error" {
+				t.Errorf("%s: %s answered %v", q, eng, last)
+			}
 		}
+	}
+
+	// A result alias naming an enclosing query's column puts that column in
+	// the term, which the term could not name itself.
+	co := append(append([]string{}, setup...),
+		"CREATE TABLE ot(q, k)",
+		"INSERT INTO ot VALUES(5,1),(2,3)",
+	)
+	for _, q := range []string{
+		"SELECT k FROM ot WHERE (q, q+1) IN (SELECT ot.q AS z, ot.q+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k FROM ot WHERE (q, q+1) IN (SELECT q AS z, q+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k FROM ot WHERE (q, q+1) IN (SELECT q AS z, ot.q+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 LIMIT 1)",
+		"SELECT k FROM ot WHERE (q, q+7) IN (SELECT q AS z, q+v FROM u UNION ALL SELECT 0, 0 ORDER BY z+v DESC LIMIT 1)",
+		"SELECT k, (SELECT y FROM (SELECT q AS z, q+v AS y FROM u UNION ALL SELECT 0, 0 ORDER BY z+v DESC LIMIT 1)) FROM ot",
+		"SELECT k FROM ot WHERE EXISTS (SELECT q AS z, v FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"SELECT k FROM ot WHERE EXISTS (SELECT q AS z, v+1 FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"SELECT k FROM ot WHERE EXISTS (SELECT k AS z, q+1 FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"SELECT k FROM ot WHERE EXISTS (SELECT q AS z, q+1 FROM u UNION SELECT 1, 2 ORDER BY q+1)",
+		// An enclosing query's column is not one of the arm's.
+		"SELECT k, (SELECT y FROM (SELECT q+1 AS y FROM u UNION ALL SELECT v+1 FROM s ORDER BY v+1 DESC LIMIT 2)) FROM ot",
+		"SELECT k, (SELECT group_concat(y) FROM (SELECT q+1 AS y FROM u UNION ALL SELECT v+1 FROM s ORDER BY v+1 DESC)) FROM ot",
+	} {
+		differ(t, q, append(append([]string{}, co...), q))
 	}
 }
