@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -448,9 +447,6 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 			out := stripOrderCollate(arm.outCols[i].expr)
 			oce, ok := out.(ColumnExpr)
 			if !ok {
-				if k == refCoalesce && hasCoalesceCall(out) {
-					return 0, triUnknown
-				}
 				continue
 			}
 			switch ko, oid := arm.ref(oce); {
@@ -474,16 +470,18 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 	if m != triYes {
 		return 0, m
 	}
-	// A FULL JOIN's USING column is a coalesce() call to C, which this does
-	// not compare with one written out.
-	if arm.fullJoinCoalesces() && (hasCoalesceCall(term) || slices.ContainsFunc(arm.outCols, func(c outputColumn) bool { return hasCoalesceCall(c.expr) })) {
-		return 0, triUnknown
-	}
+	// A FULL JOIN's USING column is a coalesce() call to C, which never
+	// equals one written out: lookupName leaves the right-hand table's cursor
+	// on its node, where a written call has 0.
 	col := func(a, b Expr) tri {
 		x, xc := a.(ColumnExpr)
 		y, yc := b.(ColumnExpr)
 		if !xc || !yc {
 			return arm.columnLiteral(a, b)
+		}
+		yk, yid := arm.ref(y)
+		if yk == refNone && y.FallbackLiteral == nil {
+			return arm.sameOuter(x, y)
 		}
 		xk, xid := arm.ref(x)
 		if x.FallbackLiteral == nil && y.FallbackLiteral == nil {
@@ -499,15 +497,17 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 			}
 			return triYes
 		}
-		yk, yid := arm.ref(y)
 		switch {
 		case yk == refNone:
-			// y is a string, the only unresolved reference armResolveTerm
-			// lets through.
+			// y is a string, the only other unresolved reference
+			// armResolveTerm lets through.
 			if xk != refNone || x.FallbackLiteral != nil {
 				return triNo
 			}
 			return triUnknown
+		case xk == refNone && yk != refAmbiguous && yk != refUnknown && arm.resolvesOutward(x):
+			// An enclosing query's column is not one of this arm's.
+			return triNo
 		case xk == refNone || xk == refAmbiguous || xk == refUnknown || yk == refUnknown:
 			return triUnknown
 		}
@@ -631,17 +631,47 @@ func (a armOutput) resolvesOutward(c ColumnExpr) bool {
 	return err == nil
 }
 
-func (a armOutput) fullJoinCoalesces() bool {
-	for _, s := range a.scopes() {
-		if len(s.coalesceFallback) != 0 {
-			return true
-		}
+// outerRef is what an enclosing query resolves c, a name this arm does not
+// hold, to: the scope level and the column there. ok is false where that is
+// not known, as for a FULL JOIN's USING column, a coalesce() to C.
+func (a armOutput) outerRef(c ColumnExpr) (*evalCtx, int, bool) {
+	if a.ctx == nil || a.ctx.outer == nil {
+		return nil, 0, false
 	}
-	return false
+	at, _, _, _, err := resolveColumn(a.ctx.outer, c.Qualifier, c.Name)
+	if err != nil || at == nil {
+		return nil, 0, false
+	}
+	if c.Qualifier == "" && refIsRightJoinCoalesced(at.tables, c) && !rightJoinColumnInC(at.tables, c) {
+		return nil, 0, false
+	}
+	id, ok := armColumnIdentity(at.tables, c)
+	return at, id, ok
 }
 
-func hasCoalesceCall(e Expr) bool {
-	return !walkExprShallow(e, func(f FuncExpr) bool { return !equalFoldName(f.Name, "coalesce") })
+// sameOuter compares a result reference x with y, an enclosing query's column
+// that a result alias put in the term.
+func (a armOutput) sameOuter(x, y ColumnExpr) tri {
+	yat, yid, ok := a.outerRef(y)
+	if !ok {
+		return triUnknown
+	}
+	switch k, _ := a.ref(x); k {
+	case refNone:
+	case refAmbiguous, refUnknown:
+		return triUnknown
+	default:
+		return triNo
+	}
+	xat, xid, ok := a.outerRef(x)
+	switch {
+	case ok:
+		return triOf(xat == yat && xid == yid)
+	case a.resolvesOutward(x):
+		return triUnknown
+	}
+	// A string, or a column of a query further out than y's.
+	return triNo
 }
 
 // armResolveTerm is sqlite3ResolveExprNames of a compound ORDER BY term in one
@@ -662,7 +692,7 @@ func armResolveTerm(term Expr, arm armOutput) (Expr, tri) {
 			return x, triNo
 		}
 		if e, ok := arm.aliasExpr(x.Name); ok {
-			return e, arm.aliasFollowed(e)
+			return arm.aliasFollowed(e)
 		}
 		return x, triOf(x.FallbackLiteral != nil)
 	}
@@ -693,34 +723,43 @@ func (a armOutput) aliasExpr(name string) (Expr, bool) {
 	return nil, false
 }
 
-// aliasFollowed reports whether matchArmSelectExpr compares an alias's
-// expression e as C does once it stands in a term. A window function or row
-// value in it is an error C suppresses here, and every reference exprCompareTri
-// may reach must be one ref names: the alias was resolved in the arm's whole
-// scope chain, the term in the arm alone.
-func (a armOutput) aliasFollowed(e Expr) tri {
-	switch e.(type) {
-	case RowExpr, SubqueryExpr:
-		return triUnknown
+// aliasFollowed is an alias's expression e as it stands in a term once
+// lookupName puts it there, and whether matchArmSelectExpr compares it as C
+// does. A window function or row value in it is an error C suppresses here,
+// and a subquery never compares equal: the term matches nothing in this arm.
+// The alias was resolved in the arm's whole scope chain, the term in the arm
+// alone, so a name e takes from an enclosing query is that query's column, and
+// spells no string.
+func (a armOutput) aliasFollowed(e Expr) (Expr, tri) {
+	if r, ok := e.(RowExpr); ok && len(r.Elems) != 1 || exprHasWindow(e) || exprContainsSubquery(e) {
+		return e, triNo
 	}
-	if !walkExprShallow(e, func(f FuncExpr) bool { return f.Over == nil }) {
-		return triUnknown
-	}
-	var reached func(Expr) bool
-	reached = func(e Expr) bool {
+	m := triYes
+	var follow func(Expr) Expr
+	follow = func(e Expr) Expr {
 		if !sameTermNode(e) {
-			return true
+			return e
 		}
 		if x, ok := e.(ColumnExpr); ok {
-			k, _ := a.ref(x)
-			return k != refNone && k != refAmbiguous
+			switch k, _ := a.ref(x); k {
+			case refAmbiguous:
+				m = triUnknown
+			case refNone:
+				if _, _, ok := a.outerRef(x); !ok {
+					m = triUnknown
+				}
+				x.FallbackLiteral = nil
+			}
+			return x
 		}
-		return !slices.ContainsFunc(termKids(e), func(k Expr) bool { return !reached(k) })
+		kids := termKids(e)
+		out := make([]Expr, len(kids))
+		for i, k := range kids {
+			out[i] = follow(k)
+		}
+		return withTermKids(e, out)
 	}
-	if !reached(e) {
-		return triUnknown
-	}
-	return triYes
+	return follow(e), m
 }
 
 // armColumnIdentity is resolveColumnIndex plus the one equivalence SQLite
