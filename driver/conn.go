@@ -596,8 +596,9 @@ func (c *Conn) paramInfoOf(query string) (engine.ParamInfo, error) {
 	return info, err
 }
 
-// mayBeScript reports whether query MIGHT hold more than one statement: a ";"
-// with anything other than whitespace and further ";"s after it. Deliberately
+// mayBeScript reports whether query MIGHT need splitting: a ";" with anything
+// other than whitespace after it, a further ";" (an empty statement) included.
+// Deliberately
 // crude -- it cannot tell a separator from a ";" inside a string literal, and
 // does not try, because its only job is to decide whether the real (lexing)
 // splitter is worth running. A false positive costs one lex; a false negative
@@ -611,7 +612,7 @@ func mayBeScript(query string) bool {
 	}
 	for j := i + 1; j < len(query); j++ {
 		switch query[j] {
-		case ' ', '\t', '\r', '\n', ';':
+		case ' ', '\t', '\r', '\n':
 		default:
 			return true
 		}
