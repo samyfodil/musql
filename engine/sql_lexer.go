@@ -532,9 +532,7 @@ func SplitStatements(sqlText string) ([]string, error) {
 	depth := 0
 	flush := func(end int) {
 		if first >= 0 {
-			if s := strings.TrimSpace(sqlText[toks[first].Start:end]); s != "" {
-				out = append(out, s)
-			}
+			out = append(out, sqlText[toks[first].Start:end])
 		}
 		first, inBody, sawBegin, depth = -1, false, false, 0
 	}
@@ -587,7 +585,13 @@ func SplitStatements(sqlText string) ([]string, error) {
 			}
 		}
 	}
-	flush(len(sqlText))
+	// Whitespace before a ";" can be part of the stored schema text, so only a
+	// last statement's with no ";" is trimmed, and only after an earlier one.
+	if len(out) > 0 {
+		flush(len(strings.TrimRight(sqlText, sqlSpaces)))
+	} else {
+		flush(len(sqlText))
+	}
 	return out, nil
 }
 

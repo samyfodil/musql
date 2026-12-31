@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // writeCtx is one write statement's mutable VM state (see vdbe.wctx): the *DB
@@ -416,7 +417,8 @@ func (db *DB) tryVDBEWrite(sqlText string, args []Value) (rowsAffected, lastInse
 	// The trimmed text of the text trimmed last: a prepared statement brings
 	// the same string every time.
 	if sqlText != db.trimIn || sqlText == "" {
-		db.trimIn, db.trimOut = sqlText, strings.TrimSpace(sqlText)
+		// Trailing whitespace stays: a CREATE's stored text can include it.
+		db.trimIn, db.trimOut = sqlText, strings.TrimLeftFunc(sqlText, unicode.IsSpace)
 	}
 	prog, args, cerr := db.cachedWriteProgram(db.trimOut, args)
 	if cerr != nil {
