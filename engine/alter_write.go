@@ -5766,7 +5766,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			note(tr.isTemp, tr.schemaSeq, rerr)
 			continue
 		}
-		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular)
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn)
 		if !ok && !tr.isTemp {
 			// A pinned body naming a table its own database lacks, a TEMP one
 			// included: "error in trigger tr: no such table: main.x".
@@ -5810,7 +5810,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 		}
 		// A view whose body is already ambiguous fails C's re-parse too:
 		// "error in view v: ambiguous column name: b".
-		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errAmbiguousColumn)
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errAmbiguousColumn, errUsingColumn)
 		if ok {
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}

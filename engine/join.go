@@ -1855,7 +1855,7 @@ func desugarJoinItem(state *joinDesugarState, idx int, it FromItem, name string,
 			// rejection: semanticf so it propagates as the statement's error
 			// instead of reaching the caller inside "VDBE-only: ... (no
 			// fallback)".
-			return nil, nil, semanticf("engine: cannot join using column %s - column not present in both tables", n)
+			return nil, nil, usingColumnErr(n)
 		}
 		// The common column appears more than once in this item's own columns
 		// (only a derived table or view). C coalesces only the first and keeps
@@ -1894,7 +1894,7 @@ func desugarJoinItem(state *joinDesugarState, idx int, it FromItem, name string,
 			// rejection: semanticf so it propagates as the statement's error
 			// instead of reaching the caller inside "VDBE-only: ... (no
 			// fallback)".
-			return nil, nil, semanticf("engine: cannot join using column %s - column not present in both tables", n)
+			return nil, nil, usingColumnErr(n)
 		}
 		if ambiguous {
 			if state.sawRightJoin {

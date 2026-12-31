@@ -32,6 +32,7 @@ var (
 	errNoSuchTable     = errors.New("no such table")
 	errAmbiguousColumn = errors.New("ambiguous column name")
 	errViewCircular    = errors.New("view is circularly defined")
+	errUsingColumn     = errors.New("cannot join using column")
 )
 
 // typedError carries errVDBESemantic or a resolution kind without putting its
@@ -79,6 +80,11 @@ func semanticf(format string, args ...any) error {
 func semanticKindf(kind error, format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	return &typedError{msg: msg, semantic: true, kind: kind, reason: msg}
+}
+
+// usingColumnErr is sqlite3ProcessJoin's "cannot join using column" error.
+func usingColumnErr(name string) error {
+	return semanticKindf(errUsingColumn, "engine: cannot join using column %s - column not present in both tables", name)
 }
 
 // kindOnly is err's text and resolution kind without the rest of its chain, for
