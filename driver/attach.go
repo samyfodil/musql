@@ -644,6 +644,92 @@ func (c *Conn) analyzeEvery() (res driver.Result, err error) {
 	return &execResult{lastInsertID: c.lastInsertRowid}, nil
 }
 
+// reindex runs a REINDEX. C begins a write on each database holding an index it
+// rebuilds and on no other, and its commit waits for their readers, as one
+// that rewrote pages does (sqlite3Reindex).
+func (c *Conn) reindex(sqlText string) (res driver.Result, err error) {
+	type target struct{ path, schema, sql string }
+	targets := []target{{c.path, "", sqlText}}
+	if engine.ReindexNamesEveryDatabase(sqlText) {
+		for _, a := range c.attached {
+			targets = append(targets, target{a.path, a.name, sqlText})
+		}
+	} else if p, s, q, ok := c.routeMaintenance(sqlText); ok {
+		targets[0] = target{p, s, q}
+	}
+	var writes []target
+	var first *engine.DB
+	for _, t := range targets {
+		db := c.tx
+		if db == nil || t.path != c.path {
+			if db, err = c.openWriteOrCreatePath(t.path); err != nil {
+				return nil, err
+			}
+		}
+		if first == nil {
+			first = db
+		}
+		if own, _ := db.ReindexWrites(t.sql); own {
+			writes = append(writes, t)
+		}
+	}
+	done := &execResult{lastInsertID: c.lastInsertRowid}
+	if len(writes) == 0 {
+		// No file to lock: the engine's own refusals are all that is left.
+		if err := first.Exec(targets[0].sql); err != nil {
+			return nil, err
+		}
+		return done, nil
+	}
+	// A second name for one file finds it locked by the first.
+	if len(writes) > 1 && c.aliasedFile(func(p string) bool {
+		return !slices.ContainsFunc(writes, func(t target) bool { return t.path == p })
+	}) {
+		return nil, fmt.Errorf("%w: one file is attached under two names", engine.ErrBusy)
+	}
+	if c.tx == nil {
+		c.stmtText = "BEGIN"
+		if _, err := c.execTxnStmt(engine.TxnBegin); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err == nil && c.tx != nil {
+				_, err = c.execTxnStmt(engine.TxnCommit)
+			}
+			if err != nil {
+				res = nil
+				if c.tx != nil {
+					c.abandonTxn()
+				}
+			}
+		}()
+	}
+	for _, t := range writes {
+		c.markTouched(t.schema)
+		if t.path == c.path {
+			if !c.ndb.WriteTxnHeld() {
+				if err := c.lockTxStmt(t.sql); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := c.execHeldTxn(t.sql, nil); err != nil {
+				return nil, err
+			}
+			c.ndb.MarkPagesRewritten()
+			continue
+		}
+		db, err := c.auxTxnDB(t.path, t.schema)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.execAuxTxn(t.path, t.schema, t.sql, nil); err != nil {
+			return nil, err
+		}
+		c.sessionOwning(db).MarkPagesRewritten()
+	}
+	return done, nil
+}
+
 // aliasedFile reports two of the connection's databases being one file,
 // ignoring the paths skip accepts.
 func (c *Conn) aliasedFile(skip func(path string) bool) bool {
@@ -1329,9 +1415,7 @@ func holdsObject(p *engine.ReadOnlyPager, tbl string, types []string) bool {
 		types = []string{"table", "view"}
 	}
 	rows, err := p.Schema()
-	return err == nil && slices.ContainsFunc(rows, func(r engine.SchemaRow) bool {
-		return slices.Contains(types, r.Type) && r33sIdentEq(r.Name, tbl)
-	})
+	return err == nil && engine.CatalogHasObject(rows, tbl, types)
 }
 
 // dbForSchema maps a database qualifier to (path, schema). "main"/"temp" map to
