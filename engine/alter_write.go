@@ -1072,6 +1072,8 @@ func (db *DB) alterVerify(temp bool, verb alterVerb) {
 // err, an error the program raised.
 func (db *DB) alterRun(tbl *tableMeta, verb alterVerb, err error) error {
 	db.alterVerify(tbl.isTemp, verb)
+	// A program that fails has still opened temp: C does while compiling it.
+	db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
 	db.trace().run()
 	return err
 }
