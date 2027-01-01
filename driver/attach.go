@@ -811,7 +811,7 @@ func ddlTargetErr(err error, shown string) error {
 	msg := err.Error()
 	for _, kind := range []string{"table", "index", "view", "trigger"} {
 		pre := "no such " + kind + ": main."
-		if i := strings.Index(msg, pre); i >= 0 && !strings.Contains(msg[:i], "error in trigger ") {
+		if i := strings.Index(msg, pre); i >= 0 && !engine.IsTriggerCheckError(err) {
 			return &parityError{msg: msg[:i] + "no such " + kind + ": " + shown + "." + msg[i+len(pre):], cause: err}
 		}
 	}

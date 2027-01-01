@@ -1972,7 +1972,7 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 		}
 		newSQL, rerr := rewriteIdentInSQL(tr.sql, oldName, repl, skips, extra...)
 		if errors.Is(rerr, errRenameStarOrphan) {
-			return fmt.Errorf("engine: error in trigger %s after rename: no such column: %s", tr.name, oldName)
+			return triggerCheckErrorf("engine: error in trigger %s after rename: no such column: %s", tr.name, oldName)
 		}
 		if rerr != nil {
 			return rerr
@@ -3772,7 +3772,11 @@ func (db *DB) tempRenameColumnSecondPass(savedTriggers map[*triggerMeta]triggerM
 		return nil
 	}
 	first := slices.MinFunc(hits, func(a, b changed) int { return cmp.Compare(a.seq, b.seq) })
-	return fmt.Errorf("engine: error in %s %s: no such column: %s", first.kind, first.name, firstRenamedRef(first.oldSQL, first.newSQL))
+	err := fmt.Errorf("engine: error in %s %s: no such column: %s", first.kind, first.name, firstRenamedRef(first.oldSQL, first.newSQL))
+	if first.kind == "trigger" {
+		return &triggerCheckError{err}
+	}
+	return err
 }
 
 // firstRenamedRef is the column reference, qualifier included, at the first
@@ -5493,7 +5497,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
 	// which this engine's cascade does not.
 	for _, tr := range db.triggers {
 		if tr.hasVars && !alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
-			return fmt.Errorf("engine: error in trigger %s%s: trigger cannot use variables", tr.name, check.triggerSuffix(tbl, tr))
+			return triggerCheckErrorf("engine: error in trigger %s%s: trigger cannot use variables", tr.name, check.triggerSuffix(tbl, tr))
 		}
 	}
 	if db.writableSchema {
@@ -5554,9 +5558,9 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
 			// A TEMP trigger's names are not pinned to a schema at CREATE, so C
 			// reports the bare name.
 			if tr.isTemp || onTemp {
-				return fmt.Errorf("engine: error in trigger %s%s: no such table: %s", tr.name, suffix, n)
+				return triggerCheckErrorf("engine: error in trigger %s%s: no such table: %s", tr.name, suffix, n)
 			}
-			return fmt.Errorf("engine: error in trigger %s%s: no such table: %s.%s", tr.name, suffix, schema, n)
+			return triggerCheckErrorf("engine: error in trigger %s%s: no such table: %s.%s", tr.name, suffix, schema, n)
 		}
 		// The re-parse resolves columns too, so a trigger naming a missing column fails
 		// the ALTER ("error in trigger tt2: no such column: old.nope"). Only "no such
@@ -5573,7 +5577,7 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
 		if trTbl != nil && !onTemp && !triggerReadsNestedGroup(tr) {
 			if verr := db.validateTriggerExprsOnce(trTbl, tr.event, []*triggerMeta{tr}); verr != nil {
 				if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
-					return fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg)
+					return triggerCheckErrorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg)
 				}
 			}
 		}
@@ -5704,7 +5708,7 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 			return nil
 		}
 		if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
-			return fmt.Errorf("engine: error in trigger %s %s: %s", tr.name, when, msg)
+			return triggerCheckErrorf("engine: error in trigger %s %s: %s", tr.name, when, msg)
 		}
 		return nil
 	}
@@ -5811,7 +5815,7 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 			if rerr := rp.outcome("trigger", tr.name, trSuffix); rerr != nil {
 				note(tr.isTemp, tr.schemaSeq, rerr)
 			} else if msg != "" {
-				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
+				note(tr.isTemp, tr.schemaSeq, triggerCheckErrorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
 			}
 			continue
 		}
@@ -5855,7 +5859,7 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 		// resolved there (renameReaderStepSelects), so its miss is C's too.
 		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn, errNoSuchTable)
 		if ok {
-			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
+			note(tr.isTemp, tr.schemaSeq, triggerCheckErrorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
 		}
 	}
 	for _, v := range db.views {
@@ -5948,12 +5952,34 @@ type renameDeclinedError string
 
 func (e renameDeclinedError) Error() string { return string(e) }
 
+// triggerCheckError is an ALTER's "error in trigger tr: ..." for a stored
+// trigger, which names every database as the trigger's own session sees it.
+type triggerCheckError struct{ err error }
+
+func (e *triggerCheckError) Error() string { return e.err.Error() }
+func (e *triggerCheckError) Unwrap() error { return e.err }
+
+func triggerCheckErrorf(format string, args ...any) error {
+	return &triggerCheckError{fmt.Errorf(format, args...)}
+}
+
+// IsTriggerCheckError reports whether err is an ALTER's error for a stored
+// trigger, whose database names need no relabelling by the caller.
+func IsTriggerCheckError(err error) bool {
+	var t *triggerCheckError
+	return errors.As(err, &t)
+}
+
 // outcome is the ALTER's error for the object, or nil when the port met
 // nothing.
 func (rp *renameParseState) outcome(kind, name, suffix string) error {
 	switch {
 	case rp.err != nil:
-		return fmt.Errorf("engine: error in %s %s%s: %s", kind, name, suffix, strings.TrimPrefix(rp.err.Error(), "engine: "))
+		err := fmt.Errorf("engine: error in %s %s%s: %s", kind, name, suffix, strings.TrimPrefix(rp.err.Error(), "engine: "))
+		if kind == "trigger" {
+			return &triggerCheckError{err}
+		}
+		return err
 	case rp.declined != "":
 		return renameDeclinedError(fmt.Sprintf("engine: unsupported: ALTER TABLE: %s %s %s", kind, name, rp.declined))
 	}
@@ -7175,7 +7201,7 @@ func (db *DB) r32nRenameFixQuotes(tbl *tableMeta, verb string) (*r32nQuotefixUnd
 		newSQL := applyEdits(tr.sql, r32nQuoteEdits(tr.sql, fixes))
 		stmt, perr := parseCreateTriggerStmt(newSQL)
 		if perr != nil {
-			return fail(fmt.Errorf("engine: error in trigger %s: %w", tr.name, perr))
+			return fail(triggerCheckErrorf("engine: error in trigger %s: %w", tr.name, perr))
 		}
 		undo.triggers = append(undo.triggers, r32nSavedTrigger{tr: tr, snap: *tr})
 		tr.sql, tr.when, tr.body = newSQL, stmt.when, stmt.body
