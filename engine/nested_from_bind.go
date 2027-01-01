@@ -194,6 +194,12 @@ type nfBinder struct {
 	// cteDefer holds, per SELECT, the CTE bodies resolved where its FROM
 	// names them.
 	cteDefer map[*SelectStmt]map[string]*SelectStmt
+	// root is the SELECT bound; probed counts the bodies being resolved whose
+	// columns an enclosing SELECT learns by probing them outside renaming.
+	root   *SelectStmt
+	probed int
+	// longStar holds the "tab.col" names a "*" was expanded into.
+	longStar map[string]bool
 }
 
 // nfMarker is what a synthetic alias starts with; a SQL name containing a NUL
@@ -225,6 +231,7 @@ func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, o
 	}
 	b := &nfBinder{p: p, rename: rp != nil, longNames: m.full && !m.short}
 	cp := nfCopySelect(stmt)
+	b.root = cp
 	var outer *nfNC
 	if !topLevel {
 		switch {
@@ -605,7 +612,9 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 			b.cteDefer[s][r33sFoldIdent(s.CTEs[i].Name)] = body
 			continue
 		}
+		b.probed++
 		b.selectStmt(s.CTEs[i].Select, &nfNC{unknown: true}, nfRoleSubquery)
+		b.probed--
 		if b.stop() {
 			return
 		}
@@ -613,7 +622,9 @@ func (b *nfBinder) selectStmt(s *SelectStmt, outer *nfNC, role nfRole) {
 	defer func() {
 		for _, body := range b.cteDefer[s] {
 			if body != nil {
+				b.probed++
 				b.selectStmt(body, &nfNC{unknown: true}, nfRoleSubquery)
+				b.probed--
 			}
 		}
 		delete(b.cteDefer, s)
@@ -820,7 +831,9 @@ func (b *nfBinder) deferredBodyFails(owner *SelectStmt, leaf *FromItem, outer *n
 	if body != nil {
 		// Resolved once: each copy is the same body in the same names.
 		m[key] = nil
+		b.probed++
 		b.selectStmt(body, outer, nfRoleSubquery)
+		b.probed--
 	}
 	return b.stop()
 }
@@ -1436,11 +1449,21 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 				if from.cols[j].noExpand && zTName == "" {
 					continue
 				}
+				name := zName
 				if b.longNames {
-					// C names the expansion "tab.col" here, but a view's
-					// columns keep their short names (sqlite3ViewGetColumnNames).
-					b.giveUp("full_column_names: a \"*\" over a group")
-					return
+					// C names the expansion "tab.col". A view's columns keep
+					// their short names (sqlite3ResultSetOfSelect), and the
+					// columns of a body probed outside renaming are named as
+					// they are there.
+					if b.probed > 0 || s == b.root && len(b.p.viewExpansion) > 0 || strings.HasPrefix(zTabName, "\x00") {
+						b.giveUp("full_column_names: a \"*\" over a group")
+						return
+					}
+					name = zTabName + "." + zName
+					if b.longStar == nil {
+						b.longStar = map[string]bool{}
+					}
+					b.longStar[r33sFoldIdent(name)] = true
 				}
 				tableSeen = true
 				if i > 0 && zTName == "" && from.isUsing && nfInList(from.using, zName) {
@@ -1458,7 +1481,7 @@ func (b *nfBinder) expandStars(sel *nfSel, role nfRole) {
 				} else {
 					ref = ColumnExpr{Name: zName}
 				}
-				out = append(out, SelectColumn{Expr: ref, Alias: zName, HasAlias: true, Text: zName, nfStar: true})
+				out = append(out, SelectColumn{Expr: ref, Alias: name, HasAlias: true, Text: zName, nfStar: true})
 			}
 		}
 		if !tableSeen {
@@ -1554,6 +1577,10 @@ type nfLookup struct {
 	unknown   bool // reached the end of what is known
 	coalesced bool // C's coalesce() of a FULL JOIN's USING column
 	fallback  bool // no column: a TRUE/FALSE or double-quoted literal
+	// outer, for a bare name the enclosing statement resolves, is the name
+	// of the item it binds to there: qualified by it, the reference passes
+	// the members the engine still sees by name.
+	outer string
 }
 
 // lookup ports lookupName for a reference written (zDb, zTab, zCol) in nc.
@@ -1582,9 +1609,15 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 			if nc.outerc.noSuchColumn(ce) != nil {
 				continue
 			}
-			if nfHiddenHolds(start, nc, ce) {
-				b.giveUp("renaming: a name a nested FROM hides is also an enclosing statement's")
+			if !nfHiddenHolds(start, nc, ce) || ce.Qualifier != "" && !isRowidAliasName(ce.Name) {
+				// No member holds the name, or the qualifier no longer names
+				// one: members take synthetic aliases.
+				return nfLookup{unknown: true}, nil
 			}
+			if q, ok := nfOuterQualifier(nc.outerc, ce); ok && ce.Qualifier == "" && !isRowidAliasName(ce.Name) {
+				return nfLookup{unknown: true, outer: q}, nil
+			}
+			b.giveUp("renaming: a name a nested FROM hides is also an enclosing statement's")
 			return nfLookup{unknown: true}, nil
 		}
 		cnt, cntTab := 0, 0
@@ -1692,6 +1725,11 @@ func (b *nfBinder) lookup(nc *nfNC, ce ColumnExpr) (nfLookup, error) {
 			}
 		}
 		if cnt == 0 && zTab == "" && nc.aliases != nil && nc.aliases[r33sFoldIdent(zCol)] {
+			if b.longStar[r33sFoldIdent(zCol)] {
+				// Spelled only in quotes, which the quotefix pass, resolving
+				// without this expansion, would demote to a string.
+				b.giveUp("full_column_names: a name a \"*\" gave a group's column")
+			}
 			return nfLookup{alias: true}, nil
 		}
 		if cnt == 0 {
@@ -1749,6 +1787,43 @@ func nfHiddenHolds(start, end *nfNC, ce ColumnExpr) bool {
 		}
 	}
 	return false
+}
+
+// nfOuterQualifier is the name of the one item of the compile c is nested in
+// that a bare ce resolves to, when that name alone reaches it there.
+func nfOuterQualifier(c *compiler, ce ColumnExpr) (string, bool) {
+	if c.outerRowCtx() != nil || c.enclosingExcl() != nil || c.enclosingRetRowAnswers(ce) {
+		return "", false
+	}
+	for cc := c; cc != nil; cc = cc.outer {
+		if cc.trig.answers(ce) || len(cc.regScopes) != 0 {
+			return "", false
+		}
+		cur, col, rowid, found, _, hard := resolveInScopes(cc.scopes, ce, cc.pager)
+		if hard != nil {
+			return "", false
+		}
+		if !found {
+			continue
+		}
+		name := ""
+		for _, s := range cc.scopes {
+			if s.cursor == cur {
+				if name != "" || s.name == "" || isNFSynthAlias(s.name) {
+					return "", false
+				}
+				name = s.name
+			}
+		}
+		q := ce
+		q.Qualifier = name
+		qcur, qcol, qrowid, qfound, _, qhard := resolveInScopes(cc.scopes, q, cc.pager)
+		if name == "" || qhard != nil || !qfound || qcur != cur || qcol != col || qrowid != rowid {
+			return "", false
+		}
+		return name, true
+	}
+	return "", false
 }
 
 type nfFJ struct {
@@ -1871,6 +1946,10 @@ func (b *nfBinder) resolveSelect(sel *nfSel, role nfRole) {
 	for i := range s.OrderBy {
 		e := s.OrderBy[i].Expr
 		if nfOrderTermIsName(e, aliases) || nfIsIntLiteral(e) {
+			if ce, ok := e.(ColumnExpr); ok && b.longStar[r33sFoldIdent(ce.Name)] {
+				b.giveUp("full_column_names: a name a \"*\" gave a group's column")
+				return
+			}
 			continue
 		}
 		s.OrderBy[i].Expr = b.rewriteExpr(e, nc, nil)
@@ -2006,6 +2085,8 @@ func (b *nfBinder) resolveItem(it *nfItem, outer *nfNC) {
 		}
 		return
 	}
+	b.probed++
+	defer func() { b.probed-- }()
 	if it.leaf != nil && it.leaf.Subquery != nil {
 		b.selectStmt(it.leaf.Subquery, outer, nfRoleSubquery)
 	}
@@ -2139,6 +2220,10 @@ func (b *nfBinder) rewriteExpr(e Expr, nc *nfNC, lk *nfLookup) Expr {
 		}
 		if lk != nil {
 			*lk = r
+		}
+		if r.outer != "" {
+			ce.Qualifier = r.outer
+			return ce
 		}
 		if r.bind == nil {
 			return ce

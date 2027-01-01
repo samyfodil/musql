@@ -113,6 +113,10 @@ func (db *DB) buildReturningPlan(tbl *tableMeta, ret []SelectColumn) (*returning
 // statement without RETURNING returns nil rows and no error; callers check
 // HasReturning first.
 func (db *DB) ExecReturningArgs(sqlText string, args []Value) (cols []string, rows [][]Value, err error) {
+	sqlText, ok := withoutEmptyStatements(sqlText)
+	if !ok {
+		return nil, nil, nil
+	}
 	// A RETURNING statement is an INSERT/UPDATE/DELETE, so "PRAGMA query_only"
 	// refuses it exactly as ExecArgs does -- see queryOnlyRefusesWrite.
 	if qerr := db.queryOnlyRefusesWrite(sqlText); qerr != nil {
