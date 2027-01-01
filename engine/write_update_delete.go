@@ -309,6 +309,7 @@ type updateStmt struct {
 	where      Expr
 	keptFold   bool           // see SelectStmt.keptFold
 	from       []FromItem     // FROM-clause join sources for "UPDATE ... FROM ...", nil for a plain single-table UPDATE
+	fromC      []cSrcNode     // from as C's parser builds it (SelectStmt.cFrom)
 	returning  []SelectColumn // RETURNING result columns, nil if no RETURNING clause
 	params     ParamInfo
 
@@ -457,11 +458,11 @@ func parseUpdateStmtTokens(p *parser) (*updateStmt, error) {
 		// join shape a SELECT accepts is accepted here too. Execution
 		// (update_from.go) declines the genuinely-nondeterministic multi-match
 		// shape; see that file's doc comment.
-		items, _, err := p.parseFromClause(false)
+		items, nodes, err := p.parseFromClause(false)
 		if err != nil {
 			return nil, err
 		}
-		stmt.from = items
+		stmt.from, stmt.fromC = items, nodes
 	}
 	if p.consumeKeyword("WHERE") {
 		done := p.shapeWriteClause(false)

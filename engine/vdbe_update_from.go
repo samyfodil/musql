@@ -194,6 +194,9 @@ func (db *DB) compileUpdateFromSource(stmt *updateStmt, tbl *tableMeta, trig *tr
 		// (update_from.go); wrapping keeps their text verbatim.
 		return nil, nil, declineOrSemantic(serr)
 	}
+	if db.renameParse == nil {
+		sel.cFrom = upfromCFrom(sel, stmt.fromC, trig != nil)
+	}
 	// The pre-statement image pass one reads. SQLite's pass one runs over the
 	// untouched table by construction (it completes before pass two's first
 	// store), and this engine's equivalent is the snapshot every other write
