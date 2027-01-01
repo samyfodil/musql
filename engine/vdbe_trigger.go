@@ -459,6 +459,9 @@ func (db *DB) compileTriggerBodyStmtInner(bs triggerBodyStmt, trig *trigCompileC
 	if name, attached := db.routedTriggerBodyTarget(bs, trig); name != "" {
 		return db.compileRoutedTriggerBody(bs, trig, name, attached)
 	}
+	if sels, ok := db.renameReaderStepSelects(bs, trig); ok {
+		return db.compileRenameReaderStep(sels, trig)
+	}
 	switch {
 	case bs.insert != nil:
 		return withCountsChanges(db.compileInsertStmt(applyOrconfInsert(trig.orconf, trig.orconfSet, bs.insert), trig))

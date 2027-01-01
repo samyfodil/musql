@@ -95,6 +95,75 @@ func TestAlterSchema863(t *testing.T) {
 	}
 }
 
+// ALTER TABLE of an attached table re-checks TEMP triggers against every
+// database of the connection: a missing table or column anywhere in the body
+// refuses it, a body reading or writing main or the attachment does not (#863).
+func TestAlterAttachedSchema863(t *testing.T) {
+	bodies := []string{
+		"WHEN 1 IN (SELECT g FROM gone) BEGIN SELECT 1; END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT g FROM gone); END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT g FROM main.gone); END",
+		"BEGIN SELECT 1 FROM main.at; END",
+		"BEGIN INSERT INTO y SELECT g FROM gone; END",
+		"BEGIN INSERT INTO y SELECT 1 WHERE 1 IN (SELECT g FROM gone); END",
+		"BEGIN INSERT INTO y VALUES((SELECT g FROM gone)); END",
+		"BEGIN INSERT INTO gone VALUES(1); END",
+		"BEGIN INSERT INTO at SELECT 1 WHERE 1 IN (SELECT g FROM gone); END",
+		"BEGIN UPDATE y SET k = (SELECT g FROM gone); END",
+		"BEGIN DELETE FROM y WHERE k IN (SELECT g FROM gone); END",
+		"BEGIN DELETE FROM y WHERE nope; END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT nope FROM y); END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT b FROM s); END",
+		"WHEN 1 IN (SELECT k FROM y) BEGIN SELECT 1; END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT g FROM at); END",
+		"BEGIN SELECT 1 WHERE 1 IN (SELECT g FROM aux.at); END",
+		"BEGIN INSERT INTO y SELECT b FROM aux.s WHERE a = new.rowid; END",
+		"BEGIN UPDATE y SET k = (SELECT b FROM s WHERE a = new.rowid); END",
+		"BEGIN UPDATE at SET g = (SELECT b FROM s) WHERE g IN (SELECT k FROM y); END",
+		"BEGIN INSERT INTO at(g) VALUES((SELECT b FROM s)); END",
+		"BEGIN INSERT INTO y VALUES(1) ON CONFLICT DO NOTHING; END",
+		"BEGIN INSERT INTO y VALUES((SELECT g FROM gone)) ON CONFLICT DO NOTHING; END",
+		"BEGIN INSERT INTO y VALUES(1) ON CONFLICT(k) DO NOTHING; END",
+		"BEGIN INSERT INTO y VALUES(1) ON CONFLICT(nope) DO NOTHING; END",
+	}
+	alters := []string{
+		"ALTER TABLE aux.s RENAME TO s2",
+		"ALTER TABLE aux.s RENAME COLUMN b TO bb",
+		"ALTER TABLE aux.s DROP COLUMN b",
+	}
+	for _, on := range []string{"d", "y"} {
+		for _, body := range bodies {
+			for _, alter := range alters {
+				pureDB, mattnDB, _, _ := openPair(t, "attached863")
+				pureDB.SetMaxOpenConns(1)
+				mattnDB.SetMaxOpenConns(1)
+				label := fmt.Sprintf("ON %s / %s", on, body)
+				for _, q := range []string{
+					"ATTACH ':memory:' AS aux", "CREATE TABLE aux.s(a,b)", "CREATE TABLE aux.at(g)",
+					"CREATE TEMP TABLE d(x)", "CREATE TABLE y(k)", "CREATE TABLE gone(g)",
+					"CREATE TEMP TRIGGER tt AFTER INSERT ON " + on + " " + body, "DROP TABLE gone", alter,
+				} {
+					_, perr := pureDB.Exec(q)
+					_, merr := mattnDB.Exec(q)
+					if fmt.Sprint(perr) != fmt.Sprint(merr) {
+						t.Errorf("%s: %s:\n musql %v\n     C %v", label, q, perr, merr)
+					}
+				}
+				for _, q := range []string{
+					"SELECT group_concat(sql, char(10)) FROM aux.sqlite_schema",
+					"SELECT group_concat(sql, char(10)) FROM sqlite_temp_schema",
+				} {
+					if p, m := schema863Text(pureDB, q), schema863Text(mattnDB, q); p != m {
+						t.Errorf("%s / %s: %s:\n musql %s\n     C %s", label, alter, q, p, m)
+					}
+				}
+				pureDB.Close()
+				mattnDB.Close()
+			}
+		}
+	}
+}
+
 // A trigger reading a table-valued function fires (#863).
 func TestTriggerReadsTableFunction863(t *testing.T) {
 	pureDB, mattnDB, _, _ := openPair(t, "tvf863")

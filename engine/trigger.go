@@ -2154,7 +2154,7 @@ func (db *DB) checkTriggerTempScope(trs []*triggerMeta) error {
 			// sqlite3LocateTable finds a view or virtual table as well.
 			if tempTables[r33sFoldIdent(name)] && db.findTableMetaIn(scopeMain, name) == nil &&
 				db.findViewMetaIn(scopeMain, name) == nil && db.findVtabMetaIn(scopeMain, name) == nil {
-				return resolvef(errNoSuchTable, "engine: no such table: main.%s", name)
+				return resolvef(errNoSuchTable, "engine: no such table: %s.%s", localSchemaOr(db.localSchema), name)
 			}
 		}
 	}
