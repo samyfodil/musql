@@ -246,7 +246,7 @@ func (p *ReadOnlyPager) nfBindSelectIn(stmt *SelectStmt, topLevel, empty bool, o
 	}
 	b.selectStmt(cp, outer, role)
 	if b.abstain {
-		rp.decline(b.why)
+		rp.decline("reads a parenthesized join this engine cannot resolve as C's renaming parse does (" + b.why + ")")
 		return stmt, nil
 	}
 	if b.err != nil {

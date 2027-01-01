@@ -1673,6 +1673,29 @@ func (db *DB) triggerOnTemp(tr *triggerMeta) (on string, ok bool) {
 	return stmt.table, true
 }
 
+// renameTriggerTable is the table tr fires on, or nil. In an attachment's own
+// session a TEMP trigger on a table outside TEMP fires on the connection's main
+// table, which this session reads through its "main" reader, so a stand-in
+// carries that table's columns.
+func (db *DB) renameTriggerTable(tr *triggerMeta, snapshot func() (*ReadOnlyPager, error)) (*tableMeta, error) {
+	if !tr.isTemp || tr.tableIsTemp || !isAttachedSession(db.localSchema) {
+		return db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table), nil
+	}
+	p, err := snapshot()
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := p.attachedReaderNamed("main"); !ok {
+		return nil, nil
+	}
+	jts, err := p.resolveFromColumns([]FromItem{{Schema: "main", Table: tr.table}})
+	if err != nil || len(jts) != 1 || jts[0].tbl == nil {
+		return nil, nil
+	}
+	rt := jts[0].tbl
+	return &tableMeta{name: rt.name, cols: rt.cols, withoutRowid: rt.withoutRowid}, nil
+}
+
 // tempTriggerReparse is why tr, re-parsed as a TEMP trigger on the TEMP object
 // on, fails (sqlite3BeginTrigger, renameResolveTrigger), or "".
 func (db *DB) tempTriggerReparse(tr *triggerMeta, on string, legacy bool, snapshot func() (*ReadOnlyPager, error)) (string, error) {
@@ -5482,14 +5505,20 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
 	// TEMP object's unqualified names search TEMP, MAIN and attachments
 	// (build.c:373), while a MAIN object's are pinned to its own schema at CREATE
 	// (attach.c:492; trigger.c:346; build.c:3032).
+	snapshot := func() (*ReadOnlyPager, error) {
+		if pager == nil {
+			p, err := db.SnapshotPager()
+			if err != nil {
+				return nil, err
+			}
+			pager = p
+		}
+		return pager, nil
+	}
 	missing := func(names []string, pinned bool) (string, error) {
 		for _, n := range names {
-			if pager == nil {
-				p, err := db.SnapshotPager()
-				if err != nil {
-					return "", err
-				}
-				pager = p
+			if _, err := snapshot(); err != nil {
+				return "", err
 			}
 			it := FromItem{Table: n}
 			if pinned {
@@ -5537,7 +5566,11 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
 		// (fkey2.test 14.2tmp).
 		// A body reading a parenthesized join C nests is left to
 		// schemaObjectsResolveCompiled, which resolves it as C's renaming parse does.
-		if trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table); trTbl != nil && !onTemp && !triggerReadsNestedGroup(tr) {
+		trTbl, err := db.renameTriggerTable(tr, snapshot)
+		if err != nil {
+			return err
+		}
+		if trTbl != nil && !onTemp && !triggerReadsNestedGroup(tr) {
 			if verr := db.validateTriggerExprsOnce(trTbl, tr.event, []*triggerMeta{tr}); verr != nil {
 				if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
 					return fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg)
@@ -5803,7 +5836,10 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 			}
 			_, err = db.compileViewFirePlanFor(cols, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		} else {
-			trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table)
+			trTbl, terr := db.renameTriggerTable(tr, snapshot)
+			if terr != nil {
+				return terr
+			}
 			if trTbl == nil {
 				continue
 			}
@@ -5813,14 +5849,11 @@ func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, c
 			note(tr.isTemp, tr.schemaSeq, rerr)
 			continue
 		}
-		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn)
 		// A pinned body names its own database's table ("no such table: main.x"),
-		// a TEMP one the bare name. An attachment's own session compiles a TEMP
-		// body without the connection's routing to the other databases, so a miss
-		// there is not C's.
-		if !ok && (!tr.isTemp || db.localSchema == "" || isStarMiss(err)) {
-			msg, ok = resolutionReason(err, errNoSuchTable)
-		}
+		// a TEMP one the bare name. A TEMP body reads the connection's other
+		// databases through this session's readers, and a step writing one is
+		// resolved there (renameReaderStepSelects), so its miss is C's too.
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn, errNoSuchTable)
 		if ok {
 			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
 		}
@@ -5922,9 +5955,114 @@ func (rp *renameParseState) outcome(kind, name, suffix string) error {
 	case rp.err != nil:
 		return fmt.Errorf("engine: error in %s %s%s: %s", kind, name, suffix, strings.TrimPrefix(rp.err.Error(), "engine: "))
 	case rp.declined != "":
-		return renameDeclinedError(fmt.Sprintf("engine: unsupported: ALTER TABLE: %s %s reads a parenthesized join this engine cannot resolve as C's renaming parse does (%s)", kind, name, rp.declined))
+		return renameDeclinedError(fmt.Sprintf("engine: unsupported: ALTER TABLE: %s %s %s", kind, name, rp.declined))
 	}
 	return nil
+}
+
+// renameReaderStepSelects is renameResolveTrigger's resolve of a TEMP trigger
+// step whose target only a reader of this session holds -- another database of
+// the connection, which the write compilers cannot reach: the step's SELECT,
+// then "SELECT <SET values> FROM <target>, <FROM> WHERE <where>" (alter.c:1366-1420).
+// Only during an ALTER's re-check.
+func (db *DB) renameReaderStepSelects(bs triggerBodyStmt, trig *trigCompileCtx) ([]*SelectStmt, bool) {
+	if db.renameParse == nil || trig == nil || !trig.isTemp {
+		return nil, false
+	}
+	var sels, upserts []*SelectStmt
+	var target FromItem
+	var from []FromItem
+	var cols []SelectColumn
+	var where Expr
+	switch {
+	case bs.insert != nil:
+		in := bs.insert
+		target = FromItem{Schema: in.schema, Table: in.table, Alias: in.alias}
+		if in.selectStmt != nil {
+			sels = append(sels, in.selectStmt)
+		}
+		for _, row := range in.rows {
+			sel := &SelectStmt{}
+			for _, e := range row {
+				sel.Columns = append(sel.Columns, SelectColumn{Expr: e})
+			}
+			sels = append(sels, sel)
+		}
+		for u := in.upsert; u != nil && db.readerHoldsStepTarget(target); u = u.next {
+			if !u.doNothing || slices.ContainsFunc(u.targetQuals, func(q []string) bool { return len(q) > 0 }) {
+				db.renameParse.decline("upserts into another database, which this engine cannot resolve as C's renaming parse does")
+				return nil, true
+			}
+			if len(u.targetCols) > 0 {
+				sel := &SelectStmt{From: []FromItem{target}, Where: u.targetWhere}
+				for _, c := range u.targetCols {
+					sel.Columns = append(sel.Columns, SelectColumn{Expr: ColumnExpr{Name: c}})
+				}
+				upserts = append(upserts, sel)
+			}
+		}
+	case bs.update != nil:
+		up := bs.update
+		target = FromItem{Schema: up.schema, Table: up.table, Alias: up.alias}
+		from, where = up.from, up.where
+		for _, a := range up.sets {
+			cols = append(cols, SelectColumn{Expr: a.expr})
+		}
+	case bs.delete != nil:
+		target = FromItem{Schema: bs.delete.schema, Table: bs.delete.table, Alias: bs.delete.alias}
+		where = bs.delete.where
+	default:
+		return nil, false
+	}
+	if !db.readerHoldsStepTarget(target) {
+		return nil, false
+	}
+	if len(cols) == 0 {
+		cols = []SelectColumn{{Star: true}}
+	}
+	sels = append(sels, &SelectStmt{Columns: cols, From: append([]FromItem{target}, from...), Where: where})
+	return append(sels, upserts...), true
+}
+
+// readerHoldsStepTarget reports whether a body step's target is a table or
+// view this session's own catalogs lack and one of its readers holds.
+func (db *DB) readerHoldsStepTarget(it FromItem) bool {
+	switch {
+	case it.Schema == "":
+		if db.findTableMeta(it.Table) != nil || db.findViewMeta(it.Table) != nil || db.findVtabMeta(it.Table) != nil {
+			return false
+		}
+	case isTempSchemaQualifier(it.Schema) || equalFoldName(it.Schema, localSchemaOr(db.localSchema)):
+		return false
+	}
+	for _, ar := range db.attachedReaders {
+		if ar.pager == nil || it.Schema != "" && ar.name != r33sFoldIdent(it.Schema) {
+			continue
+		}
+		rows, err := ar.pager.Schema()
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if (r.Type == "table" || r.Type == "view") && equalFoldName(r.Name, it.Table) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// compileRenameReaderStep resolves sels in the trigger's context; the program
+// it returns stands in for the step and is never run.
+func (db *DB) compileRenameReaderStep(sels []*SelectStmt, trig *trigCompileCtx) (*Program, error) {
+	for _, sel := range sels {
+		if _, err := db.compileTriggerBodyStmtInner(triggerBodyStmt{sel: sel}, trig); err != nil {
+			return nil, err
+		}
+	}
+	c := &compiler{}
+	c.emit(Instruction{Op: OpHalt})
+	return &Program{Insns: c.insns}, nil
 }
 
 // indexesOnTempShadow is the first index outside TEMP whose re-parse fails

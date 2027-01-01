@@ -90,11 +90,6 @@ func noSuchStarTable(name string) error {
 	return &typedError{msg: msg, semantic: true, kind: errNoSuchTable, reason: msg, starName: true}
 }
 
-func isStarMiss(err error) bool {
-	var te *typedError
-	return errors.As(err, &te) && te.starName
-}
-
 // usingColumnErr is sqlite3ProcessJoin's "cannot join using column" error.
 func usingColumnErr(name string) error {
 	return semanticKindf(errUsingColumn, "engine: cannot join using column %s - column not present in both tables", name)

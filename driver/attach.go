@@ -802,7 +802,8 @@ func (c *Conn) firstOwner(name string, types ...string) string {
 
 // ddlTargetErr names the attached database in an error about a DDL statement
 // route sent there with its target qualified "main" (MainQualifyDDLTarget), as C
-// names it: shown.
+// names it: shown. An ALTER's "error in trigger tt: ..." names the trigger's own
+// database already, and a TEMP trigger's "main." is the connection's main.
 func ddlTargetErr(err error, shown string) error {
 	if err == nil {
 		return nil
@@ -810,7 +811,7 @@ func ddlTargetErr(err error, shown string) error {
 	msg := err.Error()
 	for _, kind := range []string{"table", "index", "view", "trigger"} {
 		pre := "no such " + kind + ": main."
-		if i := strings.Index(msg, pre); i >= 0 {
+		if i := strings.Index(msg, pre); i >= 0 && !strings.Contains(msg[:i], "error in trigger ") {
 			return &parityError{msg: msg[:i] + "no such " + kind + ": " + shown + "." + msg[i+len(pre):], cause: err}
 		}
 	}
