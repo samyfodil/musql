@@ -2058,6 +2058,9 @@ func (c *compiler) emitReturning(db *DB, tbl *tableMeta, ret []SelectColumn, row
 				// Decline, not a semantic error: a live sub-program has no enclosing compiler,
 				// so a subquery correlated to the affected row fails "no such column", which C
 				// answers via NC_UBaseReg (trigger.c:1074).
+				if errors.Is(cerr, errCompoundOrderTerm) {
+					return nil, cerr
+				}
 				return nil, fmt.Errorf("%w: subquery in RETURNING: %w", errVDBEUnsupported, kindOnly(cerr))
 			}
 			return nil, cerr

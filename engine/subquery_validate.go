@@ -35,6 +35,15 @@ var (
 	errUsingColumn     = errors.New("cannot join using column")
 )
 
+// errCodedLate marks an error C raises only as it codes the statement, after
+// every name and a compound's ORDER BY are resolved.
+var errCodedLate = errors.New("raised when coded")
+
+// codedLatef is semanticf for an error errCodedLate marks.
+func codedLatef(format string, args ...any) error {
+	return semanticKindf(errCodedLate, format, args...)
+}
+
 // typedError carries errVDBESemantic or a resolution kind without putting its
 // text in front of the message: errors.Is holds, and Error() is exactly the
 // error C SQLite raises. Wrapping with "%w: %v" used to leak "vdbe: semantic

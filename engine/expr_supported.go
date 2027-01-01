@@ -202,6 +202,9 @@ func checkExprSupported(e Expr) error {
 			}
 			return checkSubqueryColumnsSupported(sub)
 		}
+		if rowCompareMisused(x.Op, x.L, x.R) {
+			return semanticf("engine: row value misused")
+		}
 		return checkExprsSupported(x.L, x.R)
 	case IsNullExpr:
 		return checkExprSupported(x.X)
@@ -300,7 +303,7 @@ func checkExprSupported(e Expr) error {
 		// so it must reach the caller as the statement's error rather than inside
 		// "VDBE-only: ... (no fallback)", which is what "SELECT (1,2)" used to
 		// read as.
-		return semanticf("engine: row value misused")
+		return codedLatef("engine: row value misused")
 	default:
 		return fmt.Errorf("engine: unsupported expression %T", e)
 	}

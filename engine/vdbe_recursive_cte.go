@@ -962,20 +962,16 @@ func (p *ReadOnlyPager) recursiveOrder(name string, b *cteBinding, cols []column
 	if !arms[0].ok {
 		return nil, nil, fmt.Errorf("%w: %w", errVDBEUnsupported, errCompoundOrderUnsupported)
 	}
-	names := make([]string, len(arms[0].outCols))
-	for i, oc := range arms[0].outCols {
-		names[i] = oc.name
-	}
 	for i := range arms {
 		arms[i].trig, arms[i].outer, arms[i].compiled = enclosingTriggerCtx(outer), outer, true
 	}
-	for k, ot := range terms {
-		j, err := resolveCompoundOrderIndex(ot.Expr, names, arms, k+1)
-		if err != nil {
-			return nil, nil, declineOrSemantic(err)
-		}
+	idx, err = resolveCompoundOrder(terms, arms[0].names(), arms)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ot := range terms {
 		c, _ := topExprCollation(nil, ot.Expr)
-		idx, coll = append(idx, j), append(coll, c)
+		coll = append(coll, c)
 	}
 	return idx, coll, nil
 }

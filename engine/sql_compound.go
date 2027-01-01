@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -350,7 +351,7 @@ func resolveCompoundOrderIndex(e Expr, cols []string, arms []armOutput, term int
 	stripped := stripOrderCollate(e)
 	if n, ok := orderByOrdinal(stripped); ok {
 		if n < 1 || int(n) > len(cols) {
-			return 0, semanticf("%s ORDER BY term out of range - should be between 1 and %d",
+			return 0, semanticKindf(errCompoundOrderTerm, "%s ORDER BY term out of range - should be between 1 and %d",
 				sqliteOrdinalWord(term), len(cols))
 		}
 		return int(n) - 1, nil
@@ -401,12 +402,38 @@ func resolveCompoundOrderIndex(e Expr, cols []string, arms []armOutput, term int
 	}
 	// A term that matched no arm is the term C rejects (resolve.c:1699-1702,
 	// "%r ORDER BY term does not match any column in the result set"), where
-	// every arm was compared as C compares: a column reference, or a term
-	// exprCompareTri compares. Any other term keeps the decline.
-	if _, isCol := stripped.(ColumnExpr); isCol || compoundTermComparable(stripped) {
-		return 0, semanticf("engine: %s ORDER BY term does not match any column in the result set", sqliteOrdinalWord(term))
+	// every arm was compared as C compares: a column reference, a term
+	// exprCompareTri compares, a row value, or a term holding a subquery. Any
+	// other term keeps the decline.
+	_, isCol := stripped.(ColumnExpr)
+	_, isRow := stripped.(RowExpr)
+	if isCol || isRow || compoundTermComparable(stripped) || exprContainsSubquery(stripped) {
+		return 0, semanticKindf(errCompoundOrderTerm, "engine: %s ORDER BY term does not match any column in the result set", sqliteOrdinalWord(term))
 	}
 	return 0, errCompoundOrderUnsupported
+}
+
+// errCompoundOrderTerm marks the errors resolveCompoundOrderBy raises.
+var errCompoundOrderTerm = errors.New("compound ORDER BY term")
+
+// resolveCompoundOrder is resolveCompoundOrderIndex of every term, the
+// ordinals first: C checks each one's range in its first pass over the arms,
+// and reports a term no arm matched only after the last.
+func resolveCompoundOrder(terms []OrderTerm, cols []string, arms []armOutput) ([]int, error) {
+	idx := make([]int, len(terms))
+	for _, ordinals := range []bool{true, false} {
+		for i, ot := range terms {
+			if _, ok := orderByOrdinal(stripOrderCollate(ot.Expr)); ok != ordinals {
+				continue
+			}
+			j, err := resolveCompoundOrderIndex(ot.Expr, cols, arms, i+1)
+			if err != nil {
+				return nil, declineOrSemantic(err)
+			}
+			idx[i] = j
+		}
+	}
+	return idx, nil
 }
 
 // errCompoundOrderUnsupported is the single decline resolveCompoundOrderIndex
@@ -458,6 +485,33 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 		}
 		return 0, triNo
 	}
+	if exprContainsSubquery(term) {
+		// A subquery never compares equal (EP_xIsSelect).
+		return 0, triNo
+	}
+	if row, ok := term.(RowExpr); ok {
+		// A row value equals only another (TK_VECTOR) of its width, element
+		// by element.
+		noCols := func(e Expr) bool { return sameTermColumns(e, func(ColumnExpr) bool { return false }) }
+		for i := 0; i < ncols && i < len(arm.outCols); i++ {
+			out, ok := stripOrderCollate(arm.outCols[i].expr).(RowExpr)
+			if !ok || len(out.Elems) != len(row.Elems) {
+				continue
+			}
+			m := triYes
+			for j, el := range row.Elems {
+				if !noCols(out.Elems[j]) || !noCols(el) {
+					m = triAnd(m, triUnknown)
+					continue
+				}
+				m = triAnd(m, exprCompareTri(out.Elems[j], el, nil))
+			}
+			if m != triNo {
+				return i, m
+			}
+		}
+		return 0, triNo
+	}
 	if !compoundTermComparable(term) {
 		for i := 0; i < ncols && i < len(arm.outCols); i++ {
 			if exprEqual(term, arm.outCols[i].expr) {
@@ -505,7 +559,7 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 				return triNo
 			}
 			return triUnknown
-		case xk == refNone && yk != refAmbiguous && yk != refUnknown && arm.resolvesOutward(x):
+		case xk == refNone && yk != refAmbiguous && yk != refUnknown && arm.reachesOutward(x):
 			// An enclosing query's column is not one of this arm's.
 			return triNo
 		case xk == refNone || xk == refAmbiguous || xk == refUnknown || yk == refUnknown:
@@ -540,7 +594,7 @@ func (a armOutput) columnLiteral(x, y Expr) tri {
 		return triNo
 	case c.FallbackLiteral.Typ != Text:
 		return triUnknown // TK_TRUEFALSE
-	case result && a.resolvesOutward(c):
+	case result && a.reachesOutward(c):
 		return triNo
 	case result && !a.nowhere(c):
 		return triUnknown
@@ -673,19 +727,73 @@ func (a armOutput) nowhere(c ColumnExpr) bool {
 	return errors.Is(err, errNoSuchColumn)
 }
 
-// sameOuter compares a result reference x with y, an enclosing query's column
-// that a result alias put in the term.
-func (a armOutput) sameOuter(x, y ColumnExpr) tri {
-	yat, yk, yid, ok := a.outerRef(y)
+// reachesOutward reports whether c, which names nothing in this arm, is an
+// enclosing query's column.
+func (a armOutput) reachesOutward(c ColumnExpr) bool {
+	if a.resolvesOutward(c) {
+		return true
+	}
+	_, ok := a.outerRead(c)
+	return ok
+}
+
+// outerRead is the code the enclosing compile reads c with, a name this arm
+// does not hold and the schema-only chain does not reach: past a register
+// row outerSchemaCtx stops at, such as an upsert's "excluded" or a RETURNING
+// row. ok is false where the compile does not resolve it.
+func (a armOutput) outerRead(c ColumnExpr) ([]Instruction, bool) {
+	if !a.compiled || a.ctx == nil || a.resolvesOutward(c) {
+		return nil, false
+	}
+	c.FallbackLiteral = nil
+	probe := &compiler{pager: a.ctx.pager, outer: a.outer, trig: a.trig}
+	reg, err := probe.compileExpr(c)
+	if err != nil || len(probe.insns) == 0 {
+		return nil, false
+	}
+	return append(probe.insns, Instruction{P1: reg}), true
+}
+
+// sameRead compares x and y, enclosing queries' columns outerRead reads: one
+// column is read with the same code, and a rowid with other code than the
+// INTEGER PRIMARY KEY it may be.
+func (a armOutput) sameRead(x, y ColumnExpr) tri {
+	yc, ok := a.outerRead(y)
 	if !ok {
 		return triUnknown
 	}
+	xc, ok := a.outerRead(x)
+	switch {
+	case !ok && (a.resolvesOutward(x) || a.nowhere(x)):
+		return triNo
+	case !ok:
+		return triUnknown
+	}
+	same := slices.EqualFunc(xc, yc, func(p, q Instruction) bool {
+		return p.Op == q.Op && p.P1 == q.P1 && p.P2 == q.P2 && p.P3 == q.P3 && p.P5 == q.P5 && p.P4 == nil && q.P4 == nil
+	})
+	switch {
+	case same:
+		return triYes
+	case isRowidAliasName(x.Name) || isRowidAliasName(y.Name) || slices.ContainsFunc(append(xc, yc...), func(i Instruction) bool { return i.P4 != nil }):
+		return triUnknown
+	}
+	return triNo
+}
+
+// sameOuter compares a result reference x with y, an enclosing query's column
+// that a result alias put in the term.
+func (a armOutput) sameOuter(x, y ColumnExpr) tri {
 	switch k, _ := a.ref(x); k {
 	case refNone:
 	case refAmbiguous, refUnknown:
 		return triUnknown
 	default:
 		return triNo
+	}
+	yat, yk, yid, ok := a.outerRef(y)
+	if !ok {
+		return a.sameRead(x, y)
 	}
 	xat, xk, xid, ok := a.outerRef(x)
 	switch {
@@ -773,6 +881,10 @@ func (a armOutput) aliasFollowed(e Expr) (Expr, tri) {
 					x.FallbackLiteral = nil
 					return x
 				}
+				if _, ok := a.outerRead(x); ok {
+					x.FallbackLiteral = nil
+					return x
+				}
 				if x.FallbackLiteral != nil && x.FallbackLiteral.Typ == Text && a.nowhere(x) {
 					return LiteralExpr{Val: *x.FallbackLiteral}
 				}
@@ -847,6 +959,15 @@ type armOutput struct {
 	// is: it decides a name no scope here holds.
 	outer    *compiler
 	compiled bool
+}
+
+// names is the arm's result column names.
+func (a armOutput) names() []string {
+	names := make([]string, len(a.outCols))
+	for i, oc := range a.outCols {
+		names[i] = oc.name
+	}
+	return names
 }
 
 // scopes is the arm's schema-only FROM scope (one tableScope per FROM item),
