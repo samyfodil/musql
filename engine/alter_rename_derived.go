@@ -1,5 +1,7 @@
 package engine
 
+import "slices"
+
 // derivedRename attributes each reference to a renamed column in a trigger or
 // view body that reads a derived table -- a FROM subquery or a CTE -- which may
 // expose a column of that name. renameColumnFunc (alter.c) edits exactly the
@@ -89,6 +91,26 @@ type drWalk struct {
 	aliases []byteSpan   // parser.aliasSpans: names the rewrite never edits
 	ends    map[int]bool // where each attributed reference ends
 	res     derivedRename
+	// standIn holds the items of each stand-in's span (FromItem.NestedGroupSpan).
+	standIn map[*FromItem][]drItem
+	// frozen counts the clauses being walked that C's rename walk never
+	// reaches: a reference there is never renamed.
+	frozen int
+	// cte is the CTE body being resolved on its own (renameWalkWith), nil
+	// outside one. cteFailed: a reference to the name failed to resolve in an
+	// unused one; cteRenamed: one in any body was renamed.
+	cte                   *drCTE
+	cteFailed, cteRenamed bool
+	// text is the object's SQL; quoted, that the reference being resolved
+	// is written in double quotes.
+	text   string
+	quoted bool
+}
+
+// drCTE is one CTE body resolved by renameWalkWith: unused, when no FROM item
+// in the object names it.
+type drCTE struct {
+	unused bool
 }
 
 // triggerDerivedRename is renameDerivedAttribution for a trigger.
@@ -101,7 +123,7 @@ func triggerDerivedRename(tr *triggerMeta, tblName, oldName string, hasCol func(
 // has the column by construction, before or after the rename lands. views
 // finds a view by name, as the schema stood before the rename.
 func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
-	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, view: views, ends: map[int]bool{}}
+	d := &drWalk{tbl: tblName, old: oldName, hasCol: hasCol, view: views, ends: map[int]bool{}, text: sqlText}
 	d.res.ok = true
 	if view {
 		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
@@ -123,6 +145,13 @@ func renameDerivedAttribution(sqlText string, view bool, tblName, oldName string
 		for _, bs := range st.body {
 			d.step(bs)
 		}
+	}
+	// C's walk resolves an unused CTE body on its own and ignores the error:
+	// the first reference that fails stops it, and neither that one nor any
+	// it would have resolved after is renamed. Which ones come after is not
+	// modelled, so only a failure that renames nothing is served.
+	if d.cteFailed && d.cteRenamed {
+		d.res.ok = false
 	}
 	d.complete(sqlText)
 	return d.res
@@ -164,7 +193,9 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		if !equalFoldName(st.table, d.tbl) && (containsFoldName(st.cols, d.old) || upsertNamesColumn(st.upsert, d.old)) {
 			d.res.ok = false
 		}
-		w := d.with(st.ctes, nil)
+		w := d.with(st.ctes, nil, func(name string) bool {
+			return len(st.rows) > 0 || st.upsert != nil || drCTEUsed(st.selectStmt, name) || drCTEsUse(st.ctes, name)
+		})
 		for _, row := range st.rows {
 			for _, e := range row {
 				d.expr(e, nil, w)
@@ -180,16 +211,28 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 				}
 			}
 		}
-		w := d.with(st.ctes, nil)
+		w := d.with(st.ctes, nil, nil)
 		sc := &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}
 		sc.items = append(sc.items, d.fromItems(st.from, nil, w)...)
 		if pendingUsing(sc.items) {
 			d.res.ok = false
 		}
+		// renameWalkTrigger walks the step's FROM subqueries but not its ON
+		// clauses, which renameResolveTrigger resolves on a copy: nothing
+		// there is renamed. A group's own ONs are its subquery's, resolved
+		// inside no enclosing names.
 		for i, it := range st.from {
-			if !sc.items[i+1].hidden {
-				d.expr(it.On, sc, w)
+			if sc.items[i+1].hidden {
+				if g, first := groupScope(st.from, sc.items[1:], i, nil); !first {
+					if g != nil {
+						d.expr(it.On, g, w)
+					}
+					continue
+				}
 			}
+			d.frozen++
+			d.expr(it.On, sc, w)
+			d.frozen--
 		}
 		for _, a := range st.sets {
 			d.expr(a.expr, sc, w)
@@ -197,7 +240,7 @@ func (d *drWalk) step(bs triggerBodyStmt) {
 		d.expr(st.where, sc, w)
 	case bs.delete != nil:
 		st := bs.delete
-		w := d.with(st.ctes, nil)
+		w := d.with(st.ctes, nil, nil)
 		d.expr(st.where, &drScope{items: []drItem{d.tableItem(st.table, st.alias, 0)}}, w)
 	case bs.sel != nil:
 		d.selectStmt(bs.sel, nil, nil)
@@ -219,23 +262,45 @@ func upsertNamesColumn(u *upsertClause, name string) bool {
 }
 
 // with pushes a WITH clause and resolves each CTE body as renameWalkWith
-// (alter.c) does: on its own, outside any enclosing query.
-func (d *drWalk) with(ctes []CTEDef, outer *drWith) *drWith {
+// (alter.c) does: on its own, outside any enclosing query. used reports
+// whether a FROM item names a CTE; nil when that is not known.
+func (d *drWalk) with(ctes []CTEDef, outer *drWith, used func(name string) bool) *drWith {
 	if len(ctes) == 0 {
 		return outer
 	}
 	w := &drWith{ctes: ctes, outer: outer}
 	for i := range ctes {
+		prev := d.cte
+		d.cte = &drCTE{unused: used != nil && !used(ctes[i].Name)}
 		d.selectStmt(ctes[i].Select, nil, w)
+		d.cte = prev
 	}
 	return w
+}
+
+// drCTEUsed reports whether a FROM item anywhere in s names the CTE name.
+func drCTEUsed(s *SelectStmt, name string) bool {
+	if s == nil {
+		return false
+	}
+	own, other := nfCTEUses(s, name)
+	return own+other > 0
+}
+
+func drCTEsUse(ctes []CTEDef, name string) bool {
+	for i := range ctes {
+		if drCTEUsed(ctes[i].Select, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *drWalk) selectStmt(s *SelectStmt, outer *drScope, w *drWith) {
 	if s == nil {
 		return
 	}
-	w = d.with(s.CTEs, w)
+	w = d.with(s.CTEs, w, func(name string) bool { return drCTEUsed(s, name) })
 	compound := len(s.Compound) > 0
 	sc := d.core(s, outer, w, !compound)
 	if compound {
@@ -282,7 +347,7 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 	sc.ueList = true
 	for i, it := range s.From {
 		if on != nil {
-			g := on[i]
+			g := on[&s.From[i]]
 			if g == nil {
 				g = sc
 			}
@@ -292,6 +357,7 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 					d.expr(a, g, w)
 				}
 			}
+			d.spanOns(it.NestedGroupSpan, on, w)
 			continue
 		}
 		if sc.items[i].hidden {
@@ -656,7 +722,8 @@ func starOver(c SelectColumn, it FromItem) bool {
 
 func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem {
 	var items []drItem
-	for _, it := range from {
+	for i := range from {
+		it := &from[i]
 		name := it.Alias
 		if name == "" && it.Subquery == nil {
 			name = it.Table
@@ -665,7 +732,14 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 		derived := false
 		switch {
 		case it.NestedGroupSpan != nil:
-			item = drItem{unknown: true}
+			// An aliased group inside a group, a subquery of its members'
+			// columns (groupLists).
+			span := d.fromItems(it.NestedGroupSpan, outer, w)
+			if d.standIn == nil {
+				d.standIn = map[*FromItem][]drItem{}
+			}
+			d.standIn[it] = span
+			item, derived = drItem{has: anyHas(span), unknown: anyUnknown(span)}, true
 		case it.Subquery != nil:
 			d.selectStmt(it.Subquery, outer, w)
 			item, derived = d.outputs(it.Subquery, w, 0), true
@@ -704,42 +778,89 @@ func (d *drWalk) fromItems(from []FromItem, outer *drScope, w *drWith) []drItem 
 }
 
 // groupLists places each FROM item of s as C's parser nests it: for each, the
-// name context of the nested FROM list whose join it carries (nil for s's
+// name context of the nested FROM list whose join it carries (absent for s's
 // own list), each list seeing its own items and s's enclosing names, with a
-// group inside it seen through its alias and USING columns only. It marks
-// items nested, and the attribution fails on a USING of the name inside a
-// group that cannot be checked. nil when s has no group or its tree is not
-// the FROM items'.
-func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*drScope {
+// group inside it seen through its alias and USING columns only. An aliased
+// group inside a group is a stand-in (FromItem.NestedGroupSpan) whose span
+// holds its members. It marks items nested, and the attribution fails on a
+// USING of the name inside a group that cannot be checked. nil when s has no
+// group or its tree is not the FROM items'.
+func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) map[*FromItem]*drScope {
 	if !cFromHasNested(s.cFrom) || len(items) != len(s.From) {
 		return nil
 	}
-	idx := make(map[int]int, len(s.From))
-	for i, it := range s.From {
-		if it.cID == 0 || it.NestedGroupSpan != nil {
-			return nil
+	// Each leaf by cID: its FromItem, its item, and the index in s.From of
+	// the item holding it.
+	type leafInfo struct {
+		from *FromItem
+		item drItem
+		top  int
+	}
+	leafOf := map[int]leafInfo{}
+	type standIn struct {
+		from *FromItem
+		cids []int
+	}
+	var standIns []standIn
+	var collect func(from []FromItem, its []drItem, top int) ([]int, bool)
+	collect = func(from []FromItem, its []drItem, top int) ([]int, bool) {
+		var cids []int
+		for j := range from {
+			t := top
+			if t < 0 {
+				t = j
+			}
+			if span := from[j].NestedGroupSpan; span != nil {
+				sub, ok := d.standIn[&from[j]]
+				if !ok || len(sub) != len(span) {
+					return nil, false
+				}
+				c, ok := collect(span, sub, t)
+				if !ok {
+					return nil, false
+				}
+				standIns = append(standIns, standIn{&from[j], c})
+				cids = append(cids, c...)
+				continue
+			}
+			if from[j].cID == 0 {
+				return nil, false
+			}
+			leafOf[from[j].cID] = leafInfo{&from[j], its[j], t}
+			cids = append(cids, from[j].cID)
 		}
-		idx[it.cID] = i
+		return cids, true
+	}
+	if _, ok := collect(s.From, items, -1); !ok {
+		return nil
 	}
 	var leaves func(n cSrcNode, out []int) []int
 	leaves = func(n cSrcNode, out []int) []int {
 		if n.leaf != 0 {
-			if i, ok := idx[n.leaf]; ok {
-				return append(out, i)
-			}
-			return append(out, -1)
+			return append(out, n.leaf)
 		}
 		for _, c := range n.sub {
 			out = leaves(c, out)
 		}
 		return out
 	}
-	on := make([]*drScope, len(items))
+	// carrier is the FromItem holding how a node joins the nodes before it:
+	// a leaf's own, an aliased group's stand-in, else its first leaf's.
+	carrier := func(n cSrcNode, cids []int) *FromItem {
+		if n.leaf == 0 {
+			for _, si := range standIns {
+				if slices.Equal(si.cids, cids) {
+					return si.from
+				}
+			}
+		}
+		return leafOf[cids[0]].from
+	}
+	on := map[*FromItem]*drScope{}
 	ok := true
-	// joins reports whether the node whose first item is i, of members,
-	// joins the nodes before it in its list (prev) on the name.
-	joins := func(i int, members, prev []drItem) bool {
-		it := s.From[i]
+	// joins reports whether the node carried by it, of members, joins the
+	// nodes before it in its list (prev) on the name.
+	joins := func(it *FromItem, members, prev []drItem) bool {
 		if containsFoldName(it.Using, d.old) {
 			return true
 		}
@@ -760,7 +881,12 @@ func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*dr
 		sc := &drScope{outer: outer}
 		for k, n := range nodes {
 			ls := leaves(n, nil)
-			if len(ls) == 0 || ls[0] < 0 {
+			for _, c := range ls {
+				if _, known := leafOf[c]; !known {
+					ok = false
+				}
+			}
+			if len(ls) == 0 || !ok {
 				ok = false
 				return nil, false
 			}
@@ -782,15 +908,14 @@ func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*dr
 				}
 				members[0].exposes = inner
 			} else {
-				members = []drItem{items[ls[0]]}
+				members = []drItem{leafOf[n.leaf].item}
 				members[0].hidden, members[0].nested, members[0].exposes, members[0].group = false, false, false, ""
 			}
 			members[0].using, members[0].right, members[0].full = false, false, false
 			if k > 0 {
-				i := ls[0]
-				on[i] = sc
-				if joins(i, members, out) {
-					it := s.From[i]
+				it := carrier(n, ls)
+				on[it] = sc
+				if joins(it, members, out) {
 					members[0].using = true
 					members[0].right, members[0].full = it.Join == JoinRight || it.Join == JoinFull, it.Join == JoinFull
 					exposes = true
@@ -817,12 +942,16 @@ func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*dr
 			ok = false
 			break
 		}
-		for m, i := range ls {
-			if i < 0 || !items[i].hidden {
+		for m, c := range ls {
+			i := leafOf[c].top
+			if !items[i].hidden {
 				ok = false
 				break
 			}
-			items[i].nested, items[i].exposes = true, m == 0 && exposes
+			items[i].nested = true
+			if m == 0 {
+				items[i].exposes = exposes
+			}
 		}
 	}
 	if !ok {
@@ -839,6 +968,20 @@ func (d *drWalk) groupLists(s *SelectStmt, items []drItem, outer *drScope) []*dr
 		}
 	}
 	return on
+}
+
+// spanOns resolves the ONs of a stand-in's members, each in the list
+// groupLists placed it in.
+func (d *drWalk) spanOns(span []FromItem, on map[*FromItem]*drScope, w *drWith) {
+	for j := range span {
+		it := &span[j]
+		if g := on[it]; g != nil {
+			d.expr(it.On, g, w)
+		} else if it.On != nil || len(it.TableFuncArgs) > 0 {
+			d.res.ok = false
+		}
+		d.spanOns(it.NestedGroupSpan, on, w)
+	}
 }
 
 func anyUnknown(items []drItem) bool {
@@ -1057,11 +1200,21 @@ func (d *drWalk) attribute(c ColumnExpr, resolve func() (rename, ok bool)) {
 	}
 	d.ends[sp.end] = true
 	d.res.refs = append(d.res.refs, sp)
-	rename, ok := resolve()
-	if !ok {
-		d.res.ok = false
-	} else if !rename {
+	if d.frozen > 0 {
+		// The text rewrite would edit it.
+		d.res.need = true
 		d.res.skip = append(d.res.skip, sp)
+		return
+	}
+	d.quoted = sp.start < len(d.text) && d.text[sp.start] == '"'
+	rename, ok := resolve()
+	switch {
+	case !ok:
+		d.res.ok = false
+	case !rename:
+		d.res.skip = append(d.res.skip, sp)
+	case d.cte != nil:
+		d.cteRenamed = true
 	}
 }
 
@@ -1083,6 +1236,11 @@ func (d *drWalk) resolve(c ColumnExpr, sc *drScope) (rename, ok bool) {
 	}
 	it, alias, ok := d.lookup(c, sc)
 	switch {
+	case ok && it == nil && !alias && d.cte != nil && d.cte.unused && !d.quoted:
+		// No such column: the walk's resolution of the body stops here. A
+		// double-quoted name would be a string that renameFixQuotes rewrites.
+		d.cteFailed = true
+		return false, true
 	case !ok || it == nil && !alias:
 		return false, false
 	case alias:

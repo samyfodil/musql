@@ -1072,6 +1072,8 @@ func (db *DB) alterVerify(temp bool, verb alterVerb) {
 // err, an error the program raised.
 func (db *DB) alterRun(tbl *tableMeta, verb alterVerb, err error) error {
 	db.alterVerify(tbl.isTemp, verb)
+	// A program that fails has still opened temp: C does while compiling it.
+	db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
 	db.trace().run()
 	return err
 }
@@ -1105,6 +1107,12 @@ func (db *DB) AlterTable(sqlText string) error {
 	return err
 }
 
+// addColumnText is the column definition C splices into the stored CREATE
+// TABLE: the statement's rest, comments included (sqlite3AlterFinishAddColumn).
+func addColumnText(rest string) string {
+	return strings.TrimRight(rest, sqlSpaces+";")
+}
+
 // AlterAddColumnDef returns the column definition an "ALTER TABLE ... ADD
 // [COLUMN] <def>" statement adds, verbatim -- the text alterTable splices into
 // the table's CREATE statement, parsed the same way -- and false for any other
@@ -1131,7 +1139,7 @@ func AlterAddColumnDef(sqlText string) (string, bool) {
 	if derr != nil || p.pos <= 0 || p.pos > len(toks) {
 		return "", false
 	}
-	text := trimmed[def.rawStart:toks[p.pos-1].End]
+	text := addColumnText(trimmed[def.rawStart:])
 	if expectDropTrailer(p, errPrefix) != nil {
 		return "", false
 	}
@@ -1292,7 +1300,7 @@ func (db *DB) alterTable(sqlText string) error {
 			if verr != nil {
 				return verr
 			}
-			return db.alterAddCheck(tbl, consName, trimmed[lp.End:rp.Start], alterRtrimConstraint(trimmed[first.Start:]))
+			return db.alterAddCheck(tbl, consName, trimmed[lp.End:rp.Start], alterRtrimConstraint(trimmed[first.Start:statementEnd(toks, len(trimmed))]))
 		}
 		p.consumeKeyword("COLUMN")
 		def, derr := parseAddColumnDef(p)
@@ -1302,7 +1310,7 @@ func (db *DB) alterTable(sqlText string) error {
 		if p.pos <= 0 || p.pos > len(toks) {
 			return fmt.Errorf("engine: internal error: %s ADD COLUMN: bad parser position", errPrefix)
 		}
-		def.rawText = trimmed[def.rawStart:toks[p.pos-1].End]
+		def.rawText = addColumnText(trimmed[def.rawStart:])
 		if terr := expectDropTrailer(p, errPrefix); terr != nil {
 			return terr
 		}
@@ -1382,7 +1390,7 @@ func (db *DB) alterTable(sqlText string) error {
 			if verr != nil {
 				return verr
 			}
-			return db.alterSetNotNull(tbl, colName, trimmed[colTok.Start:colTok.End], alterRtrimConstraint(trimmed[notTok.Start:]))
+			return db.alterSetNotNull(tbl, colName, trimmed[colTok.Start:colTok.End], alterRtrimConstraint(trimmed[notTok.Start:statementEnd(toks, len(trimmed))]))
 		}
 		return fmt.Errorf("engine: near %q: syntax error", p.tokenDesc(p.peek()))
 	}
@@ -4498,6 +4506,10 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 		return fmt.Errorf("engine: internal error: ALTER TABLE ADD COLUMN: could not locate a splice point in %s's own stored CREATE TABLE text", tbl.name)
 	}
 	newSQL := applyEdits(tbl.sql, []textEdit{{at, at, ", " + def.rawText}})
+	// A comment in the definition can swallow the column list's ")".
+	if _, lerr := parseTblColumnList(newSQL); lerr != nil {
+		return fmt.Errorf("engine: error in table %s after add column: incomplete input", tbl.name)
+	}
 
 	// A non-constant DEFAULT's fields are re-derived from the spliced schema text by
 	// the same code a reopen uses (schema_load_objects.go), taking the last column,
@@ -5110,6 +5122,10 @@ func (db *DB) alterSetNotNull(tbl *tableMeta, colName, colText, cons string) err
 	newSQL, err := sqliteAddConstraintSQL(dropped, cons, iCol)
 	if err != nil {
 		return err
+	}
+	// A comment in the constraint can swallow the column list's ")".
+	if _, lerr := parseTblColumnList(newSQL); lerr != nil {
+		return fmt.Errorf("engine: error in table %s after drop constraint: incomplete input", tbl.name)
 	}
 	return db.alterApplyConstraintSQL(tbl, newSQL)
 }
