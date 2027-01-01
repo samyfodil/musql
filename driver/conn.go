@@ -538,9 +538,26 @@ func (c *Conn) prepareImpl(query string) (driver.Stmt, error) {
 // statement" error to Exec/Query time) -- see ParseParamInfo's own doc
 // comment.
 func (c *Conn) prepareContextImpl(ctx context.Context, query string) (driver.Stmt, error) {
+	// sqlite3_prepare compiles a text's first statement and no more.
+	if engine.MayBeScript(query) {
+		if first, ok := engine.FirstStatement(query); ok {
+			query = first
+		}
+	}
 	st := &Stmt{}
 	if err := c.prepareInto(query, st); err != nil {
 		return nil, err
+	}
+	return st, nil
+}
+
+// PrepareScript prepares all of query, so that an Exec of the statement runs
+// what an unprepared Exec of the text does. Prepare stops at the first
+// statement, as sqlite3_prepare does.
+func (c *Conn) PrepareScript(query string) (driver.Stmt, error) {
+	st := &Stmt{}
+	if err := c.prepareInto(query, st); err != nil {
+		return nil, parityErr(err)
 	}
 	return st, nil
 }
@@ -553,10 +570,10 @@ func (c *Conn) prepareInto(query string, st *Stmt) error {
 	// parameters" for a leading CREATE without ever looking at the trailing
 	// text, so "CREATE TABLE u(x); INSERT INTO u VALUES(1)" prepared fine and
 	// then died at Exec -- creating nothing and inserting nothing, where real
-	// SQLite's exec runs both. mayBeScript keeps that off the hot path: it is a
-	// byte scan, and a ";" that turns out to be inside a string or a comment
-	// simply splits to one statement and falls through here unchanged.
-	if mayBeScript(query) {
+	// SQLite's exec runs both. engine.MayBeScript keeps that off the hot path:
+	// it is a byte scan, and a ";" that turns out to be inside a string or a
+	// comment simply splits to one statement and falls through here unchanged.
+	if engine.MayBeScript(query) {
 		if stmts, serr := engine.SplitStatements(query); serr == nil {
 			if len(stmts) > 1 {
 				*st = Stmt{conn: c, sqlText: query, script: stmts}
@@ -594,29 +611,6 @@ func (c *Conn) paramInfoOf(query string) (engine.ParamInfo, error) {
 		c.paramInfo[query] = info
 	}
 	return info, err
-}
-
-// mayBeScript reports whether query MIGHT need splitting: a ";" with anything
-// other than whitespace after it, a further ";" (an empty statement) included.
-// Deliberately crude -- it cannot tell a separator from a ";" inside a string
-// literal, and does not try, because its only job is to decide whether the
-// real (lexing) splitter is worth running. A false positive costs one lex; a
-// false negative is impossible, since every separator is a literal ";" byte.
-func mayBeScript(query string) bool {
-	// IndexByte scans a block at a time: a statement can be megabytes of
-	// literal text with no ';' in it at all.
-	i := strings.IndexByte(query, ';')
-	if i < 0 {
-		return false
-	}
-	for j := i + 1; j < len(query); j++ {
-		switch query[j] {
-		case ' ', '\t', '\r', '\n':
-		default:
-			return true
-		}
-	}
-	return false
 }
 
 // Close implements driver.Conn. It closes the connection's held sessions, and

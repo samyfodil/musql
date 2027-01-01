@@ -2201,6 +2201,10 @@ func unsupportedStatementErr(trimmed string) error {
 // copy. The driver's arguments are copies it made for the call
 // (database/sql's contract), so it passes them this way.
 func (db *DB) ExecArgsOwned(sqlText string, args []Value) (rowsAffected int64, lastInsertID int64, err error) {
+	sqlText, ok := withoutEmptyStatements(sqlText)
+	if !ok {
+		return 0, db.lastInsertRowid, nil
+	}
 	// Restored without a defer: nothing between here and the return recovers a
 	// panic, so a deferred restore bought nothing but its per-statement cost.
 	saved := db.argsOwned
@@ -2218,6 +2222,10 @@ func (db *DB) ExecArgsOwned(sqlText string, args []Value) (rowsAffected int64, l
 // returns rows affected and this *DB's last_insert_rowid after the statement
 // (only INSERT changes it, as with sqlite3_last_insert_rowid()).
 func (db *DB) ExecArgs(sqlText string, args []Value) (rowsAffected int64, lastInsertID int64, err error) {
+	sqlText, ok := withoutEmptyStatements(sqlText)
+	if !ok {
+		return 0, db.lastInsertRowid, nil
+	}
 	if db.plainWriteLane(sqlText) {
 		return db.execPlainWrite(sqlText, args)
 	}
