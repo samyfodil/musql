@@ -24,7 +24,8 @@ import (
 // the engine has nothing left to decide:
 //
 //   - every FROM item under a SELECT holding a group gets a synthetic alias,
-//     unique in the statement;
+//     unique in the statement, and so does every group's alias outside
+//     renaming;
 //   - every column reference C binds to such an item becomes a reference to
 //     that item by its synthetic alias, by column name or a rowid spelling;
 //   - each "*" in such a SELECT becomes the columns C expands it into, named
@@ -2349,10 +2350,31 @@ func (b *nfBinder) renameLeaves(sel *nfSel) {
 		}
 	}
 	walk(sel)
+	// Every reference C binds here now names a leaf. One left as written
+	// matched nothing at this level, so C looks for it outside; a group's
+	// alias, which the engine resolves as a qualifier over the members (and
+	// at any depth), must not catch it first. While renaming, the alias's
+	// text is still read, and lookup gives up on such a reference instead.
+	synth := map[string]string{}
+	hide := func(alias string) string {
+		if b.rename || alias == "" {
+			return alias
+		}
+		k := r33sFoldIdent(alias)
+		if synth[k] == "" {
+			b.synthSeq++
+			synth[k] = nfMarker + "g" + strconv.Itoa(b.synthSeq)
+		}
+		return synth[k]
+	}
 	var clear func(items []FromItem)
 	clear = func(items []FromItem) {
 		for i := range items {
 			items[i].GroupRebuildStarred, items[i].GroupRebuildQualStarred = false, false
+			items[i].GroupAlias = hide(items[i].GroupAlias)
+			if items[i].NestedGroupSpan != nil {
+				items[i].Alias = hide(items[i].Alias)
+			}
 			clear(items[i].NestedGroupSpan)
 		}
 	}

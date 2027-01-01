@@ -45,6 +45,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 )
 
 // buildUpdateFromSelect builds pass one of "UPDATE t SET ... FROM ... [WHERE
@@ -151,6 +152,44 @@ func buildUpdateFromSelect(stmt *updateStmt, tbl *tableMeta, lookup func(FromIte
 		return nil, 0, cerr
 	}
 	return &SelectStmt{CTEs: joinCTEs, Columns: cols, From: from, Where: stmt.where, upfromTable: true}, len(keyCols), nil
+}
+
+// upfromCFrom is the FROM tree of pass one, sel, as C builds it when the
+// statement's FROM clause, nodes, holds a parenthesized join C nests: the
+// target, then the FROM clause, wrapped into an SF_NestedFrom subquery when it
+// has two or more items (parse.y's UPDATE rule) and in a trigger step always
+// (sqlite3TriggerUpdateStep). A group's alias in the wrapper names nothing
+// outside it. nil otherwise, and where the target's key is read by position.
+func upfromCFrom(sel *SelectStmt, nodes []cSrcNode, trigger bool) []cSrcNode {
+	// "FROM" starts the list, so a leading unaliased group is spliced flat.
+	// The parser read it as not leading, which loses the alias of a group
+	// parenthesized alone, "((u JOIN t) AS k)": that is left as it was.
+	if len(nodes) > 0 && nodes[0].leaf == 0 && !nodes[0].hasAlias {
+		leaves := map[int]*FromItem{}
+		flatLeaves(sel.From, leaves)
+		for _, n := range nodes[0].sub {
+			if it := leaves[n.leaf]; n.leaf != 0 && (it == nil || it.HasGroupAlias) {
+				return nil
+			}
+		}
+		nodes = append(append([]cSrcNode(nil), nodes[0].sub...), nodes[1:]...)
+	}
+	if !cFromHasNested(nodes) {
+		return nil
+	}
+	if ce, ok := sel.Columns[0].Expr.(ColumnExpr); ok && ce.UsingPinned {
+		return nil
+	}
+	target := slices.IndexFunc(sel.From, func(it FromItem) bool { return it.UpdateTarget })
+	if target < 0 {
+		return nil
+	}
+	sel.From[target].cID = -1
+	out := []cSrcNode{{leaf: -1}}
+	if len(nodes) > 1 || trigger {
+		return append(out, cSrcNode{sub: nodes})
+	}
+	return append(out, nodes[0])
 }
 
 // updateFromItems is the FROM clause of pass one: the target and the
