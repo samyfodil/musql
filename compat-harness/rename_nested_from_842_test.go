@@ -84,9 +84,7 @@ var nested842Served = []nested842Case{
 }
 
 // nested842Declined are shapes this engine still declines under some ALTER:
-// a USING inside a group in an UPDATE step's FROM; an unused CTE whose body
-// fails to resolve beside another body renaming the column (where C's walk
-// stops is not modelled); and with full_column_names on and
+// a USING inside a group in an UPDATE step's FROM; and with full_column_names on and
 // short_column_names off, a "*" over an unaliased group, or a quoted name a
 // "*" gave a group's column ("j.t.w").
 var nested842Declined = []struct {
@@ -96,7 +94,6 @@ var nested842Declined = []struct {
 	alters []string
 }{
 	{"update-from-using", nil, nested842Trig(`UPDATE log SET z=1 FROM y JOIN (t JOIN t2 USING(v))`), nested842UsingAlters[:2]},
-	{"cte-unused-beside", nil, nested842Trig(`INSERT INTO log WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)), dd AS (SELECT w FROM t) SELECT 1`), nested842Alters[3:4]},
 	{"long-names-star-unaliased", nested842ShortOff, nested842View(`SELECT * FROM x JOIN (u JOIN t ON u.a=t.v)`), nested842Alters},
 	{"long-names-star-quoted", nested842ShortOff, nested842View(`SELECT * FROM x JOIN (u JOIN t ON u.a=t.v) AS j WHERE "j.t.w">0`), nested842Alters[:1]},
 }
@@ -301,6 +298,7 @@ var nested842Steps = []nested842Shape{
 	// An unused CTE's body stops at the first name it fails to resolve.
 	{"cte-unused-fails", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT w, t.w FROM x JOIN (u JOIN t ON u.a=t.v)) SELECT 1`)}, nil},
 	{"cte-unused-alias", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT j.w, w FROM x JOIN (u JOIN t ON u.a=t.v) AS j) SELECT 1`)}, nil},
+	{"cte-unused-beside", []string{nested842Trig(`INSERT INTO log WITH cc AS (SELECT w FROM x JOIN (u JOIN t ON u.a=t.v)), dd AS (SELECT w FROM t) SELECT 1`)}, nil},
 }
 
 // nested842OuterAlters adds the renames of the name a group hides, in the
