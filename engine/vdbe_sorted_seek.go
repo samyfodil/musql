@@ -25,7 +25,8 @@ type sortedRows struct {
 	orig    [][]Value
 	origIDs []uint64
 	// ints is rows' key column when every value is an INTEGER and it orders
-	// them first.
+	// them first, and nil too where its runs are too long to walk for
+	// one row (maxNativeBuiltRun).
 	ints []int64
 	// keyOrder is the order rows compares the hint's key columns in (0 is
 	// hint.col, j its more[j-1]); nil is that order itself. A probe wants
@@ -120,6 +121,11 @@ type intSortKey struct {
 	p     int32
 }
 
+// maxNativeBuiltRun is how many rows of its first key's run native code may walk
+// for a seek with further keys, averaged over the rows sought: about what
+// leaving for the VDBE costs. (maxNativeSortedRun is the segments'.)
+const maxNativeBuiltRun = 32
+
 func (cur *vdbeCursor) sortRowsBy(h *sortedSeekHint, enc TextEncoding) *sortedRows {
 	s := &sortedRows{hint: h}
 	if !cur.materialized || cur.sub != nil || cur.vt != nil || cur.segSrc != nil || len(cur.rowids) != len(cur.rows) || len(cur.rows) > 1<<31-1 {
@@ -193,12 +199,22 @@ func (cur *vdbeCursor) sortRowsBy(h *sortedSeekHint, enc TextEncoding) *sortedRo
 	}
 	// The key column's INTEGERs when it orders the rows first: a seek with
 	// further keys finds their run within its run, which VSortSeek serves
-	// whole, as the loop tests every conjunct.
+	// whole, as the loop tests every conjunct. Where those runs are long
+	// (walked: the rows that seeking each row's own key walks, in all) the
+	// seek is left to the VDBE, which searches by every key.
 	var ints []int64
 	if lead >= 1 && order[0] == 0 && !slices.ContainsFunc(keys, func(e intSortKey) bool { return e.nulls&1 != 0 }) {
 		ints = make([]int64, n)
+		walked, start := 0, 0
 		for i := range keys {
 			ints[i] = keys[i].k[0]
+			if ints[i] != ints[start] {
+				start = i
+			}
+			walked += 2*(i-start) + 1 // a run of r rows adds up to r*r
+		}
+		if len(h.more) > 0 && walked > n*maxNativeBuiltRun {
+			ints = nil
 		}
 	}
 	s.rows, s.ids, s.ints = make([][]Value, n), make([]uint64, n), ints
