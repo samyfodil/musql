@@ -1611,9 +1611,10 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	// Under legacy C still rewrites a trigger's ON clause when it names oldName, but
 	// skips the WHEN and body (alter.c:1854-1873); renameTriggerOnClauseLegacy does
 	// just that.
+	hasCol := db.renamedTableHasCol(tbl, oldName, newName)
 	if legacy {
 		db.renameTriggerOnClauseLegacy(tbl, oldName, newName)
-	} else if terr := db.renameTriggerReferences(tbl, oldName, newName); terr != nil {
+	} else if terr := db.renameTriggerReferences(tbl, oldName, newName, hasCol); terr != nil {
 		rollback()
 		return terr
 	}
@@ -1624,7 +1625,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 	// than seeing the new name. affectedViews is nil whenever legacy is on
 	// (see above), so this is a no-op then regardless.
 	if !legacy {
-		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", nil, nil); terr != nil {
+		if terr := applyViewRename(affectedViews, oldName, identRepl{name: newName, force: true, isTable: true}, "ALTER TABLE RENAME TO", "", hasCol, db.findViewMeta); terr != nil {
 			rollback()
 			return terr
 		}
@@ -1837,7 +1838,7 @@ func (db *DB) renameTriggerOnClauseLegacy(tbl *tableMeta, oldName, newName strin
 //
 // so that case is taken only when the whole-text rewrite coincides, else
 // declined.
-func (db *DB) renameTriggerReferences(tbl *tableMeta, oldName, newName string) error {
+func (db *DB) renameTriggerReferences(tbl *tableMeta, oldName, newName string, hasCol func(table, col string) bool) error {
 	shadowed := !tbl.isTemp && db.findTableMetaIn(createScope(true), oldName) != nil
 	// Under PRAGMA writable_schema=ON a trigger C SQLite cannot re-parse
 	// keeps its original text (alter.c:1884) -- see renameUnparsableObjects.
@@ -1893,7 +1894,25 @@ func (db *DB) renameTriggerReferences(tbl *tableMeta, oldName, newName string) e
 			}
 		}
 	}
-	return applyTriggerRename(affected, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", nil, nil)
+	return applyTriggerRename(affected, oldName, identRepl{name: newName, force: true, isTable: true}, true, "ALTER TABLE RENAME TO", "", hasCol, db.findViewMeta)
+}
+
+// renamedTableHasCol is tableHasColumn as the schema stood before tbl was
+// renamed from oldName to newName, for renameTableCTESkips; nil when another
+// table holds either name.
+func (db *DB) renamedTableHasCol(tbl *tableMeta, oldName, newName string) func(table, col string) bool {
+	if db.findTableMetaIn(createScope(!tbl.isTemp), newName) != nil || db.findTableMetaIn(scopeAny, oldName) != nil {
+		return nil
+	}
+	return func(table, col string) bool {
+		switch {
+		case equalFoldName(table, oldName):
+			return slices.ContainsFunc(tbl.cols, func(c columnInfo) bool { return equalFoldName(c.Name, col) })
+		case equalFoldName(table, newName):
+			return true
+		}
+		return db.tableHasColumn(table, col)
+	}
 }
 
 // applyTriggerRename rewrites oldName to repl in each trigger's stored SQL and
@@ -1961,6 +1980,13 @@ func applyTriggerRename(affected []*triggerMeta, oldName string, repl identRepl,
 		if isTable {
 			if colRefs, ok := r45TriggerColumnRefSkips(tr, oldName); ok {
 				skips.spans = append(skips.spans, colRefs...)
+			}
+			if hasCol != nil {
+				stops, ok := renameTableCTESkips(tr.sql, false, oldName, hasCol, views)
+				if !ok {
+					return fmt.Errorf("engine: unsupported: %s: trigger %s names %s in a CTE body where C's rename walk may stop before it, which this write path cannot place", verb, tr.name, oldName)
+				}
+				skips.spans = append(skips.spans, stops...)
 			}
 		} else if ownerTable != "" && hasCol != nil {
 			// A COLUMN rename: every reference this body carries that belongs
@@ -3383,6 +3409,13 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 			// this set is knowable for every affected view, or declined.
 			if strs, ok := r45FlatViewNameStrings(v.sql, oldName); ok {
 				extra = append(extra, strs...)
+			}
+			if hasCol != nil {
+				stops, ok := renameTableCTESkips(v.sql, true, oldName, hasCol, views)
+				if !ok {
+					return fmt.Errorf("engine: unsupported: %s: view %s names %s in a CTE body where C's rename walk may stop before it, which this write path cannot place", verb, v.name, oldName)
+				}
+				skips.spans = append(skips.spans, stops...)
 			}
 		} else {
 			// A COLUMN rename over a single-table view body -- see
@@ -5679,10 +5712,15 @@ func triggerUpdateFromHoldsGroup(tr *triggerMeta) bool {
 // WHEN clauses count too, and temp objects over a main table are reached
 // (alterSkipsCatalog). It runs after the cascade because the rewritten view
 // decides: "SELECT a AS a" or an explicit column list keeps the name. Only "no
-// such column" is promoted.
+// such column" is promoted. Under legacy_alter_table C resolves no trigger here
+// (renameTableTest), so a trigger the rewrite broke is left in place.
 func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 	var pager *ReadOnlyPager
+	legacy := db.LegacyAlterTable()
 	trigger := func(tr *triggerMeta) error {
+		if legacy {
+			return nil
+		}
 		// tbl is always LOCAL, so a trigger bound to an ATTACHed database's
 		// table (triggerMeta.tableAttachName) is never validated against
 		// IT here -- see renameTriggerReferences' identical guard. Without

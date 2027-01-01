@@ -16,6 +16,7 @@ var cte868Setup = []string{
 var cte868Alters = []string{
 	`ALTER TABLE x RENAME COLUMN b TO b2`,
 	`ALTER TABLE x RENAME COLUMN a TO a2`,
+	`ALTER TABLE x RENAME TO x2`,
 }
 
 // cte868Case is a SELECT a view and a trigger's INSERT read, the ALTERs it is
@@ -60,19 +61,30 @@ var cte868Served = []cte868Case{
 	// A CTE a body reads is resolved there as a copy.
 	{"reads-failing-cte", `WITH dd AS (SELECT x.b FROM x, cc), cc AS (SELECT nosuch) SELECT 1`, nil, false, false},
 	{"reads-cte", `WITH cc AS (SELECT a FROM x), dd AS (SELECT x.b FROM x, cc) SELECT 1`, nil, false, false},
-	// An unused body naming a missing table fails no ALTER. Triggers are left
-	// out: musql still reports the table when one fires.
-	{"missing-table", `WITH cc AS (SELECT 1 FROM nosuchtab) SELECT 1`, nil, true, true},
+	// An unused body naming a missing table fails no ALTER, and a trigger
+	// holding one still fires.
+	{"missing-table", `WITH cc AS (SELECT 1 FROM nosuchtab) SELECT 1`, nil, true, false},
+	// RENAME TO renames the qualifier of a column the walk resolved, and
+	// every FROM item: the expansion binds them all first.
+	{"qualifier-after-fail", `WITH cc AS (SELECT nosuch, x.b FROM x), dd AS (SELECT x.a FROM x) SELECT 1`, nil, true, false},
+	{"qualifier-where", `WITH cc AS (SELECT x.b FROM x WHERE x.nosuch) SELECT 1`, nil, false, false},
+	{"qualifier-subquery", `WITH cc AS (SELECT nosuch, x.b, (SELECT x.a FROM x) FROM x) SELECT 1`, nil, false, false},
+	{"star-after-fail", `WITH cc AS (SELECT nosuch, x.* FROM x) SELECT 1`, nil, false, false},
+	{"star-before-fail", `WITH cc AS (SELECT x.* FROM x WHERE nosuch) SELECT 1`, nil, false, false},
+	{"star-later-sibling", `WITH cc AS (SELECT nosuch FROM x), dd AS (SELECT x.* FROM x) SELECT 1`, nil, false, false},
 }
 
 // cte868Declined: where the walk stops is not modelled, and the ALTER is
 // declined: a table this walk cannot tell is missing, a failure in another
-// WITH clause, a USING join, a rowid.
+// WITH clause, a USING join, a rowid; for RENAME TO, an expansion that may
+// fail before it binds the table.
 var cte868Declined = []cte868Case{
-	{body: `WITH cc AS (SELECT 1 FROM nosuchtab), dd AS (SELECT b FROM x) SELECT 1`, noTrig: true},
+	{body: `WITH cc AS (SELECT 1 FROM nosuchtab), dd AS (SELECT b FROM x) SELECT 1`},
 	{body: `SELECT (WITH cc AS (SELECT nosuch) SELECT 1), (WITH dd AS (SELECT x.b FROM x) SELECT 1)`},
 	{body: `WITH cc AS (SELECT x.b FROM x JOIN x AS y USING(a) WHERE nosuch) SELECT 1`},
 	{body: `WITH cc AS (SELECT x.rowid, x.b FROM x) SELECT 1`},
+	{body: `WITH cc AS (SELECT 1 FROM nosuchtab, x) SELECT 1`, alters: []string{`ALTER TABLE x RENAME TO x2`}},
+	{body: `WITH cc AS (SELECT nosuch FROM x) SELECT (WITH dd AS (SELECT x.b FROM x) SELECT 1)`, alters: []string{`ALTER TABLE x RENAME TO x2`}},
 }
 
 func cte868DDL(kind, body string) string {
@@ -160,7 +172,11 @@ func TestRenameUnusedCTE868Declined(t *testing.T) {
 					rename798Run(m, append(append([]string{}, cte868Setup...), cte868DDL(kind, d.body)))
 					schema := `SELECT name, sql FROM sqlite_schema ORDER BY name`
 					want := boundRows(m, schema)
-					got := rename798Run(m, []string{cte868Alters[0], schema})
+					alter := cte868Alters[0]
+					if d.alters != nil {
+						alter = d.alters[0]
+					}
+					got := rename798Run(m, []string{alter, schema})
 					if !strings.Contains(got[0], "unsupported") {
 						t.Fatalf("want a decline, got %q", got[0])
 					}
@@ -170,5 +186,65 @@ func TestRenameUnusedCTE868Declined(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// cte868Legacy: under legacy_alter_table, RENAME COLUMN and DROP COLUMN still
+// resolve every view and trigger (renameFixQuotes) and fail on one that does
+// not resolve with a bare "SQL logic error"; RENAME TO resolves none. An
+// unused CTE body is resolved by neither.
+var cte868Legacy = []cte868Case{
+	{name: "used-cte", body: `WITH cc AS (SELECT y.b FROM x AS y WHERE y.nosuch) SELECT * FROM cc`, more: true},
+	{name: "no-column", body: `SELECT * FROM x WHERE nosuch`, more: true},
+	{name: "no-table", body: `SELECT * FROM nosuchtab`, more: true},
+	{name: "unused-cte", body: `WITH cc AS (SELECT nosuch FROM x) SELECT 1`, more: true},
+	{name: "unused-cte-table", body: `WITH cc AS (SELECT 1 FROM nosuchtab) SELECT 1`, more: true},
+}
+
+var cte868LegacyAlters = []string{
+	`ALTER TABLE x RENAME COLUMN b TO b2`,
+	`ALTER TABLE x DROP COLUMN a`,
+	`ALTER TABLE t RENAME COLUMN w TO w2`,
+	`ALTER TABLE x RENAME COLUMN zz TO b2`,
+	`ALTER TABLE x RENAME TO x2`,
+}
+
+// TestRenameLegacyUnresolved868 is #868: under legacy_alter_table an ALTER
+// that resolves the schema fails, or commits, as C does. A TEMP view reading
+// a missing table is not queried: C's error names no schema, musql's does.
+func TestRenameLegacyUnresolved868(t *testing.T) {
+	for _, tc := range cte868Legacy {
+		for _, kind := range cte868Kinds(tc) {
+			for ai, alter := range cte868LegacyAlters {
+				if kind == "temp-view" && (strings.Contains(alter, "RENAME TO") || tc.name == "no-table") {
+					continue
+				}
+				for _, leg := range []string{"0", "1"} {
+					stmts := cte868Stmts([]string{`PRAGMA legacy_alter_table=` + leg}, kind, tc.body, alter)
+					t.Run(tc.name+"/"+kind+"/"+string(rune('0'+ai))+leg, func(t *testing.T) {
+						c, m := rename798Pair(t)
+						want, got := rename798Run(c, stmts), rename798Run(m, stmts)
+						for i := range stmts {
+							if want[i] != got[i] {
+								t.Errorf("%s\n  cgo:   %s\n  musql: %s", stmts[i], want[i], got[i])
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+	// DROP COLUMN leaves a trigger that no longer resolves in place.
+	for _, kind := range []string{"trigger", "temp-trigger"} {
+		stmts := cte868Stmts([]string{`PRAGMA legacy_alter_table=1`}, kind, `SELECT a FROM x`, `ALTER TABLE x DROP COLUMN a`)
+		t.Run("drop-leaves-trigger/"+kind, func(t *testing.T) {
+			c, m := rename798Pair(t)
+			want, got := rename798Run(c, stmts), rename798Run(m, stmts)
+			for i := range stmts {
+				if want[i] != got[i] {
+					t.Errorf("%s\n  cgo:   %s\n  musql: %s", stmts[i], want[i], got[i])
+				}
+			}
+		})
 	}
 }

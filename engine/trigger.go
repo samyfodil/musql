@@ -2082,6 +2082,9 @@ func (db *DB) checkTriggerBodyTables(trs []*triggerMeta) error {
 				if tr.isTemp && db.attachedTableAnywhere(name) {
 					continue
 				}
+				if tr.isTemp {
+					return resolvef(errNoSuchTable, "engine: no such table: %s", name)
+				}
 				return resolvef(errNoSuchTable, "engine: no such table: %s.%s", schema, name)
 			}
 		}
@@ -2162,20 +2165,21 @@ func (db *DB) checkTriggerTempScope(trs []*triggerMeta) error {
 }
 
 // triggerBodyTableNames returns every table name a trigger's body statements
-// name -- each DML target plus every table their source SELECTs read.
+// name -- each DML target plus every table their source SELECTs read, but not
+// a CTE body the step never expands, which its compile never resolves.
 func triggerBodyTableNames(tr *triggerMeta) []string {
 	var out []string
 	for _, bs := range tr.body {
 		switch {
 		case bs.insert != nil:
 			out = append(out, bs.insert.table)
-			collectSelectTables(bs.insert.selectStmt, &out)
+			collectReachedTables(bs.insert.selectStmt, &out)
 		case bs.update != nil:
 			out = append(out, bs.update.table)
 		case bs.delete != nil:
 			out = append(out, bs.delete.table)
 		case bs.sel != nil:
-			collectSelectTables(bs.sel, &out)
+			collectReachedTables(bs.sel, &out)
 		}
 	}
 	return out
