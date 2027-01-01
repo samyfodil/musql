@@ -3679,7 +3679,10 @@ func compileNoFromAggregate(pager *ReadOnlyPager, stmt *SelectStmt, outer *compi
 					sqliteOrdinalWord(i+1), len(stmt.Columns))
 			}
 		}
-		orderBy := substituteResultAliases(stmt, nil, nil, pager)
+		orderBy, err := substituteResultAliases(stmt, nil, nil, pager)
+		if err != nil {
+			return nil, err
+		}
 		for _, ot := range orderBy.OrderBy {
 			if e, ok := stripOrderCollate(ot.Expr).(ColumnExpr); ok && e.Qualifier == "" && e.Schema == "" && hasAliasNamed(stmt.Columns, e.Name) {
 				continue

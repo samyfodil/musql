@@ -42,37 +42,60 @@ import "slices"
 // itself is never mutated -- a shallow copy is returned when, and only when,
 // something actually changed, so the overwhelmingly common alias-free statement
 // costs one scan of its clauses and no allocation.
-func substituteResultAliases(stmt *SelectStmt, srcs []joinSource, scopes []compileScope, pager *ReadOnlyPager) *SelectStmt {
+func substituteResultAliases(stmt *SelectStmt, srcs []joinSource, scopes []compileScope, pager *ReadOnlyPager) (*SelectStmt, error) {
 	if !hasResultAlias(stmt.Columns) {
-		return stmt
+		return stmt, nil
 	}
-	changed := false
+	var sp aliasSplice
 	out := *stmt
-	out.Where = substituteAliasRefs(stmt.Where, stmt.Columns, scopes, false, false, &changed, pager)
-	out.Having = substituteAliasRefs(stmt.Having, stmt.Columns, scopes, true, false, &changed, pager)
+	out.Where = substituteAliasRefs(stmt.Where, stmt.Columns, scopes, false, false, &sp, pager)
+	out.Having = substituteAliasRefs(stmt.Having, stmt.Columns, scopes, true, false, &sp, pager)
 	if len(stmt.GroupBy) != 0 {
 		gb := make([]Expr, len(stmt.GroupBy))
 		for i, g := range stmt.GroupBy {
-			gb[i] = substituteAliasRefs(g, stmt.Columns, scopes, false, false, &changed, pager)
+			gb[i] = substituteAliasRefs(g, stmt.Columns, scopes, false, false, &sp, pager)
 		}
 		out.GroupBy = gb
 	}
 	for i := range srcs {
-		srcs[i].on = substituteAliasRefs(srcs[i].on, stmt.Columns, scopes, false, false, &changed, pager)
+		srcs[i].on = substituteAliasRefs(srcs[i].on, stmt.Columns, scopes, false, false, &sp, pager)
 	}
 	if len(stmt.OrderBy) != 0 {
 		ob := make([]OrderTerm, len(stmt.OrderBy))
 		copy(ob, stmt.OrderBy)
 		for i := range ob {
-			ob[i].Expr = substituteOrderAliasRef(ob[i].Expr, stmt.Columns, scopes, &changed, pager)
+			ob[i].Expr = substituteOrderAliasRef(ob[i].Expr, stmt.Columns, scopes, &sp, pager)
 		}
 		out.OrderBy = ob
 	}
-	if !changed {
-		return stmt
+	if sp.vector {
+		return stmt, semanticf("engine: row value misused")
 	}
-	return &out
+	if !sp.changed {
+		return stmt, nil
+	}
+	return &out, nil
 }
+
+// exprVectorSize is sqlite3ExprVectorSize where it is known: a row value's
+// width, a subquery's column count, else 1.
+func exprVectorSize(e Expr, pager *ReadOnlyPager) int {
+	switch x := e.(type) {
+	case RowExpr:
+		return len(x.Elems)
+	case SubqueryExpr:
+		if pager != nil {
+			if n, err := pager.subqueryResultColumns(x.Stmt); err == nil {
+				return n
+			}
+		}
+	}
+	return 1
+}
+
+// aliasSplice is what substituteAliasRefs did: spliced an alias in, and
+// spliced a row value, which lookupName rejects (resolve.c:684).
+type aliasSplice struct{ changed, vector bool }
 
 // hasResultAlias reports whether any select-list item carries an explicit
 // alias -- the cheap precondition for the whole pass.
@@ -130,7 +153,7 @@ func hasAliasNamed(cols []SelectColumn, name string) bool {
 // SQLite does (an alias may not reference another alias -- "SELECT a AS x, x AS
 // y FROM t1 WHERE y>1" is an error there), and it is also what makes a
 // self-referential alias unable to loop.
-func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, allowAgg, allowWindow bool, changed *bool, pager *ReadOnlyPager) Expr {
+func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, allowAgg, allowWindow bool, sp *aliasSplice, pager *ReadOnlyPager) Expr {
 	switch x := e.(type) {
 	case nil:
 		return nil
@@ -153,58 +176,59 @@ func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, all
 		if !ok {
 			return x
 		}
-		*changed = true
+		sp.changed = true
+		sp.vector = sp.vector || exprVectorSize(repl, pager) != 1
 		return repl
 	case UnaryExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case BinaryExpr:
-		x.L = substituteAliasRefs(x.L, cols, scopes, allowAgg, allowWindow, changed, pager)
-		x.R = substituteAliasRefs(x.R, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.L = substituteAliasRefs(x.L, cols, scopes, allowAgg, allowWindow, sp, pager)
+		x.R = substituteAliasRefs(x.R, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case IsNullExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case InExpr:
 		// The tested value, any value-list entry, and -- only in the one shape
 		// substituteAliasesIntoSub serves -- a subquery RHS.
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
 		if x.List != nil {
 			list := make([]Expr, len(x.List))
 			for i, it := range x.List {
-				list[i] = substituteAliasRefs(it, cols, scopes, allowAgg, allowWindow, changed, pager)
+				list[i] = substituteAliasRefs(it, cols, scopes, allowAgg, allowWindow, sp, pager)
 			}
 			x.List = list
 		}
-		x.Sub = substituteAliasesIntoSub(x.Sub, cols, changed, pager)
+		x.Sub = substituteAliasesIntoSub(x.Sub, cols, sp, pager)
 		return x
 	case SubqueryExpr:
-		x.Stmt = substituteAliasesIntoSub(x.Stmt, cols, changed, pager)
+		x.Stmt = substituteAliasesIntoSub(x.Stmt, cols, sp, pager)
 		return x
 	case ExistsExpr:
-		x.Stmt = substituteAliasesIntoSub(x.Stmt, cols, changed, pager)
+		x.Stmt = substituteAliasesIntoSub(x.Stmt, cols, sp, pager)
 		return x
 	case BetweenExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
-		x.Lo = substituteAliasRefs(x.Lo, cols, scopes, allowAgg, allowWindow, changed, pager)
-		x.Hi = substituteAliasRefs(x.Hi, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
+		x.Lo = substituteAliasRefs(x.Lo, cols, scopes, allowAgg, allowWindow, sp, pager)
+		x.Hi = substituteAliasRefs(x.Hi, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case LikeExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
-		x.Pattern = substituteAliasRefs(x.Pattern, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
+		x.Pattern = substituteAliasRefs(x.Pattern, cols, scopes, allowAgg, allowWindow, sp, pager)
 		if x.Escape != nil {
-			x.Escape = substituteAliasRefs(x.Escape, cols, scopes, allowAgg, allowWindow, changed, pager)
+			x.Escape = substituteAliasRefs(x.Escape, cols, scopes, allowAgg, allowWindow, sp, pager)
 		}
 		return x
 	case GlobExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
-		x.Pattern = substituteAliasRefs(x.Pattern, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
+		x.Pattern = substituteAliasRefs(x.Pattern, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case CollateExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case CastExpr:
-		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, changed, pager)
+		x.X = substituteAliasRefs(x.X, cols, scopes, allowAgg, allowWindow, sp, pager)
 		return x
 	case FuncExpr:
 		// An aggregate's own ARGUMENT may reference an alias wherever the
@@ -214,14 +238,14 @@ func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, all
 		if x.Args != nil {
 			args := make([]Expr, len(x.Args))
 			for i, a := range x.Args {
-				args[i] = substituteAliasRefs(a, cols, scopes, allowAgg, allowWindow, changed, pager)
+				args[i] = substituteAliasRefs(a, cols, scopes, allowAgg, allowWindow, sp, pager)
 			}
 			x.Args = args
 		}
 		if len(x.OrderBy) > 0 {
 			ob := make([]OrderTerm, len(x.OrderBy))
 			for i, t := range x.OrderBy {
-				t.Expr = substituteAliasRefs(t.Expr, cols, scopes, allowAgg, allowWindow, changed, pager)
+				t.Expr = substituteAliasRefs(t.Expr, cols, scopes, allowAgg, allowWindow, sp, pager)
 				ob[i] = t
 			}
 			x.OrderBy = ob
@@ -231,20 +255,20 @@ func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, all
 		_, kw0, isBool := isBoolParts(x)
 		_, kwWasCol := kw0.(ColumnExpr)
 		if x.Base != nil {
-			x.Base = substituteAliasRefs(x.Base, cols, scopes, allowAgg, allowWindow, changed, pager)
+			x.Base = substituteAliasRefs(x.Base, cols, scopes, allowAgg, allowWindow, sp, pager)
 		}
 		if x.Whens != nil {
 			whens := make([]WhenClause, len(x.Whens))
 			for i, w := range x.Whens {
 				whens[i] = WhenClause{
-					When: substituteAliasRefs(w.When, cols, scopes, allowAgg, allowWindow, changed, pager),
-					Then: substituteAliasRefs(w.Then, cols, scopes, allowAgg, allowWindow, changed, pager),
+					When: substituteAliasRefs(w.When, cols, scopes, allowAgg, allowWindow, sp, pager),
+					Then: substituteAliasRefs(w.Then, cols, scopes, allowAgg, allowWindow, sp, pager),
 				}
 			}
 			x.Whens = whens
 		}
 		if x.Else != nil {
-			x.Else = substituteAliasRefs(x.Else, cols, scopes, allowAgg, allowWindow, changed, pager)
+			x.Else = substituteAliasRefs(x.Else, cols, scopes, allowAgg, allowWindow, sp, pager)
 		}
 		// "X IS true" whose keyword just became an alias's expression: the
 		// alias is what resolveExprStep's resolution of the right operand
@@ -305,7 +329,7 @@ func substituteAliasRefs(e Expr, cols []SelectColumn, scopes []compileScope, all
 // uses vis unfiltered by sub's own aliases, since those do not exist yet when
 // the CTE resolves. A recursive CTE is a compound and is excluded by the
 // compound guard.
-func substituteAliasesIntoSub(sub *SelectStmt, cols []SelectColumn, changed *bool, pager *ReadOnlyPager) *SelectStmt {
+func substituteAliasesIntoSub(sub *SelectStmt, cols []SelectColumn, sp *aliasSplice, pager *ReadOnlyPager) *SelectStmt {
 	if sub == nil || len(sub.Compound) != 0 {
 		return sub
 	}
@@ -318,7 +342,7 @@ func substituteAliasesIntoSub(sub *SelectStmt, cols []SelectColumn, changed *boo
 	if len(vis) == 0 {
 		return sub
 	}
-	inner := false
+	var inner aliasSplice
 	out := *sub
 	// spliceOwn splices aliases into sub's own clauses.
 	spliceOwn := func(aliases []SelectColumn) {
@@ -408,10 +432,10 @@ func substituteAliasesIntoSub(sub *SelectStmt, cols []SelectColumn, changed *boo
 	// The nested ORDER BY is deliberately untouched: a bare term there names
 	// one of the NESTED statement's own output columns, which is a different
 	// rule (substituteOrderAliasRef) belonging to that level's own pass.
-	if !inner {
+	if !inner.changed {
 		return sub
 	}
-	*changed = true
+	sp.changed, sp.vector = true, sp.vector || inner.vector
 	return &out
 }
 
@@ -542,6 +566,13 @@ func scopeFree(e Expr, pager *ReadOnlyPager, chain []closedScope) bool {
 		}
 		for _, it := range x.List {
 			if !scopeFree(it, pager, chain) {
+				return false
+			}
+		}
+		return true
+	case RowExpr:
+		for _, el := range x.Elems {
+			if !scopeFree(el, pager, chain) {
 				return false
 			}
 		}
@@ -688,9 +719,9 @@ func selectIsClosed(s *SelectStmt, pager *ReadOnlyPager, chain []closedScope) bo
 //	SELECT sum(b) OVER (ORDER BY a) AS abc, a
 //	  FROM t1 ORDER BY abc+5                       (60,1),(60,1),(90,2),(100,3)
 //	SELECT b AS a FROM t1 ORDER BY a+0             20,40,30,10  -- REAL column
-func substituteOrderAliasRef(e Expr, cols []SelectColumn, scopes []compileScope, changed *bool, pager *ReadOnlyPager) Expr {
+func substituteOrderAliasRef(e Expr, cols []SelectColumn, scopes []compileScope, sp *aliasSplice, pager *ReadOnlyPager) Expr {
 	if _, isCol := stripOrderCollate(e).(ColumnExpr); isCol {
 		return e
 	}
-	return substituteAliasRefs(e, cols, scopes, true, true, changed, pager)
+	return substituteAliasRefs(e, cols, scopes, true, true, sp, pager)
 }

@@ -416,7 +416,9 @@ func compileScanAttempt(p *ReadOnlyPager, stmt *SelectStmt, outer *compiler, row
 	// broke e.g. a trigger body's "INSERT ... SELECT b AS z, count(*) FROM t1
 	// GROUP BY z HAVING z IS NOT NULL".
 	if len(c.regScopes) == 0 {
-		stmt = substituteResultAliases(stmt, srcs, c.scopes, c.pager)
+		if stmt, err = substituteResultAliases(stmt, srcs, c.scopes, c.pager); err != nil {
+			return nil, err
+		}
 	}
 	// The select list an inner compile may hoist an aggregate INTO -- recorded
 	// after the alias substitution above, so it is the same tree planning will

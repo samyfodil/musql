@@ -251,7 +251,7 @@ func compileScanGroupedWindow(p *ReadOnlyPager, stmt *SelectStmt, baseSrcs []joi
 	// would change anything at all. The user's OWN aliases were already
 	// substituted before this compile path was even reached, so a firing here
 	// can only be a generated-name collision.
-	if substituteResultAliases(inner, append([]joinSource(nil), baseSrcs...), joinScopes(baseSrcs), p) != inner {
+	if s, err := substituteResultAliases(inner, append([]joinSource(nil), baseSrcs...), joinScopes(baseSrcs), p); err != nil || s != inner {
 		return nil, fmt.Errorf("%w: aggregate query with a window function whose WHERE/GROUP BY/HAVING names a generated derived column", errVDBEUnsupported)
 	}
 

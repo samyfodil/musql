@@ -1834,7 +1834,10 @@ func compileNoFromWindow(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler
 	// Same result-set-alias rule, and same trigger-body exception, as the
 	// non-window FROM-less compiler applies (compileSelectNoFromTrig).
 	if trig == nil {
-		stmt = substituteResultAliases(stmt, nil, nil, pager)
+		var err error
+		if stmt, err = substituteResultAliases(stmt, nil, nil, pager); err != nil {
+			return nil, err
+		}
 	}
 	outCols, err := expandSelectList(stmt.Columns, nil, pager.colNameMode())
 	if err != nil {

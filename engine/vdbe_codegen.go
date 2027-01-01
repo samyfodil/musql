@@ -759,7 +759,10 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	// GROUP BY/HAVING can't reach here (rejected above / unparseable without
 	// GROUP BY), so WHERE is the only clause involved.
 	if trig == nil {
-		stmt = substituteResultAliases(stmt, nil, nil, pager)
+		var err error
+		if stmt, err = substituteResultAliases(stmt, nil, nil, pager); err != nil {
+			return nil, err
+		}
 	}
 	outCols, err := expandSelectList(stmt.Columns, nil, pager.colNameMode())
 	if err != nil {
@@ -867,7 +870,10 @@ func compileSelectNoFromTrig(pager *ReadOnlyPager, stmt *SelectStmt, outer *comp
 	// first. A term the probe cannot compile is left unchecked.
 	orderBy := stmt
 	if trig != nil {
-		orderBy = substituteResultAliases(stmt, nil, nil, pager)
+		var err error
+		if orderBy, err = substituteResultAliases(stmt, nil, nil, pager); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := probeSingleRowOrderBy(pager, orderBy, outer, trig, rowOuter); err != nil {
 		return nil, err
@@ -1642,7 +1648,7 @@ func (c *compiler) compileScalarSubquery(x SubqueryExpr) (int, error) {
 		// (expr.c:3489-3501), reached here with the expected width always 1
 		// (a row-value comparison is compileRowSubCompare's case, and a
 		// mismatched one is "row value misused" -- rowValueMisusedErr above).
-		return 0, semanticf("engine: sub-select returns %d columns - expected 1", prog.NResultCol)
+		return 0, codedLatef("engine: sub-select returns %d columns - expected 1", prog.NResultCol)
 	}
 	d := c.alloc()
 	switch {
@@ -1668,7 +1674,7 @@ func (c *compiler) compileSubqueryRows(x SubqueryExpr) (int, error) {
 		return 0, err
 	}
 	if prog.NResultCol != 1 {
-		return 0, semanticf("engine: sub-select returns %d columns - expected 1", prog.NResultCol)
+		return 0, codedLatef("engine: sub-select returns %d columns - expected 1", prog.NResultCol)
 	}
 	d := c.alloc()
 	if prog.Correlated {
@@ -1983,7 +1989,7 @@ func (c *compiler) compileExpr(e Expr) (int, error) {
 		// The forms that take a row value (a vector comparison, IN) consume
 		// theirs before this, so one reaching the scalar compiler stands where
 		// a single value is required (expr.c:5617).
-		return 0, semanticf("engine: row value misused")
+		return 0, codedLatef("engine: row value misused")
 
 	default:
 		return 0, fmt.Errorf("%w: expression %T", errVDBEUnsupported, e)
@@ -3752,6 +3758,9 @@ var rowSubCompareOps = map[string]bool{
 // scalar subquery compiler answered first with "sub-select returns N columns",
 // which is right only for a bare "SELECT (SELECT 1,2)".
 func rowValueMisusedErr(c *compiler, op string, l, r Expr) error {
+	if rowCompareMisused(op, l, r) {
+		return semanticf("engine: row value misused")
+	}
 	if !rowSubCompareOps[op] || c.pager == nil {
 		return nil
 	}
@@ -3768,6 +3777,22 @@ func rowValueMisusedErr(c *compiler, op string, l, r Expr) error {
 		}
 	}
 	return nil
+}
+
+// rowCompareMisused reports a comparison of a row value with a scalar or a
+// row of another width, which C rejects as it resolves names (resolve.c:1468),
+// before anything is coded. A subquery's width is compileRowSubCompare's.
+func rowCompareMisused(op string, l, r Expr) bool {
+	if !rowSubCompareOps[op] {
+		return false
+	}
+	for _, pair := range [2][2]Expr{{l, r}, {r, l}} {
+		row, isRow := pair[0].(RowExpr)
+		if _, isSub := pair[1].(SubqueryExpr); isRow && !isSub && exprVectorSize(pair[1], nil) != len(row.Elems) {
+			return true
+		}
+	}
+	return false
 }
 
 // rowSubOperands recognizes the one row-value comparison the parser cannot
@@ -4410,7 +4435,7 @@ func (c *compiler) compileIn(x InExpr) (int, error) {
 	}
 	for _, el := range x.List {
 		if _, isRow := el.(RowExpr); isRow {
-			return 0, semanticf("engine: row value misused")
+			return 0, codedLatef("engine: row value misused")
 		}
 	}
 	xReg, err := c.compileExpr(x.X)
@@ -4546,7 +4571,7 @@ func (c *compiler) emitRowSubqueryProbe(sub *SelectStmt, base, width int) error 
 		return err
 	}
 	if prog.NResultCol != width {
-		return semanticf("sub-select returns %d columns - expected %d", prog.NResultCol, width)
+		return codedLatef("sub-select returns %d columns - expected %d", prog.NResultCol, width)
 	}
 	if prog.Correlated {
 		c.emit(Instruction{Op: OpSubquery, P1: base, P3: width, P4: prog, P5: p5Correlated})
@@ -4591,7 +4616,7 @@ func (c *compiler) compileInSubquery(x InExpr) (int, error) {
 			return 0, verr
 		}
 	} else if n != arity {
-		return 0, semanticf("sub-select returns %d columns - expected %d", n, arity)
+		return 0, codedLatef("sub-select returns %d columns - expected %d", n, arity)
 	}
 	c.pager.inRHSCopies++
 	prog, err := c.liveSubSelect(deferredRows(x.Sub))
@@ -4600,7 +4625,7 @@ func (c *compiler) compileInSubquery(x InExpr) (int, error) {
 		return 0, err
 	}
 	if prog.NResultCol != arity {
-		return 0, semanticf("sub-select returns %d columns - expected %d", prog.NResultCol, arity)
+		return 0, codedLatef("sub-select returns %d columns - expected %d", prog.NResultCol, arity)
 	}
 	// The probe occupies ONE consecutive block so OpInSub can name it as a range
 	// (P1..P1+arity-1), the same shape compileSelectNoFrom's result block uses.

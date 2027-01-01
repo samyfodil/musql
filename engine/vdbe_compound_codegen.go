@@ -327,9 +327,41 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 		return compileSubProgram(pager, &cp, outer)
 	}
 
+	// C resolves every arm and then the ORDER BY before it codes any, so an
+	// arm's error it raises only in coding waits for the later arms' own
+	// errors, their column counts and the ORDER BY. An arm that declines
+	// leaves that unknown.
+	resolvedFirst := func(i int, err error) error {
+		if !errors.Is(err, errCodedLate) {
+			return err
+		}
+		for j := i + 1; j <= len(stmt.Compound); j++ {
+			if _, aerr := compileArm(j, stmt.Compound[j-1].Stmt); aerr != nil && !errors.Is(aerr, errCodedLate) {
+				if errors.Is(aerr, errVDBEUnsupported) {
+					return err
+				}
+				return aerr
+			}
+		}
+		for _, a := range arms {
+			if !a.ok {
+				return err
+			}
+		}
+		for j := range stmt.Compound {
+			if len(arms[j+1].outCols) != len(arms[0].outCols) {
+				return compoundWidthErr(stmt, j)
+			}
+		}
+		if _, oerr := resolveCompoundOrder(stmt.OrderBy, arms[0].names(), arms); errors.Is(oerr, errVDBESemantic) {
+			return oerr
+		}
+		return err
+	}
+
 	firstProg, err := compileArm(0, &firstCore)
 	if err != nil {
-		return nil, err
+		return nil, resolvedFirst(0, err)
 	}
 
 	// compoundOrderByCollateNameQuirk is a column-name-only C quirk that fires
@@ -381,23 +413,10 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	for i, arm := range stmt.Compound {
 		armProg, aerr := compileArm(i+1, arm.Stmt)
 		if aerr != nil {
-			return nil, aerr
-		}
-		if armProg.NResultCol != firstProg.NResultCol && i < stmt.ValuesArms {
-			// A row of a multi-row VALUES: sqlite3SelectWrongNumTermsError's
-			// SF_Values wording (select.c:3076-3078).
-			return nil, semanticf("all VALUES must have the same number of terms")
+			return nil, resolvedFirst(i+1, aerr)
 		}
 		if armProg.NResultCol != firstProg.NResultCol {
-			// semanticf and C's exact wording, counts and all: this is a
-			// prepare-time rejection C SQLite makes too (see
-			// subquery_validate.go, which already words it this way), so
-			// it is the STATEMENT's error and must not arrive wrapped in
-			// "compound SELECT not compilable to bytecode". C names no column
-			// counts, so the "(%d vs %d)" suffix goes too.
-			return nil, semanticf(
-				"SELECTs to the left and right of %s do not have the same number of result columns",
-				arm.Op)
+			return nil, compoundWidthErr(stmt, i)
 		}
 		cp.arms = append(cp.arms, armProg)
 		cp.ops = append(cp.ops, arm.Op)
@@ -410,18 +429,26 @@ func compileCompound(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) (*
 	// resolveCompoundOrderCollation can find each position's collation.
 	cp.collations = compoundColumnCollations(arms, firstProg.NResultCol)
 
-	cp.orderByIdx = make([]int, len(stmt.OrderBy))
+	cp.orderByIdx, err = resolveCompoundOrder(stmt.OrderBy, firstProg.ColNames, arms)
+	if err != nil {
+		return nil, err
+	}
 	cp.orderByColl = make([]string, len(stmt.OrderBy))
 	for i, ot := range stmt.OrderBy {
-		idx, oerr := resolveCompoundOrderIndex(ot.Expr, firstProg.ColNames, arms, i+1)
-		if oerr != nil {
-			return nil, declineOrSemantic(oerr)
-		}
-		cp.orderByIdx[i] = idx
-		cp.orderByColl[i] = resolveCompoundOrderCollation(arms, idx, ot)
+		cp.orderByColl[i] = resolveCompoundOrderCollation(arms, cp.orderByIdx[i], ot)
 	}
 
 	return cp, nil
+}
+
+// compoundWidthErr is sqlite3SelectWrongNumTermsError for arm i of
+// stmt.Compound, C's wording: a row of a multi-row VALUES has its own
+// (select.c:3076-3078), and neither names the column counts.
+func compoundWidthErr(stmt *SelectStmt, i int) error {
+	if i < stmt.ValuesArms {
+		return semanticf("all VALUES must have the same number of terms")
+	}
+	return semanticf("SELECTs to the left and right of %s do not have the same number of result columns", stmt.Compound[i].Op)
 }
 
 // outerSchemaCtx rebuilds the enclosing compile chain's FROM scopes as a
@@ -786,10 +813,7 @@ func compoundMergeOrderOf(stmt *SelectStmt, arms []armOutput) *compoundMergeOrde
 	if len(arms) == 0 || !arms[0].ok {
 		return nil
 	}
-	names := make([]string, len(arms[0].outCols))
-	for i, oc := range arms[0].outCols {
-		names[i] = oc.name
-	}
+	names := arms[0].names()
 	mo := &compoundMergeOrder{colls: compoundColumnCollations(arms, len(names))}
 	for i, ot := range stmt.OrderBy {
 		idx, err := resolveCompoundOrderIndex(ot.Expr, names, arms, i+1)

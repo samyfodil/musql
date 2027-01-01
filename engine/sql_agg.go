@@ -2070,8 +2070,8 @@ func r35dArmExprs(sel *SelectStmt, fn func(Expr)) {
 		if e == nil {
 			return
 		}
-		changed := false
-		fn(substituteAliasRefs(e, sel.Columns, nil, true, true, &changed, nil))
+		var sp aliasSplice
+		fn(substituteAliasRefs(e, sel.Columns, nil, true, true, &sp, nil))
 	}
 	for _, e := range []Expr{sel.Where, sel.Having, sel.LimitParam, sel.OffsetParam} {
 		clause(e)

@@ -215,18 +215,107 @@ func TestCompoundOrderByExpr850(t *testing.T) {
 	} {
 		differ(t, q, append(append([]string{}, setup...), q))
 	}
-	// Both reject these, C at the ORDER BY term, musql at the row value it
-	// compiles first.
+	// C resolves every arm, then the ORDER BY, before it codes any: an error
+	// it raises only in coding (a row value or subquery width where one value
+	// belongs) comes after a later arm's resolution error, a column count
+	// mismatch, and an ORDER BY term that matches nothing or is out of range.
+	// An alias referring to a row value is a resolution error of its own.
 	for _, q := range []string{
 		"SELECT (v, 1) AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
 		"SELECT (SELECT v, x FROM s) AS z, 1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1",
+		"SELECT (v, 1) AS z, v+1 FROM u UNION ALL SELECT 0, 0 ORDER BY 1",
+		"SELECT (v, 1) AS z, v+1 FROM u UNION ALL SELECT nosuch, 0 ORDER BY z+1",
+		"SELECT (1, 2) UNION ALL SELECT nosuch",
+		"SELECT (1, 2), 1 UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (SELECT v, x FROM s), 1 FROM u UNION ALL SELECT 0, 0 ORDER BY 3",
+		"SELECT 1 UNION ALL SELECT (1, 2) ORDER BY nosuch",
+		"SELECT 1 UNION ALL SELECT (1, 2) ORDER BY 1, nosuch",
+		"SELECT 1 UNION ALL SELECT (1, 2) ORDER BY 2",
+		"SELECT (1, 2) UNION ALL SELECT 1 UNION ALL SELECT nosuch ORDER BY 1",
+		"SELECT (1, 2) UNION ALL SELECT abs(1, 2) ORDER BY nosuch",
+		"SELECT (1, 2) UNION SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) UNION SELECT 1 ORDER BY 1",
+		"SELECT (SELECT 1, 2) UNION SELECT (1, 2) ORDER BY 1",
+		"SELECT * FROM (SELECT (1, 2) UNION ALL SELECT 1 ORDER BY nosuch)",
+		"SELECT v, (SELECT (1, 2) UNION ALL SELECT 1 ORDER BY nosuch) FROM u",
+		"SELECT max((1, 2)) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (SELECT v, x FROM s) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE v IN (SELECT v, x FROM s) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) IN (SELECT 1) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE v IN (SELECT (1, 2)) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE v IN ((1, 2), 3) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) IS NULL UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u GROUP BY (v, 1) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u JOIN s ON (u.v, 1) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (SELECT 1, 2) IN (SELECT 1, 2, 3) UNION ALL SELECT 1 ORDER BY nosuch",
+		"INSERT INTO p SELECT (1, 2), 1 UNION ALL SELECT 1, 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) = 1 UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE 1 < (v, 1) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) = (1, 2, 3) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT 1 FROM u WHERE (v, 1) = (SELECT 1, 2, 3) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) BETWEEN 1 AND 2 UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) AS z FROM u WHERE z UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) AS z FROM u WHERE z IN (SELECT 1, 2) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) AS z FROM u WHERE EXISTS (SELECT 1 WHERE z) UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (SELECT 1, 2) AS z FROM u WHERE z UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (1, 2) AS z FROM u GROUP BY z UNION ALL SELECT 1 ORDER BY nosuch",
+		"SELECT (SELECT 1, 2) AS z FROM u WHERE z",
+		// Every ordinal's range is checked before any other term is matched.
+		"SELECT 1 UNION SELECT 2 ORDER BY nosuch, 5",
+		"SELECT 1 UNION SELECT 2 ORDER BY v+1, 5",
+		"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3 ORDER BY nosuch, 4) SELECT * FROM r",
+		// A row value equals only a row value; a subquery equals nothing.
+		"SELECT 1 UNION ALL SELECT 2 ORDER BY (1, 2)",
+		"SELECT 1 UNION ALL SELECT 2 ORDER BY (1, 2) COLLATE nocase",
+		"SELECT (1, 2) UNION ALL SELECT 2 ORDER BY (1, 2)",
+		"SELECT (1, 2) UNION ALL SELECT 2 ORDER BY (1, 3)",
+		"SELECT 1, (1, 2) UNION ALL SELECT 2, 3 ORDER BY (1, 2)",
+		"SELECT 1 UNION ALL SELECT 2 ORDER BY 1+(SELECT 1)",
+		"SELECT 1 UNION ALL SELECT 2 ORDER BY EXISTS (SELECT 1)",
+		"SELECT 1 UNION ALL SELECT 2 ORDER BY (SELECT 1, 2)",
+		"SELECT 3 UNION ALL SELECT 2 ORDER BY (SELECT nosuch)",
+		"SELECT v FROM u UNION ALL SELECT 2 ORDER BY v IN (SELECT 1)",
+		"SELECT (SELECT 1) UNION ALL SELECT 2 ORDER BY (SELECT 1)",
+		"SELECT v IN (SELECT v FROM s) FROM u UNION ALL SELECT 2 ORDER BY v IN (SELECT v FROM s)",
+		"SELECT EXISTS (SELECT 1) UNION ALL SELECT 2 ORDER BY EXISTS (SELECT 1)",
+		"SELECT (SELECT 1) AS q UNION ALL SELECT 2 ORDER BY q",
 	} {
-		for _, eng := range []string{"cgo", "musql"} {
-			res := run(t, eng, append(append([]string{}, setup...), q))
-			if last := res[len(res)-1]; last["kind"] != "error" {
-				t.Errorf("%s: %s answered %v", q, eng, last)
-			}
-		}
+		differ(t, q, append(append([]string{}, setup...), q))
+	}
+
+	// An alias naming a column only the enclosing compile reaches, behind a
+	// register row: an upsert's "excluded" and target row, a RETURNING row,
+	// a window query's projection.
+	up := append(append([]string{}, setup...),
+		"CREATE TABLE t(a PRIMARY KEY, b)",
+		"INSERT INTO t VALUES(1, 10)",
+	)
+	for _, q := range []string{
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (excluded.b, excluded.b+1) IN (SELECT excluded.b AS z, excluded.b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (excluded.b, excluded.b+1) IN (SELECT excluded.b AS z, excluded.b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 LIMIT 1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = EXISTS (SELECT excluded.b AS z, excluded.b+2 UNION SELECT 0, 0 ORDER BY z+1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (SELECT group_concat(y) FROM (SELECT excluded.b AS z, excluded.b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (SELECT excluded.b AS z UNION ALL SELECT 0 ORDER BY z+1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (b, b+1) IN (SELECT b AS z, t.b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (b, b+1) IN (SELECT b AS z, excluded.b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (excluded.b, b+1) IN (SELECT excluded.b AS z, b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (SELECT group_concat(y) FROM (SELECT \"excluded\" AS z, 'excluded'||1 AS y UNION ALL SELECT 0, 0 ORDER BY z||1 DESC))",
+		"INSERT INTO t VALUES(1, 20) ON CONFLICT(a) DO UPDATE SET b = (SELECT group_concat(y) FROM (SELECT excluded.b AS z, \"b\"+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"INSERT INTO t VALUES(2, 30) RETURNING (b, b+1) IN (SELECT b AS z, b+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(2, 30) RETURNING EXISTS (SELECT b AS z, b+2 UNION SELECT 0, 0 ORDER BY z+1)",
+		"INSERT INTO t VALUES(2, 30) RETURNING (SELECT group_concat(y) FROM (SELECT b AS z, b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"INSERT INTO t VALUES(2, 30) RETURNING (SELECT group_concat(y) FROM (SELECT t.b AS z, b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"INSERT INTO t VALUES(2, 30) RETURNING (b, a+1) IN (SELECT b AS z, a+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO t VALUES(2, 30) RETURNING (SELECT group_concat(y) FROM (SELECT b AS z, v+1 AS y FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"INSERT INTO t VALUES(2, 30) RETURNING EXISTS (SELECT 1 UNION SELECT 2 ORDER BY 3)",
+		"UPDATE t SET b = (SELECT group_concat(y) FROM (SELECT b AS z, b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC)) RETURNING (SELECT group_concat(y) FROM (SELECT b AS z, b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"DELETE FROM t RETURNING (SELECT group_concat(y) FROM (SELECT b AS z, b+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC))",
+		"SELECT row_number() OVER (), (v, v+1) IN (SELECT v AS z, v+1 UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1) FROM u",
+		"SELECT row_number() OVER (), (SELECT group_concat(y) FROM (SELECT v AS z, v+1 AS y UNION ALL SELECT 0, 0 ORDER BY z+1 DESC)) FROM u",
+		"SELECT row_number() OVER (), EXISTS (SELECT v AS z, v+2 UNION SELECT 0, 0 ORDER BY z+1) FROM u",
+	} {
+		differ(t, q, append(append([]string{}, up...), q, "SELECT * FROM t"))
 	}
 
 	// A result alias naming an enclosing query's column puts that column in
