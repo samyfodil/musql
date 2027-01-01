@@ -120,6 +120,12 @@ type drWalk struct {
 	trouble map[*CTEDef]bool
 	loose   bool
 	cteRefs []drCTERef
+	// qual, for a table rename, is the renamed table's name: the walk places
+	// the references it qualifies in CTE bodies (renameTableCTESkips).
+	// unplaced: such a reference, or a FROM item naming the table in a body
+	// whose expansion may fail, is one this walk cannot place.
+	qual     string
+	unplaced bool
 }
 
 // drCTE is one CTE body resolved by renameWalkWith: unused, when no FROM item
@@ -145,30 +151,39 @@ func triggerDerivedRename(tr *triggerMeta, tblName, oldName, newName string, has
 func renameDerivedAttribution(sqlText string, view bool, tblName, oldName, newName string, hasCol func(table, col string) bool, views func(string) *viewMeta) derivedRename {
 	d := &drWalk{tbl: tblName, old: oldName, newName: newName, hasCol: hasCol, view: views, ends: map[int]bool{}, text: sqlText}
 	d.res.ok = true
-	if view {
-		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
-		if err != nil || st.selectStmt == nil {
-			return derivedRename{}
-		}
-		d.selectStmt(st.selectStmt, nil, nil)
-	} else {
-		st, err := parseCreateTriggerSpans(sqlText, &d.spans, &d.aliases)
-		if err != nil {
-			return derivedRename{}
-		}
-		d.trigTable = st.table
-		// "UPDATE OF" names the trigger's own table's columns (alter.c:1662).
-		if !equalFoldName(st.table, tblName) && containsFoldName(st.updateCols, oldName) {
-			d.res.ok = false
-		}
-		d.expr(st.when, nil, nil)
-		for _, bs := range st.body {
-			d.step(bs)
-		}
+	if !d.object(sqlText, view) {
+		return derivedRename{}
 	}
 	d.settleCTERefs()
 	d.complete(sqlText)
 	return d.res
+}
+
+// object parses a stored view or trigger and walks it; false when it does
+// not parse.
+func (d *drWalk) object(sqlText string, view bool) bool {
+	if view {
+		st, err := parseCreateViewSpans(sqlText, &d.spans, &d.aliases)
+		if err != nil || st.selectStmt == nil {
+			return false
+		}
+		d.selectStmt(st.selectStmt, nil, nil)
+		return true
+	}
+	st, err := parseCreateTriggerSpans(sqlText, &d.spans, &d.aliases)
+	if err != nil {
+		return false
+	}
+	d.trigTable = st.table
+	// "UPDATE OF" names the trigger's own table's columns (alter.c:1662).
+	if !equalFoldName(st.table, d.tbl) && containsFoldName(st.updateCols, d.old) {
+		d.res.ok = false
+	}
+	d.expr(st.when, nil, nil)
+	for _, bs := range st.body {
+		d.step(bs)
+	}
+	return true
 }
 
 // resultAliases reports whether s's own result list names a column name with
@@ -297,6 +312,11 @@ func (d *drWalk) with(ctes []CTEDef, outer *drWith, used func(name string) bool)
 		b := d.bodyStatus(&ctes[i], w)
 		prev := d.cte
 		d.cte = &drCTE{unused: used != nil && !expanded, expanded: expanded, body: b, clause: &ctes[0], stopped: stopped, unsure: unsure}
+		if d.qual != "" && b.early && !expanded {
+			var names []string
+			collectSelectTables(ctes[i].Select, &names)
+			d.unplaced = d.unplaced || containsFoldName(names, d.qual)
+		}
 		d.selectStmt(ctes[i].Select, nil, w)
 		d.cte = prev
 		may := b.blind || !expanded && b.unsure >= 0
@@ -371,6 +391,8 @@ func (d *drWalk) core(s *SelectStmt, outer *drScope, w *drWith, ownOrder bool) *
 	for _, c := range s.Columns {
 		if !c.Star {
 			d.expr(c.Expr, sc, w)
+		} else if c.StarQualifier != "" {
+			d.qualified(c.StarQualifier, c.authRef)
 		}
 	}
 	sc.ueList = true
@@ -1199,6 +1221,8 @@ func (d *drWalk) expr(e Expr, sc *drScope, w *drWith) {
 	case ColumnExpr:
 		if equalFoldName(x.Name, d.old) {
 			d.attribute(x, func() (bool, bool) { return d.resolve(x, sc) })
+		} else if x.Qualifier != "" {
+			d.qualified(x.Qualifier, x.authRef)
 		}
 		return
 	case SubqueryExpr:

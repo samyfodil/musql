@@ -331,7 +331,7 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 
 	if legacy {
 		db.renameTriggerOnClauseLegacy(standIn, oldName, newName)
-	} else if terr := db.renameTriggerReferences(standIn, oldName, newName); terr != nil {
+	} else if terr := db.renameTriggerReferences(standIn, oldName, newName, nil); terr != nil {
 		rollback()
 		return terr
 	}

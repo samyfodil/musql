@@ -25,12 +25,13 @@ const (
 // places each reference in that resolution, by its span's end; fail is the
 // place it certainly fails at, unsure the first it may fail at for a reason
 // not modelled here, -1 for none. stops: the resolution fails somewhere in it.
-// blind: it does, at a place this order may misplace.
+// blind: it does, at a place this order may misplace. early: its expansion
+// may fail.
 type drBody struct {
-	at           map[int]int
-	fail, unsure int
-	stops, blind bool
-	busy         bool
+	at                  map[int]int
+	fail, unsure        int
+	stops, blind, early bool
+	busy                bool
 }
 
 // drCTERef is a reference to the name in a CTE body: after, that C's walk
@@ -74,6 +75,48 @@ func (d *drWalk) settleCTERefs() {
 			d.res.need, d.res.ok = true, false
 		}
 	}
+}
+
+// renameTableCTESkips is, for ALTER TABLE tblName RENAME TO, the references
+// qualified by its name in the CTE bodies of a stored view or trigger that
+// C's rename walk stops before resolving (renameWalkWith): renameTableExprCb
+// renames the qualifier of a column it resolved only. sqlite3SelectExpand
+// binds every FROM item of such a body first, so those are renamed. ok is
+// false where the stop cannot be placed, or the expansion itself may fail.
+func renameTableCTESkips(sqlText string, view bool, tblName string, hasCol func(table, col string) bool, views func(string) *viewMeta) (skip []byteSpan, ok bool) {
+	d := &drWalk{tbl: tblName, old: "\x00", qual: tblName, hasCol: hasCol, view: views, ends: map[int]bool{}, text: sqlText}
+	if !d.object(sqlText, view) {
+		return nil, false
+	}
+	if len(d.trouble) == 0 {
+		return nil, true
+	}
+	if d.unplaced {
+		return nil, false
+	}
+	for _, r := range d.cteRefs {
+		switch {
+		case r.after:
+			skip = append(skip, r.sp)
+		case r.unsure || d.troubleBeyond(r.clause):
+			return nil, false
+		}
+	}
+	return skip, true
+}
+
+// qualified places a reference qualified by q, at the span ref, when q names
+// the table a table rename renames and the reference is in a CTE body.
+func (d *drWalk) qualified(q string, ref int32) {
+	c := d.cte
+	if d.qual == "" || c == nil || c.body == nil || d.inView > 0 || d.frozen > 0 || !equalFoldName(q, d.qual) {
+		return
+	}
+	if ref <= 0 || int(ref) > len(d.spans) {
+		d.unplaced = true
+		return
+	}
+	d.cteRefs = append(d.cteRefs, c.ref(d.spans[ref-1], func() (bool, bool) { return true, true }))
 }
 
 func (d *drWalk) troubleBeyond(clause *CTEDef) bool {
@@ -131,7 +174,7 @@ func (d *drWalk) bodyStatus(cte *CTEDef, cw *drWith) *drBody {
 	out := map[int]drOutcome{}
 	probed := map[string]bool{}
 	for _, st := range o.steps {
-		if st.end < 0 || probed[r33sFoldIdent(st.name)] {
+		if st.end < 0 || st.star || probed[r33sFoldIdent(st.name)] {
 			continue
 		}
 		probed[r33sFoldIdent(st.name)] = true
@@ -146,6 +189,7 @@ func (d *drWalk) bodyStatus(cte *CTEDef, cw *drWith) *drBody {
 		}
 	}
 	if o.early {
+		b.early = true
 		maybe(0)
 	}
 	for i, st := range o.steps {
@@ -153,6 +197,8 @@ func (d *drWalk) bodyStatus(cte *CTEDef, cw *drWith) *drBody {
 		switch {
 		case st.unsure:
 			maybe(i)
+		case st.star:
+			b.at[st.end] = i
 		case st.cte != nil:
 			c := d.bodyStatus(st.cte, st.cw)
 			switch {
@@ -194,9 +240,9 @@ type drOrder struct {
 	inexact bool
 }
 
-// drStep is a reference (end, its span's end, and name), a CTE a FROM item
-// names, resolved there as a copy (top: with nothing around it), or a place C
-// may fail at.
+// drStep is a reference (end, its span's end, and name), a qualified "*"
+// whose expansion resolves there, a CTE a FROM item names, resolved there as a
+// copy (top: with nothing around it), or a place C may fail at.
 type drStep struct {
 	end    int
 	name   string
@@ -204,6 +250,7 @@ type drStep struct {
 	cw     *drWith
 	top    bool
 	unsure bool
+	star   bool
 }
 
 // expand is sqlite3SelectExpand's part: a FROM item it cannot find or join, or
@@ -392,8 +439,11 @@ func (o *drOrder) core(p *SelectStmt, w *drWith, top, ownOrder bool) {
 		i = j
 	}
 	for _, c := range p.Columns {
-		if !c.Star {
+		switch {
+		case !c.Star:
 			o.expr(c.Expr, w)
+		case c.StarQualifier != "" && c.authRef > 0 && int(c.authRef) <= len(o.d.spans):
+			o.steps = append(o.steps, drStep{end: o.d.spans[c.authRef-1].end, star: true})
 		}
 	}
 	if p.Having != nil {
