@@ -251,4 +251,100 @@ func TestCompoundOrderByExpr850(t *testing.T) {
 	} {
 		differ(t, q, append(append([]string{}, co...), q))
 	}
+
+	// An enclosing FULL JOIN's USING column is a coalesce() to C, which a
+	// second reference to it equals and a written one or either table's own
+	// column does not.
+	ofj := append(append([]string{}, setup...),
+		"CREATE TABLE a(x, k)",
+		"INSERT INTO a VALUES(1,'a1'),(2,'a2')",
+		"CREATE TABLE b(x, m)",
+		"INSERT INTO b VALUES(2,'b2'),(9,'b9')",
+		"CREATE TABLE c(x, n)",
+		"INSERT INTO c VALUES(9,'c9'),(4,'c4')",
+	)
+	for _, q := range []string{
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE (x, x+1) IN (SELECT x AS z, x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE (x, x+1) IN (SELECT x AS z, a.x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE (x, x+1) IN (SELECT a.x AS z, x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE (x, x+1) IN (SELECT x AS z, coalesce(a.x,b.x)+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE (x, x+1) IN (SELECT coalesce(a.x,b.x) AS z, x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a RIGHT JOIN b USING(x) WHERE (x, x+1) IN (SELECT x AS z, b.x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m, n FROM a FULL JOIN b USING(x) FULL JOIN c USING(x) WHERE (x, x+1) IN (SELECT x AS z, x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m, n FROM a FULL JOIN b USING(x) LEFT JOIN c USING(x) WHERE (x, x+1) IN (SELECT x AS z, x+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE EXISTS (SELECT x AS z, v FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"SELECT k, m FROM a FULL JOIN b USING(x) WHERE EXISTS (SELECT x AS z, x+1 FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"SELECT k, (SELECT y FROM (SELECT x AS z, x+v AS y FROM u UNION ALL SELECT 0, 0 ORDER BY z+v DESC LIMIT 1)) FROM a FULL JOIN b USING(x)",
+	} {
+		differ(t, q, append(append([]string{}, ofj...), q))
+	}
+
+	// A double-quoted name in an alias that resolves nowhere is the string it
+	// spells, in the arm's whole scope chain.
+	for _, q := range []string{
+		"SELECT \"zz\" AS z, 'zz'||1 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||1",
+		"SELECT \"zz\" AS z, \"zz\"||1 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||1",
+		"SELECT \"zz\"||1 AS z, 'zz'||1||2 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||2",
+		"SELECT \"zz\" AS z, 'zz'||1 FROM u UNION SELECT 'a', 'b' ORDER BY z||1 DESC",
+		"SELECT 'a', 'b' UNION SELECT \"zz\" AS z, 'zz'||1 FROM u ORDER BY z||1 DESC",
+		"SELECT \"zz\" AS z, \"zz\"||1 AS y FROM u UNION SELECT 'a', 'b' ORDER BY z||1 DESC",
+		"SELECT \"zz\" AS z, 'zz' FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||''",
+		"SELECT \"true\" AS z, 1 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z+0",
+		"SELECT \"w\" AS z, w||1 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||1",
+		"SELECT \"v\" AS z, 'v'||1 FROM s UNION ALL SELECT 'a', 'b' ORDER BY z||1",
+		"SELECT k FROM ot WHERE EXISTS (SELECT \"q\" AS z, q||1 FROM u UNION SELECT 1, 2 ORDER BY z||1)",
+		"SELECT k FROM ot WHERE EXISTS (SELECT \"qq\" AS z, 'qq'||1 FROM u UNION SELECT 1, 2 ORDER BY z||1)",
+		"SELECT k FROM ot WHERE ('qq', 'qq'||1) IN (SELECT \"qq\" AS z, 'qq'||1 FROM u UNION ALL SELECT 'a', 'b' ORDER BY z||1 LIMIT 1)",
+	} {
+		differ(t, q, append(append([]string{}, co...), q))
+	}
+
+	// In a trigger body, the scopes the alias reaches go on past the trigger
+	// level: a FROM column of the body's query is that column, and carries its
+	// collation into the compound's.
+	for _, body := range []string{
+		"INSERT INTO lg SELECT k, q, 0 FROM ot WHERE (q, q+1) IN (SELECT q AS z, q+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO lg SELECT k, q, 0 FROM ot WHERE (q, q+1) IN (SELECT q AS z, ot.q+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 LIMIT 1)",
+		"INSERT INTO lg SELECT k, q, 0 FROM ot WHERE EXISTS (SELECT q AS z, v FROM u UNION SELECT 1, 2 ORDER BY z+1)",
+		"INSERT INTO lg SELECT k, q, 0 FROM ot WHERE (new.b, new.b+1) IN (SELECT new.b AS z, new.b+1 FROM u UNION ALL SELECT 0, 0 ORDER BY z+1 DESC LIMIT 1)",
+		"INSERT INTO lg SELECT 'x', * FROM (SELECT \"b\" AS z, 'b'||1 FROM u UNION ALL SELECT 'a', 'q' ORDER BY z||1)",
+		"INSERT INTO lg SELECT a, (SELECT a EXCEPT SELECT 'ABC'), 0 FROM cn",
+		"INSERT INTO lg SELECT a, (SELECT a UNION SELECT 'ABC' ORDER BY 1 LIMIT 1 OFFSET 1), 0 FROM cn",
+		"INSERT INTO lg SELECT a, (SELECT count(*) FROM (SELECT a UNION SELECT 'ABC')), 0 FROM cn",
+	} {
+		stmts := append(append([]string{}, co...),
+			"CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+			"INSERT INTO t VALUES(1, 2, 3)",
+			"CREATE TABLE lg(k, m, n)",
+			"CREATE TABLE cn(a TEXT COLLATE NOCASE)",
+			"INSERT INTO cn VALUES('abc')",
+			"CREATE TRIGGER tr AFTER UPDATE ON t BEGIN "+body+"; END",
+			"UPDATE t SET b=b+1",
+			"SELECT * FROM lg")
+		differ(t, body, stmts)
+	}
+
+	// A recursive CTE's ORDER BY is a compound's: each arm from the left, its
+	// aliases followed, its terms resolved in the arm alone.
+	for _, q := range []string{
+		"WITH RECURSIVE r(n, y) AS (SELECT 1 AS z, 1+1 UNION ALL SELECT n+1, n+2 FROM r WHERE n<4 ORDER BY z+1 DESC) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT v AS z, v+1 FROM u UNION ALL SELECT n+1, n+2 FROM r WHERE n<9 ORDER BY z+1 DESC LIMIT 6) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT v, v+1 FROM u UNION ALL SELECT n+1 AS z, n+2 FROM r WHERE n<9 ORDER BY z+1 DESC LIMIT 6) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT v, v+1 FROM u UNION ALL SELECT n+1, n+1+1 FROM r WHERE n<9 ORDER BY n+1+1 DESC LIMIT 6) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT u.v, u.v+1 FROM u UNION ALL SELECT n+1, n+2 FROM r WHERE n<9 ORDER BY v+1 DESC LIMIT 6) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT u.v, u.v+1 FROM u, s WHERE u.v=s.v-1 UNION ALL SELECT n+1, n+2 FROM r WHERE n<9 ORDER BY v+1 DESC LIMIT 6) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT u.v, x+1 FROM u, s WHERE u.v=s.v-1 UNION ALL SELECT n+1, n+2 FROM r WHERE n<29 ORDER BY x+1 DESC LIMIT 6) SELECT * FROM r",
+		"SELECT k, (WITH RECURSIVE r(n, y) AS (SELECT q AS z, q+1 UNION ALL SELECT n+1, n+2 FROM r WHERE n<7 ORDER BY z+1 DESC) SELECT group_concat(n) FROM r) FROM ot",
+		"SELECT k, (WITH RECURSIVE r(n, y) AS (SELECT q, q+1 UNION ALL SELECT n+1, n+2 FROM r WHERE n<7 ORDER BY q+1 DESC) SELECT group_concat(n) FROM r) FROM ot",
+		"WITH RECURSIVE r(n, y) AS (SELECT \"zz\" AS z, 'zz'||1 UNION ALL SELECT n||'a', y FROM r WHERE length(n)<4 ORDER BY z||1) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT 1, 2 UNION ALL SELECT n+1, n+2 FROM r WHERE n<4 ORDER BY 3) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT 1, 'b' UNION ALL SELECT n+1, upper(char(97+n)) FROM r WHERE n<4 ORDER BY y||'' COLLATE nocase DESC) SELECT * FROM r",
+		"WITH RECURSIVE r(n, y) AS (SELECT 1, 'b' UNION ALL SELECT n+1, upper(char(97+n)) FROM r WHERE n<4 ORDER BY y||'' DESC) SELECT * FROM r",
+		"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT * FROM (SELECT n+1 FROM r WHERE n<4) ORDER BY 1 DESC) SELECT * FROM r",
+		"WITH RECURSIVE r(n) AS (SELECT 1 AS b UNION ALL SELECT n+1 AS c FROM r WHERE n<5 ORDER BY c) SELECT * FROM r",
+		"WITH RECURSIVE r(n) AS (SELECT 1 AS b UNION ALL SELECT n+1 AS c FROM r WHERE n<5 ORDER BY n) SELECT * FROM r",
+		"WITH RECURSIVE r(n) AS (SELECT 1 AS b UNION ALL SELECT n+1 AS c FROM r WHERE n<5 ORDER BY r.n) SELECT * FROM r",
+	} {
+		differ(t, q, append(append([]string{}, co...), q))
+	}
 }

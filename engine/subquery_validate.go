@@ -224,7 +224,7 @@ func (p *ReadOnlyPager) subqueryScopes(from []FromItem) ([]tableScope, error) {
 				offset += len(cols)
 				continue
 			}
-			return nil, semanticf("%v", err)
+			return nil, semanticf("%v", relabelMissingTable(it, err))
 		}
 		name := it.Alias
 		if name == "" {
