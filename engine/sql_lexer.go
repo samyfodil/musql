@@ -548,10 +548,17 @@ func SplitStatements(sqlText string) ([]string, error) {
 		}
 		if first < 0 {
 			first = i
-			// A CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER opens a body whose
-			// own ";"s must not split the script.
-			if t.kind == tkIdent && !t.quoted && t.isKw("CREATE") {
-				for j := i + 1; j < len(toks) && j <= i+4; j++ {
+			// A CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER, EXPLAINed or not,
+			// opens a body whose own ";"s must not split the script.
+			c := i
+			if t.kind == tkIdent && !t.quoted && t.isKw("EXPLAIN") {
+				c++
+				if c+1 < len(toks) && toks[c].kind == tkIdent && !toks[c].quoted && toks[c].isKw("QUERY") {
+					c += 2
+				}
+			}
+			if c < len(toks) && toks[c].kind == tkIdent && !toks[c].quoted && toks[c].isKw("CREATE") {
+				for j := c + 1; j < len(toks) && j <= c+4; j++ {
 					if toks[j].kind != tkIdent || toks[j].quoted {
 						break
 					}
@@ -593,6 +600,84 @@ func SplitStatements(sqlText string) ([]string, error) {
 		flush(len(sqlText))
 	}
 	return out, nil
+}
+
+// MayBeScript reports whether query MIGHT need splitting: a ";" with anything
+// other than whitespace after it, a further ";" (an empty statement) included.
+// Deliberately crude -- it cannot tell a separator from a ";" inside a string
+// literal, and does not try, because its only job is to decide whether the
+// real (lexing) splitter is worth running. A false positive costs one lex; a
+// false negative is impossible, since every separator is a literal ";" byte.
+func MayBeScript(query string) bool {
+	// IndexByte scans a block at a time: a statement can be megabytes of
+	// literal text with no ';' in it at all.
+	i := strings.IndexByte(query, ';')
+	if i < 0 {
+		return false
+	}
+	for j := i + 1; j < len(query); j++ {
+		switch query[j] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// FirstStatement is the statement sqlite3_prepare compiles from sqlText: the
+// first that is not empty. The text after it is not read, so it need not even
+// lex. ok is false when there is none.
+func FirstStatement(sqlText string) (first string, ok bool) {
+	stmts, err := SplitStatements(sqlText)
+	if err == nil {
+		if len(stmts) == 0 {
+			return "", false
+		}
+		return stmts[0], true
+	}
+	for end := 0; ; {
+		i := strings.IndexByte(sqlText[end:], ';')
+		if i < 0 {
+			return "", false
+		}
+		end += i + 1
+		// A word put after this ";" is a statement of its own only if the ";"
+		// ended one.
+		if stmts, err := SplitStatements(sqlText[:end] + "x"); err == nil && len(stmts) > 1 {
+			return stmts[0], true
+		}
+	}
+}
+
+// withoutEmptyStatements drops the empty statements around sqlText's one
+// statement, which sqlite3_exec skips, and keeps that statement's own ";". A
+// text of several statements is returned as it is. ok is false when every
+// statement is empty.
+func withoutEmptyStatements(sqlText string) (string, bool) {
+	if !MayBeScript(sqlText) {
+		return sqlText, strings.TrimSpace(sqlText) != ";"
+	}
+	stmts, err := SplitStatements(sqlText)
+	if err != nil || len(stmts) > 1 {
+		return sqlText, true
+	}
+	if len(stmts) == 0 {
+		return "", false
+	}
+	toks, err := lex(sqlText)
+	if err != nil {
+		return sqlText, true
+	}
+	start, i := 0, 0
+	for ; toks[i].kind == tkPunct && toks[i].text == ";"; i++ {
+		start = toks[i].End
+	}
+	end := toks[i].Start + len(stmts[0])
+	if rest := strings.TrimSpace(sqlText[end:]); strings.HasPrefix(rest, ";") {
+		end = len(sqlText) - len(strings.TrimLeft(sqlText[end:], " \t\r\n\f\v")) + 1
+	}
+	return sqlText[start:end], true
 }
 
 // digitSeparator is '_': a numeric literal may carry it between digits.

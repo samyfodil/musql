@@ -46,6 +46,7 @@ type typedError struct {
 	semantic bool
 	kind     error
 	reason   string // kind's own message, which msg may have wrapped
+	starName bool   // a "t.*" miss, which a view body reports as written
 }
 
 func (e *typedError) Error() string { return e.msg }
@@ -68,7 +69,7 @@ func semanticf(format string, args ...any) error {
 		var inner *typedError
 		if ae, ok := a.(error); ok {
 			if errors.As(ae, &inner) {
-				e.kind, e.reason = inner.kind, inner.reason
+				e.kind, e.reason, e.starName = inner.kind, inner.reason, inner.starName
 			}
 			err = keepCheckSchema(ae, err)
 		}
@@ -82,6 +83,18 @@ func semanticKindf(kind error, format string, args ...any) error {
 	return &typedError{msg: msg, semantic: true, kind: kind, reason: msg}
 }
 
+// noSuchStarTable is selectExpander's miss for "name.*" (select.c): it is not a
+// table lookup, so no database ever qualifies it.
+func noSuchStarTable(name string) error {
+	msg := "engine: no such table: " + name
+	return &typedError{msg: msg, semantic: true, kind: errNoSuchTable, reason: msg, starName: true}
+}
+
+func isStarMiss(err error) bool {
+	var te *typedError
+	return errors.As(err, &te) && te.starName
+}
+
 // usingColumnErr is sqlite3ProcessJoin's "cannot join using column" error.
 func usingColumnErr(name string) error {
 	return semanticKindf(errUsingColumn, "engine: cannot join using column %s - column not present in both tables", name)
@@ -93,7 +106,7 @@ func kindOnly(err error) error {
 	e := &typedError{msg: err.Error()}
 	var inner *typedError
 	if errors.As(err, &inner) {
-		e.kind, e.reason = inner.kind, inner.reason
+		e.kind, e.reason, e.starName = inner.kind, inner.reason, inner.starName
 	}
 	return e
 }
@@ -211,7 +224,7 @@ func (p *ReadOnlyPager) subqueryScopes(from []FromItem) ([]tableScope, error) {
 				offset += len(cols)
 				continue
 			}
-			return nil, semanticf("%v", err)
+			return nil, semanticf("%v", relabelMissingTable(it, err))
 		}
 		name := it.Alias
 		if name == "" {

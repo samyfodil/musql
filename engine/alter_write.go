@@ -1072,6 +1072,8 @@ func (db *DB) alterVerify(temp bool, verb alterVerb) {
 // err, an error the program raised.
 func (db *DB) alterRun(tbl *tableMeta, verb alterVerb, err error) error {
 	db.alterVerify(tbl.isTemp, verb)
+	// A program that fails has still opened temp: C does while compiling it.
+	db.tempDatabaseOpened = db.tempDatabaseOpened || db.alterReadsTemp
 	db.trace().run()
 	return err
 }
@@ -1418,7 +1420,7 @@ func (db *DB) renameTableTo(tbl *tableMeta, newName string) error {
 		// if any trigger or view is left dangling by an earlier DROP -- see
 		// checkSchemaObjectsResolve. Checked FIRST, so a failure changes
 		// nothing.
-		if err := db.checkSchemaObjectsResolve(tbl); err != nil {
+		if err := db.checkSchemaObjectsResolve(tbl, alterVerbRenameTo); err != nil {
 			return db.alterRun(tbl, alterVerbRenameTo, err)
 		}
 	} else if err := db.schemaObjectsResolveCompiled(tbl, "", false); err != nil {
@@ -3412,12 +3414,6 @@ func applyViewRename(affected []*viewMeta, oldName string, repl identRepl, verb 
 // references it. newQuoted is C's bQuote (alter.c:656): the new name was quoted,
 // so every rewritten occurrence is double-quoted (renameColumnRepl).
 func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bool) error {
-	// C SQLite re-parses the WHOLE schema for this ALTER form and fails if
-	// any trigger or view is left dangling by an earlier DROP -- see
-	// checkSchemaObjectsResolve. Checked FIRST, so a failure changes nothing.
-	if err := db.checkSchemaObjectsResolve(tbl); err != nil {
-		return db.alterRun(tbl, alterVerbRenameColumn, err)
-	}
 	colIdx := -1
 	for i, c := range tbl.cols {
 		if equalFoldName(c.Name, oldName) {
@@ -3427,6 +3423,12 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	}
 	if colIdx < 0 {
 		return fmt.Errorf("engine: no such column: %q", oldName)
+	}
+	// C SQLite re-parses the WHOLE schema for this ALTER form and fails if
+	// any trigger or view is left dangling by an earlier DROP -- see
+	// checkSchemaObjectsResolve. A failure changes nothing.
+	if err := db.checkSchemaObjectsResolve(tbl, alterVerbRenameColumn); err != nil {
+		return db.alterRun(tbl, alterVerbRenameColumn, err)
 	}
 	db.alterRun(tbl, alterVerbRenameColumn, nil)
 	// Skip the renamed column itself: C has no duplicate pre-check
@@ -3714,11 +3716,7 @@ func (db *DB) renameColumn(tbl *tableMeta, oldName, newName string, newQuoted bo
 	// renameTestSchema(...,"after rename",1) (alter.c:676) -- the VIEW-trigger
 	// half of it, which only the REWRITTEN schema can answer. See
 	// r33rTriggersResolveAfter.
-	verr = db.r33rTriggersResolveAfter(tbl, "after rename")
-	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after rename", false)
-	}
-	if verr != nil {
+	if verr = db.r33rTriggersResolveAfter(tbl, "after rename"); verr != nil {
 		if rerr := rollback(); rerr != nil {
 			return rerr
 		}
@@ -4737,12 +4735,6 @@ func (db *DB) addColumn(tbl *tableMeta, def *addColumnDef) error {
 // CHECK or generated expression elsewhere (C's generic "error in ... after drop
 // column"); a view naming the column.
 func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
-	// C SQLite re-parses the WHOLE schema for this ALTER form and fails if
-	// any trigger or view is left dangling by an earlier DROP -- see
-	// checkSchemaObjectsResolve. Checked FIRST, so a failure changes nothing.
-	if err := db.checkSchemaObjectsResolve(tbl); err != nil {
-		return db.alterRun(tbl, alterVerbDropColumn, err)
-	}
 	dropIdx := -1
 	for i, c := range tbl.cols {
 		if equalFoldName(c.Name, colName) {
@@ -4760,18 +4752,6 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 	if tbl.ipkIndex == dropIdx {
 		return fmt.Errorf("engine: cannot drop PRIMARY KEY column: %q", dropName)
 	}
-	// The schema reload that follows rejects a table left with generated columns
-	// only (build.c: "must have at least one non-generated column").
-	left := false
-	for i, c := range tbl.cols {
-		if i != dropIdx && !c.IsGenerated() {
-			left = true
-		}
-	}
-	if !left && !tbl.cols[dropIdx].IsGenerated() {
-		return db.alterRun(tbl, alterVerbDropColumn, fmt.Errorf("engine: error in table %s after drop column: must have at least one non-generated column", tbl.name))
-	}
-
 	_, _, specs, perr := parseCreateTableColumnsAndAutoIndexes(tbl.sql, tbl.withoutRowid)
 	if perr != nil {
 		return fmt.Errorf("engine: ALTER TABLE DROP COLUMN: %w", perr)
@@ -4787,6 +4767,24 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 			return fmt.Errorf("engine: cannot drop UNIQUE column: %q", dropName)
 		}
 	}
+	// C SQLite re-parses the WHOLE schema for this ALTER form and fails if
+	// any trigger or view is left dangling by an earlier DROP -- see
+	// checkSchemaObjectsResolve. A failure changes nothing.
+	if err := db.checkSchemaObjectsResolve(tbl, alterVerbDropColumn); err != nil {
+		return db.alterRun(tbl, alterVerbDropColumn, err)
+	}
+	// The schema reload that follows rejects a table left with generated columns
+	// only (build.c: "must have at least one non-generated column").
+	left := false
+	for i, c := range tbl.cols {
+		if i != dropIdx && !c.IsGenerated() {
+			left = true
+		}
+	}
+	if !left && !tbl.cols[dropIdx].IsGenerated() {
+		return db.alterRun(tbl, alterVerbDropColumn, fmt.Errorf("engine: error in table %s after drop column: must have at least one non-generated column", tbl.name))
+	}
+
 	db.alterRun(tbl, alterVerbDropColumn, nil)
 	for _, spec := range specs {
 		if containsFold(spec.cols, dropName) {
@@ -4825,13 +4823,16 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 	}
 	// DROP COLUMN never rewrites a view (alter.c:2310 updates only the table row),
 	// so only a view naming the dropped column fails C's re-parse ("error in view v1
-	// after drop column"). The name test is whole-text and conservative.
+	// after drop column"). The name test is whole-text and conservative, so the
+	// decline waits for the re-parse below to give C's error first.
+	var unproven error
 	for _, v := range db.views {
 		if !viewReferencesTable(db, tbl.name) {
 			break
 		}
 		if sqlMentionsIdent(v.sql, dropName) {
-			return fmt.Errorf("engine: unsupported: ALTER TABLE DROP COLUMN: table %s is referenced by view %s, which also names %s (this write path cannot prove the reference survives the drop)", tbl.name, v.name, dropName)
+			unproven = fmt.Errorf("engine: unsupported: ALTER TABLE DROP COLUMN: table %s is referenced by view %s, which also names %s (this write path cannot prove the reference survives the drop)", tbl.name, v.name, dropName)
+			break
 		}
 	}
 
@@ -4940,7 +4941,7 @@ func (db *DB) dropColumn(tbl *tableMeta, colName string) error {
 		verr = db.r33rTriggersResolveAfter(tbl, "after drop column")
 	}
 	if verr == nil {
-		verr = db.schemaObjectsResolveCompiled(tbl, "after drop column", false)
+		verr = unproven
 	}
 	if verr != nil {
 		tbl.sql, tbl.cols, tbl.ipkIndex = savedSQL, savedCols, savedIpk
@@ -5464,7 +5465,7 @@ func alterColumnShadowed(db *DB, tbl *tableMeta) bool {
 }
 
 // checkSchemaObjectsResolve re-parses every trigger and view and reports the
-// first that references a missing table, as C does before renaming (since 3.25):
+// first in schema order that fails, as C does before renaming (since 3.25):
 //
 //	ALTER TABLE t1 RENAME TO t9        -> error in trigger tr1: no such table: main.ff
 //	ALTER TABLE t1 RENAME COLUMN a TO b -> error in trigger tr1: no such table: main.ff
@@ -5479,45 +5480,45 @@ func alterColumnShadowed(db *DB, tbl *tableMeta) bool {
 // A no-op under writable_schema=ON: renameTestSchema's error branch is guarded
 // "!sqlite3WritableSchema(db)" (alter.c:2101). C also ANDs in defensive mode
 // (build.c:1009), which this engine does not have.
-func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
+func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta, verb alterVerb) error {
+	check := schemaCheck{renameTo: verb == alterVerbRenameTo}
 	// Ahead of writable_schema: C then leaves such a trigger's text unrewritten,
 	// which this engine's cascade does not.
 	for _, tr := range db.triggers {
 		if tr.hasVars && !alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
-			return fmt.Errorf("engine: error in trigger %s: trigger cannot use variables", tr.name)
+			return fmt.Errorf("engine: error in trigger %s%s: trigger cannot use variables", tr.name, check.triggerSuffix(tbl, tr))
 		}
 	}
 	if db.writableSchema {
 		return nil
 	}
 	schema := localSchemaOr(db.localSchema)
-	// missing reports the first name that resolves nowhere. allowAttached is whether
-	// the enclosing trigger/view is TEMP: a TEMP object's unqualified names search
-	// TEMP, MAIN and attachments (build.c:373), while a MAIN object's are pinned to
-	// its own schema at CREATE (attach.c:492; trigger.c:346; build.c:3032). Only
-	// attached tables count, not views: that can only decline more.
-	missing := func(names []string, allowAttached bool) string {
+	var pager *ReadOnlyPager
+	// missing reports the first name the compiler's FROM lookup does not find. A
+	// TEMP object's unqualified names search TEMP, MAIN and attachments
+	// (build.c:373), while a MAIN object's are pinned to its own schema at CREATE
+	// (attach.c:492; trigger.c:346; build.c:3032).
+	missing := func(names []string, pinned bool) (string, error) {
 		for _, n := range names {
-			// A VIRTUAL table counts as resolvable, exactly like an ordinary
-			// one: C SQLite's re-parse resolves it through sqlite3FindTable
-			// too. Leaving it out reported every trigger and view naming an
-			// fts/rtree table as DANGLING, so any ALTER TABLE RENAME TO
-			// anywhere in the schema failed with "error in trigger tr: no such
-			// table: main.<vtab>" -- verified against 3.53.3, which accepts it
-			// and rewrites the trigger.
-			if db.findTableMeta(n) == nil && db.findViewMeta(n) == nil && db.findVtabMeta(n) == nil {
-				if allowAttached && db.attachedTableAnywhere(n) {
-					continue
+			if pager == nil {
+				p, err := db.SnapshotPager()
+				if err != nil {
+					return "", err
 				}
-				return n
+				pager = p
+			}
+			it := FromItem{Table: n}
+			if pinned {
+				it.Schema = schema
+			}
+			if _, ok := resolutionReason(validateFromTablesExist(pager, []FromItem{it}), errNoSuchTable); ok {
+				return n, nil
 			}
 		}
-		return ""
+		return "", nil
 	}
-	for _, tr := range db.triggers {
-		if alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
-			continue
-		}
+	// These two run per object inside schemaObjectsResolve, ahead of its compile.
+	trigger := func(tr *triggerMeta) error {
 		var names []string
 		for _, bs := range tr.body {
 			switch {
@@ -5533,13 +5534,16 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 			}
 		}
 		_, onTemp := db.triggerOnTemp(tr)
-		if n := missing(names, tr.isTemp || onTemp); n != "" {
+		suffix := check.triggerSuffix(tbl, tr)
+		if n, err := missing(names, !tr.isTemp && !onTemp); err != nil {
+			return err
+		} else if n != "" {
 			// A TEMP trigger's names are not pinned to a schema at CREATE, so C
 			// reports the bare name.
 			if tr.isTemp || onTemp {
-				return fmt.Errorf("engine: error in trigger %s: no such table: %s", tr.name, n)
+				return fmt.Errorf("engine: error in trigger %s%s: no such table: %s", tr.name, suffix, n)
 			}
-			return fmt.Errorf("engine: error in trigger %s: no such table: %s.%s", tr.name, schema, n)
+			return fmt.Errorf("engine: error in trigger %s%s: no such table: %s.%s", tr.name, suffix, schema, n)
 		}
 		// The re-parse resolves columns too, so a trigger naming a missing column fails
 		// the ALTER ("error in trigger tt2: no such column: old.nope"). Only "no such
@@ -5552,25 +5556,42 @@ func (db *DB) checkSchemaObjectsResolve(tbl *tableMeta) error {
 		if trTbl := db.findTableMetaIn(createScope(tr.tableIsTemp), tr.table); trTbl != nil && !onTemp && !triggerReadsNestedGroup(tr) {
 			if verr := db.validateTriggerExprsOnce(trTbl, tr.event, []*triggerMeta{tr}); verr != nil {
 				if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
-					return fmt.Errorf("engine: error in trigger %s: %s", tr.name, msg)
+					return fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg)
 				}
 			}
 		}
+		return nil
 	}
-	for _, v := range db.views {
-		if alterSkipsCatalog(tbl.isTemp, v.isTemp) {
-			continue
-		}
+	view := func(v *viewMeta) error {
 		var names []string
 		collectSelectTables(v.selectStmt, &names)
-		if n := missing(names, v.isTemp); n != "" {
+		if n, err := missing(names, !v.isTemp); err != nil {
+			return err
+		} else if n != "" {
 			if v.isTemp {
 				return fmt.Errorf("engine: error in view %s: no such table: %s", v.name, n)
 			}
 			return fmt.Errorf("engine: error in view %s: no such table: %s.%s", v.name, schema, n)
 		}
+		return nil
 	}
-	return db.schemaObjectsResolveCompiled(tbl, "", false)
+	check.trigger, check.view = trigger, view
+	if !db.LegacyAlterTable() {
+		return db.schemaObjectsResolve(tbl, "", false, check)
+	}
+	// Legacy reaches here for RENAME and DROP COLUMN. renameTestSchema then
+	// reports only what the parse checks, but renameFixQuotes still resolves
+	// every view and trigger, and names none of them.
+	if err := db.schemaObjectsResolveCompiled(tbl, "", false); err != nil {
+		return err
+	}
+	check.deep = true
+	err := db.schemaObjectsResolve(tbl, "", false, check)
+	var declined renameDeclinedError
+	if err == nil || errors.As(err, &declined) {
+		return err
+	}
+	return errors.New("engine: SQL logic error")
 }
 
 // triggerReadsNestedGroup reports whether a SELECT anywhere in tr reads a
@@ -5588,16 +5609,22 @@ func triggerReadsNestedGroup(tr *triggerMeta) bool {
 	for _, e := range r34vTriggerExprs(tr) {
 		nfWalkExprSelects(e, visit)
 	}
+	return found || triggerUpdateFromHoldsGroup(tr)
+}
+
+// triggerUpdateFromHoldsGroup reports whether an UPDATE step of tr joins a
+// parenthesized join C nests in its FROM.
+func triggerUpdateFromHoldsGroup(tr *triggerMeta) bool {
 	for _, bs := range tr.body {
 		if bs.update != nil {
 			for _, it := range bs.update.from {
 				if it.GroupRebuildID != 0 || it.NestedGroupSpan != nil {
-					found = true
+					return true
 				}
 			}
 		}
 	}
-	return found
+	return false
 }
 
 // r33rTriggersResolveAfter is the post-cascade half of renameTestSchema
@@ -5617,16 +5644,8 @@ func triggerReadsNestedGroup(tr *triggerMeta) bool {
 // decides: "SELECT a AS a" or an explicit column list keeps the name. Only "no
 // such column" is promoted.
 func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
-	// Same renameTableTest (alter.c:2050) drives this "after rename"/"after
-	// drop column" pass as the pre-flight one -- its error-raising branch
-	// (alter.c:2101) is gated "!sqlite3WritableSchema(db)" regardless of
-	// which zWhen it was called with, so this half is suppressed too. See
-	// checkSchemaObjectsResolve's identical guard for the verified example.
-	if db.writableSchema {
-		return nil
-	}
 	var pager *ReadOnlyPager
-	for _, tr := range db.triggers {
+	trigger := func(tr *triggerMeta) error {
 		// tbl is always LOCAL, so a trigger bound to an ATTACHed database's
 		// table (triggerMeta.tableAttachName) is never validated against
 		// IT here -- see renameTriggerReferences' identical guard. Without
@@ -5636,13 +5655,10 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 		// (trigger1.test 10.x's main.t4/temp.t4/attachment-t4), validating
 		// the trigger's body against the WRONG schema.
 		if tr.tableAttachName != "" {
-			continue
-		}
-		if alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
-			continue
+			return nil
 		}
 		if _, onTemp := db.triggerOnTemp(tr); onTemp || triggerReadsNestedGroup(tr) {
-			continue
+			return nil
 		}
 		var verr error
 		switch {
@@ -5664,23 +5680,43 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 			}
 			cols, cerr := pager.viewColumnInfos(vm.name, viewMetaToParsed(vm))
 			if cerr != nil {
-				continue
+				return nil
 			}
 			verr = db.validateViewTriggerExprsOnce(cols, tr.event, []*triggerMeta{tr})
 		default:
-			continue
-		}
-		if verr == nil {
-			continue
+			return nil
 		}
 		if msg, ok := resolutionReason(verr, errNoSuchColumn); ok {
 			return fmt.Errorf("engine: error in trigger %s %s: %s", tr.name, when, msg)
 		}
+		return nil
 	}
-	return nil
+	return db.schemaObjectsResolve(tbl, when, false, schemaCheck{trigger: trigger})
 }
 
-// schemaObjectsResolveCompiled is renameTestSchema's prepare of every trigger and
+// schemaCheck is a caller's own look at one object, made before it is compiled.
+type schemaCheck struct {
+	trigger  func(*triggerMeta) error
+	view     func(*viewMeta) error
+	deep     bool // resolve views and triggers under legacy_alter_table too
+	renameTo bool // the check before a RENAME TO
+}
+
+// triggerSuffix is the "when" of tr's error in the check before a rename. RENAME
+// TO of a main table tests a TEMP trigger on it as it moves the trigger's
+// tbl_name, and that test says "after rename" (sqlite3AlterRenameTable, alter.c:255).
+func (c schemaCheck) triggerSuffix(tbl *tableMeta, tr *triggerMeta) string {
+	if c.renameTo && tr.isTemp && !tbl.isTemp && equalFoldName(tr.table, tbl.name) {
+		return " after rename"
+	}
+	return ""
+}
+
+func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
+	return db.schemaObjectsResolve(tbl, when, shadowed, schemaCheck{})
+}
+
+// schemaObjectsResolve is renameTestSchema's prepare of every trigger and
 // view (alter.c:2050): each is compiled against the schema as it stands, and the
 // first (in creation order) that no longer resolves fails the ALTER with "error
 // in <kind> <name> <when>: <message>". when is "" for the pass before the
@@ -5688,7 +5724,7 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // checkSchemaObjectsResolve and r33rTriggersResolveAfter answer the shapes their
 // hand-written validators cover; this one asks the compiler, so a name buried in
 // a subquery, a table alias or an UPDATE ... FROM is found the same way. Only
-// "no such column", a circular view and a pinned trigger's missing table are
+// "no such column", a circular view, and a view's or trigger's missing table are
 // promoted: any other complaint is this engine's own decline, not C's reason.
 //
 // C's re-parse looks up the table of an index or trigger outside TEMP TEMP-first
@@ -5698,7 +5734,7 @@ func (db *DB) r33rTriggersResolveAfter(tbl *tableMeta, when string) error {
 // Under legacy_alter_table only what the parse itself checks is reported.
 // shadowed is for a RENAME TO of a main table onto a name TEMP holds: main views
 // were rewritten and stay pinned, so only TEMP ones are re-checked.
-func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed bool) error {
+func (db *DB) schemaObjectsResolve(tbl *tableMeta, when string, shadowed bool, check schemaCheck) error {
 	if db.writableSchema {
 		return nil
 	}
@@ -5720,7 +5756,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			firstTemp, firstSeq, first = temp, seq, err
 		}
 	}
-	legacy := db.LegacyAlterTable()
+	legacy := db.LegacyAlterTable() && !check.deep
 	var pager *ReadOnlyPager
 	snapshot := func() (*ReadOnlyPager, error) {
 		if pager == nil {
@@ -5733,19 +5769,32 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 		return pager, nil
 	}
 	for _, tr := range db.triggers {
-		if tr.tableAttachName != "" || alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
+		if alterSkipsCatalog(tbl.isTemp, tr.isTemp) {
 			continue
 		}
-		*rp = renameParseState{}
+		if check.trigger != nil {
+			if cerr := check.trigger(tr); cerr != nil {
+				note(tr.isTemp, tr.schemaSeq, cerr)
+				continue
+			}
+		}
+		if tr.tableAttachName != "" {
+			continue
+		}
+		*rp = renameParseState{outerHidden: triggerUpdateFromHoldsGroup(tr)}
+		trSuffix := suffix
+		if when == "" {
+			trSuffix = check.triggerSuffix(tbl, tr)
+		}
 		if on, ok := db.triggerOnTemp(tr); ok {
 			msg, err := db.tempTriggerReparse(tr, on, legacy, snapshot)
 			if err != nil {
 				return err
 			}
-			if rerr := rp.outcome("trigger", tr.name, suffix); rerr != nil {
+			if rerr := rp.outcome("trigger", tr.name, trSuffix); rerr != nil {
 				note(tr.isTemp, tr.schemaSeq, rerr)
 			} else if msg != "" {
-				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
+				note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
 			}
 			continue
 		}
@@ -5776,22 +5825,33 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 			}
 			_, err = db.compileTriggerFirePlanFor(trTbl, tr.event, newTriggerPrgMemo(), conflictAbort, false, []*triggerMeta{db.withResolvableSetTargets(tr)})
 		}
-		if rerr := rp.outcome("trigger", tr.name, suffix); rerr != nil {
+		if rerr := rp.outcome("trigger", tr.name, trSuffix); rerr != nil {
 			note(tr.isTemp, tr.schemaSeq, rerr)
 			continue
 		}
 		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errUsingColumn)
-		if !ok && !tr.isTemp {
-			// A pinned body naming a table its own database lacks, a TEMP one
-			// included: "error in trigger tr: no such table: main.x".
+		// A pinned body names its own database's table ("no such table: main.x"),
+		// a TEMP one the bare name. An attachment's own session compiles a TEMP
+		// body without the connection's routing to the other databases, so a miss
+		// there is not C's.
+		if !ok && (!tr.isTemp || db.localSchema == "" || isStarMiss(err)) {
 			msg, ok = resolutionReason(err, errNoSuchTable)
 		}
 		if ok {
-			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, suffix, msg))
+			note(tr.isTemp, tr.schemaSeq, fmt.Errorf("engine: error in trigger %s%s: %s", tr.name, trSuffix, msg))
 		}
 	}
 	for _, v := range db.views {
-		if alterSkipsCatalog(tbl.isTemp, v.isTemp) || legacy || shadowed && !v.isTemp {
+		if alterSkipsCatalog(tbl.isTemp, v.isTemp) {
+			continue
+		}
+		if check.view != nil {
+			if cerr := check.view(v); cerr != nil {
+				note(v.isTemp, v.schemaSeq, cerr)
+				continue
+			}
+		}
+		if legacy || shadowed && !v.isTemp {
 			continue
 		}
 		if _, perr := snapshot(); perr != nil {
@@ -5824,7 +5884,7 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 		}
 		// A view whose body is already ambiguous fails C's re-parse too:
 		// "error in view v: ambiguous column name: b".
-		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errAmbiguousColumn, errUsingColumn)
+		msg, ok := resolutionReason(err, errNoSuchColumn, errViewCircular, errAmbiguousColumn, errUsingColumn, errNoSuchTable)
 		if ok {
 			note(v.isTemp, v.schemaSeq, fmt.Errorf("engine: error in view %s%s: %s", v.name, suffix, msg))
 		}
@@ -5850,6 +5910,9 @@ func (db *DB) schemaObjectsResolveCompiled(tbl *tableMeta, when string, shadowed
 type renameParseState struct {
 	err      error
 	declined string
+	// outerHidden: an UPDATE step's FROM holds a group, whose members the
+	// step's own compile sees by name where C does not.
+	outerHidden bool
 }
 
 func (rp *renameParseState) fail(err error) {
@@ -5864,6 +5927,10 @@ func (rp *renameParseState) decline(why string) {
 	}
 }
 
+type renameDeclinedError string
+
+func (e renameDeclinedError) Error() string { return string(e) }
+
 // outcome is the ALTER's error for the object, or nil when the port met
 // nothing.
 func (rp *renameParseState) outcome(kind, name, suffix string) error {
@@ -5871,7 +5938,7 @@ func (rp *renameParseState) outcome(kind, name, suffix string) error {
 	case rp.err != nil:
 		return fmt.Errorf("engine: error in %s %s%s: %s", kind, name, suffix, strings.TrimPrefix(rp.err.Error(), "engine: "))
 	case rp.declined != "":
-		return fmt.Errorf("engine: unsupported: ALTER TABLE: %s %s reads a parenthesized join this engine cannot resolve as C's renaming parse does (%s)", kind, name, rp.declined)
+		return renameDeclinedError(fmt.Sprintf("engine: unsupported: ALTER TABLE: %s %s reads a parenthesized join this engine cannot resolve as C's renaming parse does (%s)", kind, name, rp.declined))
 	}
 	return nil
 }

@@ -183,7 +183,7 @@ func (db *DB) renameVtabTo(vm *vtabMeta, newName string) error {
 	// on the flag at all).
 	legacy := db.LegacyAlterTable()
 	if !legacy {
-		if err := db.checkSchemaObjectsResolve(standIn); err != nil {
+		if err := db.checkSchemaObjectsResolve(standIn, alterVerbRenameTo); err != nil {
 			return err
 		}
 	}

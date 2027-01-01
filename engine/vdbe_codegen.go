@@ -1091,11 +1091,7 @@ func compileSubProgram(pager *ReadOnlyPager, stmt *SelectStmt, outer *compiler) 
 	if armOrdered {
 		pager.armOrderArmed = false
 	}
-	var trigOnly *trigCompileCtx
-	if outer != nil && outer.trigOnly && outer.retRow == nil {
-		trigOnly = outer.trig
-	}
-	bound, berr := pager.nfBindSelectIn(stmt, false, outer == nil, trigOnly)
+	bound, berr := pager.nfBindSelectIn(stmt, false, outer == nil, outer)
 	if berr != nil {
 		return nil, berr
 	}

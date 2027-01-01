@@ -186,21 +186,13 @@ type recursiveCTEShape struct {
 	recursiveArms []*SelectStmt
 	unionAll      bool // true for "... UNION ALL <arm>"; false for "... UNION <arm>" (dedup against the whole accumulated set)
 
-	// orderCols/orderTerms describe an ORDER BY inside the CTE, which C uses as
-	// the recursion's queue discipline: FIFO (breadth-first) by default, while
+	// orderTerms is an ORDER BY inside the CTE, which C uses as the
+	// recursion's queue discipline: FIFO (breadth-first) by default, while
 	// "ORDER BY <expr> DESC" expands the largest pending row first, turning a
 	// graph walk depth-first (with1.test's edge table: 0..9 plain, 0,3,7,6,2,5,9,
-	// 1,4,8 with "ORDER BY 2 DESC"). orderCols holds each term's output-column
-	// index (ordinals and bare CTE column names only; detectRecursiveShape
-	// declines anything else), orderColl each term's explicit COLLATE or ""
-	// (recursiveOrderColumn).
-	orderCols  []int
+	// 1,4,8 with "ORDER BY 2 DESC"). Each term is resolved to an output column
+	// where the queue is compiled (recursiveOrder).
 	orderTerms []OrderTerm
-	orderColl  []string
-	// orderErr is C's error for an ORDER BY term matching no result column
-	// in any arm (resolveCompoundOrderBy); the shape is otherwise complete,
-	// and compiling it reports this instead.
-	orderErr error
 
 	// limit/offset are a LIMIT written inside the CTE, which bounds the
 	// RECURSION's own output. Verified directly: the 10-row walk above
@@ -687,125 +679,6 @@ func (p *ReadOnlyPager) recursiveCTECollations(b *cteBinding, cols []columnInfo)
 	return compoundColumnCollations(p.resolveAllArmOutputs(b.core), len(cols))
 }
 
-// recursiveOrderColumn maps one ORDER BY term inside a recursive CTE to an
-// output-column index, or -1 unless it is an in-range 1-based ordinal or a bare
-// name of a result column (see recursiveCTEShape.orderCols). A COLLATE is
-// stripped first and returned separately, as resolveCompoundOrderIndex/
-// resolveCompoundOrderCollation do ("ORDER BY 2, 3 COLLATE nocase", with1.test's
-// scan_tree); the queue's order is the answer.
-//
-// Names are searched in every arm, as C resolves a compound ORDER BY: with1.test
-// 10.7.3's "WITH t(a) AS (SELECT 1 AS b UNION ALL SELECT a+1 AS c FROM t WHERE
-// a<5 ORDER BY c)" is 1..5 ("c" is the second arm's alias), while "ORDER BY a"
-// (10.7.1) is an error though "a" is the CTE's declared column.
-func recursiveOrderColumn(e Expr, core *SelectStmt, nOut int) (idx int, collation string) {
-	collation = ""
-	if n, ok := topExprCollation(nil, e); ok {
-		collation = n
-	}
-	switch x := stripOrderCollate(e).(type) {
-	case LiteralExpr:
-		if x.Val.Typ == Int && x.Val.I >= 1 && int(x.Val.I) <= nOut {
-			return int(x.Val.I) - 1, collation
-		}
-	case ColumnExpr:
-		if x.Qualifier != "" {
-			return -1, ""
-		}
-		var lists [][]SelectColumn
-		if !core.valuesUnnamed {
-			lists = append(lists, core.Columns)
-		}
-		for _, arm := range core.Compound {
-			if arm.Stmt != nil && !arm.Stmt.valuesUnnamed {
-				lists = append(lists, arm.Stmt.Columns)
-			}
-		}
-		for _, cols := range lists {
-			for i, c := range cols {
-				if i >= nOut {
-					break
-				}
-				if c.Star {
-					return -1, "" // "*" makes the output-column mapping non-obvious
-				}
-				if equalFoldName(c.Alias, x.Name) {
-					return i, collation
-				}
-				if col, ok := c.Expr.(ColumnExpr); ok && c.Alias == "" && equalFoldName(col.Name, x.Name) {
-					return i, collation
-				}
-			}
-		}
-	}
-	return -1, ""
-}
-
-// recursiveOrderExprColumn is resolveOrderByTermToExprList for a term that is
-// neither an ordinal nor a result name: walking the arms first to last, the
-// term resolved in that arm's FROM is compared with each of its result
-// expressions (sqlite3ExprCompare), and the first equal one is the column. A
-// term naming no column of an arm's FROM resolves to nothing there.
-//
-// Equality is decided structurally, with each column reference read through
-// the arm's one FROM item: a reference whose qualifier names another item
-// matches nothing in that arm. It returns -1 when no arm matches, and -2 when
-// an arm's FROM holds more than one item, which this does not decide.
-func recursiveOrderExprColumn(e Expr, core *SelectStmt, nOut int) int {
-	term := stripOrderCollate(e)
-	arms := []*SelectStmt{core}
-	for _, a := range core.Compound {
-		arms = append(arms, a.Stmt)
-	}
-	for _, arm := range arms {
-		if arm == nil {
-			continue
-		}
-		name := ""
-		switch len(arm.From) {
-		case 0:
-		case 1:
-			it := arm.From[0]
-			if it.Subquery != nil || it.TableFunc || it.GroupLen > 0 || it.NestedGroupSpan != nil {
-				return -2
-			}
-			name = it.Alias
-			if name == "" {
-				name = it.Table
-			}
-		default:
-			return -2
-		}
-		if !qualifiersName(term, name) {
-			continue
-		}
-		for i, c := range arm.Columns {
-			if i >= nOut {
-				break
-			}
-			if c.Star {
-				return -2
-			}
-			if qualifiersName(c.Expr, name) && exprEqualIgnoringQualifier(term, stripOrderCollate(c.Expr)) {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-// qualifiersName reports whether every column reference in e (outside a
-// subquery) is unqualified or qualified by name. A subquery is not compared.
-func qualifiersName(e Expr, name string) bool {
-	ok := true
-	forEachColumnRef(e, func(ce ColumnExpr) {
-		if ce.Schema != "" || (ce.Qualifier != "" && (name == "" || !equalFoldName(ce.Qualifier, name))) {
-			ok = false
-		}
-	})
-	return ok && !containsSubquery(e)
-}
-
 // recursiveArmHasMultipleSelfRefs reports select.c:5786-5792's shape: an arm
 // whose top-level FROM names this CTE more than once. C sets SF_Recursive on
 // the first match; a second is "multiple references to recursive table: %s"
@@ -911,31 +784,10 @@ func detectRecursiveShape(name string, core *SelectStmt) *recursiveCTEShape {
 	}
 	lastArm := recursiveArms[len(recursiveArms)-1]
 	// An ORDER BY inside the CTE selects the recursion's queue discipline
-	// (see recursiveCTEShape.orderCols). Only ordinals and bare CTE column
-	// names are recognized -- an arbitrary expression would have to be
-	// evaluated against a CTE row whose scope this does not build, so it is
-	// declined rather than silently ignored, which is what used to return
-	// rows in the wrong order.
+	// (see recursiveCTEShape.orderTerms).
 	orderBy := core.OrderBy
 	if len(orderBy) == 0 {
 		orderBy = lastArm.OrderBy
-	}
-	nOut := len(core.Columns)
-	orderCols := make([]int, 0, len(orderBy))
-	orderColl := make([]string, 0, len(orderBy))
-	var orderErr error
-	for k, ot := range orderBy {
-		idx, coll := recursiveOrderColumn(ot.Expr, core, nOut)
-		if idx < 0 {
-			switch idx = recursiveOrderExprColumn(ot.Expr, core, nOut); {
-			case idx == -1 && orderErr == nil:
-				orderErr = semanticf("engine: %s ORDER BY term does not match any column in the result set", ordinalWord(k+1))
-			case idx < -1:
-				return nil
-			}
-		}
-		orderCols = append(orderCols, idx)
-		orderColl = append(orderColl, coll)
 	}
 
 	initial := &SelectStmt{
@@ -962,10 +814,7 @@ func detectRecursiveShape(name string, core *SelectStmt) *recursiveCTEShape {
 		initial:       initial,
 		recursiveArms: recursiveArms,
 		unionAll:      op == "UNION ALL",
-		orderCols:     orderCols,
 		orderTerms:    orderBy,
-		orderColl:     orderColl,
-		orderErr:      orderErr,
 		limit:         limit,
 		offset:        offset,
 		limitExpr:     limitExpr,

@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"slices"
 	"sync/atomic"
 )
@@ -32,7 +33,7 @@ type recQueueSpec struct {
 	// orderKeys is the CTE's ORDER BY, which selects the queue discipline
 	// (select.c:2735-2738 keys the queue ephemeral on it; without one the queue
 	// is a FIFO). Resolved to output-column positions and collations at compile
-	// time by detectRecursiveShape/recursiveCTECollations, so the run time
+	// time by recursiveOrder/recursiveCTECollations, so the run time
 	// compares Values and never reads an ORDER BY expression.
 	orderKeys []recQueueOrderKey
 
@@ -152,8 +153,9 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 		// select.c:5802's separate "circular reference" for it.
 		return nil, semanticf("engine: multiple references to recursive table: %s", name)
 	}
-	if rs.orderErr != nil {
-		return nil, rs.orderErr
+	orderCols, orderColl, err := p.recursiveOrder(name, b, cols, outer)
+	if err != nil {
+		return nil, err
 	}
 	// generateWithRecursiveQuery (select.c:2690) refuses a window function in
 	// the recursive SELECT it is handed, the compound's last arm.
@@ -182,20 +184,17 @@ func (p *ReadOnlyPager) compileRecursiveCTE(name string, b *cteBinding, cols []c
 	// The CTE's per-output-column collation, which both the UNION dedup and the
 	// ORDER BY queue compare under -- see recursiveCTECollations.
 	var colColls []string
-	if !rs.unionAll || len(rs.orderCols) > 0 {
+	if !rs.unionAll || len(orderCols) > 0 {
 		colColls = p.recursiveCTECollations(b, cols)
 	}
 	if !rs.unionAll {
 		spec.dedupColls = colColls
 	}
-	for i, col := range rs.orderCols {
+	for i, col := range orderCols {
 		if col >= nCol {
 			continue
 		}
-		coll := ""
-		if i < len(rs.orderColl) {
-			coll = rs.orderColl[i]
-		}
+		coll := orderColl[i]
 		if coll == "" && col < len(colColls) {
 			coll = colColls[col]
 		}
@@ -935,4 +934,48 @@ func (d *recQueueDisk) drained() {
 		d.nfile = 0
 		d.f.f.Truncate(0) // a file that stays long is written over
 	}
+}
+
+// recursiveOrder resolves each ORDER BY term of b's body to an output column
+// as any compound's is (resolveCompoundOrderIndex, resolveCompoundOrderBy in
+// C), its arms resolved with b.selfRef set as recursiveCTECollations does,
+// and keeps the term's own COLLATE beside it.
+func (p *ReadOnlyPager) recursiveOrder(name string, b *cteBinding, cols []columnInfo, outer *compiler) (idx []int, coll []string, err error) {
+	terms := b.recursive.orderTerms
+	if len(terms) == 0 {
+		return nil, nil, nil
+	}
+	saved := b.selfRef
+	b.selfRef = &recSelfRef{cols: cols, expansionDepth: -1}
+	p.cteSelfRefLive++
+	defer func() { b.selfRef = saved; p.cteSelfRefLive-- }()
+	defer p.enterCTEBodyScope(name, b)()
+	if len(b.core.CTEs) > 0 {
+		defer p.pushCTEScope(b.core.CTEs)()
+	}
+	// A second resolution of the arms' FROM: the view references it counts
+	// are not new ones (compileCompound restores them the same way).
+	views := make(map[string]int, len(p.viewRefCount))
+	maps.Copy(views, p.viewRefCount)
+	arms := p.resolveAllArmOutputsOuter(b.core, outerSchemaCtx(p, outer))
+	p.viewRefCount = views
+	if !arms[0].ok {
+		return nil, nil, fmt.Errorf("%w: %w", errVDBEUnsupported, errCompoundOrderUnsupported)
+	}
+	names := make([]string, len(arms[0].outCols))
+	for i, oc := range arms[0].outCols {
+		names[i] = oc.name
+	}
+	for i := range arms {
+		arms[i].trig, arms[i].outer, arms[i].compiled = enclosingTriggerCtx(outer), outer, true
+	}
+	for k, ot := range terms {
+		j, err := resolveCompoundOrderIndex(ot.Expr, names, arms, k+1)
+		if err != nil {
+			return nil, nil, declineOrSemantic(err)
+		}
+		c, _ := topExprCollation(nil, ot.Expr)
+		idx, coll = append(idx, j), append(coll, c)
+	}
+	return idx, coll, nil
 }
