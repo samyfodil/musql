@@ -298,12 +298,10 @@ func TestAlterTableViewDeclineIsUnsupported(t *testing.T) {
 		}
 	}
 
-	// DROP COLUMN is the one that still declines -- and so does the oracle,
-	// which reports "error in view v_vt after drop column: no such column: b".
-	if err := db.Exec(`ALTER TABLE vt2 DROP COLUMN b`); err == nil {
-		t.Fatal("ALTER TABLE vt2 DROP COLUMN b: expected a decline (a view references the column)")
-	} else if !strings.Contains(err.Error(), "unsupported") {
-		t.Fatalf("ALTER TABLE vt2 DROP COLUMN b: expected an \"unsupported\" decline, got: %v", err)
+	// DROP COLUMN is refused, with the oracle's error.
+	want := "engine: error in view v_vt after drop column: no such column: b"
+	if err := db.Exec(`ALTER TABLE vt2 DROP COLUMN b`); err == nil || err.Error() != want {
+		t.Fatalf("ALTER TABLE vt2 DROP COLUMN b: got %v, want %s", err, want)
 	}
 
 	// ADD COLUMN, by contrast, is unaffected by a dependent view (see

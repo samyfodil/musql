@@ -491,7 +491,7 @@ func matchArmSelectExpr(term Expr, arm armOutput, ncols int) (int, tri) {
 		} else if x.Qualifier == y.Qualifier && x.Name == y.Name {
 			// The same string, unless the result's name is an enclosing
 			// query's column, or one is the TRUE or FALSE keyword.
-			if xk == refNone && (arm.resolvesOutward(x) || x.FallbackLiteral == nil || y.FallbackLiteral == nil ||
+			if xk == refNone && (!arm.nowhere(x) || x.FallbackLiteral == nil || y.FallbackLiteral == nil ||
 				x.FallbackLiteral.Typ != y.FallbackLiteral.Typ) {
 				return triUnknown
 			}
@@ -542,6 +542,8 @@ func (a armOutput) columnLiteral(x, y Expr) tri {
 		return triUnknown // TK_TRUEFALSE
 	case result && a.resolvesOutward(c):
 		return triNo
+	case result && !a.nowhere(c):
+		return triUnknown
 	}
 	s := LiteralExpr{Val: *c.FallbackLiteral}
 	if result {
@@ -579,20 +581,8 @@ const (
 // not looked up further. id tells two of one kind apart.
 func (a armOutput) ref(c ColumnExpr) (armRefKind, int) {
 	scopes := a.scopes()
-	if id, ok := armColumnIdentity(scopes, c); ok {
-		if c.Qualifier == "" && refIsRightJoinCoalesced(scopes, c) && !rightJoinColumnInC(scopes, c) {
-			n := 0
-			for i := range scopes {
-				if _, ok := scopes[i].coalesceFallback[r33sFoldIdent(c.Name)]; ok {
-					n++
-				}
-			}
-			if n != 1 {
-				return refUnknown, 0
-			}
-			return refCoalesce, id
-		}
-		return refColumn, id
+	if k, id, ok := columnRef(scopes, c); ok {
+		return k, id
 	}
 	switch _, _, _, _, err := resolveColumn(&evalCtx{tables: scopes}, c.Qualifier, c.Name); {
 	case errors.Is(err, errAmbiguousColumn):
@@ -621,6 +611,29 @@ func (a armOutput) ref(c ColumnExpr) (armRefKind, int) {
 	return refTrigger, (col+1)*2 + side
 }
 
+// columnRef is what lookupName resolves c to among one query's FROM items: a
+// table's column, or the coalesce() of a FULL JOIN's USING column, as ref
+// describes. ok is false where they hold no such name.
+func columnRef(scopes []tableScope, c ColumnExpr) (armRefKind, int, bool) {
+	id, ok := armColumnIdentity(scopes, c)
+	if !ok {
+		return refNone, 0, false
+	}
+	if c.Qualifier == "" && refIsRightJoinCoalesced(scopes, c) && !rightJoinColumnInC(scopes, c) {
+		n := 0
+		for i := range scopes {
+			if _, ok := scopes[i].coalesceFallback[r33sFoldIdent(c.Name)]; ok {
+				n++
+			}
+		}
+		if n != 1 {
+			return refUnknown, 0, true
+		}
+		return refCoalesce, id, true
+	}
+	return refColumn, id, true
+}
+
 // resolvesOutward reports whether c, which names nothing in this arm,
 // resolves in an enclosing query.
 func (a armOutput) resolvesOutward(c ColumnExpr) bool {
@@ -632,27 +645,38 @@ func (a armOutput) resolvesOutward(c ColumnExpr) bool {
 }
 
 // outerRef is what an enclosing query resolves c, a name this arm does not
-// hold, to: the scope level and the column there. ok is false where that is
-// not known, as for a FULL JOIN's USING column, a coalesce() to C.
-func (a armOutput) outerRef(c ColumnExpr) (*evalCtx, int, bool) {
+// hold, to: the scope level, and what columnRef finds there. ok is false where
+// that is not known.
+func (a armOutput) outerRef(c ColumnExpr) (*evalCtx, armRefKind, int, bool) {
 	if a.ctx == nil || a.ctx.outer == nil {
-		return nil, 0, false
+		return nil, refNone, 0, false
 	}
 	at, _, _, _, err := resolveColumn(a.ctx.outer, c.Qualifier, c.Name)
 	if err != nil || at == nil {
-		return nil, 0, false
+		return nil, refNone, 0, false
 	}
-	if c.Qualifier == "" && refIsRightJoinCoalesced(at.tables, c) && !rightJoinColumnInC(at.tables, c) {
-		return nil, 0, false
+	k, id, ok := columnRef(at.tables, c)
+	return at, k, id, ok && k != refUnknown
+}
+
+// nowhere reports whether lookupName finds c, a name this arm does not hold,
+// in no enclosing query either, so a double-quoted one is the string it
+// spells. The enclosing compile decides, as it did for the arm's own
+// reference; the schema-only chain must agree.
+func (a armOutput) nowhere(c ColumnExpr) bool {
+	if !a.compiled || c.Qualifier != "" || a.resolvesOutward(c) {
+		return false
 	}
-	id, ok := armColumnIdentity(at.tables, c)
-	return at, id, ok
+	c.FallbackLiteral = nil
+	probe := &compiler{pager: a.ctx.pager, outer: a.outer, trig: a.trig}
+	_, err := probe.compileExpr(c)
+	return errors.Is(err, errNoSuchColumn)
 }
 
 // sameOuter compares a result reference x with y, an enclosing query's column
 // that a result alias put in the term.
 func (a armOutput) sameOuter(x, y ColumnExpr) tri {
-	yat, yid, ok := a.outerRef(y)
+	yat, yk, yid, ok := a.outerRef(y)
 	if !ok {
 		return triUnknown
 	}
@@ -663,10 +687,10 @@ func (a armOutput) sameOuter(x, y ColumnExpr) tri {
 	default:
 		return triNo
 	}
-	xat, xid, ok := a.outerRef(x)
+	xat, xk, xid, ok := a.outerRef(x)
 	switch {
 	case ok:
-		return triOf(xat == yat && xid == yid)
+		return triOf(xat == yat && xk == yk && xid == yid)
 	case a.resolvesOutward(x):
 		return triUnknown
 	}
@@ -729,7 +753,7 @@ func (a armOutput) aliasExpr(name string) (Expr, bool) {
 // and a subquery never compares equal: the term matches nothing in this arm.
 // The alias was resolved in the arm's whole scope chain, the term in the arm
 // alone, so a name e takes from an enclosing query is that query's column, and
-// spells no string.
+// spells no string; a double-quoted name found nowhere is already a string.
 func (a armOutput) aliasFollowed(e Expr) (Expr, tri) {
 	if r, ok := e.(RowExpr); ok && len(r.Elems) != 1 || exprHasWindow(e) || exprContainsSubquery(e) {
 		return e, triNo
@@ -745,10 +769,14 @@ func (a armOutput) aliasFollowed(e Expr) (Expr, tri) {
 			case refAmbiguous:
 				m = triUnknown
 			case refNone:
-				if _, _, ok := a.outerRef(x); !ok {
-					m = triUnknown
+				if _, _, _, ok := a.outerRef(x); ok {
+					x.FallbackLiteral = nil
+					return x
 				}
-				x.FallbackLiteral = nil
+				if x.FallbackLiteral != nil && x.FallbackLiteral.Typ == Text && a.nowhere(x) {
+					return LiteralExpr{Val: *x.FallbackLiteral}
+				}
+				m = triUnknown
 			}
 			return x
 		}
@@ -815,6 +843,10 @@ type armOutput struct {
 	ok      bool
 	unnamed bool // SelectStmt.valuesUnnamed
 	trig    *trigCompileCtx
+	// outer is the compile the arm is coded under, set (compiled) where one
+	// is: it decides a name no scope here holds.
+	outer    *compiler
+	compiled bool
 }
 
 // scopes is the arm's schema-only FROM scope (one tableScope per FROM item),

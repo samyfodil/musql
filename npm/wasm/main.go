@@ -59,7 +59,7 @@ func (c *conn) stmt(q string) (*driver.Stmt, error) {
 	if st := c.stmts[q]; st != nil {
 		return st, nil
 	}
-	ds, err := c.c.Prepare(q)
+	ds, err := c.c.PrepareScript(q)
 	if err != nil {
 		return nil, err
 	}
