@@ -1429,6 +1429,15 @@ func parseCreateVirtualTableStmtScoped(sqlText string) (name, module string, arg
 	if lexErr != nil {
 		return "", "", nil, false, false, "", lexErr
 	}
+	// The stored text ends at the last token, before any ";" or comment
+	// (sqlite3VtabFinishParse).
+	for i := len(toks) - 1; i >= 0; i-- {
+		if toks[i].kind != tkEOF && (toks[i].kind != tkPunct || toks[i].text != ";") {
+			unqualifiedSQL = sqlText[:toks[i].End]
+			break
+		}
+	}
+	whole := unqualifiedSQL
 	// The stored text starts at the CREATE token, not at the first byte the
 	// caller handed over: C SQLite records the statement from
 	// pParse->sNameToken's own span, so a leading comment or blank line is not
@@ -1482,10 +1491,10 @@ func parseCreateVirtualTableStmtScoped(sqlText string) (name, module string, arg
 		// Splice the "<schema>." prefix back out, leaving everything else --
 		// spacing, quoting, the verbatim module-argument text -- byte-exact.
 		// Inlined here since this function already holds the tokens.
-		unqualifiedSQL = sqlText[lead:nt.Start] + sqlText[nt2.Start:]
+		unqualifiedSQL = whole[lead:nt.Start] + whole[nt2.Start:]
 	}
-	if lead > 0 && unqualifiedSQL == sqlText {
-		unqualifiedSQL = sqlText[lead:]
+	if lead > 0 && unqualifiedSQL == whole {
+		unqualifiedSQL = whole[lead:]
 	}
 	if !p.consumeKeyword("USING") {
 		return "", "", nil, false, false, "", fmt.Errorf("engine: CREATE VIRTUAL TABLE: expected USING, got %q", p.tokenDesc(p.peek()))

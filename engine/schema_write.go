@@ -1369,8 +1369,10 @@ func exprDataType(ctx *evalCtx, e Expr) int {
 //	                                     -> CREATE UNIQUE INDEX qi1  ON  q1 ( a )
 //	CREATE  VIEW  main.qv1  AS  SELECT 1 -> CREATE VIEW qv1  AS  SELECT 1
 //
-// A trailing ";" ("if( pEnd2->z[0]!=';' )") and trailing whitespace are
-// dropped. kind is "TABLE", "INDEX", "VIEW" or "TRIGGER"; a UNIQUE index keeps
+// Where the text ends is C's choice per kind, and decides which trailing
+// comments and whitespace are stored: a TRIGGER, and a TABLE without options,
+// end at their last token; an INDEX and a TABLE with options run to the ";"; a
+// VIEW does too, less trailing whitespace. kind is "TABLE", "INDEX", "VIEW" or "TRIGGER"; a UNIQUE index keeps
 // "UNIQUE". Text it cannot confidently re-render is returned unchanged.
 func normalizeSchemaSQL(kind, sqlText string) string {
 	toks, err := lex(sqlText)
@@ -1431,11 +1433,36 @@ func normalizeSchemaSQL(kind, sqlText string) string {
 	if end < 0 || end > len(sqlText) || toks[name].Start >= end {
 		return sqlText
 	}
+	// With no ";" C's end-of-statement token is empty, and a line comment's
+	// own final ";" is then taken for it (sqlite3CreateIndex, sqlite3EndTable).
+	switch {
+	case kind == "INDEX", kind == "TABLE" && sqlText[end-1] != ')':
+		end = statementEnd(toks[name:], len(sqlText))
+		if kind == "INDEX" && sqlText[end-1] == ';' {
+			end--
+		}
+	case kind == "VIEW":
+		end = len(strings.TrimRight(sqlText[:statementEnd(toks[name:], len(sqlText))], sqlSpaces))
+		end = len(strings.TrimSuffix(sqlText[:end], ";"))
+	}
 	prefix := "CREATE " + temp + kind + " "
 	if unique {
 		prefix = "CREATE " + temp + "UNIQUE " + kind + " "
 	}
 	return prefix + sqlText[toks[name].Start:end]
+}
+
+// sqlSpaces is C's sqlite3Isspace.
+const sqlSpaces = " \t\n\v\f\r"
+
+// statementEnd is where the first ";" of toks starts, or n when there is none.
+func statementEnd(toks []token, n int) int {
+	for _, t := range toks {
+		if t.kind == tkPunct && t.text == ";" {
+			return t.Start
+		}
+	}
+	return n
 }
 
 // allSQLKeywords is SQLite's full keyword list -- BOTH the ones its grammar
