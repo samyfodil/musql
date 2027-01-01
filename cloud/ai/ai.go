@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/openai/openai-go/option"
 )
 
 // Generator answers a system and a user message with text.
@@ -16,7 +18,7 @@ type Generator interface {
 
 // Config selects and configures a provider.
 type Config struct {
-	Provider  string // jitllm | openai | anthropic | openrouter
+	Provider  string // jitllm | openai | anthropic | openrouter | trustedrouter
 	Model     string
 	APIKey    string
 	BaseURL   string
@@ -28,6 +30,7 @@ type Config struct {
 const (
 	defaultMaxTokens = 1024
 	openRouterURL    = "https://openrouter.ai/api/v1"
+	trustedRouterURL = "https://api.trustedrouter.com/v1"
 )
 
 // New builds the provider cfg names.
@@ -44,6 +47,12 @@ func New(cfg Config) (Generator, error) {
 			u = openRouterURL
 		}
 		return newOpenAI(cfg, u), nil
+	case "trustedrouter":
+		u := cfg.BaseURL
+		if u == "" {
+			u = trustedRouterURL
+		}
+		return newOpenAI(cfg, u, option.WithHeader("X-Title", "musql cloud")), nil
 	case "anthropic":
 		return newAnthropic(cfg), nil
 	case "jitllm":

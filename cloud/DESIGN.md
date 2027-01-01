@@ -37,9 +37,9 @@ node:
   location: "fra"          # this node's location code
 peers: []                  # a cluster's other nodes: {name, location, addrs, peer_id}
 ai:
-  provider: "jitllm"       # jitllm | openai | anthropic | openrouter | "" (off)
+  provider: "jitllm"       # jitllm | openai | anthropic | openrouter | trustedrouter | "" (off)
   model: "slm-sql-1.5b"    # provider's model name; for jitllm, a .jlm path or name in models_dir
-  api_key: ""              # openai, anthropic, openrouter
+  api_key: ""              # openai, anthropic, openrouter, trustedrouter
   base_url: ""             # override (an OpenAI-compatible server, jitllmd, a proxy)
   jitllm:
     models_dir: "./models"
@@ -540,10 +540,15 @@ Providers, behind one `cloud/ai` interface (`Generate(ctx, system, user)`):
 - **Anthropic**: Messages API, `api_key`, `model`.
 - **OpenRouter**: its OpenAI-compatible API (`https://openrouter.ai/api/v1`),
   any model it routes to.
+- **TrustedRouter**: its OpenAI-compatible API
+  (`https://api.trustedrouter.com/v1`), any model in
+  [its list](https://api.trustedrouter.com/v1/models). Requests carry
+  `X-Title: musql cloud`, which names the app to TrustedRouter. Keys:
+  [trustedrouter.com](https://trustedrouter.com/console/api-keys?utm_source=musql-cloud).
 
 Calls go through the official Go SDKs where they exist
 (`github.com/openai/openai-go`, `github.com/anthropics/anthropic-sdk-go`;
-OpenRouter through the OpenAI SDK with its base URL).
+OpenRouter and TrustedRouter through the OpenAI SDK with their base URLs).
 
 ## API (ConnectRPC, `proto/cloud/v1`)
 

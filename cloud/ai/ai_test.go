@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,7 +25,9 @@ func TestExtractSQL(t *testing.T) {
 
 func TestOpenAIShape(t *testing.T) {
 	var got map[string]any
+	var title string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		title = r.Header.Get("X-Title")
 		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer k" {
 			t.Errorf("bad request %s %q", r.URL.Path, r.Header.Get("Authorization"))
 		}
@@ -33,7 +36,7 @@ func TestOpenAIShape(t *testing.T) {
 		w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"SELECT 1;"}}]}`))
 	}))
 	defer srv.Close()
-	for _, p := range []string{"openai", "openrouter", "jitllm"} {
+	for _, p := range []string{"openai", "openrouter", "trustedrouter", "jitllm"} {
 		g, err := New(Config{Provider: p, Model: "m", APIKey: "k", BaseURL: srv.URL + "/v1"})
 		if err != nil {
 			t.Fatal(err)
@@ -46,6 +49,34 @@ func TestOpenAIShape(t *testing.T) {
 		if got["model"] != "m" || len(msgs) != 2 || msgs[0].(map[string]any)["content"] != "sys" {
 			t.Errorf("%s: request %v", p, got)
 		}
+		if named := title == "musql cloud"; named != (p == "trustedrouter") {
+			t.Errorf("%s: X-Title %q", p, title)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTrustedRouterDefaultURL(t *testing.T) {
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	var got string
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		got = r.URL.String()
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Request: r,
+			Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"SELECT 1;"}}]}`))}, nil
+	})
+	g, err := New(Config{Provider: "trustedrouter", Model: "m", APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := g.Generate(context.Background(), "sys", "usr"); err != nil || out != "SELECT 1;" {
+		t.Fatalf("%q %v", out, err)
+	}
+	if want := "https://api.trustedrouter.com/v1/chat/completions"; got != want {
+		t.Errorf("request to %q, want %q", got, want)
 	}
 }
 
